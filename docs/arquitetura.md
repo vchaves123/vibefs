@@ -756,6 +756,17 @@ Nenhum projeto cobre tudo sozinho; a validação combina suítes conhecidas com 
 - **filebench e dbench:** cargas de servidor de arquivos.
 - **mdtest e IOR:** metadados e E/S em paralelo a partir de vários nós, as mesmas referências usadas para GPFS e Lustre.
 
+### Testes do formato na fase 1
+
+O `make test` roda tudo, no build normal e no build com AddressSanitizer e UndefinedBehaviorSanitizer; o `make test-all` repete com gcc e clang, GNU make e BSD make:
+
+- testes unitários do núcleo contra arquivos de imagem;
+- `newfs_vibefs` e `vibefsdebug` pela linha de comando, com todos os comandos e códigos de saída;
+- matriz de formatos: bloco de dados de 4 KiB, 64 KiB, 1 MiB e 16 MiB contra regiões de 256 MiB, 1 GiB e 64 GiB, com um disco de setor 512 e com três discos de tamanhos diferentes e setor 4096 (última região parcial, disco com uma só região, disco pequeno). Cada sistema de arquivos passa pelo `check` do `vibefsdebug` sem nenhum problema, com os discos em qualquer ordem, e o resumo, o mapa de regiões, os GPTs e os rótulos têm de bater entre si. Combinações com menos de 64 blocos de dados por região têm de ser recusadas;
+- danos dirigidos, cada um com o problema esperado, e dano aleatório com semente fixa: sempre achado quando o checksum fica errado e, com o checksum refeito, nunca trava.
+
+O fuzzing com AFL++ ou libFuzzer fica para depois, fora do `make test`, que precisa ser determinístico e rodar em qualquer compilador.
+
 ### Validação por fase
 
 | Fase | Validação |
