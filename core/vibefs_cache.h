@@ -1,0 +1,142 @@
+/*-
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * Copyright (c) 2026 Vicente Melo
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+ * A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+ * HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+ * LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
+/*
+ * Metadata cache: 4 KiB blocks of a mounted file system, by logical
+ * address. Data blocks of files are not here; the operating system
+ * caches them.
+ *
+ * Everything is copied in and out: callers never hold a reference to a
+ * cached block, so there is no lock order to keep and nothing to give
+ * back. Two kinds of block:
+ *   - blocks with the common header (tree nodes, bitmaps, region
+ *     headers, system file blocks): read and written whole;
+ *   - inode blocks: eight inodes, read and written one at a time.
+ *
+ * A block read from the disk is checked (checksum, magic, own address)
+ * before it enters the cache. On the way to the disk the cache raises
+ * the version and seals the checksum: the whole block for header
+ * blocks, each changed inode for inode blocks. Callers fill in every
+ * other field.
+ *
+ * Dirty blocks go to the disk, in address order, on vibefs_cache_sync,
+ * from the background writer every interval, and one by one, oldest
+ * first, when the cache is full of them. Phase 1 has no journal: no
+ * block waits for anything before it may go.
+ */
+
+#ifndef VIBEFS_CACHE_H
+#define VIBEFS_CACHE_H
+
+#include <stdint.h>
+
+#include "vibefs_btree.h"
+#include "vibefs_format.h"
+#include "vibefs_fsread.h"
+
+#define VIBEFS_CACHE_BYTES_DEF		(64ull << 20)
+#define VIBEFS_CACHE_BLOCKS_MIN		16
+#define VIBEFS_CACHE_INTERVAL_DEF	(5ull * 1000000000u)	/* ns */
+
+struct vibefs_cache;
+
+struct vibefs_cache_params {
+	uint64_t	cp_bytes;	/* room; 0 = VIBEFS_CACHE_BYTES_DEF */
+	uint64_t	cp_interval_ns;	/* writer; 0 = VIBEFS_CACHE_INTERVAL_DEF */
+	int		cp_rdonly;	/* writes fail with EROFS */
+};
+
+struct vibefs_cache_stats {
+	uint64_t	cs_hits;
+	uint64_t	cs_misses;
+	uint64_t	cs_reads;	/* blocks read from the disks */
+	uint64_t	cs_writes;	/* blocks written to the disks */
+	uint64_t	cs_evictions;
+	unsigned	cs_blocks;	/* in the cache now */
+	unsigned	cs_dirty;
+};
+
+int	vibefs_cache_create(struct vibefs_fs *fs,
+	    const struct vibefs_cache_params *p, struct vibefs_cache **cp);
+/* Frees the cache. Dirty blocks are lost: sync first. */
+void	vibefs_cache_destroy(struct vibefs_cache *c);
+
+/* The background writer, every cp_interval_ns. */
+int	vibefs_cache_start(struct vibefs_cache *c);
+void	vibefs_cache_stop(struct vibefs_cache *c);
+
+/*
+ * A block with the common header and the given magic. EBADMSG: it does
+ * not pass its checks; EINVAL: it is cached as an inode block.
+ */
+int	vibefs_cache_read(struct vibefs_cache *c, vibefs_baddr_t addr,
+	    uint32_t magic, void *buf);
+int	vibefs_cache_write(struct vibefs_cache *c, vibefs_baddr_t addr,
+	    const void *buf);
+
+/* One inode. EBADMSG: it does not pass its checks on the disk. */
+int	vibefs_cache_read_inode(struct vibefs_cache *c, vibefs_ino_t ino,
+	    struct vibefs_inode *out);
+/* EINVAL if in->i_ino is not ino. */
+int	vibefs_cache_write_inode(struct vibefs_cache *c, vibefs_ino_t ino,
+	    const struct vibefs_inode *in);
+
+/* A freed block: dropped, even if dirty. */
+void	vibefs_cache_forget(struct vibefs_cache *c, vibefs_baddr_t addr);
+
+/*
+ * Writes every dirty block, in address order, then empties the write
+ * caches of the disks. Returns the first error; blocks that failed stay
+ * dirty.
+ */
+int	vibefs_cache_sync(struct vibefs_cache *c);
+
+void	vibefs_cache_get_stats(struct vibefs_cache *c,
+	    struct vibefs_cache_stats *s);
+
+/*
+ * A B+ tree store on top of the cache: nodes are read and written
+ * through it; blocks come from and go back to the given allocator (the
+ * cache forgets a block before it is freed). Give &cs_store to the
+ * tree.
+ */
+struct vibefs_cache_store {
+	struct vibefs_bt_store cs_store;
+	struct vibefs_cache *cs_cache;
+	int	(*cs_alloc)(void *arg, vibefs_baddr_t hint,
+		    vibefs_baddr_t *addr);
+	void	(*cs_free)(void *arg, vibefs_baddr_t addr);
+	void	*cs_arg;
+};
+
+void	vibefs_cache_store_init(struct vibefs_cache_store *s,
+	    struct vibefs_cache *c,
+	    int (*alloc)(void *, vibefs_baddr_t, vibefs_baddr_t *),
+	    void (*free)(void *, vibefs_baddr_t), void *arg);
+
+#endif /* !VIBEFS_CACHE_H */
