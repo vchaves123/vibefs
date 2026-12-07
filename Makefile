@@ -78,14 +78,14 @@ LIBS=		-pthread
 # Test programs, one per source file in tests/. Each one is linked with
 # all of LIB_SRCS.
 TESTS=		test_platform test_format test_crc test_siphash test_os_user \
-		test_uuid test_mkfs
+		test_uuid test_mkfs test_check
 TEST_PROGS=	$(BUILD)/test_platform $(BUILD)/test_format \
 		$(BUILD)/test_crc $(BUILD)/test_siphash $(BUILD)/test_os_user \
-		$(BUILD)/test_uuid $(BUILD)/test_mkfs
+		$(BUILD)/test_uuid $(BUILD)/test_mkfs $(BUILD)/test_check
 TEST_HDRS=	tests/vibefs_test.h
 TEST_DEPS=	$(LIB_HDRS) $(LIB_SRCS) $(TEST_HDRS)
 # Shell tests, run with the build directory as argument.
-TEST_SCRIPTS=	tests/test_newfs.sh
+TEST_SCRIPTS=	tests/test_newfs.sh tests/test_vibefsdebug.sh
 
 # Tools, one directory each in tools/.
 TOOL_PROGS=	$(BUILD)/newfs_vibefs $(BUILD)/vibefsdebug
@@ -135,6 +135,11 @@ $(BUILD)/test_uuid: tests/test_uuid.c $(TEST_DEPS)
 $(BUILD)/test_mkfs: tests/test_mkfs.c $(TEST_DEPS)
 	@mkdir -p $(BUILD)
 	$(CC) $(VFS_CFLAGS) $(CFLAGS) -o $@ tests/test_mkfs.c $(LIB_SRCS) \
+	    $(VFS_LDFLAGS) $(LDFLAGS) $(LIBS)
+
+$(BUILD)/test_check: tests/test_check.c $(TEST_DEPS)
+	@mkdir -p $(BUILD)
+	$(CC) $(VFS_CFLAGS) $(CFLAGS) -o $@ tests/test_check.c $(LIB_SRCS) \
 	    $(VFS_LDFLAGS) $(LDFLAGS) $(LIBS)
 
 # Build and run the tests of one build directory.
