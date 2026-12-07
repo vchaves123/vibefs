@@ -66,11 +66,12 @@ CORE_HDRS=	core/vibefs_endian.h core/vibefs_format.h core/vibefs_crc.h \
 		core/vibefs_siphash.h core/vibefs_os.h core/vibefs_uuid.h \
 		core/vibefs_meta.h core/vibefs_gpt.h core/vibefs_label.h \
 		core/vibefs_region.h core/vibefs_mkfs.h core/vibefs_btree.h \
-		core/vibefs_fsread.h core/vibefs_check.h
+		core/vibefs_fsread.h core/vibefs_check.h core/vibefs_cache.h
 CORE_SRCS=	core/vibefs_crc.c core/vibefs_siphash.c core/vibefs_uuid.c \
 		core/vibefs_meta.c core/vibefs_gpt.c core/vibefs_label.c \
 		core/vibefs_region.c core/vibefs_mkfs.c core/vibefs_btree.c \
-		core/vibefs_btwrite.c core/vibefs_fsread.c core/vibefs_check.c
+		core/vibefs_btwrite.c core/vibefs_fsread.c core/vibefs_check.c \
+		core/vibefs_cache.c
 OSUSER_HDRS=	os/user/vibefs_os_types.h os/user/vibefs_user.h
 OSUSER_SRCS=	os/user/vibefs_os_user.c os/user/vibefs_user_dev.c
 
