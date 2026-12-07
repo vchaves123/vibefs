@@ -781,3 +781,330 @@ Na fase 1, uma queda sem journal pode deixar o sistema de arquivos inconsistente
 - **Autocercamento sem SCSI-3 PR** depende de tempo e é mais fraco; para cluster em produção, preferir storage com reservas.
 - **Complexidade da fase 3b** muito maior que a das outras fases; por isso ela só entra se for necessária.
 - **Crescer partição em uso no NetBSD 11:** conferir se um wedge GPT pode ser redimensionado com o sistema montado; se não puder, o crescimento de LUN no NetBSD pede uma remontagem rápida.
+
+## Apêndice A: formato detalhado
+
+Este apêndice fixa cada byte do formato 1. O `core/vibefs_format.h` o implementa campo a campo; quando os dois divergirem, vale este texto.
+
+### A.1 Convenções
+
+- **Inteiros:** little-endian. `u8`, `u16`, `u32`, `u64` sem sinal; `i64` com sinal, em complemento de dois.
+- **UUIDs:** 16 bytes na ordem do texto (RFC 4122). Só no GPT são gravados na ordem mista do UEFI.
+- **Datas:** `i64` segundos desde 1970 + `u32` nanossegundos (12 bytes). Onde a tabela diz "data (16)", seguem 4 bytes reservados.
+- **Textos:** campos de tamanho fixo, completados com NUL; um texto que ocupa o campo inteiro não tem NUL final.
+- **Endereço de bloco:** `região << 32 | bloco`, com o bloco de 4 KiB dentro da região.
+- **Número de inode:** `região << 32 | bloco << 3 | posição`, com a posição do inode (0 a 7) dentro do bloco.
+- **Zero significa "nenhum"** em endereços e números de inode: o bloco 0 da região 0 é sempre o cabeçalho da região, que nunca é apontado.
+- **Posições físicas:** em blocos de 4 KiB, contadas do início da partição.
+- **Reservado:** gravado com zero, conferido como zero pelo `vibefsdebug` e ignorado pelo driver.
+- **Checksum:** `CRC32C(meta_uuid ‖ estrutura com o campo de checksum zerado)`, CRC32C padrão (Castagnoli, valor inicial e XOR final `0xFFFFFFFF`). Na prática, o estado do CRC depois dos 16 bytes do `meta_uuid` é calculado uma vez na montagem.
+
+### A.2 Cabeçalho comum (64 bytes)
+
+Começa todo bloco de metadados de 4 KiB, exceto os blocos de inodes.
+
+| Offset | Campo | Tipo | Conteúdo |
+| --- | --- | --- | --- |
+| 0 | magic | 4 bytes | Ver "Magics" |
+| 4 | checksum | u32 | Ver A.1 |
+| 8 | endereço próprio | u64 | Endereço de bloco; nos rótulos, a posição física |
+| 16 | versão | u64 | Sobe a cada alteração; nos rótulos, a geração do superbloco |
+| 24 | `fs_id` | 16 bytes | O `meta_uuid` |
+| 40 | dono | u64 | Inode dono da árvore ou do arquivo de sistema; para mapa de bits e árvore de grupos, o endereço do cabeçalho da região; 0 nos rótulos |
+| 48 | tipo | u16 | Ver tabela abaixo; 0 onde não se aplica |
+| 50 | nível | u16 | Nível do nó na árvore, 0 nas folhas; 0 nos demais blocos |
+| 52 | específico | 12 bytes | Depende do magic (ver cada estrutura) |
+
+| Tipo | Uso |
+| --- | --- |
+| 1 | Árvore de extents |
+| 2 | Árvore de diretório |
+| 3 | Árvore de grupos de inodes |
+| 4 | Tabela de subvolumes |
+| 5 | Lista de órfãos |
+| 6 | Atributos estendidos (reservado) |
+| 7 | Lista de mortos de snapshot (reservado) |
+| 16 | Mapa de regiões |
+| 17 | Resumo de espaço livre |
+| 18 | Tabela de dispositivos |
+| 19 | Tabela de logs |
+| 20 | Tabela de nós |
+
+### A.3 Rótulo (64 KiB)
+
+| Bloco do rótulo | Conteúdo |
+| --- | --- |
+| 0 | Superbloco (A.4) |
+| 1 a 15 | Lista de membros (A.5) |
+
+O rótulo primário começa na posição física 16 (64 KiB); o de reserva, nos últimos 64 KiB da partição.
+
+### A.4 Superbloco (4096 bytes, magic `VIBE`)
+
+| Offset | Campo | Tipo |
+| --- | --- | --- |
+| 0 | Cabeçalho comum | 64 |
+| 64 | versão do formato (1) | u32 |
+| 68 | reservado | u32 |
+| 72 | `fs_uuid` | 16 |
+| 88 | nome | 32 |
+| 120 | data de criação | data (16) |
+| 136 | log2 do bloco de metadados (12) | u8 |
+| 137 | log2 do bloco de dados (12 a 24) | u8 |
+| 138 | log2 da região (28 a 36) | u8 |
+| 139 | log2 do inode (9) | u8 |
+| 140 | reservado | u32 |
+| 144 | `compat` | u64 |
+| 152 | `ro_compat` | u64 |
+| 160 | `incompat` | u64 |
+| 168 | inode do mapa de regiões | u64 |
+| 176 | inode do resumo de espaço livre | u64 |
+| 184 | inode da tabela de dispositivos | u64 |
+| 192 | inode da tabela de subvolumes | u64 |
+| 200 | inode da lista de órfãos | u64 |
+| 208 | inode da tabela de logs | u64 |
+| 216 | inode da tabela de nós | u64 |
+| 224 | inode da área de batimento | u64 |
+| 232 | inode de cotas (reservado) | u64 |
+| 240 | reservado | 16 |
+| 256 | estado: 0 limpo, 1 sujo | u32 |
+| 260 | número de discos | u32 |
+| 264 | tamanho do mapa de regiões (maior número lógico + 1) | u32 |
+| 268 | reservado | u32 |
+| 272 | contador global de geração de inodes | u64 |
+| 280 | semente do hash de diretórios | 16 |
+| 296 | época atual de snapshot (reservada) | u64 |
+| 304 | última montagem | data (16) |
+| 320 | última gravação | data (16) |
+| 336 | contagem de montagens | u32 |
+| 340 | reservado | u32 |
+| 344 | congelamento: identificador (0 = sem marca) | u64 |
+| 352 | congelamento: data | data (16) |
+| 368 | congelamento: UUID da máquina | 16 |
+| 384 | congelamento: texto | 64 |
+| 448 | origem da cópia: `fs_uuid` do original | 16 |
+| 464 | origem da cópia: identificador de congelamento | u64 |
+| 472 | origem da cópia: data do `recreate` | data (16) |
+| 488 | `recreate` em andamento: `fs_uuid` pretendido | 16 |
+| 504 | `recreate` em andamento: nome pretendido | 32 |
+| 536 | reservado | 488 |
+| 1024 | **parte própria do disco:** `dev_uuid` | 16 |
+| 1040 | índice do disco | u32 |
+| 1044 | setor lógico, em bytes | u32 |
+| 1048 | tamanho da partição, em blocos de 4 KiB | u64 |
+| 1056 | disco da região 0 (índice) | u32 |
+| 1060 | reservado | u32 |
+| 1064 | posição física da região 0 | u64 |
+| 1072 | última máquina que montou: UUID | 16 |
+| 1088 | última máquina que montou: nome | 64 |
+| 1152 | `recreate` em andamento: `dev_uuid` pretendido | 16 |
+| 1168 | reservado | 2928 |
+
+**Flags de recurso**
+
+| Flag | Campo | Bit |
+| --- | --- | --- |
+| `LOG` | `incompat` | 0 |
+| `RECOVER` | `incompat` | 1 |
+| `CLUSTER` | `incompat` | 2 |
+| `SUBVOL` | `ro_compat` | 0 |
+| `XATTR` | `ro_compat` | 1 |
+| `MULTIHOST` | `compat` | 0 |
+
+Um driver recusa montar com bit desconhecido em `incompat`, monta só leitura com bit desconhecido em `ro_compat` e ignora bits desconhecidos em `compat`.
+
+### A.5 Lista de membros (blocos 1 a 15 do rótulo, magic `VMEM`)
+
+Específico do cabeçalho: índice da primeira entrada do bloco (u32, offset 52) e número de entradas no bloco (u16, offset 56). Entradas a partir do offset 64, 126 por bloco, 1.890 no total.
+
+| Offset | Campo | Tipo |
+| --- | --- | --- |
+| 0 | `dev_uuid` | 16 |
+| 16 | índice | u32 |
+| 20 | estado: 1 ativo, 2 saindo | u32 |
+| 24 | tamanho da partição, em blocos de 4 KiB | u64 |
+
+### A.6 Cabeçalho de região (bloco 0 da região, magic `VREG`)
+
+| Offset | Campo | Tipo |
+| --- | --- | --- |
+| 0 | Cabeçalho comum (endereço próprio = `região << 32`) | 64 |
+| 64 | número lógico da região | u32 |
+| 68 | tamanho, em blocos de 4 KiB | u32 |
+| 72 | estado: 1 ativa, 2 esvaziando, 3 retirada | u8 |
+| 73 | tipo (reservado): 0 misto | u8 |
+| 74 | dono: slot do nó (reservado, fase 3) | u16 |
+| 76 | número de blocos do mapa de bits | u32 |
+| 80 | blocos livres (oficial) | u32 |
+| 84 | inodes livres (oficial) | u32 |
+| 88 | dica do maior trecho livre, em blocos de 4 KiB | u32 |
+| 92 | reservado | u32 |
+| 96 | raiz da árvore de grupos de inodes (endereço; 0 = vazia) | u64 |
+| 104 | reservado | 3992 |
+
+### A.7 Bloco do mapa de bits (magic `VBMP`)
+
+Específico do cabeçalho: número do bloco da região coberto pelo primeiro bit (u32, offset 52). A partir do offset 64, 4032 bytes de bits: o bit `n` (do menos significativo para o mais significativo) do byte `k` corresponde ao bloco `primeiro + 8k + n`. 1 = ocupado. O cabeçalho da região e os blocos do próprio mapa ficam marcados como ocupados.
+
+### A.8 Arquivos de sistema vetoriais (magic `VSYS`)
+
+Mapa de regiões, resumo de espaço livre, tabela de dispositivos, tabela de logs e tabela de nós são inodes de sistema cujos blocos de dados são vetores de entradas de tamanho fixo. Específico do cabeçalho: índice da primeira entrada do bloco (u32, offset 52), tamanho da entrada (u16, offset 56) e entradas por bloco (u16, offset 58). Entradas a partir do offset 64; uma entrada nunca atravessa blocos.
+
+Os blocos do mapa de regiões, e os nós de árvore de extents do seu inode, ficam sempre na região 0: é o que permite ler o mapa sem já ter o mapa.
+
+**Mapa de regiões** (32 bytes, 126 por bloco)
+
+| Offset | Campo | Tipo |
+| --- | --- | --- |
+| 0 | disco (índice) | u32 |
+| 4 | tamanho, em blocos de 4 KiB | u32 |
+| 8 | posição física | u64 |
+| 16 | estado: 0 número nunca usado, 1 ativa, 2 esvaziando, 3 retirada | u8 |
+| 17 | tipo (reservado): 0 misto | u8 |
+| 18 | reservado | 6 |
+| 24 | progresso do esvaziamento | u64 |
+
+**Resumo de espaço livre** (16 bytes, 252 por bloco; não passa pelo journal)
+
+| Offset | Campo | Tipo |
+| --- | --- | --- |
+| 0 | blocos livres | u32 |
+| 4 | inodes livres | u32 |
+| 8 | maior trecho livre | u32 |
+| 12 | flags: bit 0 = entrada válida | u32 |
+
+**Tabela de dispositivos** (64 bytes, 63 por bloco)
+
+| Offset | Campo | Tipo |
+| --- | --- | --- |
+| 0 | `dev_uuid` | 16 |
+| 16 | índice | u32 |
+| 20 | estado: 1 ativo, 2 saindo, 3 removido | u8 |
+| 21 | papel (reservado): 0 dados | u8 |
+| 22 | reservado | u16 |
+| 24 | tamanho da partição, em blocos de 4 KiB | u64 |
+| 32 | setor lógico, em bytes | u32 |
+| 36 | reservado | 28 |
+
+**Tabela de logs** (64 bytes, 63 por bloco)
+
+| Offset | Campo | Tipo |
+| --- | --- | --- |
+| 0 | inode do log (0 = ainda sem log) | u64 |
+| 8 | tamanho, em blocos de 4 KiB | u64 |
+| 16 | posição do último checkpoint | u64 |
+| 24 | sequência do último checkpoint | u64 |
+| 32 | slot do nó | u16 |
+| 34 | estado | u16 |
+| 36 | reservado | 28 |
+
+**Tabela de nós** (128 bytes, 31 por bloco)
+
+| Offset | Campo | Tipo |
+| --- | --- | --- |
+| 0 | UUID do nó | 16 |
+| 16 | slot | u16 |
+| 18 | estado | u16 |
+| 20 | reservado | u32 |
+| 24 | nome | 64 |
+| 88 | endereço 1 (IPv6, ou IPv4 mapeado em IPv6) | 16 |
+| 104 | endereço 2 | 16 |
+| 120 | porta | u16 |
+| 122 | reservado | 6 |
+
+### A.9 Slot de batimento (4096 bytes, magic `VHBT`)
+
+Não passa pelo journal; cada nó grava só o próprio slot.
+
+| Offset | Campo | Tipo |
+| --- | --- | --- |
+| 0 | Cabeçalho comum | 64 |
+| 64 | contador | u64 |
+| 72 | data da gravação | data (16) |
+| 88 | UUID do nó | 16 |
+| 104 | slot | u16 |
+| 106 | estado | u16 |
+| 108 | reservado | u32 |
+| 112 | nome da máquina | 64 |
+| 176 | reservado | 3920 |
+
+### A.10 Inode (512 bytes, magic `VINO`)
+
+O cabeçalho segue a tabela de "Inodes". Valores fixados:
+
+- **Modo:** valores tradicionais do Unix, iguais no NetBSD e no Linux: `0010000` FIFO, `0020000` dispositivo de caractere, `0040000` diretório, `0060000` dispositivo de bloco, `0100000` arquivo, `0120000` link simbólico, `0140000` socket, mais as permissões em `07777`. Modo 0 = inode livre.
+- **Flags (offset 36):** bit 0 nodump, 1 imutável, 2 só-acréscimo, 3 opaco (de usuário); bit 16 arquivado, 17 imutável, 18 só-acréscimo (de sistema). Os valores coincidem com os do NetBSD; no Linux, `FS_IMMUTABLE_FL`, `FS_APPEND_FL` e `FS_NODUMP_FL` correspondem aos bits 17, 18 e 0.
+- **Flags internas (offset 52):** bit 0 `CIO`. Demais reservados.
+- **`rdev` (offset 120):** maior (u32) e menor (u32).
+- **Formato da área de dados (offset 34):**
+
+| Valor | Formato | Layout dos 320 bytes |
+| --- | --- | --- |
+| 0 | Sem dados | Dispositivos, FIFOs e sockets; área zerada |
+| 1 | Inline | Os bytes do arquivo ou do link; o tamanho vem do campo "tamanho". Arquivo novo e vazio nasce assim |
+| 2 | Extents no inode | u16 quantidade, 6 bytes reservados, até 13 extents (A.11) |
+| 3 | Árvore de extents | Raiz interna: u16 nível (1 ou mais), u16 quantidade, u32 reservado, até 19 pares (chave u64, endereço u64), 8 bytes reservados |
+| 4 | Diretório inline | u16 quantidade, u16 bytes usados, u32 reservado, entradas (A.13) em ordem de chave, cada uma com a chave na frente |
+| 5 | Árvore de diretório | Raiz interna, como no formato 3 |
+
+### A.11 Extent (24 bytes)
+
+| Offset | Campo | Tipo |
+| --- | --- | --- |
+| 0 | deslocamento no arquivo, em blocos de 4 KiB | u64 |
+| 8 | endereço | u64 |
+| 16 | comprimento, em blocos de 4 KiB | u32 |
+| 20 | flags: bits 0 a 7 flags (bit 0 = não escrito); bits 8 a 31 época de nascimento (reservada) | u32 |
+
+Um extent nunca atravessa o fim de uma região, então o comprimento é limitado pelo tamanho da região.
+
+### A.12 Nó de árvore B+ (4096 bytes, magic `VBTN`)
+
+Específico do cabeçalho: número de itens (u16, offset 52) e, nas folhas, início da área de registros (u16, offset 54).
+
+- **Nó interno (nível 1 ou mais):** a partir do offset 64, até 252 pares (chave u64, endereço do filho u64), em ordem de chave. A chave de cada par é a menor chave da subárvore.
+- **Folha (nível 0):** a partir do offset 64, vetor de itens de 12 bytes (chave u64, posição do registro u16, tamanho do registro u16), em ordem de chave. Os registros ficam no fim do bloco, crescendo para trás. Um registro tem no máximo 2.000 bytes, para que caibam pelo menos dois em toda folha (2 × (2.000 + 12) ≤ 4.032).
+
+| Árvore | Chave | Registro |
+| --- | --- | --- |
+| Extents | Deslocamento no arquivo | Extent (24 bytes) |
+| Diretório | Chave de diretório | Entrada (A.13), sem a chave |
+| Grupos de inodes | Bloco inicial do grupo na região | u64 máscara: bit `i` = 1 se o inode `i` do grupo está livre |
+| Subvolumes | ID do subvolume | Entrada (A.14) |
+| Órfãos | Número do inode | u32 operação (1 apagar, 2 truncar), u32 reservado, u64 tamanho final ou progresso |
+
+### A.13 Diretórios
+
+- **Chave:** `hash47 << 16 | sequência`, com `hash47` = SipHash-2-4(semente, nome) deslocado 17 bits para a direita. Se `hash47` der 0, vale 1. Assim nenhuma chave fica abaixo de 65.536, e os cookies de 0 a 65.535 ficam livres para o `readdir` sintetizar `.` e `..`.
+- **Entrada:** número do inode (u64), tipo (u8), tamanho do nome (u8), nome (1 a 255 bytes). No diretório inline, a chave (u64) vem antes.
+- **Tipo:** valores tradicionais de `d_type`: 1 FIFO, 2 caractere, 4 diretório, 6 bloco, 8 arquivo, 10 link simbólico, 12 socket.
+
+### A.14 Subvolumes
+
+Entrada de tamanho variável: parte fixa de 96 bytes, seguida do nome, do ponto de montagem e das opções, sem NUL.
+
+| Offset | Campo | Tipo |
+| --- | --- | --- |
+| 0 | inode raiz | u64 |
+| 8 | estado: 1 ativo, 2 apagando | u8 |
+| 9 | tipo: 0 subvolume, 1 snapshot (reservado) | u8 |
+| 10 | tamanho do nome (1 a 64) | u8 |
+| 11 | reservado | u8 |
+| 12 | tamanho do ponto de montagem sugerido (até 1.023) | u16 |
+| 14 | tamanho das opções padrão de montagem (até 255) | u16 |
+| 16 | blocos usados | u64 |
+| 24 | inodes usados | u64 |
+| 32 | raiz da lista de mortos (reservado) | u64 |
+| 40 | época do snapshot (reservado) | u64 |
+| 48 | data de criação | data (16) |
+| 64 | reservado | 32 |
+
+O nome de um subvolume usa `[A-Za-z0-9._-]`. O subvolume 0 se chama `root`.
+
+### A.15 GPT
+
+Segue o UEFI: MBR protetor com uma partição do tipo `0xEE`; cabeçalho primário no LBA 1 e 128 entradas de 128 bytes a partir do LBA 2; entradas e cabeçalho de reserva no fim do disco. Na entrada do Vibe FS: tipo `340CE0FB-831E-4607-98EB-45A4EB1CB6D5`, GUID único igual ao `dev_uuid`, primeiro LBA em 1 MiB, atributos zerados e nome `vibefs:<nome>` em UTF-16LE.
+
+### A.16 Região 0 depois do `newfs` (informativo)
+
+Bloco 0, cabeçalho; blocos 1 em diante, mapa de bits; em seguida, um grupo de 64 inodes com os inodes de sistema e o diretório raiz do subvolume 0; depois, os dados dos arquivos de sistema. As posições não são fixas: tudo é encontrado pelas raízes do superbloco e pela tabela de subvolumes.
