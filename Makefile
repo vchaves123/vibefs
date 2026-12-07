@@ -54,27 +54,40 @@ VFS_CFLAGS=	-std=c11 -Wall -Wextra -Werror -O2 -g \
 VFS_LDFLAGS=	$(SAN)
 
 # Sources and headers of the core and of the user-space OS layer.
-CORE_HDRS=	core/vibefs_endian.h core/vibefs_format.h
-CORE_SRCS=
+CORE_HDRS=	core/vibefs_endian.h core/vibefs_format.h core/vibefs_crc.h
+CORE_SRCS=	core/vibefs_crc.c
 OSUSER_HDRS=
 OSUSER_SRCS=
 
-# Test programs, one per source file in tests/.
-TESTS=		test_platform test_format
-TEST_PROGS=	$(BUILD)/test_platform $(BUILD)/test_format
+# Everything a user-space program links with.
+LIB_HDRS=	$(CORE_HDRS) $(OSUSER_HDRS)
+LIB_SRCS=	$(CORE_SRCS) $(OSUSER_SRCS)
+LIBS=
+
+# Test programs, one per source file in tests/. Each one is linked with
+# all of LIB_SRCS.
+TESTS=		test_platform test_format test_crc
+TEST_PROGS=	$(BUILD)/test_platform $(BUILD)/test_format \
+		$(BUILD)/test_crc
 TEST_HDRS=	tests/vibefs_test.h
+TEST_DEPS=	$(LIB_HDRS) $(LIB_SRCS) $(TEST_HDRS)
 
 all: $(TEST_PROGS)
 
-$(BUILD)/test_platform: tests/test_platform.c $(CORE_HDRS)
+$(BUILD)/test_platform: tests/test_platform.c $(TEST_DEPS)
 	@mkdir -p $(BUILD)
 	$(CC) $(VFS_CFLAGS) $(CFLAGS) -o $@ tests/test_platform.c \
 	    $(VFS_LDFLAGS) $(LDFLAGS)
 
-$(BUILD)/test_format: tests/test_format.c $(CORE_HDRS) $(TEST_HDRS)
+$(BUILD)/test_format: tests/test_format.c $(TEST_DEPS)
 	@mkdir -p $(BUILD)
 	$(CC) $(VFS_CFLAGS) $(CFLAGS) -o $@ tests/test_format.c \
 	    $(VFS_LDFLAGS) $(LDFLAGS)
+
+$(BUILD)/test_crc: tests/test_crc.c $(TEST_DEPS)
+	@mkdir -p $(BUILD)
+	$(CC) $(VFS_CFLAGS) $(CFLAGS) -o $@ tests/test_crc.c $(LIB_SRCS) \
+	    $(VFS_LDFLAGS) $(LDFLAGS) $(LIBS)
 
 # Build and run the tests of one build directory.
 check: $(TEST_PROGS)
