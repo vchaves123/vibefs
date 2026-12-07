@@ -26,6 +26,15 @@ Precisa de um compilador C11 (gcc ou clang) e de GNU make ou BSD make.
     make CC=clang test  # escolhe o compilador
     make clean
 
+No NetBSD, só com o sistema base (gcc e BSD make), use `make test`. O
+`test-all` precisa de clang e gmake do pkgsrc: `make test-all
+MAKES="make gmake"`. O AddressSanitizer do NetBSD não roda com ASLR; o
+build de teste marca seus próprios programas com `paxctl +a`, sem mudar
+a configuração do sistema. Os testes criam imagens esparsas grandes em
+`$TMPDIR` (padrão `/tmp`); o tmpfs do NetBSD recusa arquivos maiores que
+ele, então aponte `TMPDIR` para um sistema de arquivos em disco, por
+exemplo `TMPDIR=$HOME/tmp make test`.
+
 ## Licença
 
 BSD de 2 cláusulas; veja [LICENSE](LICENSE).

@@ -39,11 +39,15 @@
 #   make CC=clang test    pick the compiler
 #   make clean
 #
-# On NetBSD, where make is BSD make, use: make test-all MAKES="make gmake"
+# On NetBSD, where make is BSD make and the base compiler is gcc:
+#   make test-all MAKES="make gmake"     (gmake and clang from pkgsrc)
+#   make test                           (base system only)
 #
 
 BUILD=		build
 SAN=
+# Run after each link; the sanitizer build marks programs for NetBSD.
+SANMARK=	:
 COMPILERS=	gcc clang
 MAKES=		make bmake
 
@@ -97,51 +101,61 @@ $(BUILD)/newfs_vibefs: tools/newfs/newfs_vibefs.c $(LIB_HDRS) $(LIB_SRCS)
 	@mkdir -p $(BUILD)
 	$(CC) $(VFS_CFLAGS) $(CFLAGS) -o $@ tools/newfs/newfs_vibefs.c \
 	    $(LIB_SRCS) $(VFS_LDFLAGS) $(LDFLAGS) $(LIBS)
+	$(SANMARK) $@
 
 $(BUILD)/vibefsdebug: tools/debug/vibefsdebug.c $(LIB_HDRS) $(LIB_SRCS)
 	@mkdir -p $(BUILD)
 	$(CC) $(VFS_CFLAGS) $(CFLAGS) -o $@ tools/debug/vibefsdebug.c \
 	    $(LIB_SRCS) $(VFS_LDFLAGS) $(LDFLAGS) $(LIBS)
+	$(SANMARK) $@
 
 $(BUILD)/test_platform: tests/test_platform.c $(TEST_DEPS)
 	@mkdir -p $(BUILD)
 	$(CC) $(VFS_CFLAGS) $(CFLAGS) -o $@ tests/test_platform.c \
 	    $(VFS_LDFLAGS) $(LDFLAGS)
+	$(SANMARK) $@
 
 $(BUILD)/test_format: tests/test_format.c $(TEST_DEPS)
 	@mkdir -p $(BUILD)
 	$(CC) $(VFS_CFLAGS) $(CFLAGS) -o $@ tests/test_format.c \
 	    $(VFS_LDFLAGS) $(LDFLAGS)
+	$(SANMARK) $@
 
 $(BUILD)/test_crc: tests/test_crc.c $(TEST_DEPS)
 	@mkdir -p $(BUILD)
 	$(CC) $(VFS_CFLAGS) $(CFLAGS) -o $@ tests/test_crc.c $(LIB_SRCS) \
 	    $(VFS_LDFLAGS) $(LDFLAGS) $(LIBS)
+	$(SANMARK) $@
 
 $(BUILD)/test_siphash: tests/test_siphash.c $(TEST_DEPS)
 	@mkdir -p $(BUILD)
 	$(CC) $(VFS_CFLAGS) $(CFLAGS) -o $@ tests/test_siphash.c $(LIB_SRCS) \
 	    $(VFS_LDFLAGS) $(LDFLAGS) $(LIBS)
+	$(SANMARK) $@
 
 $(BUILD)/test_os_user: tests/test_os_user.c $(TEST_DEPS)
 	@mkdir -p $(BUILD)
 	$(CC) $(VFS_CFLAGS) $(CFLAGS) -o $@ tests/test_os_user.c $(LIB_SRCS) \
 	    $(VFS_LDFLAGS) $(LDFLAGS) $(LIBS)
+	$(SANMARK) $@
 
 $(BUILD)/test_uuid: tests/test_uuid.c $(TEST_DEPS)
 	@mkdir -p $(BUILD)
 	$(CC) $(VFS_CFLAGS) $(CFLAGS) -o $@ tests/test_uuid.c $(LIB_SRCS) \
 	    $(VFS_LDFLAGS) $(LDFLAGS) $(LIBS)
+	$(SANMARK) $@
 
 $(BUILD)/test_mkfs: tests/test_mkfs.c $(TEST_DEPS)
 	@mkdir -p $(BUILD)
 	$(CC) $(VFS_CFLAGS) $(CFLAGS) -o $@ tests/test_mkfs.c $(LIB_SRCS) \
 	    $(VFS_LDFLAGS) $(LDFLAGS) $(LIBS)
+	$(SANMARK) $@
 
 $(BUILD)/test_check: tests/test_check.c $(TEST_DEPS)
 	@mkdir -p $(BUILD)
 	$(CC) $(VFS_CFLAGS) $(CFLAGS) -o $@ tests/test_check.c $(LIB_SRCS) \
 	    $(VFS_LDFLAGS) $(LDFLAGS) $(LIBS)
+	$(SANMARK) $@
 
 # Build and run the tests of one build directory.
 check: $(TOOL_PROGS) $(TEST_PROGS)
@@ -154,7 +168,8 @@ check: $(TOOL_PROGS) $(TEST_PROGS)
 
 test:
 	$(MAKE) BUILD=build check
-	$(MAKE) BUILD=build-san SAN="$(SANFLAGS)" check
+	$(MAKE) BUILD=build-san SAN="$(SANFLAGS)" SANMARK="sh tests/sanmark.sh" \
+	    check
 
 # MAKEFLAGS is cleared so that GNU make and BSD make never read each
 # other's flags.
