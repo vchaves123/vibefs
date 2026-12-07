@@ -27,10 +27,11 @@
  */
 
 /*
- * Opening a file system read-only: finding the partition and the labels
- * of each disk, putting the disks in order, loading the region map, and
- * reading blocks and inodes by their logical numbers. No cache: every
- * read goes to the device. Used by the tools; the base of mounting.
+ * Opening a file system: finding the partition and the labels of each
+ * disk, putting the disks in order, loading the region map, and reading
+ * blocks and inodes by their logical numbers. No cache: every read and
+ * write goes to the device. Used by the tools; the base of mounting
+ * (vibefs_mount.h), which adds the cache.
  */
 
 #ifndef VIBEFS_FSREAD_H
@@ -71,6 +72,7 @@ struct vibefs_fs {
 	vibefs_uuid_t	fs_meta;
 	uint32_t	fs_seed;
 	uint32_t	fs_ndisks;
+	uint32_t	fs_missing;		/* disks absent (degraded) */
 	struct vibefs_fs_disk *fs_disks;	/* by disk index */
 	struct vibefs_member *fs_members;	/* fs_ndisks entries */
 	uint32_t	fs_full;		/* blocks of a full region */
@@ -90,13 +92,25 @@ struct vibefs_fs {
  */
 int	vibefs_fs_open(struct vibefs_dev *const *devs, unsigned ndevs,
 	    struct vibefs_fs **fsp, char *msg, size_t msglen);
+/*
+ * The same with flags. VIBEFS_FS_DEGRADED: missing disks are accepted,
+ * except the one with region 0 (fs_missing counts them, msg names
+ * them); their blocks read as ENXIO.
+ */
+#define VIBEFS_FS_DEGRADED	0x1
+int	vibefs_fs_open_flags(struct vibefs_dev *const *devs, unsigned ndevs,
+	    int flags, struct vibefs_fs **fsp, char *msg, size_t msglen);
 void	vibefs_fs_close(struct vibefs_fs *fs);	/* devices stay open */
 
 /*
- * Reads the 4 KiB block at a logical address. EINVAL: no such region or
- * block; ENXIO: its disk is missing.
+ * Reads or writes the 4 KiB block at a logical address. EINVAL: no such
+ * region or block; ENXIO: its disk is missing. Writes go straight to
+ * the device; vibefs_fs_flush empties the write caches of all disks.
  */
 int	vibefs_fs_read(struct vibefs_fs *fs, vibefs_baddr_t addr, void *buf);
+int	vibefs_fs_write(struct vibefs_fs *fs, vibefs_baddr_t addr,
+	    const void *buf);
+int	vibefs_fs_flush(struct vibefs_fs *fs);
 
 /* Callback form of vibefs_fs_read, for vibefs_bt_ctx. */
 int	vibefs_fs_bt_read(void *fs, vibefs_baddr_t addr, void *buf);

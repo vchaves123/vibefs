@@ -109,8 +109,10 @@ vibefs_fs_region_size(const struct vibefs_fs *fs, uint32_t region)
 	return vibefs_le32_get(&fs->fs_rmap[region].rm_size);
 }
 
-int
-vibefs_fs_read(struct vibefs_fs *fs, vibefs_baddr_t addr, void *buf)
+/* Disk and byte offset of a logical block. */
+static int
+locate(struct vibefs_fs *fs, vibefs_baddr_t addr, struct vibefs_dev **devp,
+    uint64_t *offp)
 {
 	const struct vibefs_fs_disk *fd;
 	uint32_t r = vibefs_baddr_region(addr), b = vibefs_baddr_block(addr);
@@ -136,8 +138,51 @@ vibefs_fs_read(struct vibefs_fs *fs, vibefs_baddr_t addr, void *buf)
 		return ENXIO;
 	if (pos + b >= fd->fd_part_blocks)
 		return EINVAL;
-	return vibefs_dev_read(fd->fd_dev, fd->fd_part_off +
-	    (pos + b) * VIBEFS_META_SIZE, buf, VIBEFS_META_SIZE);
+	*devp = fd->fd_dev;
+	*offp = fd->fd_part_off + (pos + b) * VIBEFS_META_SIZE;
+	return 0;
+}
+
+int
+vibefs_fs_read(struct vibefs_fs *fs, vibefs_baddr_t addr, void *buf)
+{
+	struct vibefs_dev *dev;
+	uint64_t off;
+	int error;
+
+	error = locate(fs, addr, &dev, &off);
+	if (error != 0)
+		return error;
+	return vibefs_dev_read(dev, off, buf, VIBEFS_META_SIZE);
+}
+
+int
+vibefs_fs_write(struct vibefs_fs *fs, vibefs_baddr_t addr, const void *buf)
+{
+	struct vibefs_dev *dev;
+	uint64_t off;
+	int error;
+
+	error = locate(fs, addr, &dev, &off);
+	if (error != 0)
+		return error;
+	return vibefs_dev_write(dev, off, buf, VIBEFS_META_SIZE);
+}
+
+int
+vibefs_fs_flush(struct vibefs_fs *fs)
+{
+	uint32_t d;
+	int error, first = 0;
+
+	for (d = 0; d < fs->fs_ndisks; d++) {
+		if (fs->fs_disks[d].fd_dev == NULL)
+			continue;
+		error = vibefs_dev_flush(fs->fs_disks[d].fd_dev);
+		if (error != 0 && first == 0)
+			first = error;
+	}
+	return first;
 }
 
 int
@@ -330,6 +375,13 @@ int
 vibefs_fs_open(struct vibefs_dev *const *devs, unsigned ndevs,
     struct vibefs_fs **fsp, char *msg, size_t msglen)
 {
+	return vibefs_fs_open_flags(devs, ndevs, 0, fsp, msg, msglen);
+}
+
+int
+vibefs_fs_open_flags(struct vibefs_dev *const *devs, unsigned ndevs,
+    int flags, struct vibefs_fs **fsp, char *msg, size_t msglen)
+{
 	struct vibefs_fs_disk *fds = NULL;
 	struct vibefs_member *members = NULL;
 	struct vibefs_fs *fs = NULL;
@@ -438,7 +490,10 @@ vibefs_fs_open(struct vibefs_dev *const *devs, unsigned ndevs,
 		len = strlen(msg);
 		if (len < msglen)
 			snprintf(msg + len, msglen - len, " %u (%s)", d, ubuf);
+		fs->fs_missing++;
 	}
+	if (error == ENXIO && (flags & VIBEFS_FS_DEGRADED))
+		error = 0;	/* msg still names them */
 	if (error != 0)
 		goto out;
 
@@ -463,6 +518,12 @@ vibefs_fs_open(struct vibefs_dev *const *devs, unsigned ndevs,
 		error = EBADMSG;
 		snprintf(msg, msglen, "superblock: bad region 0 or region "
 		    "count");
+		goto out;
+	}
+	if (fs->fs_disks[fs->fs_r0_dev].fd_dev == NULL) {
+		error = ENXIO;
+		snprintf(msg, msglen, "missing disk %u holds region 0",
+		    fs->fs_r0_dev);
 		goto out;
 	}
 	error = load_rmap(fs, msg, msglen);
