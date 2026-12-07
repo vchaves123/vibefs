@@ -82,10 +82,11 @@ LIBS=		-pthread
 # Test programs, one per source file in tests/. Each one is linked with
 # all of LIB_SRCS.
 TESTS=		test_platform test_format test_crc test_siphash test_os_user \
-		test_uuid test_mkfs test_check
+		test_uuid test_mkfs test_check test_btree
 TEST_PROGS=	$(BUILD)/test_platform $(BUILD)/test_format \
 		$(BUILD)/test_crc $(BUILD)/test_siphash $(BUILD)/test_os_user \
-		$(BUILD)/test_uuid $(BUILD)/test_mkfs $(BUILD)/test_check
+		$(BUILD)/test_uuid $(BUILD)/test_mkfs $(BUILD)/test_check \
+		$(BUILD)/test_btree
 TEST_HDRS=	tests/vibefs_test.h
 TEST_DEPS=	$(LIB_HDRS) $(LIB_SRCS) $(TEST_HDRS)
 # Shell tests, run with the build directory as argument.
@@ -154,6 +155,12 @@ $(BUILD)/test_mkfs: tests/test_mkfs.c $(TEST_DEPS)
 $(BUILD)/test_check: tests/test_check.c $(TEST_DEPS)
 	@mkdir -p $(BUILD)
 	$(CC) $(VFS_CFLAGS) $(CFLAGS) -o $@ tests/test_check.c $(LIB_SRCS) \
+	    $(VFS_LDFLAGS) $(LDFLAGS) $(LIBS)
+	$(SANMARK) $@
+
+$(BUILD)/test_btree: tests/test_btree.c $(TEST_DEPS)
+	@mkdir -p $(BUILD)
+	$(CC) $(VFS_CFLAGS) $(CFLAGS) -o $@ tests/test_btree.c $(LIB_SRCS) \
 	    $(VFS_LDFLAGS) $(LDFLAGS) $(LIBS)
 	$(SANMARK) $@
 
