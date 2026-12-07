@@ -1,0 +1,98 @@
+#-
+# SPDX-License-Identifier: BSD-2-Clause
+#
+# Copyright (c) 2026 Vicente Melo
+# All rights reserved.
+#
+# Redistribution and use in source and binary forms, with or without
+# modification, are permitted provided that the following conditions
+# are met:
+# 1. Redistributions of source code must retain the above copyright
+#    notice, this list of conditions and the following disclaimer.
+# 2. Redistributions in binary form must reproduce the above copyright
+#    notice, this list of conditions and the following disclaimer in the
+#    documentation and/or other materials provided with the distribution.
+#
+# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+# "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+# LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+# A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+# HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+# SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+# LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+# DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+# THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+# (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+# OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+#
+# Vibe FS build.
+#
+# Works unchanged with GNU make and BSD make (bmake): no conditionals,
+# no pattern or suffix rules, no make-specific functions. Each program is
+# linked straight from its sources.
+#
+#   make                  build into build/
+#   make test             run the tests in build/ and in build-san/
+#                         (AddressSanitizer + UndefinedBehaviorSanitizer)
+#   make test-all         make test with every compiler and every make
+#   make CC=clang test    pick the compiler
+#   make clean
+#
+# On NetBSD, where make is BSD make, use: make test-all MAKES="make gmake"
+#
+
+BUILD=		build
+SAN=
+COMPILERS=	gcc clang
+MAKES=		make bmake
+
+SANFLAGS=	-fsanitize=address,undefined -fno-sanitize-recover=all \
+		-fno-omit-frame-pointer
+VFS_CFLAGS=	-std=c11 -Wall -Wextra -Werror -O2 -g \
+		-D_FILE_OFFSET_BITS=64 -Icore -Ios/user $(SAN)
+VFS_LDFLAGS=	$(SAN)
+
+# Sources and headers of the core and of the user-space OS layer.
+CORE_HDRS=
+CORE_SRCS=
+OSUSER_HDRS=
+OSUSER_SRCS=
+
+# Test programs, one per source file in tests/.
+TESTS=		test_platform
+TEST_PROGS=	$(BUILD)/test_platform
+
+all: $(TEST_PROGS)
+
+$(BUILD)/test_platform: tests/test_platform.c $(CORE_HDRS)
+	@mkdir -p $(BUILD)
+	$(CC) $(VFS_CFLAGS) $(CFLAGS) -o $@ tests/test_platform.c \
+	    $(VFS_LDFLAGS) $(LDFLAGS)
+
+# Build and run the tests of one build directory.
+check: $(TEST_PROGS)
+	@for t in $(TESTS); do \
+		./$(BUILD)/$$t || { echo "FAIL: $(BUILD)/$$t"; exit 1; }; \
+	done
+
+test:
+	$(MAKE) BUILD=build check
+	$(MAKE) BUILD=build-san SAN="$(SANFLAGS)" check
+
+# MAKEFLAGS is cleared so that GNU make and BSD make never read each
+# other's flags.
+test-all:
+	@for m in $(MAKES); do \
+		for c in $(COMPILERS); do \
+			echo "=== $$m, CC=$$c"; \
+			MAKEFLAGS= MFLAGS= MAKELEVEL= $$m clean >/dev/null && \
+			MAKEFLAGS= MFLAGS= MAKELEVEL= $$m CC=$$c test || exit 1; \
+		done; \
+	done
+	@echo "test-all: ok"
+
+clean:
+	rm -rf build build-san
+
+.PHONY: all check test test-all clean
