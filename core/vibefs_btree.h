@@ -66,6 +66,13 @@ int	vibefs_bt_node_check(const struct vibefs_bt_node *n,
 	    const char **why);
 
 /*
+ * The same without the header (magic, checksum, fs_id, own address):
+ * for nodes held in memory that are not sealed yet.
+ */
+int	vibefs_bt_node_check_fields(const struct vibefs_bt_node *n,
+	    const struct vibefs_bt_ctx *c, int level, const char **why);
+
+/*
  * Checks a root kept in an inode (formats 3, 5 and 6). Returns
  * VIBEFS_CHK_OK or VIBEFS_CHK_FIELD with *why.
  */
@@ -104,5 +111,76 @@ int	vibefs_bt_walk_block(const struct vibefs_bt_ctx *c,
 int	vibefs_bt_lookup_iroot(const struct vibefs_bt_ctx *c,
 	    const struct vibefs_ino_btroot *r, uint64_t key, uint64_t *found,
 	    void *rec, unsigned *size);
+
+/*
+ * Write side (vibefs_btwrite.c).
+ *
+ * The tree does not know the cache or the allocator: it reads, writes,
+ * allocates and frees 4 KiB blocks through a store. bs_write hands over
+ * a whole node; the store keeps it as dirty and, when it goes to disk,
+ * raises its version and seals it (checksum). Nodes the tree reads back
+ * from the store may therefore be unsealed; the tree checks their
+ * header fields and contents, not the checksum.
+ *
+ * The caller holds the lock of the owner (inode or region) for the
+ * whole operation. Without a journal (phase 1), an I/O error in the
+ * middle of an operation may leave the tree inconsistent; running out
+ * of space does not, because blocks are allocated before any change.
+ */
+struct vibefs_bt_store {
+	int	(*bs_read)(void *arg, vibefs_baddr_t addr, void *buf);
+	int	(*bs_write)(void *arg, vibefs_baddr_t addr, const void *buf);
+	/* A free block, near hint if possible. ENOSPC if there is none. */
+	int	(*bs_alloc)(void *arg, vibefs_baddr_t hint, vibefs_baddr_t *addr);
+	void	(*bs_free)(void *arg, vibefs_baddr_t addr);
+	void	*bs_arg;
+};
+
+/*
+ * One tree being changed. The root lives in an inode (bt_iroot, formats
+ * 3, 5 and 6) or in a block whose address the caller keeps (bt_root, 0
+ * for an empty tree; the inode group tree of a region). bt_dirty is set
+ * whenever the root changes; the caller then saves the inode or the
+ * address.
+ */
+struct vibefs_bt_tree {
+	const struct vibefs_bt_store *bt_store;
+	const vibefs_uuid_t *bt_meta;
+	uint64_t	bt_owner;
+	uint16_t	bt_type;
+	struct vibefs_ino_btroot *bt_iroot;
+	vibefs_baddr_t	bt_root;
+	int		bt_dirty;
+	/* Limits for tests; 0 = the format's (252 per node, 19 in the inode). */
+	unsigned	bt_maxptrs;
+	unsigned	bt_maxroot;
+};
+
+/* Record sizes are 1 to VIBEFS_BT_RECORD_MAX. */
+int	vibefs_bt_insert(struct vibefs_bt_tree *t, uint64_t key,
+	    const void *rec, unsigned size);		/* EEXIST */
+int	vibefs_bt_replace(struct vibefs_bt_tree *t, uint64_t key,
+	    const void *rec, unsigned size);		/* ENOENT */
+int	vibefs_bt_delete(struct vibefs_bt_tree *t, uint64_t key); /* ENOENT */
+
+/*
+ * Finds the record with this key (VIBEFS_BT_EXACT) or with the greatest
+ * key <= key (VIBEFS_BT_FLOOR). rec has room for VIBEFS_BT_RECORD_MAX
+ * bytes. Returns 0 or ENOENT.
+ */
+#define VIBEFS_BT_EXACT	0
+#define VIBEFS_BT_FLOOR	1
+int	vibefs_bt_find(struct vibefs_bt_tree *t, uint64_t key, int how,
+	    uint64_t *found, void *rec, unsigned *size);
+
+/*
+ * Calls fn for every record with key >= start, in key order, until fn
+ * returns nonzero; returns that value, or 0. The tree must not change
+ * during the walk.
+ */
+typedef int (*vibefs_bt_iter_t)(void *arg, uint64_t key, const uint8_t *rec,
+    unsigned size);
+int	vibefs_bt_iterate(struct vibefs_bt_tree *t, uint64_t start,
+	    vibefs_bt_iter_t fn, void *arg);
 
 #endif /* !VIBEFS_BTREE_H */
