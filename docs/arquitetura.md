@@ -56,7 +56,8 @@ Todos foram confirmados, exceto o R10, adiado. "Formato desde a 1" significa que
 - **Um formato, várias fases.** Tudo o que as fases futuras precisam no disco existe desde a fase 1, reservado ou ligado por flag. Evoluir nunca exige reformatar.
 - **Endereços lógicos.** Extents e números de inode apontam para regiões lógicas; o mapa de regiões traduz para disco e posição. Mover uma região de disco não altera nada acima dele.
 - **Uma só árvore B+ genérica** para extents, diretórios, grupos de inodes e tabelas de sistema.
-- **Todo bloco de metadados se identifica:** magic, checksum, endereço próprio e versão.
+- **Todo bloco de metadados se identifica:** magic, checksum, endereço próprio e versão. Todo bloco de metadados de 4 KiB começa com o mesmo cabeçalho comum de 64 bytes, inclusive os do mapa de bits e os dos arquivos de sistema vetoriais; a exceção são os blocos de inodes, em que cada inode se identifica sozinho.
+- **Checksum ligado ao sistema de arquivos:** o CRC32C de toda estrutura usa uma semente derivada do `meta_uuid` e é calculado com o próprio campo de checksum zerado. Um bloco ou inode de outro sistema de arquivos falha no checksum mesmo sem campo `fs_id`.
 - **Versão por bloco, não por log.** O replay é idempotente e continua seguro quando há vários logs, um por servidor.
 - **Núcleo portátil, sistema operacional só na borda.**
 - **Proteção contra falha de disco fica fora do sistema de arquivos:** RAID por hardware ou storage externo protegido.
@@ -74,7 +75,22 @@ Todos foram confirmados, exceto o R10, adiado. "Formato desde a 1" significa que
 
 ## Formato no disco
 
-Todos os inteiros são little-endian (R19).
+Todos os inteiros são little-endian (R19). Valores do sistema operacional nunca vão crus para o disco: flags de inode, `rdev` e tipos têm codificação própria, fixada aqui, e a camada de SO traduz.
+
+### Magics
+
+Cada tipo de estrutura tem um magic de 4 caracteres ASCII, gravados nessa ordem e legíveis num hexdump. A versão do formato começa em 1.
+
+| Estrutura | Magic |
+| --- | --- |
+| Superbloco | `VIBE` |
+| Bloco da lista de membros | `VMEM` |
+| Cabeçalho de região | `VREG` |
+| Bloco do mapa de bits | `VBMP` |
+| Nó de árvore B+ (a árvore é dita pelo campo "tipo") | `VBTN` |
+| Bloco de arquivo de sistema vetorial (o arquivo é dito pelo campo "tipo") | `VSYS` |
+| Inode | `VINO` |
+| Slot de batimento | `VHBT` |
 
 ### Unidades
 
@@ -100,7 +116,8 @@ Por padrão, o Vibe FS ocupa o disco inteiro dentro de uma partição GPT própr
 | Disco, 0 a 1 MiB | MBR protetor, cabeçalho e entradas do GPT |
 | Partição, 0 a 64 KiB | Livre, para boot |
 | Partição, 64 KiB a 128 KiB | Rótulo primário: superbloco e lista de membros |
-| Partição, depois | Regiões do disco |
+| Partição, 128 KiB a 1 MiB | Reservado |
+| Partição, a partir de 1 MiB | Regiões do disco, cada uma começando alinhada a max(1 MiB, bloco de dados) |
 | Partição, últimos 64 KiB | Rótulo de reserva |
 | Disco, fim | Cópia de reserva do GPT |
 
@@ -108,10 +125,12 @@ Por padrão, o Vibe FS ocupa o disco inteiro dentro de uma partição GPT própr
 
 Como no GPFS, todo disco usado pelo Vibe FS aparece para qualquer ferramenta como uma partição ocupada, nunca como disco vazio. Isso evita que alguém use o disco sem saber que ele pertence a um sistema de arquivos, possivelmente em cluster.
 
-- Quando `newfs_vibefs` ou `vibefsctl` recebem um disco inteiro, gravam eles mesmos um GPT completo com uma única partição, começando em 1 MiB e indo até o fim do disco.
-- **Tipo da partição:** GUID próprio do Vibe FS, gerado uma vez e fixado na especificação.
+- Quando `newfs_vibefs` ou `vibefsctl` recebem um disco inteiro, gravam eles mesmos um GPT completo, com a tabela padrão de 128 entradas e uma única partição. Ela começa em 1 MiB e termina no último limite de 1 MiB antes da cópia de reserva do GPT.
+- **Tipo da partição:** `340CE0FB-831E-4607-98EB-45A4EB1CB6D5`, GUID próprio do Vibe FS.
 - **GUID da partição:** o `dev_uuid` do disco, a mesma identidade do rótulo do Vibe FS.
-- **Nome da partição:** `vibefs:<nome do sistema de arquivos>`. `gpt show`, `lsblk`, `fdisk` e `parted` mostram a quem o disco pertence.
+- **GUID do disco:** aleatório, gerado no `newfs` e de novo no `recreate`.
+- **Nome da partição:** `vibefs:<nome do sistema de arquivos>`. `gpt show`, `lsblk`, `fdisk` e `parted` mostram a quem o disco pertence. O GPT limita o nome a 36 caracteres; por isso o nome do sistema de arquivos tem no máximo 29 caracteres, de `[A-Za-z0-9._-]`.
+- **Setor lógico:** o do disco, informado pelo sistema operacional; em arquivos de imagem, 512 bytes por padrão, ou 4096 por opção.
 - O `vibefsctl scan` filtra os discos candidatos pelo tipo GPT antes de ler rótulos.
 - Quem preferir pode entregar uma partição criada por conta própria; o Vibe FS a usa como está.
 
@@ -120,14 +139,18 @@ Como no GPFS, todo disco usado pelo Vibe FS aparece para qualquer ferramenta com
 | Bloco | Conteúdo |
 | --- | --- |
 | 0 | Cabeçalho da região |
-| 1 a 8 | Mapa de bits do espaço: 1 bit por 4 KiB, 32 KiB no total |
-| 9 em diante | Qualquer coisa: dados, grupos de inodes, nós de árvore B+ |
+| 1 a 9 | Mapa de bits do espaço: 1 bit por 4 KiB |
+| 10 em diante | Qualquer coisa: dados, grupos de inodes, nós de árvore B+ |
 
-O mapa de bits ocupa sempre o espaço de uma região cheia, mesmo na última região de um disco, que pode ser menor. Assim essa região pode ser estendida quando o disco cresce.
+Cada bloco do mapa de bits tem o cabeçalho comum de 64 bytes e cobre 4032 × 8 = 32.256 blocos. O número de blocos do mapa é o necessário para cobrir a região inteira: 9 numa região de 1 GiB, 521 numa de 64 GiB. Os bits que sobram no último bloco do mapa não correspondem a nada e ficam marcados como ocupados.
+
+O mapa de bits ocupa sempre o espaço de uma região cheia, mesmo na última região de um disco, que pode ser menor. Assim essa região pode ser estendida quando o disco cresce. A última região só existe se couberem nela pelo menos 64 blocos de dados antes do rótulo de reserva.
+
+O alinhamento dos extents de dados ao bloco de dados conta a partir do início da região; como as regiões começam alinhadas no disco, isso equivale ao alinhamento físico.
 
 O cabeçalho da região guarda: magic, checksum, número lógico, versão, estado, tipo (reservado), dono (slot do nó, reservado para a fase 3), blocos livres, inodes livres, dica do maior trecho livre e raiz da árvore de grupos de inodes.
 
-A **região 0** guarda os inodes de sistema: mapa de regiões, tabela de dispositivos, tabela de subvolumes, lista de órfãos, tabela de logs, tabela de nós e área de batimento.
+A **região 0** guarda os inodes de sistema: mapa de regiões, resumo de espaço livre, tabela de dispositivos, tabela de subvolumes, lista de órfãos, tabela de logs, tabela de nós e área de batimento.
 
 ## Superbloco, rótulo e flags
 
@@ -137,10 +160,10 @@ Todo disco carrega o superbloco completo no rótulo primário e no de reserva. A
 
 | Grupo | Campos |
 | --- | --- |
-| Identidade | magic, versão do formato, `fs_uuid`, nome, data de criação, meta\_uuid (carimbo fixo gravado nos metadados) |
+| Identidade | magic, versão do formato, `fs_uuid`, nome (até 29 caracteres), data de criação, meta\_uuid (carimbo fixo gravado nos metadados) |
 | Geometria | bloco de metadados, bloco de dados, tamanho da região, tamanho do inode |
 | Recursos | `compat`, `ro_compat` e `incompat`, 64 bits cada |
-| Raízes | inodes do mapa de regiões, da tabela de dispositivos, da tabela de subvolumes, da lista de órfãos e da tabela de logs. Reservados: tabela de nós, área de batimento, cotas |
+| Raízes | inodes do mapa de regiões, do resumo de espaço livre, da tabela de dispositivos, da tabela de subvolumes, da lista de órfãos e da tabela de logs. Reservados: tabela de nós, área de batimento, cotas |
 | Estado | limpo ou sujo, geração do superbloco, contador global de geração de inodes, semente do hash de diretórios (128 bits), época atual de snapshot (reservada), datas e contagem de montagens |
 | Cópias de storage | Marca de congelamento (identificador de 64 bits, data, máquina, texto); origem da cópia (fs\_uuid do original, identificador de congelamento, data) |
 
@@ -177,9 +200,14 @@ Arquivo de sistema na região 0: um vetor indexado pelo número lógico da regi�
 | Tamanho | Em blocos de 4 KiB |
 | Estado | Ativa, esvaziando ou retirada |
 | Tipo | Reservado: misto, só metadados ou só dados |
-| Resumo de espaço livre | Blocos livres, inodes livres, maior trecho livre |
 
-O resumo de espaço livre é só uma dica e não passa pelo journal. Os contadores oficiais ficam no cabeçalho de cada região. Se o sistema caiu sujo, o resumo é recalculado na montagem. Isso evita que toda alocação grave num bloco disputado, o que pesaria muito na fase 3.
+### Resumo de espaço livre
+
+Arquivo de sistema próprio, separado do mapa de regiões: um vetor indexado pelo número lógico da região, com blocos livres, inodes livres e maior trecho livre de cada uma.
+
+O resumo é só uma dica e não passa pelo journal. Os contadores oficiais ficam no cabeçalho de cada região. Se o sistema caiu sujo, o resumo é recalculado na montagem. Isso evita que toda alocação grave num bloco disputado, o que pesaria muito na fase 3.
+
+Ele fica fora do mapa de regiões porque um bloco gravado no lugar, sem journal, não pode conter também dados que passam pelo journal: a gravação levaria para o disco alterações ainda não confirmadas.
 
 ### Tabela de dispositivos
 
@@ -221,14 +249,14 @@ Cada inode tem 512 bytes: 192 de cabeçalho e 320 de área de dados.
 | 32 | modo (tipo + permissões) | 2 |  |
 | 34 | formato da área de dados | 1 | Ver tabela abaixo |
 | 35 | reservado | 1 |  |
-| 36 | flags | 4 | `chflags` do NetBSD: imutável, só-acréscimo, nodump etc. |
+| 36 | flags | 4 | Codificação própria das flags de usuário e de sistema (imutável, só-acréscimo, nodump etc.), traduzida para as `chflags` do NetBSD e os atributos do Linux |
 | 40 | uid e gid | 4 + 4 | 32 bits cada |
 | 48 | nlink | 4 |  |
-| 52 | reservado | 4 |  |
+| 52 | flags internas | 4 | Flags do próprio Vibe FS, como `CIO` |
 | 56 | tamanho em bytes | 8 | Até 8 EiB (R04) |
 | 64 | blocos ocupados | 8 | Em unidades de 4 KiB |
 | 72 | atime, mtime, ctime, btime | 4 × 12 | Segundos (64 bits) + nanossegundos (32 bits) |
-| 120 | rdev | 8 | Arquivos de dispositivo |
+| 120 | rdev | 8 | Arquivos de dispositivo: maior e menor, 32 bits cada |
 | 128 | inode pai | 8 | Exato para diretórios; dica para arquivos (primeiro pai, se houver links físicos) |
 | 136 | `xattr_root` | 8 | Reservado (R15) |
 | 144 | época da última cópia | 8 | Reservado para snapshots; zero = nenhum snapshot |
@@ -360,7 +388,7 @@ Caso típico de storage externo: a LUN passa de 10 TB para 15 TB com o sistema d
    1. move a cópia de reserva do GPT para o novo fim do disco e aumenta a entrada da partição;
    2. avisa o kernel do tamanho novo da partição (`BLKPG` no Linux);
    3. estende a última região, se ela era menor que as outras;
-   4. cria as regiões novas, gravando só cabeçalho e mapa de bits de cada uma (cerca de 36 KiB por região; 5 TB com regiões de 1 GiB são uns 180 MB de escrita), sem zerar a área de dados;
+   4. cria as regiões novas, gravando só cabeçalho e mapa de bits de cada uma (cerca de 40 KiB por região; 5 TB com regiões de 1 GiB são uns 200 MB de escrita), sem zerar a área de dados;
    5. atualiza mapa de regiões, tabela de dispositivos e lista de membros nos rótulos de todos os discos;
    6. grava o rótulo de reserva no novo fim da partição e apaga o antigo, para que uma varredura nunca encontre um rótulo velho.
 3. O espaço fica disponível na hora.
@@ -460,6 +488,7 @@ Portar para outro sistema operacional significa escrever só a camada de SO e a 
 - C11, compilando sem avisos com `-Wall -Wextra -Werror` em gcc e clang, e com o mesmo Makefile no GNU make e no BSD make.
 - Identificadores e comentários do código em inglês; especificação, documentação e mensagens de commit em português.
 - Todo arquivo-fonte começa com o cabeçalho completo da licença BSD de 2 cláusulas (linha SPDX, copyright de Vicente Melo e o texto das duas cláusulas), como na árvore do NetBSD.
+- Campos little-endian das estruturas do disco usam tipos de bytes (`vibefs_le32_t` é um `struct` com `uint8_t b[4]`), lidos e gravados só por funções de acesso. Usar um campo como inteiro é erro de compilação, e as estruturas não têm alinhamento nem preenchimento implícito. `_Static_assert` confere o tamanho e o offset de cada campo.
 
 ### Divisão de responsabilidades
 
@@ -520,7 +549,7 @@ DIO sem a trava exclusiva de escrita do inode: várias threads gravam em trechos
 - Alocar, estender o arquivo ou converter um extent "não escrito" pega a trava da árvore só durante esse passo curto; a E/S continua paralela.
 - Com o arquivo pré-alocado (`posix_fallocate`), as escritas quase nunca tocam a árvore e o paralelismo é total.
 - Ativação: opção de montagem `-o cio`, para o sistema de arquivos inteiro, ou flag `CIO` no inode, ligada com `vibefsctl` em arquivos ou diretórios; arquivos novos herdam a flag do diretório.
-- Formato: só um bit nas flags do inode.
+- Formato: só um bit nas flags internas do inode.
 
 ### Pontos do VFS do NetBSD
 
@@ -559,7 +588,7 @@ Todos os servidores enxergam todos os discos (SAN, iSCSI ou NVMe-oF) e se coorde
 ### Membros, quórum e batimento
 
 - **Tabela de nós** dentro do sistema de arquivos: UUID, nome, endereços e slot de cada nó. Endereços podem ser sobrepostos na máquina.
-- **Área de batimento:** arquivo de sistema reservado desde o `newfs`, um setor por slot, 64 slots por padrão, pode crescer. Cada nó grava ali um contador a cada segundo; os outros sabem quem está vivo mesmo com a rede partida.
+- **Área de batimento:** arquivo de sistema reservado desde o `newfs`, um bloco de 4 KiB por slot, 64 slots por padrão, pode crescer. O slot de 4 KiB, e não de um setor, garante que cada nó grave num setor só dele mesmo em discos 4Kn, sem ler e regravar o slot do vizinho. Cada nó grava ali um contador a cada segundo; os outros sabem quem está vivo mesmo com a rede partida.
 - **Quórum:** maioria dos nós, com o disco desempatando. Permite clusters de 2 nós.
 
 ### Cercamento (fencing)
