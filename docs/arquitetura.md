@@ -455,6 +455,12 @@ Truncar um arquivo enorme, apagar um subvolume ou esvaziar uma região viram seq
 
 Portar para outro sistema operacional significa escrever só a camada de SO e a cola com o VFS dele.
 
+### Convenções do código
+
+- C11, compilando sem avisos com `-Wall -Wextra -Werror` em gcc e clang, e com o mesmo Makefile no GNU make e no BSD make.
+- Identificadores e comentários do código em inglês; especificação, documentação e mensagens de commit em português.
+- Todo arquivo-fonte começa com o cabeçalho completo da licença BSD de 2 cláusulas (linha SPDX, copyright de Vicente Melo e o texto das duas cláusulas), como na árvore do NetBSD.
+
 ### Divisão de responsabilidades
 
 | Parte | Quem cuida |
