@@ -713,6 +713,7 @@ struct vibefs_inode {
 #define VIBEFS_IFMT_EXTTREE	3
 #define VIBEFS_IFMT_DIRINLINE	4
 #define VIBEFS_IFMT_DIRTREE	5
+#define VIBEFS_IFMT_SYSTREE	6	/* subvolume table, orphan list */
 
 /* i_mode: traditional Unix values. Mode 0 = free inode. */
 #define VIBEFS_S_IFMT		0170000
@@ -736,6 +737,7 @@ struct vibefs_inode {
 
 /* i_iflags: Vibe FS internal flags. */
 #define VIBEFS_IF_CIO		(1u << 0)
+#define VIBEFS_IF_SYSTEM	(1u << 1)	/* never reachable by users */
 
 /*
  * GPT (A.15), as defined by UEFI. GUIDs here are in the UEFI mixed byte

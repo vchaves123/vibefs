@@ -37,8 +37,15 @@
 #ifndef VIBEFS_OS_TYPES_H
 #define VIBEFS_OS_TYPES_H
 
+/*
+ * errno values and the memory and string functions the core uses
+ * (memcpy, memset, memcmp, strlen, snprintf). In the kernel the same
+ * names come from <sys/errno.h> and <sys/systm.h>.
+ */
 #include <errno.h>
 #include <pthread.h>
+#include <stdio.h>
+#include <string.h>
 
 typedef struct { pthread_mutex_t m; } vibefs_mutex_t;
 typedef struct { pthread_rwlock_t l; } vibefs_rwlock_t;
