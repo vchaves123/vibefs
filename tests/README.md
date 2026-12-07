@@ -11,6 +11,7 @@ UndefinedBehaviorSanitizer.
 | `test_os_user` | Camada de SO de espaço de usuário |
 | `test_mkfs` | Criação do sistema de arquivos: layouts, recusas e danos |
 | `test_check` | Conferência completa: sem problemas em sistemas íntegros, o problema certo para cada dano, dano aleatório com semente fixa |
+| `test_btree` | Gravação na árvore B+ contra um modelo em memória, com semente fixa: casos de borda, raiz no inode e em bloco, altura máxima, falta de espaço, rebalanceamento; cada estado conferido pelo percurso completo, sem vazamento de blocos |
 | `test_newfs.sh` | `newfs_vibefs` pela linha de comando e o GPT visto pelo `sfdisk` |
 | `test_vibefsdebug.sh` | Todos os comandos do `vibefsdebug` e seus códigos de saída |
 | `test_matrix.sh` | Matriz de bloco de dados × região, com um e com três discos, validada pelo `vibefsdebug` |
