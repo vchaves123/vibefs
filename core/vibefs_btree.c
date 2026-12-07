@@ -46,11 +46,6 @@ vibefs_bt_node_check(const struct vibefs_bt_node *n,
     const struct vibefs_bt_ctx *c, vibefs_baddr_t self, int level,
     const char **why)
 {
-	const struct vibefs_hdr_btree *hn =
-	    (const struct vibefs_hdr_btree *)n->bt_hdr.h_specific;
-	unsigned i, nitems, lvl, off, size, start;
-	uint64_t key, prev = 0;
-	uint8_t used[VIBEFS_META_SIZE / 8];
 	int chk;
 
 	chk = vibefs_hdr_check(n, c->bc_seed, VIBEFS_MAGIC_BTNODE, self,
@@ -59,6 +54,19 @@ vibefs_bt_node_check(const struct vibefs_bt_node *n,
 		*why = vibefs_chk_str(chk);
 		return chk;
 	}
+	return vibefs_bt_node_check_fields(n, c, level, why);
+}
+
+int
+vibefs_bt_node_check_fields(const struct vibefs_bt_node *n,
+    const struct vibefs_bt_ctx *c, int level, const char **why)
+{
+	const struct vibefs_hdr_btree *hn =
+	    (const struct vibefs_hdr_btree *)n->bt_hdr.h_specific;
+	unsigned i, nitems, lvl, off, size, start;
+	uint64_t key, prev = 0;
+	uint8_t used[VIBEFS_META_SIZE / 8];
+
 	*why = NULL;
 	lvl = vibefs_le16_get(&n->bt_hdr.h_level);
 	nitems = vibefs_le16_get(&hn->hn_nitems);
