@@ -434,7 +434,16 @@ Cada passo é uma sequência de transações pequenas, com o progresso gravado n
 
 ### Proteção multihost
 
-Enquanto montado, o rótulo registra a máquina que montou e o slot 0 da área de batimento recebe um contador atualizado a cada poucos segundos. Se o sistema de arquivos está sujo e o batimento é recente, a importação em outra máquina é recusada; com o batimento parado, ela segue. `-f` força. Na fase 3, o controle de membros do cluster assume esse papel.
+Enquanto montado, o rótulo registra a máquina que montou e o slot 0 da área de batimento recebe um contador atualizado a cada poucos segundos. Se o sistema de arquivos está sujo e o batimento se move, a montagem é recusada, em outra máquina ou na mesma. Na fase 3, o controle de membros do cluster assume esse papel.
+
+- O slot 0 é o bloco 0 do arquivo da área de batimento. A cada intervalo (5 s por padrão, ajustável), o contador e a versão do bloco sobem, e entram a data, o UUID e o nome da máquina. A gravação vai direto ao disco, com flush, sem passar pelo cache nem pelo journal.
+- O batimento só roda em montagem de gravação com `MULTIHOST`. A primeira batida vem logo depois dos rótulos sujos, e a última, antes de os rótulos ficarem limpos na desmontagem.
+- Ao montar para gravação um sistema sujo com `MULTIHOST`: lê o contador, espera dois intervalos e relê. Se mudou, recusa com `EBUSY`, dizendo o nome da máquina que bate. As datas das duas máquinas nunca são comparadas.
+- Com o contador parado, vale a regra do sistema sujo: só leitura, ou `-f` (ver "Montagem e desmontagem").
+- `-f` monta sem esperar nem conferir o batimento.
+- Sem `MULTIHOST`, não há batimento, e um sistema sujo é recusado na hora.
+- O UUID e o nome da máquina vêm da camada de SO. Em espaço de usuário, o UUID sai do `/etc/machine-id` (ou `/var/lib/dbus/machine-id`); sem ele, de um hash do nome da máquina. No kernel NetBSD, a origem é definida junto com o módulo.
+- O campo de estado do slot ainda não tem valores definidos e fica em 0.
 
 ## Journal
 
@@ -513,6 +522,39 @@ Portar para outro sistema operacional significa escrever só a camada de SO e a 
 | Travas | Por inode, por região e do journal, dentro do núcleo; desenhadas para virar tokens na fase 3 |
 
 O WAPBL do NetBSD (`vfs_wapbl.c`) serve de estudo sobre integração com o buffer cache, mas não é reaproveitado: não tem a regra de versão por bloco nem o modo ordenado de dados.
+
+### Cache de metadados
+
+- Tamanho fixo, 64 MiB por padrão, ajustável na montagem.
+- Interface só por cópia: ler e gravar um bloco inteiro, ler e gravar um inode. Quem chama nunca segura referência a um buffer do cache.
+- Na leitura do disco, o cache confere o checksum. Um bloco com cabeçalho danificado é recusado. Num bloco de inodes, cada slot é conferido sozinho: só o slot danificado é recusado, até ser regravado inteiro.
+- Gravar só marca o bloco como sujo; num bloco de inodes, marca o slot. Versão e checksum são calculados na ida ao disco: o bloco com cabeçalho é selado inteiro, com a versão aumentada; no bloco de inodes, só os slots sujos ganham versão nova e checksum, e os outros seguem como estão no disco.
+- Despejo: sai primeiro o bloco limpo usado há mais tempo. Se só há sujos, o mais antigo é gravado e então sai.
+- Uma thread grava os blocos sujos a cada 5 segundos (ajustável). Também gravam o `sync`, a desmontagem e a falta de espaço no cache.
+- Cada lote vai em ordem de endereço e termina com flush de todos os discos.
+- Uma escrita que falha deixa o bloco sujo, para nova tentativa.
+- A árvore B+ usa o cache pela interface de blocos da árvore; ao liberar um bloco, ele sai do cache antes de voltar ao alocador.
+- Na fase 1, sem journal, uma queda pode deixar os metadados incoerentes. O rótulo sujo avisa disso, e `vibefsdebug check` confere o sistema.
+
+### Montagem e desmontagem
+
+Na montagem:
+
+1. Lê os rótulos de todos os discos; vale o de maior geração. Disco faltando: ver "Disco faltando".
+2. Versão do formato desconhecida: recusa. Bit `incompat` não suportado: recusa. Bit `ro_compat` não suportado: só leitura.
+3. A montagem só leitura não grava nada: nem rótulos, nem batimento, nem metadados.
+4. Sistema sujo, montagem de gravação: com `MULTIHOST`, primeiro a conferência do batimento (ver "Proteção multihost"); depois, recusa com mensagem que sugere montar só leitura ou rodar `vibefsdebug check`. `-f` força.
+5. Grava os rótulos como sujos, com geração +1, data e contagem de montagens e a máquina que montou. Só então começam o batimento e o cache.
+6. Se algo falha depois do passo 5, os rótulos voltam a limpo, porque nenhum metadado foi gravado.
+
+Na desmontagem: para a thread de gravação, grava todos os blocos sujos (ordem de endereço, flush), grava os rótulos limpos (geração +1) e só então para o batimento. Se alguma escrita falha, os rótulos ficam sujos e a desmontagem devolve o erro.
+
+Ordem de escrita:
+
+- Rótulos sujos, com flush, antes de qualquer metadado.
+- Blocos sujos em ordem de endereço, com flush ao fim de cada lote.
+- Rótulos limpos só depois de todos os blocos sujos e do flush.
+- Rótulos: primários de todos os discos, flush, reservas, flush. Cada disco mantém a sua parte própria do rótulo; a parte compartilhada é igual em todos.
 
 ### Kernel ou espaço de usuário
 
