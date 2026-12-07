@@ -1,0 +1,67 @@
+/*-
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * Copyright (c) 2026 Vicente Melo
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+ * A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+ * HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+ * LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
+/*
+ * User-space only additions to the OS interface: opening devices and
+ * image files, used by the tools, the tests and the FUSE driver.
+ */
+
+#ifndef VIBEFS_USER_H
+#define VIBEFS_USER_H
+
+#include <stdint.h>
+
+#include "vibefs_os.h"
+
+/* Messages above this level are not printed. Default: VIBEFS_LOG_INFO. */
+extern int vibefs_user_log_level;
+
+/* vibefs_user_dev_open flags */
+#define VIBEFS_USER_RDONLY	0x1
+
+/*
+ * Open a disk, a partition or an image file.
+ *
+ * For a disk, size and logical sector come from the system (Linux:
+ * BLKGETSIZE64 and BLKSSZGET; NetBSD: DIOCGMEDIASIZE and
+ * DIOCGSECTORSIZE); on Linux a disk opened for writing is opened with
+ * O_EXCL, so it fails if the disk is mounted. For an image file the size
+ * is the file size, and the sector is `sector`, or 512 if 0.
+ *
+ * Returns 0 and the device in *devp, or an errno value.
+ */
+int	vibefs_user_dev_open(const char *path, int flags, uint32_t sector,
+	    struct vibefs_dev **devp);
+
+/*
+ * Create a new sparse image file of the given size. Fails with EEXIST if
+ * the file already exists: an image is never overwritten by accident.
+ */
+int	vibefs_user_image_create(const char *path, uint64_t size);
+
+#endif /* !VIBEFS_USER_H */

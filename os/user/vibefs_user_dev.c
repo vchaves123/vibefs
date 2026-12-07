@@ -1,0 +1,276 @@
+/*-
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * Copyright (c) 2026 Vicente Melo
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+ * A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+ * HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+ * LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
+/*
+ * Block devices in user space: image files, and disks or partitions on
+ * Linux and NetBSD, with pread/pwrite.
+ *
+ * Flush: fsync for files and Linux disks (the kernel sends the cache
+ * flush to the disk); on NetBSD disks, fsync and then DIOCCACHESYNC,
+ * since the raw device does not flush the disk cache by itself.
+ */
+
+#include <sys/types.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#if defined(__linux__)
+#include <linux/fs.h>
+#elif defined(__NetBSD__)
+#include <sys/dkio.h>
+#endif
+
+#include "vibefs_os.h"
+#include "vibefs_user.h"
+
+#define DEFAULT_IMAGE_SECTOR	512
+#define MAX_SECTOR		65536
+
+struct user_dev {
+	struct vibefs_dev ud_dev;	/* first: the core sees this */
+	int		ud_fd;
+	int		ud_disk;	/* 0 = image file */
+};
+
+static int
+user_read(struct vibefs_dev *dev, uint64_t off, void *buf, size_t len)
+{
+	struct user_dev *ud = dev->dv_priv;
+	uint8_t *p = buf;
+	ssize_t n;
+
+	while (len > 0) {
+		n = pread(ud->ud_fd, p, len, (off_t)off);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			return errno;
+		}
+		if (n == 0)
+			return EIO;	/* the device is shorter than it said */
+		p += n;
+		off += (uint64_t)n;
+		len -= (size_t)n;
+	}
+	return 0;
+}
+
+static int
+user_write(struct vibefs_dev *dev, uint64_t off, const void *buf,
+    size_t len)
+{
+	struct user_dev *ud = dev->dv_priv;
+	const uint8_t *p = buf;
+	ssize_t n;
+
+	while (len > 0) {
+		n = pwrite(ud->ud_fd, p, len, (off_t)off);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			return errno;
+		}
+		if (n == 0)
+			return EIO;
+		p += n;
+		off += (uint64_t)n;
+		len -= (size_t)n;
+	}
+	return 0;
+}
+
+static int
+user_flush(struct vibefs_dev *dev)
+{
+	struct user_dev *ud = dev->dv_priv;
+
+	if (fsync(ud->ud_fd) != 0)
+		return errno;
+#if defined(__NetBSD__)
+	if (ud->ud_disk) {
+		int force = 1;
+
+		if (ioctl(ud->ud_fd, DIOCCACHESYNC, &force) != 0)
+			return errno;
+	}
+#endif
+	return 0;
+}
+
+static void
+user_close(struct vibefs_dev *dev)
+{
+	struct user_dev *ud = dev->dv_priv;
+
+	(void)close(ud->ud_fd);
+	free(ud);
+}
+
+static const struct vibefs_dev_ops user_dev_ops = {
+	.d_read = user_read,
+	.d_write = user_write,
+	.d_flush = user_flush,
+	.d_close = user_close,
+};
+
+static int
+sector_ok(uint32_t s)
+{
+	return s >= 512 && s <= MAX_SECTOR && (s & (s - 1)) == 0;
+}
+
+/* Size and logical sector of a disk, from the system. */
+static int
+disk_geometry(int fd, uint64_t *size, uint32_t *sector)
+{
+#if defined(__linux__)
+	uint64_t bytes;
+	int ssz;
+
+	if (ioctl(fd, BLKGETSIZE64, &bytes) != 0 ||
+	    ioctl(fd, BLKSSZGET, &ssz) != 0)
+		return errno;
+	*size = bytes;
+	*sector = (uint32_t)ssz;
+	return 0;
+#elif defined(__NetBSD__)
+	off_t bytes;
+	u_int ssz;
+
+	if (ioctl(fd, DIOCGMEDIASIZE, &bytes) != 0 ||
+	    ioctl(fd, DIOCGSECTORSIZE, &ssz) != 0)
+		return errno;
+	*size = (uint64_t)bytes;
+	*sector = (uint32_t)ssz;
+	return 0;
+#else
+	(void)fd;
+	(void)size;
+	(void)sector;
+	return ENOTSUP;
+#endif
+}
+
+static int
+is_disk(const struct stat *st)
+{
+#if defined(__NetBSD__)
+	/* NetBSD raw disks are character devices. */
+	return S_ISBLK(st->st_mode) || S_ISCHR(st->st_mode);
+#else
+	return S_ISBLK(st->st_mode);
+#endif
+}
+
+int
+vibefs_user_dev_open(const char *path, int flags, uint32_t sector,
+    struct vibefs_dev **devp)
+{
+	struct user_dev *ud;
+	struct stat st;
+	uint64_t size = 0;
+	uint32_t ssz = 0;
+	int fd, oflags, disk, error;
+
+	*devp = NULL;
+	if (sector != 0 && !sector_ok(sector))
+		return EINVAL;
+	if (stat(path, &st) != 0)
+		return errno;
+	if (!S_ISREG(st.st_mode) && !is_disk(&st))
+		return EINVAL;
+	disk = !S_ISREG(st.st_mode);
+
+	oflags = O_CLOEXEC | ((flags & VIBEFS_USER_RDONLY) ? O_RDONLY : O_RDWR);
+#if defined(__linux__)
+	/* Refuse a disk that is mounted or otherwise in use. */
+	if (disk && !(flags & VIBEFS_USER_RDONLY))
+		oflags |= O_EXCL;
+#endif
+	fd = open(path, oflags);
+	if (fd < 0)
+		return errno;
+
+	if (disk) {
+		error = disk_geometry(fd, &size, &ssz);
+		if (error == 0 && (!sector_ok(ssz) ||
+		    (sector != 0 && sector != ssz)))
+			error = EINVAL;
+	} else {
+		if (fstat(fd, &st) != 0)
+			error = errno;
+		else {
+			error = 0;
+			size = (uint64_t)st.st_size;
+			ssz = sector != 0 ? sector : DEFAULT_IMAGE_SECTOR;
+		}
+	}
+	if (error != 0) {
+		(void)close(fd);
+		return error;
+	}
+
+	ud = calloc(1, sizeof(*ud));
+	if (ud == NULL) {
+		(void)close(fd);
+		return ENOMEM;
+	}
+	ud->ud_fd = fd;
+	ud->ud_disk = disk;
+	ud->ud_dev.dv_ops = &user_dev_ops;
+	ud->ud_dev.dv_size = size;
+	ud->ud_dev.dv_sector = ssz;
+	ud->ud_dev.dv_priv = ud;
+	snprintf(ud->ud_dev.dv_name, sizeof(ud->ud_dev.dv_name), "%s", path);
+	*devp = &ud->ud_dev;
+	return 0;
+}
+
+int
+vibefs_user_image_create(const char *path, uint64_t size)
+{
+	int fd, error = 0;
+
+	if (size > (uint64_t)INT64_MAX)
+		return EINVAL;
+	fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+	if (fd < 0)
+		return errno;
+	if (ftruncate(fd, (off_t)size) != 0) {
+		error = errno;
+		(void)unlink(path);
+	}
+	(void)close(fd);
+	return error;
+}
