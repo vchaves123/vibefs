@@ -310,9 +310,22 @@ O `fs_id` gravado nos blocos é o `meta_uuid` do superbloco, que nunca muda. Ass
 ### Regras
 
 - Nós de 4 KiB. Folhas com registros de tamanho variável; nós internos com chave de 8 bytes e ponteiro de 8 bytes, cerca de 250 filhos por nó.
-- A raiz pode morar nos 320 bytes do inode; só quando cresce vira bloco próprio.
-- Nó com menos de 1/4 de ocupação se funde com o vizinho.
+- A raiz pode morar nos 320 bytes do inode, com até 19 ponteiros. Quando precisaria de um 20º, os ponteiros descem inteiros para um bloco novo e a raiz no inode fica com um só ponteiro, um nível acima. Quando esse único filho volta a caber no inode, os ponteiros sobem e o bloco é liberado. A árvore de grupos de inodes tem a raiz num bloco, cujo endereço fica no cabeçalho da região.
+- Árvore vazia: raiz no inode com nível 1 e nenhum ponteiro; raiz em bloco com endereço 0. Não existe nó vazio.
+- Altura máxima 8. Uma inserção que exigiria um nono nível falha com falta de espaço.
+- A chave de cada ponteiro é sempre a menor chave da subárvore. As folhas são gravadas compactas: itens a partir do offset 64 e registros do fim do bloco para trás, sem buracos.
+- Divisão: ao meio, por bytes nas folhas e por ponteiros nos nós internos. A exceção é a inserção depois da última chave da árvore, que deixa o nó antigo cheio e começa um nó novo, para que gravações em ordem crescente encham os nós.
+- Remoção: um nó abaixo de 1/4 de ocupação (bytes nas folhas, ponteiros nos nós internos) se funde com um vizinho se os dois couberem num nó; senão, os dois dividem o conteúdo igualmente. O limite de 1/4 é política: a conferência não o cobra.
 - Tabelas que são vetores simples (mapa de regiões, dispositivos, nós, logs, batimento) não usam a árvore: são arquivos de sistema indexados diretamente.
+
+### Gravação
+
+- **Blocos:** a árvore não conhece o cache nem o alocador. Lê, grava, aloca (com uma sugestão de posição) e libera blocos de 4 KiB por uma interface; o cache e o alocador a implementam, e os testes usam uma implementação em memória.
+- **Cabeçalho:** a árvore preenche os campos do cabeçalho de cada nó (endereço próprio, dono, tipo, nível) e mantém a versão que leu. Quem grava no disco, o cache, aumenta a versão e sela com o checksum. Por isso a árvore confere os nós que relê sem o checksum.
+- **Espaço:** os blocos de que uma operação precisa são alocados antes de qualquer mudança; faltar espaço não deixa a árvore pela metade.
+- **Operações:** inserir (recusa chave repetida), substituir um registro (inclusive por outro de tamanho diferente), remover, buscar a chave exata ou o maior registro com chave menor ou igual, e percorrer.
+- **Percurso:** não há cursores abertos. O percurso começa numa chave e chama uma função para cada registro, em ordem, até ela pedir para parar; o `readdir` retoma pelo cookie, que é a chave.
+- **Travas:** quem chama segura a trava do dono da árvore (inode ou região) durante toda a operação. Na fase 1, sem journal, não há atomicidade entre operações, e um erro de E/S no meio de uma operação pode deixar a árvore inconsistente.
 
 ## Diretórios
 
