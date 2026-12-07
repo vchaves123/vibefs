@@ -88,13 +88,18 @@ TEST_DEPS=	$(LIB_HDRS) $(LIB_SRCS) $(TEST_HDRS)
 TEST_SCRIPTS=	tests/test_newfs.sh
 
 # Tools, one directory each in tools/.
-TOOL_PROGS=	$(BUILD)/newfs_vibefs
+TOOL_PROGS=	$(BUILD)/newfs_vibefs $(BUILD)/vibefsdebug
 
 all: $(TOOL_PROGS) $(TEST_PROGS)
 
 $(BUILD)/newfs_vibefs: tools/newfs/newfs_vibefs.c $(LIB_HDRS) $(LIB_SRCS)
 	@mkdir -p $(BUILD)
 	$(CC) $(VFS_CFLAGS) $(CFLAGS) -o $@ tools/newfs/newfs_vibefs.c \
+	    $(LIB_SRCS) $(VFS_LDFLAGS) $(LDFLAGS) $(LIBS)
+
+$(BUILD)/vibefsdebug: tools/debug/vibefsdebug.c $(LIB_HDRS) $(LIB_SRCS)
+	@mkdir -p $(BUILD)
+	$(CC) $(VFS_CFLAGS) $(CFLAGS) -o $@ tools/debug/vibefsdebug.c \
 	    $(LIB_SRCS) $(VFS_LDFLAGS) $(LDFLAGS) $(LIBS)
 
 $(BUILD)/test_platform: tests/test_platform.c $(TEST_DEPS)
