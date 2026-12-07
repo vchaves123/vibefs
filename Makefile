@@ -82,8 +82,18 @@ TEST_PROGS=	$(BUILD)/test_platform $(BUILD)/test_format \
 		$(BUILD)/test_uuid $(BUILD)/test_mkfs
 TEST_HDRS=	tests/vibefs_test.h
 TEST_DEPS=	$(LIB_HDRS) $(LIB_SRCS) $(TEST_HDRS)
+# Shell tests, run with the build directory as argument.
+TEST_SCRIPTS=	tests/test_newfs.sh
 
-all: $(TEST_PROGS)
+# Tools, one directory each in tools/.
+TOOL_PROGS=	$(BUILD)/newfs_vibefs
+
+all: $(TOOL_PROGS) $(TEST_PROGS)
+
+$(BUILD)/newfs_vibefs: tools/newfs/newfs_vibefs.c $(LIB_HDRS) $(LIB_SRCS)
+	@mkdir -p $(BUILD)
+	$(CC) $(VFS_CFLAGS) $(CFLAGS) -o $@ tools/newfs/newfs_vibefs.c \
+	    $(LIB_SRCS) $(VFS_LDFLAGS) $(LDFLAGS) $(LIBS)
 
 $(BUILD)/test_platform: tests/test_platform.c $(TEST_DEPS)
 	@mkdir -p $(BUILD)
@@ -121,9 +131,12 @@ $(BUILD)/test_mkfs: tests/test_mkfs.c $(TEST_DEPS)
 	    $(VFS_LDFLAGS) $(LDFLAGS) $(LIBS)
 
 # Build and run the tests of one build directory.
-check: $(TEST_PROGS)
+check: $(TOOL_PROGS) $(TEST_PROGS)
 	@for t in $(TESTS); do \
 		./$(BUILD)/$$t || { echo "FAIL: $(BUILD)/$$t"; exit 1; }; \
+	done
+	@for t in $(TEST_SCRIPTS); do \
+		sh $$t $(BUILD) || { echo "FAIL: $$t $(BUILD)"; exit 1; }; \
 	done
 
 test:
