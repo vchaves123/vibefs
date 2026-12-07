@@ -37,6 +37,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "vibefs_os.h"
 #include "vibefs_user.h"
@@ -120,10 +121,17 @@ vibefs_rwlock_unlock(vibefs_rwlock_t *l)
 	check(pthread_rwlock_unlock(&l->l), "pthread_rwlock_unlock");
 }
 
+/* Condition variables time out on the monotonic clock. */
 void
 vibefs_cond_init(vibefs_cond_t *c)
 {
-	check(pthread_cond_init(&c->c, NULL), "pthread_cond_init");
+	pthread_condattr_t a;
+
+	check(pthread_condattr_init(&a), "pthread_condattr_init");
+	check(pthread_condattr_setclock(&a, CLOCK_MONOTONIC),
+	    "pthread_condattr_setclock");
+	check(pthread_cond_init(&c->c, &a), "pthread_cond_init");
+	check(pthread_condattr_destroy(&a), "pthread_condattr_destroy");
 }
 
 void
@@ -136,6 +144,24 @@ void
 vibefs_cond_wait(vibefs_cond_t *c, vibefs_mutex_t *m)
 {
 	check(pthread_cond_wait(&c->c, &m->m), "pthread_cond_wait");
+}
+
+int
+vibefs_cond_timedwait(vibefs_cond_t *c, vibefs_mutex_t *m, uint64_t ns)
+{
+	struct timespec t;
+	int error;
+
+	check(clock_gettime(CLOCK_MONOTONIC, &t) == 0 ? 0 : errno,
+	    "clock_gettime");
+	ns += (uint64_t)t.tv_nsec;
+	t.tv_sec += (time_t)(ns / 1000000000u);
+	t.tv_nsec = (long)(ns % 1000000000u);
+	error = pthread_cond_timedwait(&c->c, &m->m, &t);
+	if (error == ETIMEDOUT)
+		return ETIMEDOUT;
+	check(error, "pthread_cond_timedwait");
+	return 0;
 }
 
 void
@@ -200,6 +226,74 @@ void
 vibefs_os_random(void *buf, size_t len)
 {
 	arc4random_buf(buf, len);
+}
+
+static int
+hexval(int ch)
+{
+	if (ch >= '0' && ch <= '9')
+		return ch - '0';
+	if (ch >= 'a' && ch <= 'f')
+		return ch - 'a' + 10;
+	if (ch >= 'A' && ch <= 'F')
+		return ch - 'A' + 10;
+	return -1;
+}
+
+/* The 32 hex digits of a machine-id file, if it has them. */
+static int
+machine_id(const char *path, uint8_t id[16])
+{
+	char line[64];
+	FILE *f;
+	int i, hi, lo, ok = 0;
+
+	f = fopen(path, "r");
+	if (f == NULL)
+		return 0;
+	if (fgets(line, sizeof(line), f) != NULL && strlen(line) >= 32) {
+		ok = 1;
+		for (i = 0; i < 16 && ok; i++) {
+			hi = hexval((unsigned char)line[2 * i]);
+			lo = hexval((unsigned char)line[2 * i + 1]);
+			if (hi < 0 || lo < 0)
+				ok = 0;
+			else
+				id[i] = (uint8_t)(hi << 4 | lo);
+		}
+	}
+	fclose(f);
+	return ok;
+}
+
+/*
+ * The machine-id of systemd or D-Bus when there is one (Linux);
+ * otherwise a hash of the host name (FNV-1a, two seeds), which two
+ * machines with the same name share.
+ */
+void
+vibefs_os_hostid(uint8_t id[16], char *name, size_t len)
+{
+	char host[256];
+	uint64_t h[2] = { 0xcbf29ce484222325ull, 0x84222325cbf29ce4ull };
+	size_t i;
+	int k;
+
+	if (gethostname(host, sizeof(host)) != 0)
+		host[0] = '\0';
+	host[sizeof(host) - 1] = '\0';
+	if (len > 0)
+		snprintf(name, len, "%s", host);
+	if (machine_id("/etc/machine-id", id) ||
+	    machine_id("/var/lib/dbus/machine-id", id))
+		return;
+	for (k = 0; k < 2; k++)
+		for (i = 0; host[i] != '\0'; i++) {
+			h[k] ^= (unsigned char)host[i];
+			h[k] *= 0x100000001b3ull;
+		}
+	for (i = 0; i < 16; i++)
+		id[i] = (uint8_t)(h[i / 8] >> (8 * (i % 8)));
 }
 
 void

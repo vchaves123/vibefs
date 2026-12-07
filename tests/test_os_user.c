@@ -314,6 +314,64 @@ test_time_random(void)
 	vibefs_user_log_level = VIBEFS_LOG_INFO;
 }
 
+/* Timed waits: a timeout takes about its time; a signal ends it early. */
+struct waker {
+	vibefs_mutex_t	lock;
+	vibefs_cond_t	cond;
+	int		flag;
+};
+
+static void
+waker_run(void *arg)
+{
+	struct waker *w = arg;
+
+	vibefs_mutex_lock(&w->lock);
+	w->flag = 1;
+	vibefs_cond_signal(&w->cond);
+	vibefs_mutex_unlock(&w->lock);
+}
+
+static void
+test_timedwait_hostid(void)
+{
+	struct waker w;
+	vibefs_thread_t t;
+	uint64_t t0, dt;
+	uint8_t id1[16], id2[16], zero[16] = { 0 };
+	char name1[64], name2[4];
+	int error = 0;
+
+	memset(&w, 0, sizeof(w));
+	vibefs_mutex_init(&w.lock);
+	vibefs_cond_init(&w.cond);
+	vibefs_mutex_lock(&w.lock);
+	t0 = vibefs_os_monotime_ns();
+	CHECK(vibefs_cond_timedwait(&w.cond, &w.lock, 50000000u) ==
+	    ETIMEDOUT);
+	dt = vibefs_os_monotime_ns() - t0;
+	CHECK(dt >= 49000000u && dt < 5000000000u);
+
+	CHECK(vibefs_thread_create(&t, waker_run, &w, "waker") == 0);
+	t0 = vibefs_os_monotime_ns();
+	while (!w.flag && error == 0)
+		error = vibefs_cond_timedwait(&w.cond, &w.lock,
+		    10ull * 1000000000u);
+	CHECK(error == 0 && w.flag);
+	CHECK(vibefs_os_monotime_ns() - t0 < 10ull * 1000000000u);
+	vibefs_mutex_unlock(&w.lock);
+	vibefs_thread_join(&t);
+	vibefs_cond_destroy(&w.cond);
+	vibefs_mutex_destroy(&w.lock);
+
+	/* The same machine twice; the name cut to the room given. */
+	vibefs_os_hostid(id1, name1, sizeof(name1));
+	vibefs_os_hostid(id2, name2, sizeof(name2));
+	CHECK(memcmp(id1, id2, sizeof(id1)) == 0);
+	CHECK(memcmp(id1, zero, sizeof(id1)) != 0);
+	CHECK(strlen(name2) <= 3 && strncmp(name1, name2, strlen(name2)) == 0);
+}
+
 int
 main(void)
 {
@@ -322,5 +380,6 @@ main(void)
 	test_memory();
 	test_threads();
 	test_time_random();
+	test_timedwait_hostid();
 	return TEST_DONE("test_os_user");
 }
