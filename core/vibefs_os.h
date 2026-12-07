@@ -84,6 +84,9 @@ void	vibefs_rwlock_unlock(vibefs_rwlock_t *l);
 void	vibefs_cond_init(vibefs_cond_t *c);
 void	vibefs_cond_destroy(vibefs_cond_t *c);
 void	vibefs_cond_wait(vibefs_cond_t *c, vibefs_mutex_t *m);
+/* Waits at most ns nanoseconds: 0 if woken, ETIMEDOUT if not. */
+int	vibefs_cond_timedwait(vibefs_cond_t *c, vibefs_mutex_t *m,
+	    uint64_t ns);
 void	vibefs_cond_signal(vibefs_cond_t *c);
 void	vibefs_cond_broadcast(vibefs_cond_t *c);
 
@@ -111,6 +114,13 @@ uint64_t	vibefs_os_monotime_ns(void);
  * Random bytes, suitable for UUIDs and the directory hash seed.
  */
 void	vibefs_os_random(void *buf, size_t len);
+
+/*
+ * This machine, for the multihost protection: a 128-bit identifier
+ * that stays the same across boots, and the host name (NUL-terminated,
+ * cut to len - 1 bytes).
+ */
+void	vibefs_os_hostid(uint8_t id[16], char *name, size_t len);
 
 /*
  * Messages.
