@@ -59,8 +59,8 @@ VFS_LDFLAGS=	$(SAN)
 
 # Sources and headers of the core and of the user-space OS layer.
 CORE_HDRS=	core/vibefs_endian.h core/vibefs_format.h core/vibefs_crc.h \
-		core/vibefs_siphash.h core/vibefs_os.h
-CORE_SRCS=	core/vibefs_crc.c core/vibefs_siphash.c
+		core/vibefs_siphash.h core/vibefs_os.h core/vibefs_uuid.h
+CORE_SRCS=	core/vibefs_crc.c core/vibefs_siphash.c core/vibefs_uuid.c
 OSUSER_HDRS=	os/user/vibefs_os_types.h os/user/vibefs_user.h
 OSUSER_SRCS=	os/user/vibefs_os_user.c os/user/vibefs_user_dev.c
 
@@ -71,9 +71,11 @@ LIBS=		-pthread
 
 # Test programs, one per source file in tests/. Each one is linked with
 # all of LIB_SRCS.
-TESTS=		test_platform test_format test_crc test_siphash test_os_user
+TESTS=		test_platform test_format test_crc test_siphash test_os_user \
+		test_uuid
 TEST_PROGS=	$(BUILD)/test_platform $(BUILD)/test_format \
-		$(BUILD)/test_crc $(BUILD)/test_siphash $(BUILD)/test_os_user
+		$(BUILD)/test_crc $(BUILD)/test_siphash $(BUILD)/test_os_user \
+		$(BUILD)/test_uuid
 TEST_HDRS=	tests/vibefs_test.h
 TEST_DEPS=	$(LIB_HDRS) $(LIB_SRCS) $(TEST_HDRS)
 
@@ -102,6 +104,11 @@ $(BUILD)/test_siphash: tests/test_siphash.c $(TEST_DEPS)
 $(BUILD)/test_os_user: tests/test_os_user.c $(TEST_DEPS)
 	@mkdir -p $(BUILD)
 	$(CC) $(VFS_CFLAGS) $(CFLAGS) -o $@ tests/test_os_user.c $(LIB_SRCS) \
+	    $(VFS_LDFLAGS) $(LDFLAGS) $(LIBS)
+
+$(BUILD)/test_uuid: tests/test_uuid.c $(TEST_DEPS)
+	@mkdir -p $(BUILD)
+	$(CC) $(VFS_CFLAGS) $(CFLAGS) -o $@ tests/test_uuid.c $(LIB_SRCS) \
 	    $(VFS_LDFLAGS) $(LDFLAGS) $(LIBS)
 
 # Build and run the tests of one build directory.
