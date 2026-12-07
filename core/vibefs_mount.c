@@ -1,0 +1,433 @@
+/*-
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * Copyright (c) 2026 Vicente Melo
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+ * A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+ * HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+ * LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
+#include "vibefs_label.h"
+#include "vibefs_meta.h"
+#include "vibefs_mount.h"
+#include "vibefs_os.h"
+
+/* Features this driver handles; any other is refused (phase 1: none). */
+#define INCOMPAT_SUPPORTED	0ull
+#define RO_COMPAT_SUPPORTED	0ull
+
+/* Where the part of a label that belongs to its disk starts. */
+#define SB_DISK_PART		offsetof(struct vibefs_sb, sb_dev_uuid)
+
+void
+vibefs_mount_defaults(struct vibefs_mount_args *a)
+{
+	memset(a, 0, sizeof(*a));
+}
+
+static void
+text_set(uint8_t *field, size_t size, const char *s)
+{
+	size_t i;
+
+	memset(field, 0, size);
+	for (i = 0; i < size && s[i] != '\0'; i++)
+		field[i] = (uint8_t)s[i];
+}
+
+/*
+ * Writes the labels of every disk: the newest superblock with state,
+ * one more generation and the times, each disk keeping its own part
+ * with this machine in it. Primaries first, then backups, emptying the
+ * disk caches after each round.
+ */
+static int
+labels_write(struct vibefs_mount *m, uint32_t state, int mounting)
+{
+	struct vibefs_fs *fs = m->mnt_fs;
+	struct vibefs_sb *sb = &fs->fs_sb, *s;
+	struct vibefs_fs_disk *fd;
+	struct vibefs_timespec now;
+	uint64_t pos;
+	uint32_t d;
+	int round, error = 0;
+
+	s = vibefs_os_alloc(sizeof(*s));
+	if (s == NULL)
+		return ENOMEM;
+	vibefs_os_realtime(&now);
+	vibefs_le64_set(&sb->sb_hdr.h_version,
+	    vibefs_le64_get(&sb->sb_hdr.h_version) + 1);
+	vibefs_le32_set(&sb->sb_state, state);
+	vibefs_time16_set(&sb->sb_write_time, &now);
+	if (mounting) {
+		vibefs_time16_set(&sb->sb_mount_time, &now);
+		vibefs_le32_set(&sb->sb_mount_count,
+		    vibefs_le32_get(&sb->sb_mount_count) + 1);
+	}
+	for (round = 0; round < 2 && error == 0; round++) {
+		for (d = 0; d < fs->fs_ndisks && error == 0; d++) {
+			fd = &fs->fs_disks[d];
+			if (fd->fd_dev == NULL)
+				continue;
+			memcpy(s, sb, SB_DISK_PART);
+			memcpy((uint8_t *)s + SB_DISK_PART,
+			    (const uint8_t *)&fd->fd_sb + SB_DISK_PART,
+			    sizeof(*s) - SB_DISK_PART);
+			s->sb_last_host = m->mnt_host;
+			memcpy(s->sb_last_hostname, m->mnt_hostname,
+			    sizeof(s->sb_last_hostname));
+			pos = round == 0 ? VIBEFS_LABEL_PRIMARY :
+			    vibefs_label_backup_pos(fd->fd_part_blocks);
+			error = vibefs_label_write(fd->fd_dev, fd->fd_part_off,
+			    pos, s, fs->fs_members, fs->fs_ndisks);
+			if (round == 1 && error == 0)
+				fd->fd_sb = *s;
+		}
+		if (error == 0)
+			error = vibefs_fs_flush(fs);
+	}
+	vibefs_os_free(s, sizeof(*s));
+	return error;
+}
+
+/* Heartbeat slot 0: the first block of the heartbeat area. */
+static int
+hb_locate(struct vibefs_mount *m)
+{
+	struct vibefs_fs *fs = m->mnt_fs;
+	struct vibefs_inode *ino;
+	int error, chk;
+
+	ino = vibefs_os_alloc(sizeof(*ino));
+	if (ino == NULL)
+		return ENOMEM;
+	m->mnt_hb_ino = vibefs_le64_get(&fs->fs_sb.sb_heartbeat);
+	error = vibefs_fs_read_inode(fs, m->mnt_hb_ino, ino, &chk);
+	if (error == 0 && chk != VIBEFS_CHK_OK)
+		error = EBADMSG;
+	if (error == 0)
+		error = vibefs_fs_bmap(fs, ino, 0, &m->mnt_hb_addr, NULL);
+	if (error == ENOENT || error == EINVAL)
+		error = EBADMSG;
+	vibefs_os_free(ino, sizeof(*ino));
+	return error;
+}
+
+static int
+hb_read(struct vibefs_mount *m, struct vibefs_hb_slot *hb)
+{
+	int error;
+
+	error = vibefs_fs_read(m->mnt_fs, m->mnt_hb_addr, hb);
+	if (error != 0)
+		return error;
+	if (vibefs_hdr_check(hb, m->mnt_fs->fs_seed, VIBEFS_MAGIC_HEARTBEAT,
+	    m->mnt_hb_addr, &m->mnt_fs->fs_meta) != VIBEFS_CHK_OK)
+		return EBADMSG;
+	return 0;
+}
+
+/* One beat: counter and version up, time and machine, to the disk. */
+static int
+hb_beat(struct vibefs_mount *m)
+{
+	struct vibefs_hb_slot *hb;
+	struct vibefs_timespec now;
+	int error;
+
+	hb = vibefs_os_alloc(sizeof(*hb));
+	if (hb == NULL)
+		return ENOMEM;
+	error = hb_read(m, hb);
+	if (error == 0) {
+		vibefs_os_realtime(&now);
+		vibefs_le64_set(&hb->hb_counter,
+		    vibefs_le64_get(&hb->hb_counter) + 1);
+		vibefs_le64_set(&hb->hb_hdr.h_version,
+		    vibefs_le64_get(&hb->hb_hdr.h_version) + 1);
+		vibefs_time16_set(&hb->hb_time, &now);
+		hb->hb_node = m->mnt_host;
+		memcpy(hb->hb_hostname, m->mnt_hostname,
+		    sizeof(hb->hb_hostname));
+		vibefs_hdr_seal(hb, m->mnt_fs->fs_seed);
+		error = vibefs_fs_write(m->mnt_fs, m->mnt_hb_addr, hb);
+	}
+	if (error == 0)
+		error = vibefs_fs_flush(m->mnt_fs);
+	vibefs_os_free(hb, sizeof(*hb));
+	return error;
+}
+
+static void
+hb_thread(void *arg)
+{
+	struct vibefs_mount *m = arg;
+	int stop, error;
+
+	for (;;) {
+		vibefs_mutex_lock(&m->mnt_hb_lock);
+		if (!m->mnt_hb_stop)
+			(void)vibefs_cond_timedwait(&m->mnt_hb_cv,
+			    &m->mnt_hb_lock, m->mnt_hb_interval);
+		stop = m->mnt_hb_stop;
+		vibefs_mutex_unlock(&m->mnt_hb_lock);
+		if (stop)
+			return;
+		error = hb_beat(m);
+		if (error != 0)
+			vibefs_os_log(VIBEFS_LOG_ERR, "heartbeat write failed "
+			    "(errno %d)", error);
+	}
+}
+
+static void
+hb_stop(struct vibefs_mount *m)
+{
+	if (!m->mnt_hb_running)
+		return;
+	vibefs_mutex_lock(&m->mnt_hb_lock);
+	m->mnt_hb_stop = 1;
+	vibefs_cond_broadcast(&m->mnt_hb_cv);
+	vibefs_mutex_unlock(&m->mnt_hb_lock);
+	vibefs_thread_join(&m->mnt_hb_thread);
+	m->mnt_hb_running = 0;
+}
+
+/*
+ * Is another mount alive? Its counter moves at least once in two of
+ * its intervals; the clocks of the two machines are never compared.
+ */
+static int
+hb_alive(struct vibefs_mount *m, int *alive, char *msg, size_t msglen)
+{
+	struct vibefs_hb_slot *hb;
+	uint64_t first, deadline, now;
+	int error;
+
+	*alive = 0;
+	hb = vibefs_os_alloc(sizeof(*hb));
+	if (hb == NULL)
+		return ENOMEM;
+	error = hb_read(m, hb);
+	if (error != 0) {
+		snprintf(msg, msglen, "heartbeat slot cannot be read");
+		goto out;
+	}
+	first = vibefs_le64_get(&hb->hb_counter);
+	deadline = vibefs_os_monotime_ns() + 2 * m->mnt_hb_interval;
+	vibefs_mutex_lock(&m->mnt_hb_lock);
+	while ((now = vibefs_os_monotime_ns()) < deadline)
+		(void)vibefs_cond_timedwait(&m->mnt_hb_cv, &m->mnt_hb_lock,
+		    deadline - now);
+	vibefs_mutex_unlock(&m->mnt_hb_lock);
+	error = hb_read(m, hb);
+	if (error != 0) {
+		snprintf(msg, msglen, "heartbeat slot cannot be read");
+		goto out;
+	}
+	if (vibefs_le64_get(&hb->hb_counter) != first) {
+		*alive = 1;
+		snprintf(msg, msglen, "in use: the heartbeat of host \"%.*s\" "
+		    "is moving", VIBEFS_HOSTNAME_FIELD,
+		    (const char *)hb->hb_hostname);
+	}
+out:
+	vibefs_os_free(hb, sizeof(*hb));
+	return error;
+}
+
+static void
+mount_free(struct vibefs_mount *m)
+{
+	if (m->mnt_cache != NULL)
+		vibefs_cache_destroy(m->mnt_cache);
+	if (m->mnt_fs != NULL)
+		vibefs_fs_close(m->mnt_fs);
+	vibefs_cond_destroy(&m->mnt_hb_cv);
+	vibefs_mutex_destroy(&m->mnt_hb_lock);
+	vibefs_os_free(m, sizeof(*m));
+}
+
+int
+vibefs_mount(struct vibefs_dev *const *devs, unsigned ndevs,
+    const struct vibefs_mount_args *a, struct vibefs_mount **mp, char *msg,
+    size_t msglen)
+{
+	struct vibefs_cache_params cp;
+	struct vibefs_mount *m;
+	const struct vibefs_sb *sb;
+	char name[256];
+	uint64_t bits;
+	int flags = a->ma_flags, error, alive, labeled = 0;
+
+	*mp = NULL;
+	msg[0] = '\0';
+	if (flags & VIBEFS_MNT_DEGRADED)
+		flags |= VIBEFS_MNT_RDONLY;
+	m = vibefs_os_alloc(sizeof(*m));
+	if (m == NULL) {
+		snprintf(msg, msglen, "out of memory");
+		return ENOMEM;
+	}
+	vibefs_mutex_init(&m->mnt_hb_lock);
+	vibefs_cond_init(&m->mnt_hb_cv);
+	m->mnt_rdonly = (flags & VIBEFS_MNT_RDONLY) != 0;
+	m->mnt_hb_interval = a->ma_heartbeat_ns != 0 ? a->ma_heartbeat_ns :
+	    VIBEFS_HB_INTERVAL_DEF;
+	if (a->ma_host_id != NULL) {
+		memcpy(m->mnt_host.b, a->ma_host_id, sizeof(m->mnt_host.b));
+		snprintf(name, sizeof(name), "%s", a->ma_host_name != NULL ?
+		    a->ma_host_name : "");
+	} else
+		vibefs_os_hostid(m->mnt_host.b, name, sizeof(name));
+	text_set(m->mnt_hostname, sizeof(m->mnt_hostname), name);
+
+	error = vibefs_fs_open_flags(devs, ndevs,
+	    (flags & VIBEFS_MNT_DEGRADED) ? VIBEFS_FS_DEGRADED : 0,
+	    &m->mnt_fs, msg, msglen);
+	if (error != 0)
+		goto fail;
+	sb = &m->mnt_fs->fs_sb;
+	if (vibefs_le32_get(&sb->sb_format) != VIBEFS_FORMAT_VERSION) {
+		error = EINVAL;
+		snprintf(msg, msglen, "format version %u not supported",
+		    vibefs_le32_get(&sb->sb_format));
+		goto fail;
+	}
+	bits = vibefs_le64_get(&sb->sb_incompat) & ~INCOMPAT_SUPPORTED;
+	if (bits != 0) {
+		error = ENOTSUP;
+		snprintf(msg, msglen, "incompat features %#llx not supported",
+		    (unsigned long long)bits);
+		goto fail;
+	}
+	bits = vibefs_le64_get(&sb->sb_ro_compat) & ~RO_COMPAT_SUPPORTED;
+	if (bits != 0 && !m->mnt_rdonly) {
+		error = EROFS;
+		snprintf(msg, msglen, "ro_compat features %#llx: read-only "
+		    "mount only", (unsigned long long)bits);
+		goto fail;
+	}
+
+	if (!m->mnt_rdonly) {
+		m->mnt_multihost = (vibefs_le64_get(&sb->sb_compat) &
+		    VIBEFS_COMPAT_MULTIHOST) != 0;
+		if (m->mnt_multihost) {
+			error = hb_locate(m);
+			if (error != 0) {
+				snprintf(msg, msglen, "heartbeat area "
+				    "damaged");
+				goto fail;
+			}
+		}
+		if (vibefs_le32_get(&sb->sb_state) != VIBEFS_SB_CLEAN &&
+		    !(flags & VIBEFS_MNT_FORCE)) {
+			if (m->mnt_multihost) {
+				error = hb_alive(m, &alive, msg, msglen);
+				if (error == 0 && alive)
+					error = EBUSY;
+				if (error != 0)
+					goto fail;
+			}
+			error = EROFS;
+			snprintf(msg, msglen, "not unmounted cleanly: mount "
+			    "read-only and run vibefsdebug check, or force");
+			goto fail;
+		}
+		error = labels_write(m, VIBEFS_SB_DIRTY, 1);
+		if (error != 0) {
+			snprintf(msg, msglen, "labels cannot be written "
+			    "(errno %d)", error);
+			goto fail;
+		}
+		labeled = 1;
+		if (m->mnt_multihost) {
+			error = hb_beat(m);
+			if (error == 0)
+				error = vibefs_thread_create(&m->mnt_hb_thread,
+				    hb_thread, m, "vibefs heartbeat");
+			if (error != 0) {
+				snprintf(msg, msglen, "heartbeat cannot "
+				    "start (errno %d)", error);
+				goto fail;
+			}
+			m->mnt_hb_running = 1;
+		}
+	}
+
+	memset(&cp, 0, sizeof(cp));
+	cp.cp_bytes = a->ma_cache_bytes;
+	cp.cp_interval_ns = a->ma_writeback_ns;
+	cp.cp_rdonly = m->mnt_rdonly;
+	error = vibefs_cache_create(m->mnt_fs, &cp, &m->mnt_cache);
+	if (error == 0)
+		error = vibefs_cache_start(m->mnt_cache);
+	if (error != 0) {
+		snprintf(msg, msglen, "cache cannot start (errno %d)", error);
+		goto fail;
+	}
+	*mp = m;
+	return 0;
+fail:
+	/* Nothing but the labels was written: they can say clean again. */
+	if (labeled)
+		(void)labels_write(m, VIBEFS_SB_CLEAN, 0);
+	hb_stop(m);
+	mount_free(m);
+	return error;
+}
+
+int
+vibefs_mount_sync(struct vibefs_mount *m)
+{
+	return vibefs_cache_sync(m->mnt_cache);
+}
+
+int
+vibefs_unmount(struct vibefs_mount *m)
+{
+	int error = 0;
+
+	if (!m->mnt_rdonly) {
+		/* The heartbeat goes on until the labels say clean. */
+		vibefs_cache_stop(m->mnt_cache);
+		error = vibefs_cache_sync(m->mnt_cache);
+		if (error == 0)
+			error = labels_write(m, VIBEFS_SB_CLEAN, 0);
+		hb_stop(m);
+		if (error != 0)
+			vibefs_os_log(VIBEFS_LOG_ERR, "unmount: write failed "
+			    "(errno %d); the file system stays dirty", error);
+	}
+	mount_free(m);
+	return error;
+}
+
+void
+vibefs_mount_drop(struct vibefs_mount *m)
+{
+	if (m->mnt_cache != NULL)
+		vibefs_cache_stop(m->mnt_cache);
+	hb_stop(m);
+	mount_free(m);
+}
