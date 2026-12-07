@@ -781,6 +781,8 @@ Na fase 1, uma queda sem journal pode deixar o sistema de arquivos inconsistente
 - **Autocercamento sem SCSI-3 PR** depende de tempo e é mais fraco; para cluster em produção, preferir storage com reservas.
 - **Complexidade da fase 3b** muito maior que a das outras fases; por isso ela só entra se for necessária.
 - **Crescer partição em uso no NetBSD 11:** conferir se um wedge GPT pode ser redimensionado com o sistema montado; se não puder, o crescimento de LUN no NetBSD pede uma remontagem rápida.
+- **Montagem FUSE dentro do WSL2:** o desenvolvimento no Linux roda no WSL2. O `/dev/fuse` e o `fusermount3` existem, mas ainda não se montou um sistema de arquivos FUSE de verdade lá; conferir ao chegar no driver FUSE. Se não funcionar, os testes do driver vão para uma VM Linux.
+- **Estado do `buildrump.sh`:** se formos rodar componentes rump no Linux, conferir se a ferramenta ainda compila com o NetBSD 11 e com os compiladores atuais. A alternativa é rodar o `rump_vibefs` e a bateria `tests/fs/vfs` só na VM NetBSD.
 
 ## Apêndice A: formato detalhado
 
