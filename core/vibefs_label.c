@@ -80,6 +80,15 @@ vibefs_label_write(struct vibefs_dev *dev, uint64_t part_off, uint64_t pos,
 	return error;
 }
 
+static int
+zero_bytes(const uint8_t *p, size_t n)
+{
+	while (n-- > 0)
+		if (*p++ != 0)
+			return 0;
+	return 1;
+}
+
 int
 vibefs_label_read(struct vibefs_dev *dev, uint64_t part_off, uint64_t pos,
     struct vibefs_sb *sb, struct vibefs_member *members, uint32_t *nmembers,
@@ -130,7 +139,10 @@ vibefs_label_read(struct vibefs_dev *dev, uint64_t part_off, uint64_t pos,
 		    vibefs_le64_get(&sb->sb_hdr.h_version) ||
 		    first != (i - 1) * VIBEFS_MEMBERS_PER_BLOCK ||
 		    cnt > VIBEFS_MEMBERS_PER_BLOCK ||
-		    (cnt > 0 && total != first)) {
+		    (cnt > 0 && total != first) ||
+		    !zero_bytes(hm->hm_reserved, sizeof(hm->hm_reserved)) ||
+		    !zero_bytes((const uint8_t *)&mb->mb_members[cnt],
+		    (VIBEFS_MEMBERS_PER_BLOCK - cnt) * sizeof(*members))) {
 			*chk = VIBEFS_CHK_FIELD;
 			goto out;
 		}
