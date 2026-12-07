@@ -97,7 +97,7 @@ Cada tipo de estrutura tem um magic de 4 caracteres ASCII, gravados nessa ordem 
 | Unidade | Tamanho | Observação |
 | --- | --- | --- |
 | Bloco de metadados | 4 KiB, fixo na fase 1 | Unidade de endereçamento e do mapa de bits. O superbloco tem campo para até 64 KiB no futuro |
-| Bloco de dados | 4 KiB a 16 MiB, potência de 2, escolhido no `newfs` | Só impõe que cada extent de dados comece alinhado a ele e tenha tamanho múltiplo dele |
+| Bloco de dados | 4 KiB a 16 MiB, potência de 2, escolhido no `newfs`, padrão 4 KiB | Só impõe que cada extent de dados comece alinhado a ele e tenha tamanho múltiplo dele. Extents de arquivos de sistema e nós de árvore são metadados: unidade de 4 KiB, sem esse alinhamento |
 | Inode | 512 bytes | 8 por bloco de metadados; tamanho gravado no superbloco |
 | Região | 256 MiB a 64 GiB, potência de 2, padrão 1 GiB | Mínimo de 64 blocos de dados por região; a última de cada disco pode ser menor |
 
@@ -183,7 +183,7 @@ Todo disco carrega o superbloco completo no rótulo primário e no de reserva. A
 | `CLUSTER` | incompat | Sistema de arquivos em modo cluster; driver de nó único não monta |
 | `SUBVOL` | ro\_compat | Há subvolumes; driver antigo só monta como somente leitura, para não criar links entre subvolumes |
 | `XATTR` | ro\_compat | Reservada para atributos estendidos |
-| `MULTIHOST` | compat | Batimento ativo contra montagem dupla |
+| `MULTIHOST` | compat | Batimento ativo contra montagem dupla; ligada por padrão no `newfs` |
 
 ## Regiões e alocação
 
@@ -252,7 +252,7 @@ Cada inode tem 512 bytes: 192 de cabeçalho e 320 de área de dados.
 | 36 | flags | 4 | Codificação própria das flags de usuário e de sistema (imutável, só-acréscimo, nodump etc.), traduzida para as `chflags` do NetBSD e os atributos do Linux |
 | 40 | uid e gid | 4 + 4 | 32 bits cada |
 | 48 | nlink | 4 |  |
-| 52 | flags internas | 4 | Flags do próprio Vibe FS, como `CIO` |
+| 52 | flags internas | 4 | Flags do próprio Vibe FS, como `CIO` e `SYSTEM` |
 | 56 | tamanho em bytes | 8 | Até 8 EiB (R04) |
 | 64 | blocos ocupados | 8 | Em unidades de 4 KiB |
 | 72 | atime, mtime, ctime, btime | 4 × 12 | Segundos (64 bits) + nanossegundos (32 bits) |
@@ -1036,7 +1036,7 @@ O cabeçalho segue a tabela de "Inodes". Valores fixados:
 
 - **Modo:** valores tradicionais do Unix, iguais no NetBSD e no Linux: `0010000` FIFO, `0020000` dispositivo de caractere, `0040000` diretório, `0060000` dispositivo de bloco, `0100000` arquivo, `0120000` link simbólico, `0140000` socket, mais as permissões em `07777`. Modo 0 = inode livre.
 - **Flags (offset 36):** bit 0 nodump, 1 imutável, 2 só-acréscimo, 3 opaco (de usuário); bit 16 arquivado, 17 imutável, 18 só-acréscimo (de sistema). Os valores coincidem com os do NetBSD; no Linux, `FS_IMMUTABLE_FL`, `FS_APPEND_FL` e `FS_NODUMP_FL` correspondem aos bits 17, 18 e 0.
-- **Flags internas (offset 52):** bit 0 `CIO`. Demais reservados.
+- **Flags internas (offset 52):** bit 0 `CIO`; bit 1 `SYSTEM`, presente em todo inode de sistema. Demais reservados. O driver nunca abre um inode `SYSTEM` por identificador NFS nem por nenhum caminho visível ao usuário. Inodes de sistema têm modo `S_IFREG` 0600, `nlink` 1 e subvolume 0.
 - **`rdev` (offset 120):** maior (u32) e menor (u32).
 - **Formato da área de dados (offset 34):**
 
@@ -1048,6 +1048,7 @@ O cabeçalho segue a tabela de "Inodes". Valores fixados:
 | 3 | Árvore de extents | Raiz interna: u16 nível (1 ou mais), u16 quantidade, u32 reservado, até 19 pares (chave u64, endereço u64), 8 bytes reservados |
 | 4 | Diretório inline | u16 quantidade, u16 bytes usados, u32 reservado, entradas (A.13) em ordem de chave, cada uma com a chave na frente |
 | 5 | Árvore de diretório | Raiz interna, como no formato 3 |
+| 6 | Raiz de árvore de sistema | Raiz interna, como no formato 3, para a tabela de subvolumes e a lista de órfãos; o tipo da árvore vem do cabeçalho dos nós. Árvore vazia: nível 1, quantidade 0 |
 
 ### A.11 Extent (24 bytes)
 
@@ -1059,6 +1060,8 @@ O cabeçalho segue a tabela de "Inodes". Valores fixados:
 | 20 | flags: bits 0 a 7 flags (bit 0 = não escrito); bits 8 a 31 época de nascimento (reservada) | u32 |
 
 Um extent nunca atravessa o fim de uma região, então o comprimento é limitado pelo tamanho da região.
+
+Extents de dados de arquivos comuns e de links simbólicos começam alinhados ao bloco de dados e têm tamanho múltiplo dele. Extents de arquivos de sistema são metadados: unidade de 4 KiB, sem esse alinhamento.
 
 ### A.12 Nó de árvore B+ (4096 bytes, magic `VBTN`)
 
