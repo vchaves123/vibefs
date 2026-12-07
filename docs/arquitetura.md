@@ -50,6 +50,8 @@ Todos foram confirmados, exceto o R10, adiado. "Formato desde a 1" significa que
 | R27 | Desempenho | mmap, E/S direta (O\_DIRECT) e Concurrent I/O (CIO), ativado por opção de montagem ou por flag no inode | 1 (mmap e DIO); 2 (CIO) | Confirmado |
 | R28 | Snapshots | Congelamento para snapshots de storage, LVM e fss; snapshots nativos somente leitura por redirect-on-write, com espaço reservado no formato | 2 (congelamento); formato desde a 1; nativo depois | Confirmado (nativo adiado) |
 | R29 | Snapshots | Snapshot por storage: congelamento com prazo máximo e marca nos rótulos; vibefsctl recreate para montar cópias, inclusive na mesma máquina do original; detecção de duplicatas e de cópias incompletas | 1 (recreate, detecção, formato); 2 (congelamento) | Confirmado |
+| R30 | Disponibilidade | Sobreviver à desconexão de um disco: um erro de E/S persistente deixa o sistema só leitura; com o disco de volta, mesmo com outro nome de dispositivo, o sistema remonta e volta a ser usado | 1 (só leitura e remontagem com `vibefsdebug check`); 2 (replay do journal) | Confirmado |
+| R31 | Integridade | Metadados críticos da região 0 em duas cópias: num disco só, a segunda longe da primeira (no meio ou no fim do disco); com dois ou mais discos, em discos distintos. Um setor ruim nesses metadados, ou a perda do disco da região 0, não derruba o sistema | 1 | Confirmado |
 
 ## Princípios de design
 
@@ -60,7 +62,7 @@ Todos foram confirmados, exceto o R10, adiado. "Formato desde a 1" significa que
 - **Checksum ligado ao sistema de arquivos:** o CRC32C de toda estrutura usa uma semente derivada do `meta_uuid` e é calculado com o próprio campo de checksum zerado. Um bloco ou inode de outro sistema de arquivos falha no checksum mesmo sem campo `fs_id`.
 - **Versão por bloco, não por log.** O replay é idempotente e continua seguro quando há vários logs, um por servidor.
 - **Núcleo portátil, sistema operacional só na borda.**
-- **Proteção contra falha de disco fica fora do sistema de arquivos:** RAID por hardware ou storage externo protegido.
+- **Proteção contra falha de disco fica fora do sistema de arquivos:** RAID por hardware ou storage externo protegido. A exceção são os metadados críticos da região 0, que têm duas cópias (R31).
 - **Os discos se bastam.** Nenhuma informação necessária para montar fica fora deles.
 
 ### Lições aproveitadas
@@ -431,6 +433,8 @@ Cada passo é uma sequência de transações pequenas, com o progresso gravado n
 
 - Sem opção, a montagem é recusada.
 - Com `-o degraded`, monta só leitura, para resgate; leituras de regiões ausentes devolvem erro de E/S.
+- Disco que some com o sistema montado (R30): o erro persistente deixa o sistema só leitura, sem perder o que já está no disco. Quando o disco volta, o sistema é remontado: na fase 1, depois do `vibefsdebug check`; na fase 2, com o replay do journal.
+- O disco da região 0 não é indispensável: os metadados críticos dela têm cópia em outro disco (R31).
 
 ### Proteção multihost
 
@@ -834,7 +838,7 @@ O fuzzing com AFL++ ou libFuzzer fica para depois, fora do `make test`, que prec
 
 | Fase | Entrega | Critério para avançar |
 | --- | --- | --- |
-| 1 | Formato completo; núcleo; `newfs_vibefs` e `vibefsdebug` contra imagens; driver FUSE no Linux; depois módulo NetBSD, primeiro como `rump_vibefs` e depois no kernel. Nó único, sem journal, aumentar montado, vibefsctl recreate | Bateria `tests/fs/vfs` passando via rump; imagens sobrevivem a testes de carga com desmontagem limpa |
+| 1 | Formato completo; núcleo; `newfs_vibefs` e `vibefsdebug` contra imagens; driver FUSE no Linux; depois módulo NetBSD, primeiro como `rump_vibefs` e depois no kernel. Nó único, sem journal, aumentar montado, vibefsctl recreate, só leitura na desconexão de disco, cópia dupla dos metadados críticos da região 0 | Bateria `tests/fs/vfs` passando via rump; imagens sobrevivem a testes de carga com desmontagem limpa |
 | 2 | Journal; garantia do R09 depois de quedas; subvolumes; diminuir e remover disco; TRIM; congelamento (freeze/thaw) para snapshots externos | Testes de queda simulada (processo morto, escrita cortada) sempre recuperam um sistema de arquivos consistente |
 | 3a | Cluster com mestre de metadados, empréstimos de extents, quórum, batimento e cercamento | Dois e três nós sob carga, com queda do mestre recuperada sem perda |
 | 3b | Cluster simétrico com tokens distribuídos | Só se o mestre virar gargalo |
@@ -844,7 +848,7 @@ Na fase 1, uma queda sem journal pode deixar o sistema de arquivos inconsistente
 ### Fora do escopo
 
 - Cópia-na-escrita de tudo, ao estilo btrfs ou ZFS; clones graváveis; compressão; criptografia.
-- RAID interno e cópia dupla de metadados. Proteção contra falha de disco fica com RAID por hardware ou storage externo; cópia dupla só será considerada se um dia houver réplicas.
+- RAID interno e cópia dupla de metadados, exceto os metadados críticos da região 0 (R31). Proteção contra falha de disco fica com RAID por hardware ou storage externo; cópia dupla geral só será considerada se um dia houver réplicas.
 - Compatibilidade com o formato do JFS.
 - Compatibilidade de nomes com Windows (fica com o Samba).
 
