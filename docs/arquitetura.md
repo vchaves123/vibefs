@@ -565,9 +565,29 @@ DIO sem a trava exclusiva de escrita do inode: várias threads gravam em trechos
 | `newfs_vibefs` | Criar o sistema de arquivos |
 | `mount_vibefs` | Montar, com a varredura do R25 |
 | `vibefsctl` | `scan`, adicionar e remover disco, redimensionar, subvolumes, cluster e nós, freeze e thaw, recreate |
-| `vibefsdebug` | Inspecionar o formato |
+| `vibefsdebug` | Inspecionar o formato e conferir o sistema de arquivos inteiro, sem gravar nada |
 | `fsck_vibefs` | Verificar e reparar (adiado) |
 | vibefsd | Daemon de gerência do cluster (fase 3): membros, quórum, eleição do mestre, cercamento |
+
+O `vibefsdebug` segue estas regras:
+
+- **Um comando por execução**, sem modo interativo: `vibefsdebug [-S setor] imagem... [comando [args]]`. Comandos: `summary` (padrão), `gpt`, `label [-b]`, `regions`, `region N`, `inode INO`, `block END [-x]`, `igroups N`, `subvols`, `devices`, `heartbeat`, `dir INO` e `check`.
+- **Sempre só leitura**: abre as imagens sem permissão de escrita.
+- **A lógica fica no núcleo**: leitura do sistema de arquivos montado a partir dos discos (`vibefs_fsread`), percurso e conferência de árvores B+ (`vibefs_btree`) e conferência completa (`vibefs_check`). A ferramenta só formata a saída. Assim o `fsck_vibefs` e o driver reaproveitam o mesmo código.
+- **Discos em qualquer ordem**, reconhecidos pelo `dev_uuid` do rótulo. `gpt` e `label` aceitam qualquer disco sozinho. Os demais comandos exigem todos os discos e, se faltar algum, dizem o índice e o UUID de cada um que falta.
+- **Saída em texto estável**, uma linha `campo: valor` por informação. Listas têm uma linha por item, com pares `chave=valor`. Não há saída JSON por enquanto.
+- **Código de saída**: 0 sucesso; 1 o `check` achou problemas, inclusive quando o mapa de regiões ou a geometria impedem abrir o sistema de arquivos; 2 erro de uso, erro de E/S ou nenhum rótulo legível.
+
+O `check` confere, nesta ordem:
+
+1. Discos: os dois GPTs, os dois rótulos e a lista de membros.
+2. Regiões: mapa, cabeçalhos e mapas de bits.
+3. Grupos de inodes: quais inodes estão em uso.
+4. Arquivos de sistema e as árvores de subvolumes e de órfãos.
+5. Diretórios, a partir da raiz de cada subvolume.
+6. Totais: contagens de links, inodes sem nome e o mapa de bits de cada região contra os blocos que as estruturas usam.
+
+Cada problema sai numa linha `problem:`, com endereços no formato `região:bloco` e inodes no formato `região:bloco.slot`. Os campos reservados são conferidos como zero.
 
 ### Testes
 
