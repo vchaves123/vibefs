@@ -54,20 +54,26 @@ VFS_CFLAGS=	-std=c11 -Wall -Wextra -Werror -O2 -g \
 VFS_LDFLAGS=	$(SAN)
 
 # Sources and headers of the core and of the user-space OS layer.
-CORE_HDRS=
+CORE_HDRS=	core/vibefs_endian.h core/vibefs_format.h
 CORE_SRCS=
 OSUSER_HDRS=
 OSUSER_SRCS=
 
 # Test programs, one per source file in tests/.
-TESTS=		test_platform
-TEST_PROGS=	$(BUILD)/test_platform
+TESTS=		test_platform test_format
+TEST_PROGS=	$(BUILD)/test_platform $(BUILD)/test_format
+TEST_HDRS=	tests/vibefs_test.h
 
 all: $(TEST_PROGS)
 
 $(BUILD)/test_platform: tests/test_platform.c $(CORE_HDRS)
 	@mkdir -p $(BUILD)
 	$(CC) $(VFS_CFLAGS) $(CFLAGS) -o $@ tests/test_platform.c \
+	    $(VFS_LDFLAGS) $(LDFLAGS)
+
+$(BUILD)/test_format: tests/test_format.c $(CORE_HDRS) $(TEST_HDRS)
+	@mkdir -p $(BUILD)
+	$(CC) $(VFS_CFLAGS) $(CFLAGS) -o $@ tests/test_format.c \
 	    $(VFS_LDFLAGS) $(LDFLAGS)
 
 # Build and run the tests of one build directory.
