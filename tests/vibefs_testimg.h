@@ -1,0 +1,304 @@
+/*-
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * Copyright (c) 2026 Vicente Melo
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+ * A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+ * HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+ * LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
+/*
+ * Test images: fresh file systems on sparse image files, each disk
+ * behind a wrapper that counts reads, writes and flushes and can make
+ * writes fail. Include after vibefs_test.h.
+ */
+
+#ifndef VIBEFS_TESTIMG_H
+#define VIBEFS_TESTIMG_H
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "vibefs_crc.h"
+#include "vibefs_fsread.h"
+#include "vibefs_label.h"
+#include "vibefs_mkfs.h"
+#include "vibefs_os.h"
+#include "vibefs_user.h"
+
+#define TI_MAXDISKS	3
+#define TI_MIB		(1ull << 20)
+
+struct wdev {
+	struct vibefs_dev w_dev;
+	struct vibefs_dev *w_inner;
+	vibefs_mutex_t	w_lock;
+	unsigned	w_reads, w_writes, w_flushes;
+	/*
+	 * Writes that start in [w_flo, w_fhi) fail with EIO; with the
+	 * whole device in the range, flushes fail too.
+	 */
+	int		w_fail;
+	uint64_t	w_flo, w_fhi;
+};
+
+static inline int
+w_read(struct vibefs_dev *dev, uint64_t off, void *buf, size_t len)
+{
+	struct wdev *w = dev->dv_priv;
+
+	vibefs_mutex_lock(&w->w_lock);
+	w->w_reads++;
+	vibefs_mutex_unlock(&w->w_lock);
+	return vibefs_dev_read(w->w_inner, off, buf, len);
+}
+
+static inline int
+w_write(struct vibefs_dev *dev, uint64_t off, const void *buf, size_t len)
+{
+	struct wdev *w = dev->dv_priv;
+	int fail;
+
+	vibefs_mutex_lock(&w->w_lock);
+	fail = w->w_fail && off >= w->w_flo && off < w->w_fhi;
+	if (!fail)
+		w->w_writes++;
+	vibefs_mutex_unlock(&w->w_lock);
+	return fail ? EIO : vibefs_dev_write(w->w_inner, off, buf, len);
+}
+
+static inline int
+w_flush(struct vibefs_dev *dev)
+{
+	struct wdev *w = dev->dv_priv;
+	int fail;
+
+	vibefs_mutex_lock(&w->w_lock);
+	fail = w->w_fail && w->w_flo == 0 && w->w_fhi == UINT64_MAX;
+	if (!fail)
+		w->w_flushes++;
+	vibefs_mutex_unlock(&w->w_lock);
+	return fail ? EIO : vibefs_dev_flush(w->w_inner);
+}
+
+static inline void
+w_close(struct vibefs_dev *dev)
+{
+	struct wdev *w = dev->dv_priv;
+
+	vibefs_dev_close(w->w_inner);
+	vibefs_mutex_destroy(&w->w_lock);
+	free(w);
+}
+
+static const struct vibefs_dev_ops w_ops = { w_read, w_write, w_flush,
+    w_close };
+
+/* Opens path behind a wrapper; NULL if it cannot. */
+static inline struct wdev *
+wdev_open(const char *path, uint32_t sector)
+{
+	struct vibefs_dev *inner;
+	struct wdev *w;
+
+	if (vibefs_user_dev_open(path, 0, sector, &inner) != 0)
+		return NULL;
+	w = calloc(1, sizeof(*w));
+	if (w == NULL) {
+		vibefs_dev_close(inner);
+		return NULL;
+	}
+	w->w_inner = inner;
+	w->w_dev = *inner;
+	w->w_dev.dv_ops = &w_ops;
+	w->w_dev.dv_priv = w;
+	vibefs_mutex_init(&w->w_lock);
+	return w;
+}
+
+/* Writes starting in [lo, hi) fail while fail is set. */
+static inline void
+wdev_set_fail_range(struct wdev *w, int fail, uint64_t lo, uint64_t hi)
+{
+	vibefs_mutex_lock(&w->w_lock);
+	w->w_fail = fail;
+	w->w_flo = lo;
+	w->w_fhi = hi;
+	vibefs_mutex_unlock(&w->w_lock);
+}
+
+/* Every write and flush fails while fail is set. */
+static inline void
+wdev_set_fail(struct wdev *w, int fail)
+{
+	wdev_set_fail_range(w, fail, 0, UINT64_MAX);
+}
+
+static inline unsigned
+wdev_writes(struct wdev *w)
+{
+	unsigned n;
+
+	vibefs_mutex_lock(&w->w_lock);
+	n = w->w_writes;
+	vibefs_mutex_unlock(&w->w_lock);
+	return n;
+}
+
+static inline unsigned
+wdev_flushes(struct wdev *w)
+{
+	unsigned n;
+
+	vibefs_mutex_lock(&w->w_lock);
+	n = w->w_flushes;
+	vibefs_mutex_unlock(&w->w_lock);
+	return n;
+}
+
+struct timg {
+	int		n;
+	char		path[TI_MAXDISKS][160];
+	struct wdev	*w[TI_MAXDISKS];
+	struct vibefs_dev *dev[TI_MAXDISKS];
+	vibefs_uuid_t	meta;
+	uint32_t	seed;
+};
+
+/* n disks of size bytes each; regions of 256 MiB, data blocks of 4 KiB. */
+static inline void
+timg_make(struct timg *t, const char *tag, int n, uint64_t size,
+    int multihost)
+{
+	struct vibefs_mkfs_params p;
+	struct vibefs_mkfs_result res;
+	const char *dir = getenv("TMPDIR");
+	char msg[256];
+	int i, error;
+
+	if (dir == NULL || strlen(dir) > 100)
+		dir = "/tmp";
+	memset(t, 0, sizeof(*t));
+	t->n = n;
+	for (i = 0; i < n; i++) {
+		snprintf(t->path[i], sizeof(t->path[i]), "%s/vibefs-%s-%ld-%d",
+		    dir, tag, (long)getpid(), i);
+		unlink(t->path[i]);
+		CHECK(vibefs_user_image_create(t->path[i], size) == 0);
+		t->w[i] = wdev_open(t->path[i], 512);
+		CHECK(t->w[i] != NULL);
+		if (t->w[i] == NULL)
+			exit(1);
+		t->dev[i] = &t->w[i]->w_dev;
+	}
+	vibefs_mkfs_defaults(&p);
+	p.mp_name = "test";
+	p.mp_region_shift = 28;
+	p.mp_data_shift = 12;
+	p.mp_multihost = multihost;
+	error = vibefs_mkfs(&p, t->dev, (unsigned)n, &res, msg, sizeof(msg));
+	CHECK(error == 0);
+	if (error != 0) {
+		fprintf(stderr, "mkfs: %s\n", msg);
+		exit(1);
+	}
+	t->meta = res.mr_meta_uuid;
+	t->seed = vibefs_meta_crc_seed(&t->meta);
+}
+
+static inline void
+timg_close(struct timg *t)
+{
+	int i;
+
+	for (i = 0; i < t->n; i++) {
+		if (t->dev[i] != NULL)
+			vibefs_dev_close(t->dev[i]);
+		t->dev[i] = NULL;
+		unlink(t->path[i]);
+	}
+}
+
+/*
+ * Reads label l (0 primary, 1 backup) of a device straight from it.
+ * Returns the VIBEFS_CHK_* result, or -1 if it cannot be read.
+ */
+static inline int
+timg_label(struct vibefs_dev *dev, int l, struct vibefs_sb *sb,
+    struct vibefs_member *mem, uint32_t *nm)
+{
+	struct vibefs_fs_disk fd;
+	uint32_t n;
+	int chk;
+
+	if (vibefs_fs_probe_dev(dev, &fd, NULL, &n) != 0)
+		return -1;
+	if (vibefs_label_read(dev, fd.fd_part_off, l == 0 ?
+	    VIBEFS_LABEL_PRIMARY : vibefs_label_backup_pos(fd.fd_part_blocks),
+	    sb, mem, nm, &chk) != 0)
+		return -1;
+	return chk;
+}
+
+/* Rewrites both labels of every disk through a function. */
+static inline void
+timg_edit_labels(struct timg *t, void (*fn)(struct vibefs_sb *))
+{
+	struct vibefs_fs_disk fd;
+	struct vibefs_sb *sb = malloc(sizeof(*sb));
+	struct vibefs_member *mem = malloc(VIBEFS_MEMBERS_MAX * sizeof(*mem));
+	uint32_t n;
+	int i, l, chk;
+
+	for (i = 0; i < t->n; i++) {
+		CHECK(vibefs_fs_probe_dev(t->dev[i], &fd, NULL, &n) == 0);
+		for (l = 0; l < 2; l++) {
+			uint64_t pos = l == 0 ? VIBEFS_LABEL_PRIMARY :
+			    vibefs_label_backup_pos(fd.fd_part_blocks);
+
+			CHECK(vibefs_label_read(t->dev[i], fd.fd_part_off, pos,
+			    sb, mem, &n, &chk) == 0 && chk == VIBEFS_CHK_OK);
+			fn(sb);
+			CHECK(vibefs_label_write(t->dev[i], fd.fd_part_off, pos,
+			    sb, mem, n) == 0);
+		}
+	}
+	free(mem);
+	free(sb);
+}
+
+static inline void
+ti_sleep_ms(unsigned ms)
+{
+	struct timespec ts;
+
+	ts.tv_sec = ms / 1000;
+	ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+	while (nanosleep(&ts, &ts) != 0)
+		;
+}
+
+#endif /* !VIBEFS_TESTIMG_H */
