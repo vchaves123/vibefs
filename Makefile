@@ -85,7 +85,8 @@ TEST_PROGS=	$(BUILD)/test_platform $(BUILD)/test_format \
 TEST_HDRS=	tests/vibefs_test.h
 TEST_DEPS=	$(LIB_HDRS) $(LIB_SRCS) $(TEST_HDRS)
 # Shell tests, run with the build directory as argument.
-TEST_SCRIPTS=	tests/test_newfs.sh tests/test_vibefsdebug.sh
+TEST_SCRIPTS=	tests/test_newfs.sh tests/test_vibefsdebug.sh \
+		tests/test_matrix.sh
 
 # Tools, one directory each in tools/.
 TOOL_PROGS=	$(BUILD)/newfs_vibefs $(BUILD)/vibefsdebug
