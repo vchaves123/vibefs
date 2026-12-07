@@ -1,0 +1,496 @@
+/*-
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * Copyright (c) 2026 Vicente Melo
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+ * A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+ * HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+ * LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
+#include "vibefs_crc.h"
+#include "vibefs_fsread.h"
+#include "vibefs_gpt.h"
+#include "vibefs_label.h"
+#include "vibefs_meta.h"
+#include "vibefs_uuid.h"
+
+int
+vibefs_fs_probe_dev(struct vibefs_dev *dev, struct vibefs_fs_disk *fd,
+    struct vibefs_member *members, uint32_t *nmembers)
+{
+	struct vibefs_gpt_info gi;
+	struct vibefs_sb *sb;
+	uint64_t pos[2];
+	uint32_t nm;
+	int error, l, best = -1;
+
+	memset(fd, 0, sizeof(*fd));
+	*nmembers = 0;
+	fd->fd_dev = dev;
+
+	/* The Vibe FS partition of a GPT, or else the whole device. */
+	error = vibefs_gpt_read(dev, dev->dv_sector, 0, &gi);
+	if (error == ENOENT || error == EBADMSG || error == ENXIO)
+		error = vibefs_gpt_read(dev, dev->dv_sector, 1, &gi);
+	if (error == 0) {
+		fd->fd_gpt = 1;
+		fd->fd_part_off = gi.gi_part_first * dev->dv_sector;
+		fd->fd_part_blocks = (gi.gi_part_last - gi.gi_part_first + 1) *
+		    dev->dv_sector / VIBEFS_META_SIZE;
+	} else if (error == ENOENT || error == EBADMSG || error == ENXIO) {
+		fd->fd_part_off = 0;
+		fd->fd_part_blocks = dev->dv_size / VIBEFS_META_SIZE;
+	} else
+		return error;
+	if (fd->fd_part_off + fd->fd_part_blocks * VIBEFS_META_SIZE >
+	    dev->dv_size ||
+	    fd->fd_part_blocks < VIBEFS_LABEL_PRIMARY + 2 * VIBEFS_LABEL_BLOCKS)
+		return ENOENT;
+
+	sb = vibefs_os_alloc(2 * sizeof(*sb));
+	if (sb == NULL)
+		return ENOMEM;
+	pos[0] = VIBEFS_LABEL_PRIMARY;
+	pos[1] = fd->fd_part_blocks - VIBEFS_LABEL_BLOCKS;
+	for (l = 0; l < 2; l++) {
+		fd->fd_lerr[l] = vibefs_label_read(dev, fd->fd_part_off, pos[l],
+		    &sb[l], NULL, &nm, &fd->fd_lchk[l]);
+		if (fd->fd_lerr[l] != 0 || fd->fd_lchk[l] != VIBEFS_CHK_OK)
+			continue;
+		fd->fd_lgen[l] = vibefs_le64_get(&sb[l].sb_hdr.h_version);
+		if (best < 0 || fd->fd_lgen[l] > fd->fd_lgen[best])
+			best = l;
+	}
+	if (best < 0) {
+		error = fd->fd_lerr[0] != 0 ? fd->fd_lerr[0] : ENOENT;
+		goto out;
+	}
+	fd->fd_label = best;
+	fd->fd_sb = sb[best];
+	error = 0;
+	if (members != NULL) {
+		int chk;
+
+		error = vibefs_label_read(dev, fd->fd_part_off, pos[best],
+		    &sb[0], members, nmembers, &chk);
+		if (error == 0 && chk != VIBEFS_CHK_OK)
+			error = EIO;	/* changed under us */
+	}
+out:
+	vibefs_os_free(sb, 2 * sizeof(*sb));
+	return error;
+}
+
+uint32_t
+vibefs_fs_region_size(const struct vibefs_fs *fs, uint32_t region)
+{
+	if (fs->fs_rmap == NULL || region >= fs->fs_nregions ||
+	    fs->fs_rmap[region].rm_state == VIBEFS_REGION_UNUSED)
+		return 0;
+	return vibefs_le32_get(&fs->fs_rmap[region].rm_size);
+}
+
+int
+vibefs_fs_read(struct vibefs_fs *fs, vibefs_baddr_t addr, void *buf)
+{
+	const struct vibefs_fs_disk *fd;
+	uint32_t r = vibefs_baddr_region(addr), b = vibefs_baddr_block(addr);
+	uint32_t dev;
+	uint64_t pos;
+
+	if (fs->fs_rmap == NULL) {
+		/* Still opening: only region 0, found by the superblock. */
+		if (r != 0 || b >= fs->fs_full)
+			return EINVAL;
+		dev = fs->fs_r0_dev;
+		pos = fs->fs_r0_pos;
+	} else {
+		if (b >= vibefs_fs_region_size(fs, r))
+			return EINVAL;
+		dev = vibefs_le32_get(&fs->fs_rmap[r].rm_dev);
+		pos = vibefs_le64_get(&fs->fs_rmap[r].rm_pos);
+	}
+	if (dev >= fs->fs_ndisks)
+		return EINVAL;
+	fd = &fs->fs_disks[dev];
+	if (fd->fd_dev == NULL)
+		return ENXIO;
+	if (pos + b >= fd->fd_part_blocks)
+		return EINVAL;
+	return vibefs_dev_read(fd->fd_dev, fd->fd_part_off +
+	    (pos + b) * VIBEFS_META_SIZE, buf, VIBEFS_META_SIZE);
+}
+
+int
+vibefs_fs_bt_read(void *fs, vibefs_baddr_t addr, void *buf)
+{
+	return vibefs_fs_read(fs, addr, buf);
+}
+
+void
+vibefs_fs_bt_ctx(struct vibefs_fs *fs, struct vibefs_bt_ctx *c,
+    uint64_t owner, uint16_t type)
+{
+	c->bc_read = vibefs_fs_bt_read;
+	c->bc_rctx = fs;
+	c->bc_seed = fs->fs_seed;
+	c->bc_meta = &fs->fs_meta;
+	c->bc_owner = owner;
+	c->bc_type = type;
+}
+
+int
+vibefs_fs_read_inode(struct vibefs_fs *fs, vibefs_ino_t ino,
+    struct vibefs_inode *out, int *chk)
+{
+	uint8_t *blk;
+	int error;
+
+	blk = vibefs_os_alloc(VIBEFS_META_SIZE);
+	if (blk == NULL)
+		return ENOMEM;
+	error = vibefs_fs_read(fs, vibefs_baddr(vibefs_ino_region(ino),
+	    vibefs_ino_block(ino)), blk);
+	if (error == 0) {
+		memcpy(out, blk + vibefs_ino_slot(ino) * VIBEFS_INODE_SIZE,
+		    sizeof(*out));
+		*chk = vibefs_inode_check(out, fs->fs_seed, ino);
+	}
+	vibefs_os_free(blk, VIBEFS_META_SIZE);
+	return error;
+}
+
+static int
+ext_map(const struct vibefs_extent *e, uint64_t off, vibefs_baddr_t *addr,
+    uint32_t *contig)
+{
+	uint64_t start = vibefs_le64_get(&e->e_off);
+	uint64_t a = vibefs_le64_get(&e->e_addr);
+	uint32_t len = vibefs_le32_get(&e->e_len), delta;
+
+	if (off < start || off - start >= len)
+		return ENOENT;
+	delta = (uint32_t)(off - start);
+	if ((uint64_t)vibefs_baddr_block(a) + delta > UINT32_MAX)
+		return EBADMSG;
+	*addr = a + delta;
+	if (contig != NULL)
+		*contig = len - delta;
+	return 0;
+}
+
+int
+vibefs_fs_bmap(struct vibefs_fs *fs, const struct vibefs_inode *ino,
+    uint64_t off, vibefs_baddr_t *addr, uint32_t *contig)
+{
+	struct vibefs_bt_ctx c;
+	struct vibefs_extent e;
+	uint8_t rec[VIBEFS_BT_RECORD_MAX];
+	uint64_t key;
+	unsigned i, n, size;
+	int error;
+
+	switch (ino->i_format) {
+	case VIBEFS_IFMT_EXTENTS:
+		n = vibefs_le16_get(&ino->i_u.ext.ie_count);
+		if (n > VIBEFS_INO_EXTENTS_MAX)
+			return EBADMSG;
+		for (i = 0; i < n; i++) {
+			error = ext_map(&ino->i_u.ext.ie_ext[i], off, addr,
+			    contig);
+			if (error != ENOENT)
+				return error;
+		}
+		return ENOENT;
+	case VIBEFS_IFMT_EXTTREE:
+		vibefs_fs_bt_ctx(fs, &c, vibefs_le64_get(&ino->i_ino),
+		    VIBEFS_T_EXTENTS);
+		error = vibefs_bt_lookup_iroot(&c, &ino->i_u.root, off, &key,
+		    rec, &size);
+		if (error != 0)
+			return error;
+		if (size != sizeof(e))
+			return EBADMSG;
+		memcpy(&e, rec, sizeof(e));
+		if (vibefs_le64_get(&e.e_off) != key)
+			return EBADMSG;
+		return ext_map(&e, off, addr, contig);
+	default:
+		return EINVAL;
+	}
+}
+
+/* Loads the region map; EBADMSG with a message if it is damaged. */
+static int
+load_rmap(struct vibefs_fs *fs, char *msg, size_t msglen)
+{
+	struct vibefs_inode ino;
+	struct vibefs_sysfile_block *sf = NULL;
+	struct vibefs_rmap_entry *rmap = NULL;
+	vibefs_ino_t num = vibefs_le64_get(&fs->fs_sb.sb_region_map);
+	vibefs_baddr_t addr;
+	uint32_t n = vibefs_le32_get(&fs->fs_sb.sb_nregions), i, k;
+	size_t rbytes = (size_t)n * sizeof(*rmap);
+	int error, chk;
+
+	if (num == 0 || vibefs_ino_region(num) != 0) {
+		snprintf(msg, msglen, "region map: inode not in region 0");
+		return EBADMSG;
+	}
+	error = vibefs_fs_read_inode(fs, num, &ino, &chk);
+	if (error == EINVAL) {
+		snprintf(msg, msglen, "region map: inode outside region 0");
+		return EBADMSG;
+	}
+	if (error != 0) {
+		snprintf(msg, msglen, "region map: read failed (errno %d)",
+		    error);
+		return error;
+	}
+	if (chk != VIBEFS_CHK_OK) {
+		snprintf(msg, msglen, "region map inode: %s",
+		    vibefs_chk_str(chk));
+		return EBADMSG;
+	}
+	if (vibefs_le64_get(&ino.i_size) <
+	    (uint64_t)(n + VIBEFS_RMAP_PER_BLOCK - 1) / VIBEFS_RMAP_PER_BLOCK *
+	    VIBEFS_META_SIZE) {
+		snprintf(msg, msglen, "region map: shorter than %u regions", n);
+		return EBADMSG;
+	}
+
+	rmap = vibefs_os_alloc(rbytes);
+	sf = vibefs_os_alloc(sizeof(*sf));
+	if (rmap == NULL || sf == NULL) {
+		error = ENOMEM;
+		snprintf(msg, msglen, "out of memory");
+		goto out;
+	}
+	for (i = 0; i * VIBEFS_RMAP_PER_BLOCK < n; i++) {
+		error = vibefs_fs_bmap(fs, &ino, i, &addr, NULL);
+		if (error == 0 && vibefs_baddr_region(addr) != 0)
+			error = EBADMSG;
+		if (error == 0)
+			error = vibefs_fs_read(fs, addr, sf);
+		if (error == EINVAL || error == ENOENT)
+			error = EBADMSG;
+		if (error != 0) {
+			snprintf(msg, msglen, "region map: block %u cannot be "
+			    "read", i);
+			goto out;
+		}
+		chk = vibefs_hdr_check(sf, fs->fs_seed, VIBEFS_MAGIC_SYSFILE,
+		    addr, &fs->fs_meta);
+		if (chk == VIBEFS_CHK_OK && (vibefs_le64_get(
+		    &sf->sf_hdr.h_owner) != num || vibefs_le16_get(
+		    &sf->sf_hdr.h_type) != VIBEFS_T_REGION_MAP))
+			chk = VIBEFS_CHK_FIELD;
+		if (chk != VIBEFS_CHK_OK) {
+			error = EBADMSG;
+			snprintf(msg, msglen, "region map: block %u: %s", i,
+			    vibefs_chk_str(chk));
+			goto out;
+		}
+		for (k = 0; k < VIBEFS_RMAP_PER_BLOCK &&
+		    i * VIBEFS_RMAP_PER_BLOCK + k < n; k++)
+			rmap[i * VIBEFS_RMAP_PER_BLOCK + k] = sf->sf_u.rmap[k];
+	}
+	fs->fs_rmap = rmap;
+	fs->fs_nregions = n;
+	rmap = NULL;
+	error = 0;
+out:
+	if (sf != NULL)
+		vibefs_os_free(sf, sizeof(*sf));
+	if (rmap != NULL)
+		vibefs_os_free(rmap, rbytes);
+	return error;
+}
+
+int
+vibefs_fs_open(struct vibefs_dev *const *devs, unsigned ndevs,
+    struct vibefs_fs **fsp, char *msg, size_t msglen)
+{
+	struct vibefs_fs_disk *fds = NULL;
+	struct vibefs_member *members = NULL;
+	struct vibefs_fs *fs = NULL;
+	const struct vibefs_sb *sb;
+	char ubuf[VIBEFS_UUID_TEXT_LEN + 1];
+	uint32_t nm, idx, d;
+	unsigned i, newest = 0, ds, rs;
+	size_t len;
+	int error;
+
+	*fsp = NULL;
+	msg[0] = '\0';
+	if (ndevs == 0)
+		return EINVAL;
+	fds = vibefs_os_alloc(ndevs * sizeof(*fds));
+	members = vibefs_os_alloc(VIBEFS_MEMBERS_MAX * sizeof(*members));
+	fs = vibefs_os_alloc(sizeof(*fs));
+	if (fds == NULL || members == NULL || fs == NULL) {
+		error = ENOMEM;
+		snprintf(msg, msglen, "out of memory");
+		goto out;
+	}
+
+	/* Labels of every device; the newest generation wins. */
+	for (i = 0; i < ndevs; i++) {
+		error = vibefs_fs_probe_dev(devs[i], &fds[i], NULL, &nm);
+		if (error == ENOENT) {
+			snprintf(msg, msglen, "%s: no valid Vibe FS label",
+			    devs[i]->dv_name);
+			goto out;
+		}
+		if (error != 0) {
+			snprintf(msg, msglen, "%s: read failed (errno %d)",
+			    devs[i]->dv_name, error);
+			goto out;
+		}
+		if (fds[i].fd_lgen[fds[i].fd_label] >
+		    fds[newest].fd_lgen[fds[newest].fd_label])
+			newest = i;
+	}
+	sb = &fds[newest].fd_sb;
+	for (i = 0; i < ndevs; i++) {
+		if (!vibefs_uuid_equal(&fds[i].fd_sb.sb_fs_uuid,
+		    &sb->sb_fs_uuid) || !vibefs_uuid_equal(
+		    &fds[i].fd_sb.sb_hdr.h_fs_id, &sb->sb_hdr.h_fs_id)) {
+			error = EINVAL;
+			snprintf(msg, msglen, "%s: belongs to another file "
+			    "system than %s", devs[i]->dv_name,
+			    devs[newest]->dv_name);
+			goto out;
+		}
+	}
+	error = vibefs_fs_probe_dev(devs[newest], &fds[newest], members, &nm);
+	if (error != 0) {
+		snprintf(msg, msglen, "%s: read failed (errno %d)",
+		    devs[newest]->dv_name, error);
+		goto out;
+	}
+
+	fs->fs_sb = *sb;
+	fs->fs_meta = sb->sb_hdr.h_fs_id;
+	fs->fs_seed = vibefs_meta_crc_seed(&fs->fs_meta);
+	fs->fs_ndisks = vibefs_le32_get(&sb->sb_ndisks);
+	if (fs->fs_ndisks == 0 || fs->fs_ndisks != nm) {
+		error = EBADMSG;
+		snprintf(msg, msglen, "superblock says %u disks, member list "
+		    "%u", fs->fs_ndisks, nm);
+		goto out;
+	}
+	fs->fs_disks = vibefs_os_alloc(fs->fs_ndisks * sizeof(*fs->fs_disks));
+	fs->fs_members = vibefs_os_alloc(fs->fs_ndisks *
+	    sizeof(*fs->fs_members));
+	if (fs->fs_disks == NULL || fs->fs_members == NULL) {
+		error = ENOMEM;
+		snprintf(msg, msglen, "out of memory");
+		goto out;
+	}
+	memcpy(fs->fs_members, members, fs->fs_ndisks * sizeof(*members));
+
+	/* Each device goes to the index its label gives. */
+	for (i = 0; i < ndevs; i++) {
+		idx = vibefs_le32_get(&fds[i].fd_sb.sb_dev_index);
+		if (idx >= fs->fs_ndisks || !vibefs_uuid_equal(
+		    &members[idx].m_dev_uuid, &fds[i].fd_sb.sb_dev_uuid)) {
+			error = EINVAL;
+			snprintf(msg, msglen, "%s: not in the member list",
+			    devs[i]->dv_name);
+			goto out;
+		}
+		if (fs->fs_disks[idx].fd_dev != NULL) {
+			error = EINVAL;
+			snprintf(msg, msglen, "%s: same disk as %s",
+			    devs[i]->dv_name, fs->fs_disks[idx].fd_dev->dv_name);
+			goto out;
+		}
+		fs->fs_disks[idx] = fds[i];
+	}
+	for (d = 0; d < fs->fs_ndisks; d++) {
+		if (fs->fs_disks[d].fd_dev != NULL)
+			continue;
+		if (error == 0) {
+			error = ENXIO;
+			snprintf(msg, msglen, "missing disk(s):");
+		}
+		vibefs_uuid_format(&members[d].m_dev_uuid, ubuf);
+		len = strlen(msg);
+		if (len < msglen)
+			snprintf(msg + len, msglen - len, " %u (%s)", d, ubuf);
+	}
+	if (error != 0)
+		goto out;
+
+	/* Geometry and region 0. */
+	ds = sb->sb_data_shift;
+	rs = sb->sb_region_shift;
+	if (sb->sb_meta_shift != VIBEFS_META_SHIFT ||
+	    sb->sb_inode_shift != VIBEFS_INODE_SHIFT ||
+	    ds < VIBEFS_DATA_SHIFT_MIN || ds > VIBEFS_DATA_SHIFT_MAX ||
+	    rs < VIBEFS_REGION_SHIFT_MIN || rs > VIBEFS_REGION_SHIFT_MAX ||
+	    rs < ds + 6) {
+		error = EBADMSG;
+		snprintf(msg, msglen, "superblock: bad geometry");
+		goto out;
+	}
+	fs->fs_full = 1u << (rs - VIBEFS_META_SHIFT);
+	fs->fs_dpb = 1u << (ds - VIBEFS_META_SHIFT);
+	fs->fs_r0_dev = vibefs_le32_get(&sb->sb_region0_dev);
+	fs->fs_r0_pos = vibefs_le64_get(&sb->sb_region0_pos);
+	if (fs->fs_r0_dev >= fs->fs_ndisks ||
+	    vibefs_le32_get(&sb->sb_nregions) == 0) {
+		error = EBADMSG;
+		snprintf(msg, msglen, "superblock: bad region 0 or region "
+		    "count");
+		goto out;
+	}
+	error = load_rmap(fs, msg, msglen);
+	if (error != 0)
+		goto out;
+	*fsp = fs;
+	fs = NULL;
+out:
+	if (fs != NULL)
+		vibefs_fs_close(fs);
+	if (members != NULL)
+		vibefs_os_free(members, VIBEFS_MEMBERS_MAX * sizeof(*members));
+	if (fds != NULL)
+		vibefs_os_free(fds, ndevs * sizeof(*fds));
+	return error;
+}
+
+void
+vibefs_fs_close(struct vibefs_fs *fs)
+{
+	if (fs->fs_rmap != NULL)
+		vibefs_os_free(fs->fs_rmap,
+		    fs->fs_nregions * sizeof(*fs->fs_rmap));
+	if (fs->fs_members != NULL)
+		vibefs_os_free(fs->fs_members,
+		    fs->fs_ndisks * sizeof(*fs->fs_members));
+	if (fs->fs_disks != NULL)
+		vibefs_os_free(fs->fs_disks,
+		    fs->fs_ndisks * sizeof(*fs->fs_disks));
+	vibefs_os_free(fs, sizeof(*fs));
+}

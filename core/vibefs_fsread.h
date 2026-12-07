@@ -1,0 +1,127 @@
+/*-
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * Copyright (c) 2026 Vicente Melo
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+ * A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+ * HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+ * LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
+/*
+ * Opening a file system read-only: finding the partition and the labels
+ * of each disk, putting the disks in order, loading the region map, and
+ * reading blocks and inodes by their logical numbers. No cache: every
+ * read goes to the device. Used by the tools; the base of mounting.
+ */
+
+#ifndef VIBEFS_FSREAD_H
+#define VIBEFS_FSREAD_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "vibefs_btree.h"
+#include "vibefs_format.h"
+#include "vibefs_os.h"
+
+/* One disk: where its partition is and what its labels say. */
+struct vibefs_fs_disk {
+	struct vibefs_dev *fd_dev;	/* NULL: missing */
+	int		fd_gpt;		/* partition found through a GPT */
+	uint64_t	fd_part_off;	/* bytes */
+	uint64_t	fd_part_blocks;
+	int		fd_lerr[2];	/* errno reading primary, backup */
+	int		fd_lchk[2];	/* VIBEFS_CHK_* of primary, backup */
+	uint64_t	fd_lgen[2];	/* their generations, if valid */
+	int		fd_label;	/* label in use: 0 primary, 1 backup */
+	struct vibefs_sb fd_sb;		/* the label in use */
+};
+
+/*
+ * Finds the partition of a device (its Vibe FS GPT partition, or the
+ * whole device if it has none) and reads both labels. Returns 0 if one
+ * of them is valid, ENOENT if neither is, or an I/O errno. members, if
+ * not NULL, receives the member list of the label in use
+ * (VIBEFS_MEMBERS_MAX entries).
+ */
+int	vibefs_fs_probe_dev(struct vibefs_dev *dev, struct vibefs_fs_disk *fd,
+	    struct vibefs_member *members, uint32_t *nmembers);
+
+struct vibefs_fs {
+	struct vibefs_sb fs_sb;			/* newest label */
+	vibefs_uuid_t	fs_meta;
+	uint32_t	fs_seed;
+	uint32_t	fs_ndisks;
+	struct vibefs_fs_disk *fs_disks;	/* by disk index */
+	struct vibefs_member *fs_members;	/* fs_ndisks entries */
+	uint32_t	fs_full;		/* blocks of a full region */
+	uint32_t	fs_dpb;			/* blocks of a data block */
+	uint32_t	fs_r0_dev;
+	uint64_t	fs_r0_pos;
+	uint32_t	fs_nregions;
+	struct vibefs_rmap_entry *fs_rmap;	/* fs_nregions entries */
+};
+
+/*
+ * Opens the file system on the given devices, in any order. Returns 0;
+ * ENOENT if a device has no valid label; EINVAL if the devices are not
+ * one file system (another fs_uuid, a device twice, an unknown disk);
+ * ENXIO if a disk is missing; EBADMSG if a structure needed to open is
+ * damaged (geometry, region map); or an I/O errno. msg says which.
+ */
+int	vibefs_fs_open(struct vibefs_dev *const *devs, unsigned ndevs,
+	    struct vibefs_fs **fsp, char *msg, size_t msglen);
+void	vibefs_fs_close(struct vibefs_fs *fs);	/* devices stay open */
+
+/*
+ * Reads the 4 KiB block at a logical address. EINVAL: no such region or
+ * block; ENXIO: its disk is missing.
+ */
+int	vibefs_fs_read(struct vibefs_fs *fs, vibefs_baddr_t addr, void *buf);
+
+/* Callback form of vibefs_fs_read, for vibefs_bt_ctx. */
+int	vibefs_fs_bt_read(void *fs, vibefs_baddr_t addr, void *buf);
+
+/* A tree context for this file system. */
+void	vibefs_fs_bt_ctx(struct vibefs_fs *fs, struct vibefs_bt_ctx *c,
+	    uint64_t owner, uint16_t type);
+
+/*
+ * Reads an inode; *chk is the result of vibefs_inode_check. Errors as
+ * vibefs_fs_read.
+ */
+int	vibefs_fs_read_inode(struct vibefs_fs *fs, vibefs_ino_t ino,
+	    struct vibefs_inode *out, int *chk);
+
+/*
+ * Maps a file offset (4 KiB blocks) of an inode with extents (formats 2
+ * and 3) to a block address. *contig, if not NULL, gets the number of
+ * blocks mapped contiguously from there, within the extent. ENOENT: a
+ * hole; EBADMSG: damaged mapping; EINVAL: the inode has no extents.
+ */
+int	vibefs_fs_bmap(struct vibefs_fs *fs, const struct vibefs_inode *ino,
+	    uint64_t off, vibefs_baddr_t *addr, uint32_t *contig);
+
+/* Size in blocks of a region, 0 if it does not exist. */
+uint32_t vibefs_fs_region_size(const struct vibefs_fs *fs, uint32_t region);
+
+#endif /* !VIBEFS_FSREAD_H */
