@@ -1,0 +1,1876 @@
+/*-
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * Copyright (c) 2026 Vicente Melo
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+ * A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+ * HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+ * LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
+/*
+ * The check runs in passes:
+ *
+ *  1. disks: GPT, both labels, superblock, member list;
+ *  2. regions: region map entries, headers and bitmaps;
+ *  3. inode groups of every region: which inodes are in use;
+ *  4. system files from the superblock roots;
+ *  5. subvolume table and orphan list;
+ *  6. directories, from the root of each subvolume, and the files in
+ *     them;
+ *  7. totals: link counts, unreferenced inodes, and the bitmap of every
+ *     region against the blocks the structures above use.
+ *
+ * Addresses in messages are region:block; inode numbers are
+ * region:block.slot.
+ */
+
+#include <stdarg.h>
+
+#include "vibefs_btree.h"
+#include "vibefs_check.h"
+#include "vibefs_crc.h"
+#include "vibefs_gpt.h"
+#include "vibefs_label.h"
+#include "vibefs_meta.h"
+#include "vibefs_region.h"
+#include "vibefs_siphash.h"
+#include "vibefs_uuid.h"
+
+#define BA_FMT		"%u:%u"
+#define BA(a)		vibefs_baddr_region(a), vibefs_baddr_block(a)
+#define INO_FMT		"%u:%u.%u"
+#define INO(i)		vibefs_ino_region(i), vibefs_ino_block(i), \
+			vibefs_ino_slot(i)
+
+/* An inode found in use in an inode group. */
+struct used {
+	vibefs_ino_t	u_ino;
+	uint16_t	u_mode;
+	uint32_t	u_nlink;
+	uint32_t	u_subvol;
+	uint32_t	u_refs;		/* directory entries naming it */
+	unsigned	u_flags;
+};
+
+#define U_SYSTEM	0x1	/* a superblock root */
+#define U_SVROOT	0x2	/* root directory of a subvolume */
+#define U_ORPHAN	0x4	/* in the orphan list */
+#define U_VISITED	0x8	/* directory already walked */
+
+/* A directory waiting to be walked. */
+struct dirwork {
+	vibefs_ino_t	w_ino;
+	vibefs_ino_t	w_parent;
+	uint32_t	w_subvol;
+};
+
+struct ck {
+	struct vibefs_fs *fs;
+	vibefs_check_report_t report;
+	void		*arg;
+	unsigned	n;			/* problems */
+	int		error;			/* fatal: ENOMEM */
+	uint32_t	nreg;
+	uint8_t		**claimed;		/* per region, 1 bit per block */
+	uint8_t		*rok;			/* region header and bitmap ok */
+	uint32_t	*hfree, *hinodes, *hlargest;
+	vibefs_baddr_t	*igroot;
+	struct used	*used;
+	size_t		nused, capused;
+	struct dirwork	*work;
+	size_t		nwork, capwork;
+	uint8_t		*blk;			/* 4 KiB scratch */
+};
+
+static void
+problem(struct ck *k, const char *fmt, ...)
+{
+	char buf[256];
+	va_list ap;
+
+	k->n++;
+	if (k->n > VIBEFS_CHECK_REPORT_MAX)
+		return;
+	va_start(ap, fmt);
+	vsnprintf(buf, sizeof(buf), fmt, ap);
+	va_end(ap);
+	k->report(k->arg, buf);
+	if (k->n == VIBEFS_CHECK_REPORT_MAX)
+		k->report(k->arg, "too many problems; the rest are only "
+		    "counted");
+}
+
+static int
+zero(const void *p, size_t n)
+{
+	const uint8_t *b = p;
+
+	while (n-- > 0)
+		if (*b++ != 0)
+			return 0;
+	return 1;
+}
+
+static int
+grow(struct ck *k, void **arr, size_t *cap, size_t n, size_t elem)
+{
+	void *p;
+	size_t ncap;
+
+	if (n < *cap)
+		return 1;
+	ncap = *cap == 0 ? 64 : *cap * 2;
+	p = vibefs_os_alloc(ncap * elem);
+	if (p == NULL) {
+		k->error = ENOMEM;
+		return 0;
+	}
+	if (*arr != NULL) {
+		memcpy(p, *arr, *cap * elem);
+		vibefs_os_free(*arr, *cap * elem);
+	}
+	*arr = p;
+	*cap = ncap;
+	return 1;
+}
+
+/*
+ * Blocks used by a structure. A block used twice is reported; blocks
+ * outside every region too.
+ */
+static void
+claim(struct ck *k, vibefs_baddr_t addr, uint32_t count, const char *what,
+    vibefs_ino_t owner)
+{
+	uint32_t r = vibefs_baddr_region(addr), b = vibefs_baddr_block(addr);
+	uint32_t size = vibefs_fs_region_size(k->fs, r), i, dup = 0;
+	uint8_t *map;
+
+	if (count == 0)
+		return;
+	if (size == 0 || b >= size || count > size - b) {
+		problem(k, "%s of " INO_FMT ": %u block(s) at " BA_FMT
+		    " outside the regions", what, INO(owner), count, BA(addr));
+		return;
+	}
+	if (k->claimed[r] == NULL) {
+		k->claimed[r] = vibefs_os_alloc((size + 7) / 8);
+		if (k->claimed[r] == NULL) {
+			k->error = ENOMEM;
+			return;
+		}
+	}
+	map = k->claimed[r];
+	for (i = b; i < b + count; i++) {
+		if (map[i / 8] & (1u << (i % 8)))
+			dup++;
+		map[i / 8] |= (uint8_t)(1u << (i % 8));
+	}
+	if (dup > 0)
+		problem(k, "%s of " INO_FMT ": %u block(s) at " BA_FMT
+		    " also used by another structure", what, INO(owner), dup,
+		    BA(addr));
+}
+
+static int
+used_cmp(const struct used *a, vibefs_ino_t ino)
+{
+	return a->u_ino < ino ? -1 : a->u_ino > ino;
+}
+
+/* After pass 3 the table is sorted. */
+static struct used *
+used_find(struct ck *k, vibefs_ino_t ino)
+{
+	size_t lo = 0, hi = k->nused, mid;
+	int c;
+
+	while (lo < hi) {
+		mid = lo + (hi - lo) / 2;
+		c = used_cmp(&k->used[mid], ino);
+		if (c == 0)
+			return &k->used[mid];
+		if (c < 0)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return NULL;
+}
+
+static void
+used_sort(struct ck *k)
+{
+	struct used t;
+	size_t i, j;
+
+	/* Insertion sort: groups are walked in order, so nearly sorted. */
+	for (i = 1; i < k->nused; i++) {
+		t = k->used[i];
+		for (j = i; j > 0 && k->used[j - 1].u_ino > t.u_ino; j--)
+			k->used[j] = k->used[j - 1];
+		k->used[j] = t;
+	}
+}
+
+static void
+time_check(struct ck *k, const struct vibefs_time *t, const char *what,
+    vibefs_ino_t ino)
+{
+	if (vibefs_le32_get(&t->t_nsec) >= 1000000000u)
+		problem(k, "%s of " INO_FMT ": nanoseconds out of range", what,
+		    INO(ino));
+}
+
+static int
+name_ok(const uint8_t *name, size_t field)
+{
+	size_t i, n = 0;
+
+	while (n < field && name[n] != 0)
+		n++;
+	if (n == 0 || n > VIBEFS_FS_NAME_MAX || !zero(name + n, field - n))
+		return 0;
+	for (i = 0; i < n; i++)
+		if (!((name[i] >= 'A' && name[i] <= 'Z') ||
+		    (name[i] >= 'a' && name[i] <= 'z') ||
+		    (name[i] >= '0' && name[i] <= '9') ||
+		    name[i] == '.' || name[i] == '_' || name[i] == '-'))
+			return 0;
+	return 1;
+}
+
+/*
+ * Pass 1: disks.
+ */
+
+static const char *
+gpt_err(int error)
+{
+	switch (error) {
+	case ENOENT:
+		return "missing";
+	case EBADMSG:
+		return "damaged";
+	case ENXIO:
+		return "has no Vibe FS partition";
+	default:
+		return "cannot be read";
+	}
+}
+
+static void
+check_gpt(struct ck *k, uint32_t d)
+{
+	const struct vibefs_fs_disk *fd = &k->fs->fs_disks[d];
+	struct vibefs_gpt_info g[2];
+	char want[sizeof(VIBEFS_GPT_NAME_PREFIX) + VIBEFS_FS_NAME_FIELD];
+	int e[2], l;
+
+	for (l = 0; l < 2; l++) {
+		e[l] = vibefs_gpt_read(fd->fd_dev, fd->fd_dev->dv_sector, l,
+		    &g[l]);
+		if (e[l] != 0)
+			problem(k, "disk %u: %s GPT %s", d,
+			    l ? "backup" : "primary", gpt_err(e[l]));
+	}
+	snprintf(want, sizeof(want), "%s%.*s", VIBEFS_GPT_NAME_PREFIX,
+	    VIBEFS_FS_NAME_MAX, (const char *)k->fs->fs_sb.sb_name);
+	for (l = 0; l < 2; l++) {
+		if (e[l] != 0)
+			continue;
+		if (!vibefs_uuid_equal(&g[l].gi_part_guid, &fd->fd_sb.sb_dev_uuid))
+			problem(k, "disk %u: %s GPT: partition GUID is not the "
+			    "dev_uuid", d, l ? "backup" : "primary");
+		if (strcmp(g[l].gi_name, want) != 0)
+			problem(k, "disk %u: %s GPT: partition name \"%s\", "
+			    "expected \"%s\"", d, l ? "backup" : "primary",
+			    g[l].gi_name, want);
+	}
+	if (e[0] == 0 && e[1] == 0 &&
+	    (g[0].gi_part_first != g[1].gi_part_first ||
+	    g[0].gi_part_last != g[1].gi_part_last ||
+	    !vibefs_uuid_equal(&g[0].gi_disk_guid, &g[1].gi_disk_guid) ||
+	    g[0].gi_alt != g[1].gi_self || g[1].gi_alt != g[0].gi_self))
+		problem(k, "disk %u: primary and backup GPT differ", d);
+}
+
+static void
+check_labels(struct ck *k, uint32_t d, struct vibefs_sb *sb,
+    struct vibefs_member *mem)
+{
+	struct vibefs_fs *fs = k->fs;
+	const struct vibefs_fs_disk *fd = &fs->fs_disks[d];
+	struct vibefs_sb *s = &sb[0];
+	uint64_t pos[2];
+	uint32_t nm[2];
+	int l, chk, ok[2];
+
+	pos[0] = VIBEFS_LABEL_PRIMARY;
+	pos[1] = vibefs_label_backup_pos(fd->fd_part_blocks);
+	for (l = 0; l < 2; l++) {
+		ok[l] = 0;
+		if (vibefs_label_read(fd->fd_dev, fd->fd_part_off, pos[l],
+		    &sb[l], mem + l * VIBEFS_MEMBERS_MAX, &nm[l], &chk) != 0)
+			problem(k, "disk %u: %s label cannot be read", d,
+			    l ? "backup" : "primary");
+		else if (chk != VIBEFS_CHK_OK)
+			problem(k, "disk %u: %s label: %s", d,
+			    l ? "backup" : "primary", vibefs_chk_str(chk));
+		else
+			ok[l] = 1;
+	}
+	if (ok[0] && ok[1] &&
+	    (memcmp((uint8_t *)&sb[0] + 16, (uint8_t *)&sb[1] + 16,
+	    sizeof(sb[0]) - 16) != 0 || nm[0] != nm[1] ||
+	    memcmp(mem, mem + VIBEFS_MEMBERS_MAX,
+	    nm[0] * sizeof(*mem)) != 0))
+		problem(k, "disk %u: primary and backup labels differ", d);
+	if (!ok[0]) {
+		if (!ok[1])
+			return;
+		s = &sb[1];
+		mem += VIBEFS_MEMBERS_MAX;
+		nm[0] = nm[1];
+	}
+
+	/* The shared part is the same on every disk. */
+	if (memcmp((uint8_t *)s + 16, (uint8_t *)&fs->fs_sb + 16, 1024 - 16)
+	    != 0)
+		problem(k, "disk %u: superblock differs from the newest one",
+		    d);
+	if (nm[0] != fs->fs_ndisks ||
+	    memcmp(mem, fs->fs_members, nm[0] * sizeof(*mem)) != 0)
+		problem(k, "disk %u: member list differs from the newest one",
+		    d);
+
+	/* The part of this disk. */
+	if (vibefs_le32_get(&s->sb_dev_sector) != fd->fd_dev->dv_sector)
+		problem(k, "disk %u: label says sector %u, device has %u", d,
+		    vibefs_le32_get(&s->sb_dev_sector), fd->fd_dev->dv_sector);
+	if (vibefs_le64_get(&s->sb_dev_size) != fd->fd_part_blocks)
+		problem(k, "disk %u: label says %llu blocks, partition has "
+		    "%llu", d, (unsigned long long)vibefs_le64_get(
+		    &s->sb_dev_size), (unsigned long long)fd->fd_part_blocks);
+	if (vibefs_le32_get(&s->sb_region0_dev) != fs->fs_r0_dev ||
+	    vibefs_le64_get(&s->sb_region0_pos) != fs->fs_r0_pos)
+		problem(k, "disk %u: label points to another region 0", d);
+	if (vibefs_le32_get(&s->sb_reserved6) != 0 ||
+	    !zero(s->sb_reserved7, sizeof(s->sb_reserved7)))
+		problem(k, "disk %u: superblock: reserved bytes not zero", d);
+}
+
+static void
+check_sb(struct ck *k)
+{
+	const struct vibefs_sb *sb = &k->fs->fs_sb;
+	const struct vibefs_member *m = k->fs->fs_members;
+	uint64_t ro = vibefs_le64_get(&sb->sb_ro_compat);
+	uint64_t in = vibefs_le64_get(&sb->sb_incompat);
+	uint32_t i, j, state = vibefs_le32_get(&sb->sb_state);
+
+	if (vibefs_le32_get(&sb->sb_format) != VIBEFS_FORMAT_VERSION)
+		problem(k, "superblock: format version %u",
+		    vibefs_le32_get(&sb->sb_format));
+	if (ro & ~VIBEFS_RO_COMPAT_KNOWN)
+		problem(k, "superblock: unknown ro_compat features %#llx",
+		    (unsigned long long)(ro & ~VIBEFS_RO_COMPAT_KNOWN));
+	if (in & ~VIBEFS_INCOMPAT_KNOWN)
+		problem(k, "superblock: unknown incompat features %#llx",
+		    (unsigned long long)(in & ~VIBEFS_INCOMPAT_KNOWN));
+	if ((in & VIBEFS_INCOMPAT_RECOVER) && !(in & VIBEFS_INCOMPAT_LOG))
+		problem(k, "superblock: RECOVER without LOG");
+	if (state != VIBEFS_SB_CLEAN && state != VIBEFS_SB_DIRTY)
+		problem(k, "superblock: state %u", state);
+	if (!name_ok(sb->sb_name, sizeof(sb->sb_name)))
+		problem(k, "superblock: invalid name");
+	if (vibefs_le64_get(&sb->sb_inode_gen) == 0)
+		problem(k, "superblock: inode generation counter is 0");
+	if (vibefs_le64_get(&sb->sb_quotas) != 0)
+		problem(k, "superblock: quota root is reserved");
+	if (vibefs_le32_get(&sb->sb_ctime.t_time.t_nsec) >= 1000000000u ||
+	    vibefs_le32_get(&sb->sb_write_time.t_time.t_nsec) >= 1000000000u ||
+	    vibefs_le32_get(&sb->sb_mount_time.t_time.t_nsec) >= 1000000000u)
+		problem(k, "superblock: nanoseconds out of range");
+	if (vibefs_le64_get(&sb->sb_hdr.h_owner) != 0 ||
+	    vibefs_le16_get(&sb->sb_hdr.h_type) != 0 ||
+	    vibefs_le16_get(&sb->sb_hdr.h_level) != 0 ||
+	    !zero(sb->sb_hdr.h_specific, sizeof(sb->sb_hdr.h_specific)) ||
+	    vibefs_le32_get(&sb->sb_reserved0) != 0 ||
+	    vibefs_le32_get(&sb->sb_reserved1) != 0 ||
+	    !zero(sb->sb_reserved2, sizeof(sb->sb_reserved2)) ||
+	    vibefs_le32_get(&sb->sb_reserved3) != 0 ||
+	    vibefs_le32_get(&sb->sb_reserved4) != 0 ||
+	    !zero(sb->sb_reserved5, sizeof(sb->sb_reserved5)) ||
+	    vibefs_le32_get(&sb->sb_ctime.t_reserved) != 0 ||
+	    vibefs_le32_get(&sb->sb_mount_time.t_reserved) != 0 ||
+	    vibefs_le32_get(&sb->sb_write_time.t_reserved) != 0 ||
+	    vibefs_le32_get(&sb->sb_freeze_time.t_reserved) != 0 ||
+	    vibefs_le32_get(&sb->sb_origin_time.t_reserved) != 0)
+		problem(k, "superblock: reserved bytes not zero");
+
+	for (i = 0; i < k->fs->fs_ndisks; i++) {
+		uint32_t st = vibefs_le32_get(&m[i].m_state);
+
+		if (vibefs_le32_get(&m[i].m_index) != i)
+			problem(k, "member %u: index %u", i,
+			    vibefs_le32_get(&m[i].m_index));
+		if (st != VIBEFS_DEV_ACTIVE && st != VIBEFS_DEV_LEAVING)
+			problem(k, "member %u: state %u", i, st);
+		if (vibefs_le64_get(&m[i].m_size) !=
+		    k->fs->fs_disks[i].fd_part_blocks)
+			problem(k, "member %u: size differs from the partition",
+			    i);
+		for (j = 0; j < i; j++)
+			if (vibefs_uuid_equal(&m[i].m_dev_uuid,
+			    &m[j].m_dev_uuid))
+				problem(k, "members %u and %u: same dev_uuid",
+				    j, i);
+	}
+}
+
+static void
+pass_disks(struct ck *k)
+{
+	struct vibefs_sb *sb;
+	struct vibefs_member *mem;
+	uint32_t d;
+
+	sb = vibefs_os_alloc(2 * sizeof(*sb));
+	mem = vibefs_os_alloc(2 * VIBEFS_MEMBERS_MAX * sizeof(*mem));
+	if (sb == NULL || mem == NULL) {
+		k->error = ENOMEM;
+		goto out;
+	}
+	check_sb(k);
+	for (d = 0; d < k->fs->fs_ndisks; d++) {
+		if (k->fs->fs_disks[d].fd_gpt)
+			check_gpt(k, d);
+		check_labels(k, d, sb, mem);
+	}
+out:
+	if (mem != NULL)
+		vibefs_os_free(mem, 2 * VIBEFS_MEMBERS_MAX * sizeof(*mem));
+	if (sb != NULL)
+		vibefs_os_free(sb, 2 * sizeof(*sb));
+}
+
+/*
+ * Pass 2: regions.
+ */
+
+struct span {
+	uint32_t	s_dev;
+	uint32_t	s_region;
+	uint64_t	s_pos;
+	uint64_t	s_end;
+};
+
+static void
+check_region(struct ck *k, uint32_t r, struct span *sp, size_t *nsp)
+{
+	struct vibefs_fs *fs = k->fs;
+	const struct vibefs_rmap_entry *e = &fs->fs_rmap[r];
+	const struct vibefs_fs_disk *fd;
+	const struct vibefs_region_hdr *rh;
+	struct vibefs_region_img ri;
+	uint32_t dev = vibefs_le32_get(&e->rm_dev);
+	uint32_t size = vibefs_le32_get(&e->rm_size), i;
+	uint64_t pos = vibefs_le64_get(&e->rm_pos);
+	uint32_t align = fs->fs_dpb > 256 ? fs->fs_dpb : 256;
+	uint32_t nbm = vibefs_bitmap_blocks(fs->fs_full);
+	int error, chk;
+
+	if (e->rm_state == VIBEFS_REGION_UNUSED) {
+		if (!zero(e, sizeof(*e)))
+			problem(k, "region %u: unused, but its entry is not "
+			    "zero", r);
+		return;
+	}
+	if (e->rm_state > VIBEFS_REGION_RETIRED) {
+		problem(k, "region %u: state %u", r, e->rm_state);
+		return;
+	}
+	if (e->rm_type != VIBEFS_RTYPE_MIXED ||
+	    !zero(e->rm_reserved, sizeof(e->rm_reserved)) ||
+	    (e->rm_state != VIBEFS_REGION_DRAINING &&
+	    vibefs_le64_get(&e->rm_progress) != 0))
+		problem(k, "region %u: reserved fields of the region map "
+		    "entry not zero", r);
+	if (dev >= fs->fs_ndisks) {
+		problem(k, "region %u: disk %u does not exist", r, dev);
+		return;
+	}
+	fd = &fs->fs_disks[dev];
+	if (pos % align != 0 || pos < VIBEFS_REGIONS_START)
+		problem(k, "region %u: position %llu not aligned to %u "
+		    "blocks", r, (unsigned long long)pos, align);
+	if (size == 0 || size > fs->fs_full || size % fs->fs_dpb != 0 ||
+	    size < 1 + nbm) {
+		problem(k, "region %u: bad size %u", r, size);
+		return;
+	}
+	if (pos + size > vibefs_label_backup_pos(fd->fd_part_blocks)) {
+		problem(k, "region %u: runs into the backup label of disk %u",
+		    r, dev);
+		return;
+	}
+	sp[*nsp].s_dev = dev;
+	sp[*nsp].s_region = r;
+	sp[*nsp].s_pos = pos;
+	sp[*nsp].s_end = pos + size;
+	(*nsp)++;
+	if (e->rm_state == VIBEFS_REGION_RETIRED)
+		return;
+
+	error = vibefs_region_img_read(&ri, fd->fd_dev, fd->fd_part_off +
+	    pos * VIBEFS_META_SIZE, r, fs->fs_full, &fs->fs_meta, &chk);
+	if (error == ENOMEM) {
+		k->error = error;
+		return;
+	}
+	if (error != 0) {
+		problem(k, "region %u: header cannot be read", r);
+		return;
+	}
+	if (chk != VIBEFS_CHK_OK) {
+		problem(k, "region %u: header or bitmap: %s", r,
+		    vibefs_chk_str(chk));
+		return;
+	}
+	rh = ri.ri_hdr;
+	if (ri.ri_size != size)
+		problem(k, "region %u: header says %u blocks, region map %u",
+		    r, ri.ri_size, size);
+	if (rh->rh_state != e->rm_state)
+		problem(k, "region %u: state differs from the region map", r);
+	if (rh->rh_type != 0 || vibefs_le16_get(&rh->rh_owner) != 0 ||
+	    vibefs_le32_get(&rh->rh_reserved0) != 0 ||
+	    !zero(rh->rh_reserved1, sizeof(rh->rh_reserved1)) ||
+	    vibefs_le64_get(&rh->rh_hdr.h_owner) != 0 ||
+	    vibefs_le16_get(&rh->rh_hdr.h_type) != 0 ||
+	    vibefs_le16_get(&rh->rh_hdr.h_level) != 0 ||
+	    !zero(rh->rh_hdr.h_specific, sizeof(rh->rh_hdr.h_specific)))
+		problem(k, "region %u: header: reserved fields not zero", r);
+	for (i = 0; i < ri.ri_nbm; i++) {
+		const struct vibefs_hdr *h = &ri.ri_bm[i].bm_hdr;
+
+		if (vibefs_le16_get(&h->h_type) != 0 ||
+		    vibefs_le16_get(&h->h_level) != 0 ||
+		    !zero(((const struct vibefs_hdr_bitmap *)h->h_specific)->
+		    hb_reserved, 8))
+			problem(k, "region %u: bitmap block %u: reserved "
+			    "fields not zero", r, i);
+	}
+	k->rok[r] = 1;
+	k->hfree[r] = vibefs_le32_get(&rh->rh_free_blocks);
+	k->hinodes[r] = vibefs_le32_get(&rh->rh_free_inodes);
+	k->hlargest[r] = vibefs_le32_get(&rh->rh_largest_free);
+	k->igroot[r] = vibefs_le64_get(&rh->rh_igroup_root);
+	vibefs_region_img_free(&ri);
+	claim(k, vibefs_baddr(r, 0), 1 + nbm, "region header and bitmap", 0);
+}
+
+static void
+pass_regions(struct ck *k)
+{
+	struct vibefs_fs *fs = k->fs;
+	struct span *sp, t;
+	size_t nsp = 0, i, j;
+	uint32_t r;
+
+	sp = vibefs_os_alloc(k->nreg * sizeof(*sp));
+	if (sp == NULL) {
+		k->error = ENOMEM;
+		return;
+	}
+	for (r = 0; r < k->nreg && k->error == 0; r++)
+		check_region(k, r, sp, &nsp);
+	if (vibefs_le32_get(&fs->fs_rmap[0].rm_dev) != fs->fs_r0_dev ||
+	    vibefs_le64_get(&fs->fs_rmap[0].rm_pos) != fs->fs_r0_pos)
+		problem(k, "region 0: region map and superblock disagree on "
+		    "where it is");
+
+	/* Regions of a disk must not overlap: sort by disk and position. */
+	for (i = 1; i < nsp; i++) {
+		t = sp[i];
+		for (j = i; j > 0 && (sp[j - 1].s_dev > t.s_dev ||
+		    (sp[j - 1].s_dev == t.s_dev && sp[j - 1].s_pos > t.s_pos));
+		    j--)
+			sp[j] = sp[j - 1];
+		sp[j] = t;
+	}
+	for (i = 1; i < nsp; i++)
+		if (sp[i].s_dev == sp[i - 1].s_dev &&
+		    sp[i].s_pos < sp[i - 1].s_end)
+			problem(k, "regions %u and %u overlap on disk %u",
+			    sp[i - 1].s_region, sp[i].s_region, sp[i].s_dev);
+	vibefs_os_free(sp, k->nreg * sizeof(*sp));
+}
+
+/*
+ * Pass 3: inode groups.
+ */
+
+struct igw {
+	struct ck	*k;
+	uint32_t	r;
+	uint32_t	nfree;
+};
+
+static int
+ig_node(void *arg, vibefs_baddr_t addr, int level)
+{
+	struct igw *w = arg;
+
+	(void)level;
+	claim(w->k, addr, 1, "inode group tree", 0);
+	return w->k->error;
+}
+
+static int
+ig_bad(void *arg, vibefs_baddr_t addr, int chk, const char *why)
+{
+	struct igw *w = arg;
+
+	(void)chk;
+	problem(w->k, "region %u: inode group tree node " BA_FMT ": %s", w->r,
+	    BA(addr), why);
+	return 0;
+}
+
+static int
+ig_rec(void *arg, uint64_t key, const uint8_t *rec, unsigned size)
+{
+	struct igw *w = arg;
+	struct ck *k = w->k;
+	const struct vibefs_inode *ino;
+	uint32_t rsize = vibefs_fs_region_size(k->fs, w->r);
+	uint32_t nbm = vibefs_bitmap_blocks(k->fs->fs_full), b, s;
+	uint64_t mask;
+	vibefs_ino_t num;
+	unsigned slot;
+	int chk, isfree;
+
+	if (size != sizeof(struct vibefs_igroup_rec)) {
+		problem(k, "region %u: inode group %llu: record of %u bytes",
+		    w->r, (unsigned long long)key, size);
+		return 0;
+	}
+	if (key < 1 + nbm || key > VIBEFS_INO_BLOCK_MAX ||
+	    key + VIBEFS_INODE_GROUP_BLOCKS > rsize) {
+		problem(k, "region %u: inode group at block %llu is outside "
+		    "the region", w->r, (unsigned long long)key);
+		return 0;
+	}
+	mask = vibefs_le64_get(&((const struct vibefs_igroup_rec *)rec)->ig_free);
+	claim(k, vibefs_baddr(w->r, (uint32_t)key), VIBEFS_INODE_GROUP_BLOCKS,
+	    "inode group", 0);
+	for (b = 0; b < VIBEFS_INODE_GROUP_BLOCKS; b++) {
+		if (vibefs_fs_read(k->fs, vibefs_baddr(w->r, (uint32_t)key + b),
+		    k->blk) != 0) {
+			problem(k, "region %u: inode block %llu cannot be read",
+			    w->r, (unsigned long long)key + b);
+			continue;
+		}
+		for (slot = 0; slot < VIBEFS_INODES_PER_BLOCK; slot++) {
+			s = b * VIBEFS_INODES_PER_BLOCK + slot;
+			num = vibefs_ino(w->r, (uint32_t)key + b, slot);
+			ino = (const struct vibefs_inode *)(k->blk +
+			    slot * VIBEFS_INODE_SIZE);
+			isfree = (int)((mask >> s) & 1);
+			chk = vibefs_inode_check(ino, k->fs->fs_seed, num);
+			if (chk != VIBEFS_CHK_OK) {
+				problem(k, "inode " INO_FMT ": %s", INO(num),
+				    vibefs_chk_str(chk));
+				w->nfree += isfree;
+				continue;
+			}
+			if (vibefs_le32_get(&ino->i_gen) >=
+			    vibefs_le64_get(&k->fs->fs_sb.sb_inode_gen))
+				problem(k, "inode " INO_FMT ": generation not "
+				    "below the superblock counter", INO(num));
+			if (isfree != (vibefs_le16_get(&ino->i_mode) == 0)) {
+				problem(k, "inode " INO_FMT ": %s, but the "
+				    "inode group says %s", INO(num), isfree ?
+				    "in use" : "free", isfree ? "free" :
+				    "in use");
+			}
+			if (vibefs_le16_get(&ino->i_mode) == 0) {
+				w->nfree++;
+				continue;
+			}
+			if (!grow(k, (void **)&k->used, &k->capused, k->nused,
+			    sizeof(*k->used)))
+				return k->error;
+			memset(&k->used[k->nused], 0, sizeof(*k->used));
+			k->used[k->nused].u_ino = num;
+			k->used[k->nused].u_mode = vibefs_le16_get(&ino->i_mode);
+			k->used[k->nused].u_nlink = vibefs_le32_get(&ino->i_nlink);
+			k->used[k->nused].u_subvol =
+			    vibefs_le32_get(&ino->i_subvol);
+			k->nused++;
+		}
+	}
+	return 0;
+}
+
+static void
+pass_igroups(struct ck *k)
+{
+	struct vibefs_bt_ctx c;
+	struct vibefs_bt_visit v;
+	struct igw w;
+	uint32_t r;
+	size_t i;
+
+	for (r = 0; r < k->nreg && k->error == 0; r++) {
+		if (!k->rok[r])
+			continue;
+		w.k = k;
+		w.r = r;
+		w.nfree = 0;
+		if (k->igroot[r] != 0) {
+			vibefs_fs_bt_ctx(k->fs, &c, vibefs_baddr(r, 0),
+			    VIBEFS_T_INODE_GROUPS);
+			v.bv_node = ig_node;
+			v.bv_rec = ig_rec;
+			v.bv_bad = ig_bad;
+			v.bv_arg = &w;
+			if (vibefs_baddr_region(k->igroot[r]) != r)
+				problem(k, "region %u: inode group tree root in "
+				    "region %u", r,
+				    vibefs_baddr_region(k->igroot[r]));
+			else if (vibefs_bt_walk_block(&c, k->igroot[r], &v) ==
+			    ENOMEM)
+				k->error = ENOMEM;
+		}
+		if (w.nfree != k->hinodes[r])
+			problem(k, "region %u: header says %u free inodes, the "
+			    "inode groups have %u", r, k->hinodes[r], w.nfree);
+	}
+	used_sort(k);
+	for (i = 1; i < k->nused; i++)
+		if (k->used[i].u_ino == k->used[i - 1].u_ino)
+			problem(k, "inode " INO_FMT ": in two inode groups",
+			    INO(k->used[i].u_ino));
+}
+
+/*
+ * Inodes: fields every inode must have right, and its data.
+ */
+
+static void
+inode_common(struct ck *k, const struct vibefs_inode *ino, vibefs_ino_t num)
+{
+	uint16_t type = vibefs_le16_get(&ino->i_mode) & VIBEFS_S_IFMT;
+	uint32_t flags = vibefs_le32_get(&ino->i_flags);
+	uint32_t iflags = vibefs_le32_get(&ino->i_iflags);
+	unsigned fmt = ino->i_format, n;
+	int fmt_ok;
+
+	if (ino->i_reserved0 != 0 || !zero(ino->i_reserved1,
+	    sizeof(ino->i_reserved1)) || vibefs_le64_get(&ino->i_xattr_root) ||
+	    vibefs_le64_get(&ino->i_snap_epoch))
+		problem(k, "inode " INO_FMT ": reserved fields not zero",
+		    INO(num));
+	if (flags & ~(VIBEFS_UF_NODUMP | VIBEFS_UF_IMMUTABLE |
+	    VIBEFS_UF_APPEND | VIBEFS_UF_OPAQUE | VIBEFS_SF_ARCHIVED |
+	    VIBEFS_SF_IMMUTABLE | VIBEFS_SF_APPEND))
+		problem(k, "inode " INO_FMT ": unknown flags %#x", INO(num),
+		    flags);
+	if (iflags & ~(VIBEFS_IF_CIO | VIBEFS_IF_SYSTEM))
+		problem(k, "inode " INO_FMT ": unknown internal flags %#x",
+		    INO(num), iflags);
+	time_check(k, &ino->i_atime, "atime", num);
+	time_check(k, &ino->i_mtime, "mtime", num);
+	time_check(k, &ino->i_ctime, "ctime", num);
+	time_check(k, &ino->i_btime, "btime", num);
+	if (type != VIBEFS_S_IFCHR && type != VIBEFS_S_IFBLK &&
+	    (vibefs_le32_get(&ino->i_rdev_major) != 0 ||
+	    vibefs_le32_get(&ino->i_rdev_minor) != 0))
+		problem(k, "inode " INO_FMT ": rdev set on a %s", INO(num),
+		    type == VIBEFS_S_IFDIR ? "directory" : "non-device");
+
+	/* Formats each type may use. */
+	switch (type) {
+	case VIBEFS_S_IFREG:
+		fmt_ok = (iflags & VIBEFS_IF_SYSTEM) ?
+		    (fmt == VIBEFS_IFMT_EXTENTS || fmt == VIBEFS_IFMT_EXTTREE ||
+		    fmt == VIBEFS_IFMT_SYSTREE) :
+		    (fmt == VIBEFS_IFMT_INLINE || fmt == VIBEFS_IFMT_EXTENTS ||
+		    fmt == VIBEFS_IFMT_EXTTREE);
+		break;
+	case VIBEFS_S_IFLNK:
+		fmt_ok = fmt == VIBEFS_IFMT_INLINE ||
+		    fmt == VIBEFS_IFMT_EXTENTS || fmt == VIBEFS_IFMT_EXTTREE;
+		break;
+	case VIBEFS_S_IFDIR:
+		fmt_ok = fmt == VIBEFS_IFMT_DIRINLINE ||
+		    fmt == VIBEFS_IFMT_DIRTREE;
+		break;
+	case VIBEFS_S_IFCHR:
+	case VIBEFS_S_IFBLK:
+	case VIBEFS_S_IFIFO:
+	case VIBEFS_S_IFSOCK:
+		fmt_ok = fmt == VIBEFS_IFMT_NONE;
+		break;
+	default:
+		problem(k, "inode " INO_FMT ": bad file type %#o", INO(num),
+		    type);
+		return;
+	}
+	if (!fmt_ok) {
+		problem(k, "inode " INO_FMT ": data format %u not allowed for "
+		    "its type", INO(num), fmt);
+		return;
+	}
+
+	/* Unused bytes of the data area. */
+	switch (fmt) {
+	case VIBEFS_IFMT_NONE:
+		if (!zero(ino->i_u.raw, sizeof(ino->i_u.raw)) ||
+		    vibefs_le64_get(&ino->i_size) != 0)
+			problem(k, "inode " INO_FMT ": has data but no data "
+			    "format", INO(num));
+		break;
+	case VIBEFS_IFMT_INLINE:
+		if (vibefs_le64_get(&ino->i_size) > VIBEFS_INODE_DATA_SIZE)
+			problem(k, "inode " INO_FMT ": inline data larger "
+			    "than the inode", INO(num));
+		else if (!zero(ino->i_u.raw + vibefs_le64_get(&ino->i_size),
+		    VIBEFS_INODE_DATA_SIZE - vibefs_le64_get(&ino->i_size)))
+			problem(k, "inode " INO_FMT ": bytes after the inline "
+			    "data not zero", INO(num));
+		break;
+	case VIBEFS_IFMT_EXTENTS:
+		n = vibefs_le16_get(&ino->i_u.ext.ie_count);
+		if (n > VIBEFS_INO_EXTENTS_MAX)
+			problem(k, "inode " INO_FMT ": %u extents", INO(num), n);
+		else if (!zero(ino->i_u.ext.ie_reserved,
+		    sizeof(ino->i_u.ext.ie_reserved)) ||
+		    !zero(&ino->i_u.ext.ie_ext[n], (VIBEFS_INO_EXTENTS_MAX - n) *
+		    sizeof(struct vibefs_extent)))
+			problem(k, "inode " INO_FMT ": unused extent area not "
+			    "zero", INO(num));
+		break;
+	case VIBEFS_IFMT_DIRINLINE:
+		if (vibefs_le32_get(&ino->i_u.dir.id_reserved) != 0)
+			problem(k, "inode " INO_FMT ": reserved fields not "
+			    "zero", INO(num));
+		break;
+	default:
+		break;	/* tree roots: checked by the walk */
+	}
+}
+
+/* Extents of an inode: checked, claimed and counted. */
+struct extw {
+	struct ck	*k;
+	vibefs_ino_t	ino;
+	int		meta;		/* system file: no data alignment */
+	const char	*what;
+	uint64_t	next;		/* first offset after the last extent */
+	uint64_t	blocks;
+};
+
+static void
+ext_one(struct extw *w, const struct vibefs_extent *e)
+{
+	struct ck *k = w->k;
+	uint64_t off = vibefs_le64_get(&e->e_off);
+	vibefs_baddr_t addr = vibefs_le64_get(&e->e_addr);
+	uint32_t len = vibefs_le32_get(&e->e_len);
+	uint32_t flags = vibefs_le32_get(&e->e_flags);
+	uint32_t dpb = k->fs->fs_dpb;
+
+	if (len == 0) {
+		problem(k, "%s " INO_FMT ": extent of length 0", w->what,
+		    INO(w->ino));
+		return;
+	}
+	if (off < w->next)
+		problem(k, "%s " INO_FMT ": extents overlap or out of order",
+		    w->what, INO(w->ino));
+	if ((flags & VIBEFS_EXT_FLAGS_MASK & ~VIBEFS_EXT_UNWRITTEN) != 0 ||
+	    (flags >> VIBEFS_EXT_EPOCH_SHIFT) != 0 ||
+	    (w->meta && (flags & VIBEFS_EXT_UNWRITTEN)))
+		problem(k, "%s " INO_FMT ": extent flags %#x", w->what,
+		    INO(w->ino), flags);
+	if (!w->meta && (vibefs_baddr_block(addr) % dpb != 0 ||
+	    len % dpb != 0 || off % dpb != 0))
+		problem(k, "%s " INO_FMT ": data extent not aligned to the "
+		    "data block", w->what, INO(w->ino));
+	claim(k, addr, len, w->what, w->ino);
+	w->next = off + len;
+	w->blocks += len;
+}
+
+static int
+ext_node(void *arg, vibefs_baddr_t addr, int level)
+{
+	struct extw *w = arg;
+
+	(void)level;
+	claim(w->k, addr, 1, "extent tree", w->ino);
+	w->blocks++;
+	return w->k->error;
+}
+
+static int
+ext_rec(void *arg, uint64_t key, const uint8_t *rec, unsigned size)
+{
+	struct extw *w = arg;
+	struct vibefs_extent e;
+
+	if (size != sizeof(e)) {
+		problem(w->k, "%s " INO_FMT ": extent record of %u bytes",
+		    w->what, INO(w->ino), size);
+		return 0;
+	}
+	memcpy(&e, rec, sizeof(e));
+	if (vibefs_le64_get(&e.e_off) != key)
+		problem(w->k, "%s " INO_FMT ": extent key is not its offset",
+		    w->what, INO(w->ino));
+	ext_one(w, &e);
+	return 0;
+}
+
+static int
+ext_bad(void *arg, vibefs_baddr_t addr, int chk, const char *why)
+{
+	struct extw *w = arg;
+
+	(void)chk;
+	if (addr == 0)
+		problem(w->k, "%s " INO_FMT ": %s", w->what, INO(w->ino), why);
+	else
+		problem(w->k, "%s " INO_FMT ": node " BA_FMT ": %s", w->what,
+		    INO(w->ino), BA(addr), why);
+	return 0;
+}
+
+/* Extents of a file with formats 2 or 3; returns blocks used. */
+static uint64_t
+extents(struct ck *k, const struct vibefs_inode *ino, vibefs_ino_t num,
+    int meta, const char *what)
+{
+	struct extw w;
+	struct vibefs_bt_ctx c;
+	struct vibefs_bt_visit v;
+	const char *why;
+	unsigned i, n;
+
+	memset(&w, 0, sizeof(w));
+	w.k = k;
+	w.ino = num;
+	w.meta = meta;
+	w.what = what;
+	if (ino->i_format == VIBEFS_IFMT_EXTENTS) {
+		n = vibefs_le16_get(&ino->i_u.ext.ie_count);
+		for (i = 0; i < n && i < VIBEFS_INO_EXTENTS_MAX; i++)
+			ext_one(&w, &ino->i_u.ext.ie_ext[i]);
+	} else if (ino->i_format == VIBEFS_IFMT_EXTTREE) {
+		vibefs_fs_bt_ctx(k->fs, &c, num, VIBEFS_T_EXTENTS);
+		v.bv_node = ext_node;
+		v.bv_rec = ext_rec;
+		v.bv_bad = ext_bad;
+		v.bv_arg = &w;
+		if (vibefs_bt_iroot_check(&ino->i_u.root, &why) !=
+		    VIBEFS_CHK_OK)
+			problem(k, "%s " INO_FMT ": %s", what, INO(num), why);
+		else if (vibefs_bt_walk_iroot(&c, &ino->i_u.root, &v) ==
+		    ENOMEM)
+			k->error = ENOMEM;
+	}
+	return w.blocks;
+}
+
+/*
+ * Pass 4: system files.
+ */
+
+enum { SYS_VECTOR, SYS_TREE, SYS_HEARTBEAT };
+
+static const struct sysfile {
+	const char	*name;
+	size_t		off;		/* root field in the superblock */
+	int		kind;
+	uint16_t	type;
+	uint16_t	entsize;
+	uint16_t	perblock;
+} sysfiles[] = {
+	{ "region map", offsetof(struct vibefs_sb, sb_region_map), SYS_VECTOR,
+	  VIBEFS_T_REGION_MAP, sizeof(struct vibefs_rmap_entry),
+	  VIBEFS_RMAP_PER_BLOCK },
+	{ "free summary", offsetof(struct vibefs_sb, sb_free_summary),
+	  SYS_VECTOR, VIBEFS_T_FREE_SUMMARY, sizeof(struct vibefs_fsum_entry),
+	  VIBEFS_FSUM_PER_BLOCK },
+	{ "device table", offsetof(struct vibefs_sb, sb_devices), SYS_VECTOR,
+	  VIBEFS_T_DEVICES, sizeof(struct vibefs_dev_entry),
+	  VIBEFS_DEVS_PER_BLOCK },
+	{ "subvolume table", offsetof(struct vibefs_sb, sb_subvols), SYS_TREE,
+	  VIBEFS_T_SUBVOLS, 0, 0 },
+	{ "orphan list", offsetof(struct vibefs_sb, sb_orphans), SYS_TREE,
+	  VIBEFS_T_ORPHANS, 0, 0 },
+	{ "log table", offsetof(struct vibefs_sb, sb_logs), SYS_VECTOR,
+	  VIBEFS_T_LOGS, sizeof(struct vibefs_log_entry),
+	  VIBEFS_LOGS_PER_BLOCK },
+	{ "node table", offsetof(struct vibefs_sb, sb_nodes), SYS_VECTOR,
+	  VIBEFS_T_NODES, sizeof(struct vibefs_node_entry),
+	  VIBEFS_NODES_PER_BLOCK },
+	{ "heartbeat area", offsetof(struct vibefs_sb, sb_heartbeat),
+	  SYS_HEARTBEAT, VIBEFS_T_NONE, 0, 0 },
+};
+
+#define NSYSFILES	(sizeof(sysfiles) / sizeof(sysfiles[0]))
+
+/* Entries of block i of a vector system file. */
+static void
+vector_entries(struct ck *k, const struct sysfile *sf, vibefs_ino_t num,
+    const struct vibefs_sysfile_block *b, uint32_t i)
+{
+	struct vibefs_fs *fs = k->fs;
+	uint32_t j, g;
+	int clean = vibefs_le32_get(&fs->fs_sb.sb_state) == VIBEFS_SB_CLEAN;
+
+	for (j = 0; j < sf->perblock; j++) {
+		g = i * sf->perblock + j;
+		switch (sf->type) {
+		case VIBEFS_T_REGION_MAP:
+			if (g >= k->nreg && !zero(&b->sf_u.rmap[j],
+			    sizeof(b->sf_u.rmap[j])))
+				problem(k, "region map: entry %u past the end "
+				    "not zero", g);
+			break;
+		case VIBEFS_T_FREE_SUMMARY: {
+			const struct vibefs_fsum_entry *e = &b->sf_u.fsum[j];
+
+			if (g >= k->nreg) {
+				if (!zero(e, sizeof(*e)))
+					problem(k, "free summary: entry %u past "
+					    "the end not zero", g);
+				break;
+			}
+			if (vibefs_le32_get(&e->fs_flags) & ~VIBEFS_FSUM_VALID)
+				problem(k, "free summary: entry %u: unknown "
+				    "flags", g);
+			if (!clean || !k->rok[g])
+				break;
+			if (!(vibefs_le32_get(&e->fs_flags) & VIBEFS_FSUM_VALID)
+			    || vibefs_le32_get(&e->fs_free_blocks) !=
+			    k->hfree[g] || vibefs_le32_get(&e->fs_free_inodes)
+			    != k->hinodes[g] || vibefs_le32_get(
+			    &e->fs_largest_free) != k->hlargest[g])
+				problem(k, "free summary: entry %u differs from "
+				    "the region header", g);
+			break;
+		}
+		case VIBEFS_T_DEVICES: {
+			const struct vibefs_dev_entry *e = &b->sf_u.dev[j];
+			const struct vibefs_member *m;
+
+			if (g >= fs->fs_ndisks) {
+				if (!zero(e, sizeof(*e)))
+					problem(k, "device table: entry %u past "
+					    "the end not zero", g);
+				break;
+			}
+			m = &fs->fs_members[g];
+			if (!vibefs_uuid_equal(&e->d_dev_uuid, &m->m_dev_uuid) ||
+			    vibefs_le32_get(&e->d_index) != g ||
+			    vibefs_le64_get(&e->d_size) !=
+			    vibefs_le64_get(&m->m_size) ||
+			    vibefs_le32_get(&e->d_sector) !=
+			    vibefs_le32_get(&fs->fs_disks[g].fd_sb.sb_dev_sector))
+				problem(k, "device table: entry %u differs from "
+				    "the label", g);
+			if (e->d_state < VIBEFS_DEV_ACTIVE ||
+			    e->d_state > VIBEFS_DEV_REMOVED)
+				problem(k, "device table: entry %u: state %u",
+				    g, e->d_state);
+			if (e->d_role != 0 || vibefs_le16_get(&e->d_reserved0) ||
+			    !zero(e->d_reserved1, sizeof(e->d_reserved1)))
+				problem(k, "device table: entry %u: reserved "
+				    "fields not zero", g);
+			break;
+		}
+		case VIBEFS_T_LOGS: {
+			const struct vibefs_log_entry *e = &b->sf_u.log[j];
+
+			if (!zero(e->l_reserved, sizeof(e->l_reserved)))
+				problem(k, "log table: entry %u: reserved "
+				    "fields not zero", g);
+			if (vibefs_le64_get(&e->l_ino) == 0 &&
+			    (vibefs_le64_get(&e->l_size) != 0 ||
+			    vibefs_le64_get(&e->l_ckpt_pos) != 0 ||
+			    vibefs_le64_get(&e->l_ckpt_seq) != 0))
+				problem(k, "log table: entry %u: no log, but "
+				    "size or checkpoint set", g);
+			if (vibefs_le64_get(&e->l_ino) != 0 &&
+			    !(vibefs_le64_get(&fs->fs_sb.sb_incompat) &
+			    VIBEFS_INCOMPAT_LOG))
+				problem(k, "log table: entry %u: log without "
+				    "the LOG feature", g);
+			break;
+		}
+		case VIBEFS_T_NODES: {
+			const struct vibefs_node_entry *e = &b->sf_u.node[j];
+
+			if (vibefs_le32_get(&e->n_reserved0) != 0 ||
+			    !zero(e->n_reserved1, sizeof(e->n_reserved1)))
+				problem(k, "node table: entry %u: reserved "
+				    "fields not zero", g);
+			break;
+		}
+		}
+	}
+	(void)num;
+}
+
+static void
+vector_blocks(struct ck *k, const struct sysfile *sf, vibefs_ino_t num,
+    const struct vibefs_inode *ino, uint64_t nblocks)
+{
+	const struct vibefs_sysfile_block *b =
+	    (const struct vibefs_sysfile_block *)k->blk;
+	const struct vibefs_hb_slot *hb = (const struct vibefs_hb_slot *)k->blk;
+	const struct vibefs_hdr_sysfile *hs;
+	vibefs_baddr_t addr;
+	uint64_t i;
+	int error, chk;
+
+	for (i = 0; i < nblocks; i++) {
+		error = vibefs_fs_bmap(k->fs, ino, i, &addr, NULL);
+		if (error == 0)
+			error = vibefs_fs_read(k->fs, addr, k->blk);
+		if (error != 0) {
+			problem(k, "%s: block %llu %s", sf->name,
+			    (unsigned long long)i, error == ENOENT ?
+			    "is a hole" : "cannot be read");
+			continue;
+		}
+		if (sf->kind == SYS_HEARTBEAT) {
+			chk = vibefs_hdr_check(hb, k->fs->fs_seed,
+			    VIBEFS_MAGIC_HEARTBEAT, addr, &k->fs->fs_meta);
+			if (chk == VIBEFS_CHK_OK &&
+			    (vibefs_le64_get(&hb->hb_hdr.h_owner) != num ||
+			    vibefs_le16_get(&hb->hb_hdr.h_type) != 0 ||
+			    vibefs_le16_get(&hb->hb_hdr.h_level) != 0 ||
+			    vibefs_le16_get(&hb->hb_slot) != i ||
+			    !zero(hb->hb_hdr.h_specific, 12) ||
+			    vibefs_le32_get(&hb->hb_reserved0) != 0 ||
+			    vibefs_le32_get(&hb->hb_time.t_reserved) != 0 ||
+			    vibefs_le32_get(&hb->hb_time.t_time.t_nsec) >=
+			    1000000000u ||
+			    !zero(hb->hb_reserved1, sizeof(hb->hb_reserved1))))
+				chk = VIBEFS_CHK_FIELD;
+			if (chk != VIBEFS_CHK_OK)
+				problem(k, "heartbeat slot %llu (" BA_FMT "): %s",
+				    (unsigned long long)i, BA(addr),
+				    vibefs_chk_str(chk));
+			continue;
+		}
+		hs = (const struct vibefs_hdr_sysfile *)b->sf_hdr.h_specific;
+		chk = vibefs_hdr_check(b, k->fs->fs_seed, VIBEFS_MAGIC_SYSFILE,
+		    addr, &k->fs->fs_meta);
+		if (chk == VIBEFS_CHK_OK &&
+		    (vibefs_le64_get(&b->sf_hdr.h_owner) != num ||
+		    vibefs_le16_get(&b->sf_hdr.h_type) != sf->type ||
+		    vibefs_le16_get(&b->sf_hdr.h_level) != 0 ||
+		    vibefs_le32_get(&hs->hs_first) != i * sf->perblock ||
+		    vibefs_le16_get(&hs->hs_entsize) != sf->entsize ||
+		    vibefs_le16_get(&hs->hs_perblock) != sf->perblock ||
+		    vibefs_le32_get(&hs->hs_reserved) != 0))
+			chk = VIBEFS_CHK_FIELD;
+		if (chk != VIBEFS_CHK_OK) {
+			problem(k, "%s: block %llu (" BA_FMT "): %s", sf->name,
+			    (unsigned long long)i, BA(addr),
+			    vibefs_chk_str(chk));
+			continue;
+		}
+		vector_entries(k, sf, num, b, (uint32_t)i);
+	}
+}
+
+/* Subvolume roots found in the subvolume table. */
+struct svw {
+	struct ck	*k;
+	vibefs_ino_t	owner;
+	unsigned	count;
+	int		root_ok;
+};
+
+static int
+sv_rec(void *arg, uint64_t key, const uint8_t *rec, unsigned size)
+{
+	struct svw *w = arg;
+	struct ck *k = w->k;
+	struct vibefs_subvol_rec sv;
+	struct used *u;
+	vibefs_ino_t root;
+	unsigned nl, ml, ol, i;
+	const uint8_t *name = rec + sizeof(sv);
+
+	w->count++;
+	if (size < sizeof(sv)) {
+		problem(k, "subvolume %llu: record of %u bytes",
+		    (unsigned long long)key, size);
+		return 0;
+	}
+	memcpy(&sv, rec, sizeof(sv));
+	nl = sv.sv_namelen;
+	ml = vibefs_le16_get(&sv.sv_mntlen);
+	ol = vibefs_le16_get(&sv.sv_optslen);
+	if (nl < 1 || nl > VIBEFS_SUBVOL_NAME_MAX ||
+	    ml > VIBEFS_SUBVOL_MNT_MAX || ol > VIBEFS_SUBVOL_OPTS_MAX ||
+	    size != sizeof(sv) + nl + ml + ol) {
+		problem(k, "subvolume %llu: bad record lengths",
+		    (unsigned long long)key);
+		return 0;
+	}
+	for (i = 0; i < nl; i++)
+		if (!((name[i] >= 'A' && name[i] <= 'Z') ||
+		    (name[i] >= 'a' && name[i] <= 'z') ||
+		    (name[i] >= '0' && name[i] <= '9') ||
+		    name[i] == '.' || name[i] == '_' || name[i] == '-'))
+			break;
+	if (i < nl)
+		problem(k, "subvolume %llu: invalid name",
+		    (unsigned long long)key);
+	if (key == VIBEFS_SUBVOL_ROOT_ID) {
+		if (nl == sizeof(VIBEFS_SUBVOL_ROOT_NAME) - 1 &&
+		    memcmp(name, VIBEFS_SUBVOL_ROOT_NAME, nl) == 0)
+			w->root_ok = 1;
+		else
+			problem(k, "subvolume 0 is not named \"%s\"",
+			    VIBEFS_SUBVOL_ROOT_NAME);
+	}
+	if (key > UINT32_MAX)
+		problem(k, "subvolume %llu: id does not fit an inode",
+		    (unsigned long long)key);
+	if (sv.sv_state != VIBEFS_SUBVOL_ACTIVE &&
+	    sv.sv_state != VIBEFS_SUBVOL_DELETING)
+		problem(k, "subvolume %llu: state %u", (unsigned long long)key,
+		    sv.sv_state);
+	if (sv.sv_kind != VIBEFS_SVKIND_SUBVOL || sv.sv_reserved0 != 0 ||
+	    vibefs_le64_get(&sv.sv_deadlist) != 0 ||
+	    vibefs_le64_get(&sv.sv_snap_epoch) != 0 ||
+	    vibefs_le32_get(&sv.sv_ctime.t_reserved) != 0 ||
+	    vibefs_le32_get(&sv.sv_ctime.t_time.t_nsec) >= 1000000000u ||
+	    !zero(sv.sv_reserved1, sizeof(sv.sv_reserved1)))
+		problem(k, "subvolume %llu: reserved fields not zero",
+		    (unsigned long long)key);
+
+	root = vibefs_le64_get(&sv.sv_root);
+	u = used_find(k, root);
+	if (u == NULL) {
+		problem(k, "subvolume %llu: root " INO_FMT " is not in use",
+		    (unsigned long long)key, INO(root));
+		return 0;
+	}
+	if (u->u_flags & U_SVROOT) {
+		problem(k, "subvolume %llu: root " INO_FMT " is the root of "
+		    "another subvolume too", (unsigned long long)key, INO(root));
+		return 0;
+	}
+	u->u_flags |= U_SVROOT;
+	if (!grow(k, (void **)&k->work, &k->capwork, k->nwork,
+	    sizeof(*k->work)))
+		return k->error;
+	k->work[k->nwork].w_ino = root;
+	k->work[k->nwork].w_parent = root;
+	k->work[k->nwork].w_subvol = (uint32_t)key;
+	k->nwork++;
+	return 0;
+}
+
+static int
+or_rec(void *arg, uint64_t key, const uint8_t *rec, unsigned size)
+{
+	struct svw *w = arg;
+	struct ck *k = w->k;
+	struct vibefs_orphan_rec o;
+	struct used *u;
+	uint32_t op;
+
+	if (size != sizeof(o)) {
+		problem(k, "orphan " INO_FMT ": record of %u bytes", INO(key),
+		    size);
+		return 0;
+	}
+	memcpy(&o, rec, sizeof(o));
+	op = vibefs_le32_get(&o.or_op);
+	if (op != VIBEFS_ORPHAN_DELETE && op != VIBEFS_ORPHAN_TRUNCATE)
+		problem(k, "orphan " INO_FMT ": operation %u", INO(key), op);
+	if (vibefs_le32_get(&o.or_reserved) != 0)
+		problem(k, "orphan " INO_FMT ": reserved fields not zero",
+		    INO(key));
+	u = used_find(k, key);
+	if (u == NULL)
+		problem(k, "orphan " INO_FMT ": inode not in use", INO(key));
+	else
+		u->u_flags |= U_ORPHAN;
+	return 0;
+}
+
+static int
+tree_node_claim(void *arg, vibefs_baddr_t addr, int level)
+{
+	struct svw *w = arg;
+
+	(void)level;
+	claim(w->k, addr, 1, "system tree", w->owner);
+	return w->k->error;
+}
+
+static int
+sys_bad(void *arg, vibefs_baddr_t addr, int chk, const char *why)
+{
+	struct svw *w = arg;
+
+	(void)chk;
+	if (addr == 0)
+		problem(w->k, "system tree " INO_FMT ": %s", INO(w->owner), why);
+	else
+		problem(w->k, "system tree " INO_FMT ": node " BA_FMT ": %s",
+		    INO(w->owner), BA(addr), why);
+	return 0;
+}
+
+static void
+check_sysfile(struct ck *k, const struct sysfile *sf)
+{
+	struct vibefs_inode ino;
+	struct vibefs_bt_ctx c;
+	struct vibefs_bt_visit v;
+	struct svw w;
+	struct used *u;
+	vibefs_ino_t num;
+	uint64_t size, blocks, need = 1;
+	int error, chk;
+
+	num = vibefs_le64_get((const vibefs_le64_t *)((const uint8_t *)
+	    &k->fs->fs_sb + sf->off));
+	if (num == 0) {
+		problem(k, "%s: no inode", sf->name);
+		return;
+	}
+	u = used_find(k, num);
+	if (u == NULL) {
+		problem(k, "%s: inode " INO_FMT " is not in use in any inode "
+		    "group", sf->name, INO(num));
+		return;
+	}
+	if (u->u_flags & U_SYSTEM) {
+		problem(k, "%s: inode " INO_FMT " is also another system file",
+		    sf->name, INO(num));
+		return;
+	}
+	u->u_flags |= U_SYSTEM;
+	error = vibefs_fs_read_inode(k->fs, num, &ino, &chk);
+	if (error != 0 || chk != VIBEFS_CHK_OK)
+		return;		/* reported by pass 3 */
+	inode_common(k, &ino, num);
+	if (vibefs_le16_get(&ino.i_mode) != (VIBEFS_S_IFREG | 0600) ||
+	    vibefs_le32_get(&ino.i_nlink) != 1 ||
+	    vibefs_le32_get(&ino.i_subvol) != 0 ||
+	    vibefs_le32_get(&ino.i_iflags) != VIBEFS_IF_SYSTEM ||
+	    vibefs_le32_get(&ino.i_flags) != 0)
+		problem(k, "%s: inode " INO_FMT ": not a proper system inode "
+		    "(mode 0600 file, nlink 1, subvolume 0, flag SYSTEM)",
+		    sf->name, INO(num));
+	if (sf->type == VIBEFS_T_REGION_MAP && vibefs_ino_region(num) != 0)
+		problem(k, "region map: inode not in region 0");
+
+	if (sf->kind == SYS_TREE) {
+		if (ino.i_format != VIBEFS_IFMT_SYSTREE) {
+			problem(k, "%s: data format %u, expected %u", sf->name,
+			    ino.i_format, VIBEFS_IFMT_SYSTREE);
+			return;
+		}
+		memset(&w, 0, sizeof(w));
+		w.k = k;
+		w.owner = num;
+		vibefs_fs_bt_ctx(k->fs, &c, num, sf->type);
+		v.bv_node = tree_node_claim;
+		v.bv_rec = sf->type == VIBEFS_T_SUBVOLS ? sv_rec : or_rec;
+		v.bv_bad = sys_bad;
+		v.bv_arg = &w;
+		if (vibefs_bt_walk_iroot(&c, &ino.i_u.root, &v) == ENOMEM)
+			k->error = ENOMEM;
+		if (sf->type == VIBEFS_T_SUBVOLS) {
+			if (!w.root_ok)
+				problem(k, "subvolume table: no subvolume 0");
+			if (w.count > 1 && !(vibefs_le64_get(
+			    &k->fs->fs_sb.sb_ro_compat) &
+			    VIBEFS_RO_COMPAT_SUBVOL))
+				problem(k, "subvolume table: %u subvolumes "
+				    "without the SUBVOL feature", w.count);
+		}
+		return;
+	}
+
+	if (ino.i_format != VIBEFS_IFMT_EXTENTS &&
+	    ino.i_format != VIBEFS_IFMT_EXTTREE) {
+		problem(k, "%s: data format %u, expected extents", sf->name,
+		    ino.i_format);
+		return;
+	}
+	blocks = extents(k, &ino, num, 1, sf->name);
+	if (blocks != vibefs_le64_get(&ino.i_blocks))
+		problem(k, "%s: inode says %llu blocks, extents have %llu",
+		    sf->name, (unsigned long long)vibefs_le64_get(&ino.i_blocks),
+		    (unsigned long long)blocks);
+	size = vibefs_le64_get(&ino.i_size);
+	if (size % VIBEFS_META_SIZE != 0) {
+		problem(k, "%s: size not a multiple of 4 KiB", sf->name);
+		return;
+	}
+	if (sf->type == VIBEFS_T_REGION_MAP)
+		need = (k->nreg + sf->perblock - 1) / sf->perblock;
+	else if (sf->type == VIBEFS_T_FREE_SUMMARY)
+		need = (k->nreg + sf->perblock - 1) / sf->perblock;
+	else if (sf->type == VIBEFS_T_DEVICES)
+		need = (k->fs->fs_ndisks + sf->perblock - 1) / sf->perblock;
+	if (size / VIBEFS_META_SIZE < need)
+		problem(k, "%s: %llu blocks, needs %llu", sf->name,
+		    (unsigned long long)(size / VIBEFS_META_SIZE),
+		    (unsigned long long)need);
+	vector_blocks(k, sf, num, &ino, size / VIBEFS_META_SIZE);
+}
+
+static void
+pass_sysfiles(struct ck *k)
+{
+	size_t i;
+
+	for (i = 0; i < NSYSFILES && k->error == 0; i++)
+		check_sysfile(k, &sysfiles[i]);
+}
+
+/*
+ * Pass 6: directories.
+ */
+
+struct dirw {
+	struct ck	*k;
+	vibefs_ino_t	dir;
+	uint32_t	subvol;
+	uint32_t	nsub;		/* subdirectories */
+	uint32_t	count;
+	uint64_t	prev;
+	int		first;
+};
+
+static void
+dir_entry(struct dirw *w, uint64_t key, vibefs_ino_t ino, unsigned type,
+    const uint8_t *name, unsigned len)
+{
+	struct ck *k = w->k;
+	struct used *u;
+	uint64_t h;
+	unsigned i;
+
+	w->count++;
+	if (!w->first && key <= w->prev)
+		problem(k, "directory " INO_FMT ": keys out of order",
+		    INO(w->dir));
+	w->first = 0;
+	w->prev = key;
+	if (len == 0 || (len == 1 && name[0] == '.') ||
+	    (len == 2 && name[0] == '.' && name[1] == '.')) {
+		problem(k, "directory " INO_FMT ": entry with name \"%.*s\"",
+		    INO(w->dir), (int)len, (const char *)name);
+		return;
+	}
+	for (i = 0; i < len; i++)
+		if (name[i] == '/' || name[i] == '\0')
+			break;
+	if (i < len) {
+		problem(k, "directory " INO_FMT ": entry with '/' or NUL in its "
+		    "name", INO(w->dir));
+		return;
+	}
+	h = vibefs_siphash24(k->fs->fs_sb.sb_hash_seed, name, len);
+	if (key >> VIBEFS_DIRKEY_SEQ_BITS !=
+	    vibefs_dirkey(h, 0) >> VIBEFS_DIRKEY_SEQ_BITS)
+		problem(k, "directory " INO_FMT ": key of \"%.*s\" is not its "
+		    "hash", INO(w->dir), (int)len, (const char *)name);
+	u = used_find(k, ino);
+	if (u == NULL) {
+		problem(k, "directory " INO_FMT ": \"%.*s\" names inode "
+		    INO_FMT ", which is not in use", INO(w->dir), (int)len,
+		    (const char *)name, INO(ino));
+		return;
+	}
+	u->u_refs++;
+	if (u->u_flags & (U_SYSTEM | U_SVROOT)) {
+		problem(k, "directory " INO_FMT ": \"%.*s\" names a %s",
+		    INO(w->dir), (int)len, (const char *)name,
+		    (u->u_flags & U_SYSTEM) ? "system inode" :
+		    "subvolume root");
+		return;
+	}
+	if (type != (unsigned)(u->u_mode >> 12))
+		problem(k, "directory " INO_FMT ": \"%.*s\": type %u, inode "
+		    "has %u", INO(w->dir), (int)len, (const char *)name, type,
+		    u->u_mode >> 12);
+	if (u->u_subvol != w->subvol)
+		problem(k, "directory " INO_FMT ": \"%.*s\" is in subvolume "
+		    "%u", INO(w->dir), (int)len, (const char *)name,
+		    u->u_subvol);
+	if ((u->u_mode & VIBEFS_S_IFMT) == VIBEFS_S_IFDIR) {
+		w->nsub++;
+		if (!grow(k, (void **)&k->work, &k->capwork, k->nwork,
+		    sizeof(*k->work)))
+			return;
+		k->work[k->nwork].w_ino = ino;
+		k->work[k->nwork].w_parent = w->dir;
+		k->work[k->nwork].w_subvol = w->subvol;
+		k->nwork++;
+	}
+}
+
+static int
+dir_rec(void *arg, uint64_t key, const uint8_t *rec, unsigned size)
+{
+	struct dirw *w = arg;
+	struct vibefs_dirent de;
+
+	memcpy(&de, rec, size < sizeof(de) ? size : sizeof(de));
+	if (size < sizeof(de) || size != sizeof(de) + de.de_namelen) {
+		problem(w->k, "directory " INO_FMT ": bad entry size",
+		    INO(w->dir));
+		return 0;
+	}
+	if (key < VIBEFS_DIRKEY_MIN)
+		problem(w->k, "directory " INO_FMT ": key below %llu",
+		    INO(w->dir), (unsigned long long)VIBEFS_DIRKEY_MIN);
+	dir_entry(w, key, vibefs_le64_get(&de.de_ino), de.de_type,
+	    rec + sizeof(de), de.de_namelen);
+	return 0;
+}
+
+static int
+dir_node(void *arg, vibefs_baddr_t addr, int level)
+{
+	struct dirw *w = arg;
+
+	(void)level;
+	claim(w->k, addr, 1, "directory tree", w->dir);
+	return w->k->error;
+}
+
+static int
+dir_bad(void *arg, vibefs_baddr_t addr, int chk, const char *why)
+{
+	struct dirw *w = arg;
+
+	(void)chk;
+	problem(w->k, "directory " INO_FMT ": node " BA_FMT ": %s",
+	    INO(w->dir), BA(addr), why);
+	return 0;
+}
+
+static void
+check_dir(struct ck *k, const struct dirwork *dw)
+{
+	struct vibefs_inode ino;
+	struct vibefs_bt_ctx c;
+	struct vibefs_bt_visit v;
+	struct vibefs_dirent_inline di;
+	struct dirw w;
+	struct used *u;
+	const uint8_t *p;
+	unsigned used, pos, count, i;
+	int chk;
+
+	u = used_find(k, dw->w_ino);
+	if (u == NULL || (u->u_flags & U_VISITED))
+		return;		/* reported where it was named */
+	u->u_flags |= U_VISITED;
+	if (vibefs_fs_read_inode(k->fs, dw->w_ino, &ino, &chk) != 0 ||
+	    chk != VIBEFS_CHK_OK)
+		return;		/* reported by pass 3 */
+	inode_common(k, &ino, dw->w_ino);
+	if ((vibefs_le16_get(&ino.i_mode) & VIBEFS_S_IFMT) != VIBEFS_S_IFDIR) {
+		problem(k, "subvolume %u: root " INO_FMT " is not a directory",
+		    dw->w_subvol, INO(dw->w_ino));
+		return;
+	}
+	if (vibefs_le32_get(&ino.i_iflags) & VIBEFS_IF_SYSTEM)
+		problem(k, "directory " INO_FMT ": has the SYSTEM flag",
+		    INO(dw->w_ino));
+	if (vibefs_le32_get(&ino.i_subvol) != dw->w_subvol)
+		problem(k, "directory " INO_FMT ": in subvolume %u, expected %u",
+		    INO(dw->w_ino), vibefs_le32_get(&ino.i_subvol),
+		    dw->w_subvol);
+	if (vibefs_le64_get(&ino.i_parent) != dw->w_parent)
+		problem(k, "directory " INO_FMT ": parent " INO_FMT
+		    ", expected " INO_FMT, INO(dw->w_ino),
+		    INO(vibefs_le64_get(&ino.i_parent)), INO(dw->w_parent));
+
+	memset(&w, 0, sizeof(w));
+	w.k = k;
+	w.dir = dw->w_ino;
+	w.subvol = dw->w_subvol;
+	w.first = 1;
+	if (ino.i_format == VIBEFS_IFMT_DIRINLINE) {
+		count = vibefs_le16_get(&ino.i_u.dir.id_count);
+		used = vibefs_le16_get(&ino.i_u.dir.id_used);
+		p = ino.i_u.dir.id_data;
+		if (used > sizeof(ino.i_u.dir.id_data)) {
+			problem(k, "directory " INO_FMT ": inline area of %u "
+			    "bytes", INO(dw->w_ino), used);
+			return;
+		}
+		if (!zero(p + used, sizeof(ino.i_u.dir.id_data) - used))
+			problem(k, "directory " INO_FMT ": bytes after the "
+			    "inline entries not zero", INO(dw->w_ino));
+		for (i = 0, pos = 0; i < count; i++) {
+			if (pos + sizeof(di) > used)
+				break;
+			memcpy(&di, p + pos, sizeof(di));
+			if (pos + sizeof(di) + di.di_ent.de_namelen > used)
+				break;
+			if (vibefs_le64_get(&di.di_key) < VIBEFS_DIRKEY_MIN)
+				problem(k, "directory " INO_FMT ": key below "
+				    "%llu", INO(dw->w_ino),
+				    (unsigned long long)VIBEFS_DIRKEY_MIN);
+			dir_entry(&w, vibefs_le64_get(&di.di_key),
+			    vibefs_le64_get(&di.di_ent.de_ino),
+			    di.di_ent.de_type, p + pos + sizeof(di),
+			    di.di_ent.de_namelen);
+			pos += sizeof(di) + di.di_ent.de_namelen;
+		}
+		if (i != count || pos != used)
+			problem(k, "directory " INO_FMT ": inline entries do "
+			    "not match count %u and size %u", INO(dw->w_ino),
+			    count, used);
+	} else {
+		vibefs_fs_bt_ctx(k->fs, &c, dw->w_ino, VIBEFS_T_DIR);
+		v.bv_node = dir_node;
+		v.bv_rec = dir_rec;
+		v.bv_bad = dir_bad;
+		v.bv_arg = &w;
+		if (vibefs_bt_walk_iroot(&c, &ino.i_u.root, &v) == ENOMEM)
+			k->error = ENOMEM;
+	}
+	if (vibefs_le32_get(&ino.i_nlink) != 2 + w.nsub)
+		problem(k, "directory " INO_FMT ": nlink %u, expected %u",
+		    INO(dw->w_ino), vibefs_le32_get(&ino.i_nlink), 2 + w.nsub);
+}
+
+/* Files named by directories: their own fields and their data. */
+static void
+check_file(struct ck *k, const struct used *u)
+{
+	struct vibefs_inode ino;
+	uint16_t type = u->u_mode & VIBEFS_S_IFMT;
+	uint64_t blocks = 0;
+	int chk;
+
+	if (vibefs_fs_read_inode(k->fs, u->u_ino, &ino, &chk) != 0 ||
+	    chk != VIBEFS_CHK_OK)
+		return;
+	inode_common(k, &ino, u->u_ino);
+	if (vibefs_le32_get(&ino.i_iflags) & VIBEFS_IF_SYSTEM)
+		problem(k, "inode " INO_FMT ": has the SYSTEM flag",
+		    INO(u->u_ino));
+	if ((type == VIBEFS_S_IFREG || type == VIBEFS_S_IFLNK) &&
+	    (ino.i_format == VIBEFS_IFMT_EXTENTS ||
+	    ino.i_format == VIBEFS_IFMT_EXTTREE))
+		blocks = extents(k, &ino, u->u_ino, 0, "file");
+	if (blocks != vibefs_le64_get(&ino.i_blocks))
+		problem(k, "inode " INO_FMT ": says %llu blocks, uses %llu",
+		    INO(u->u_ino), (unsigned long long)vibefs_le64_get(
+		    &ino.i_blocks), (unsigned long long)blocks);
+}
+
+static void
+pass_dirs(struct ck *k)
+{
+	struct dirwork dw;
+
+	while (k->nwork > 0 && k->error == 0) {
+		dw = k->work[--k->nwork];
+		check_dir(k, &dw);
+	}
+}
+
+/*
+ * Pass 7: totals.
+ */
+
+static void
+space_report(struct ck *k, uint32_t r, uint32_t first, uint32_t n,
+    int inuse, unsigned *shown)
+{
+	if (++*shown > 10)
+		return;
+	problem(k, "region %u: blocks %u-%u %s", r, first, first + n - 1,
+	    inuse ? "marked in use but used by nothing" :
+	    "used but marked free");
+}
+
+static void
+pass_totals(struct ck *k)
+{
+	struct vibefs_fs *fs = k->fs;
+	struct vibefs_region_img ri;
+	const struct vibefs_fs_disk *fd;
+	const struct used *u;
+	uint32_t r, b, start = 0, size;
+	unsigned shown;
+	int chk, state, cur, run;
+	size_t i;
+
+	for (i = 0; i < k->nused && k->error == 0; i++) {
+		u = &k->used[i];
+		if (u->u_flags & U_SYSTEM) {
+			if (u->u_refs > 0)
+				problem(k, "inode " INO_FMT ": system inode "
+				    "named by a directory", INO(u->u_ino));
+			continue;
+		}
+		if ((u->u_mode & VIBEFS_S_IFMT) == VIBEFS_S_IFDIR) {
+			if (!(u->u_flags & U_VISITED) &&
+			    !(u->u_flags & U_ORPHAN))
+				problem(k, "directory " INO_FMT ": in use but "
+				    "not reachable", INO(u->u_ino));
+			else if (u->u_refs != ((u->u_flags & U_SVROOT) ? 0 : 1)
+			    && !(u->u_flags & U_ORPHAN))
+				problem(k, "directory " INO_FMT ": named by %u "
+				    "entries", INO(u->u_ino), u->u_refs);
+			continue;
+		}
+		if (u->u_refs == 0 && !(u->u_flags & U_ORPHAN)) {
+			problem(k, "inode " INO_FMT ": in use but not named by "
+			    "any directory", INO(u->u_ino));
+			continue;
+		}
+		if (u->u_nlink != u->u_refs)
+			problem(k, "inode " INO_FMT ": nlink %u, named by %u "
+			    "entries", INO(u->u_ino), u->u_nlink, u->u_refs);
+		check_file(k, u);
+	}
+
+	/* Bitmap of each region against the blocks the structures use. */
+	for (r = 0; r < k->nreg && k->error == 0; r++) {
+		if (!k->rok[r])
+			continue;
+		fd = &fs->fs_disks[vibefs_le32_get(&fs->fs_rmap[r].rm_dev)];
+		if (vibefs_region_img_read(&ri, fd->fd_dev, fd->fd_part_off +
+		    vibefs_le64_get(&fs->fs_rmap[r].rm_pos) * VIBEFS_META_SIZE,
+		    r, fs->fs_full, &fs->fs_meta, &chk) != 0 ||
+		    chk != VIBEFS_CHK_OK)
+			continue;
+		size = ri.ri_size;
+		shown = 0;
+		run = -1;
+		for (b = 0; b <= size; b++) {
+			if (b < size) {
+				state = vibefs_bitmap_test(ri.ri_bm, b);
+				cur = k->claimed[r] != NULL &&
+				    (k->claimed[r][b / 8] >> (b % 8)) & 1;
+				cur = state == cur ? -1 : state;
+			} else
+				cur = -1;
+			if (cur != run) {
+				if (run >= 0)
+					space_report(k, r, start, b - start, run,
+					    &shown);
+				run = cur;
+				start = b;
+			}
+		}
+		if (shown > 10)
+			problem(k, "region %u: %u more block ranges wrong", r,
+			    shown - 10);
+		vibefs_region_img_free(&ri);
+	}
+}
+
+int
+vibefs_check(struct vibefs_fs *fs, vibefs_check_report_t report, void *arg,
+    unsigned *nproblems)
+{
+	struct ck k;
+	uint32_t r, n = fs->fs_nregions;
+
+	memset(&k, 0, sizeof(k));
+	k.fs = fs;
+	k.report = report;
+	k.arg = arg;
+	k.nreg = n;
+	k.claimed = vibefs_os_alloc(n * sizeof(*k.claimed));
+	k.rok = vibefs_os_alloc(n);
+	k.hfree = vibefs_os_alloc(n * sizeof(uint32_t));
+	k.hinodes = vibefs_os_alloc(n * sizeof(uint32_t));
+	k.hlargest = vibefs_os_alloc(n * sizeof(uint32_t));
+	k.igroot = vibefs_os_alloc(n * sizeof(vibefs_baddr_t));
+	k.blk = vibefs_os_alloc(VIBEFS_META_SIZE);
+	if (k.claimed == NULL || k.rok == NULL || k.hfree == NULL ||
+	    k.hinodes == NULL || k.hlargest == NULL || k.igroot == NULL ||
+	    k.blk == NULL)
+		k.error = ENOMEM;
+
+	if (k.error == 0)
+		pass_disks(&k);
+	if (k.error == 0)
+		pass_regions(&k);
+	if (k.error == 0)
+		pass_igroups(&k);
+	if (k.error == 0)
+		pass_sysfiles(&k);
+	if (k.error == 0)
+		pass_dirs(&k);
+	if (k.error == 0)
+		pass_totals(&k);
+
+	if (k.claimed != NULL) {
+		for (r = 0; r < n; r++)
+			if (k.claimed[r] != NULL)
+				vibefs_os_free(k.claimed[r],
+				    (vibefs_fs_region_size(fs, r) + 7) / 8);
+		vibefs_os_free(k.claimed, n * sizeof(*k.claimed));
+	}
+	if (k.rok != NULL)
+		vibefs_os_free(k.rok, n);
+	if (k.hfree != NULL)
+		vibefs_os_free(k.hfree, n * sizeof(uint32_t));
+	if (k.hinodes != NULL)
+		vibefs_os_free(k.hinodes, n * sizeof(uint32_t));
+	if (k.hlargest != NULL)
+		vibefs_os_free(k.hlargest, n * sizeof(uint32_t));
+	if (k.igroot != NULL)
+		vibefs_os_free(k.igroot, n * sizeof(vibefs_baddr_t));
+	if (k.blk != NULL)
+		vibefs_os_free(k.blk, VIBEFS_META_SIZE);
+	if (k.used != NULL)
+		vibefs_os_free(k.used, k.capused * sizeof(*k.used));
+	if (k.work != NULL)
+		vibefs_os_free(k.work, k.capwork * sizeof(*k.work));
+	*nproblems = k.n;
+	return k.error;
+}
