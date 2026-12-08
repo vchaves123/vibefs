@@ -42,7 +42,8 @@
  * before it enters the cache. On the way to the disk the cache raises
  * the version and seals the checksum: the whole block for header
  * blocks, each changed inode for inode blocks. Callers fill in every
- * other field.
+ * other field. A write never lowers the version the cached copy has:
+ * a copy read before the writer raised it keeps the raised one.
  *
  * Dirty blocks go to the disk, in address order, on vibefs_cache_sync,
  * from the background writer every interval, and one by one, oldest
@@ -106,6 +107,13 @@ int	vibefs_cache_read_inode(struct vibefs_cache *c, vibefs_ino_t ino,
 int	vibefs_cache_write_inode(struct vibefs_cache *c, vibefs_ino_t ino,
 	    const struct vibefs_inode *in);
 
+/*
+ * A whole block of new inodes (8, in slot order, each with its i_ino),
+ * written without reading the disk.
+ */
+int	vibefs_cache_new_inodes(struct vibefs_cache *c, vibefs_baddr_t addr,
+	    const struct vibefs_inode *in);
+
 /* A freed block: dropped, even if dirty. */
 void	vibefs_cache_forget(struct vibefs_cache *c, vibefs_baddr_t addr);
 
@@ -113,8 +121,23 @@ void	vibefs_cache_forget(struct vibefs_cache *c, vibefs_baddr_t addr);
  * Writes every dirty block, in address order, then empties the write
  * caches of the disks. Returns the first error; blocks that failed stay
  * dirty.
+ *
+ * Each sync has a number, one more than the last, taken when it gathers
+ * the dirty blocks: it writes every change made before that. After a
+ * sync that wrote everything, the function given to
+ * vibefs_cache_set_synced is called with its number, with no lock held;
+ * the function may use the cache but must not sync.
  */
 int	vibefs_cache_sync(struct vibefs_cache *c);
+void	vibefs_cache_set_synced(struct vibefs_cache *c,
+	    void (*fn)(void *arg, uint64_t seq), void *arg);
+/* How many syncs have started. */
+uint64_t vibefs_cache_sync_seq(struct vibefs_cache *c);
+/*
+ * How many blocks have been handed to the disks. While it does not
+ * change, nothing written since reached the disk.
+ */
+uint64_t vibefs_cache_write_epoch(struct vibefs_cache *c);
 
 void	vibefs_cache_get_stats(struct vibefs_cache *c,
 	    struct vibefs_cache_stats *s);
@@ -124,7 +147,15 @@ void	vibefs_cache_get_stats(struct vibefs_cache *c,
  * through it; blocks come from and go back to the given allocator (the
  * cache forgets a block before it is freed). Give &cs_store to the
  * tree.
+ *
+ * The tree frees a node before its parent, or the owner that keeps the
+ * root, stops pointing to it. With cs_defer set, freed nodes are held
+ * until vibefs_cache_store_release, which the caller calls once the
+ * parent and the owner are written: an allocator that frees blocks
+ * after the next sync must hear of the free only then.
  */
+#define VIBEFS_CACHE_STORE_HELD	32
+
 struct vibefs_cache_store {
 	struct vibefs_bt_store cs_store;
 	struct vibefs_cache *cs_cache;
@@ -132,11 +163,16 @@ struct vibefs_cache_store {
 		    vibefs_baddr_t *addr);
 	void	(*cs_free)(void *arg, vibefs_baddr_t addr);
 	void	*cs_arg;
+	int	cs_defer;
+	unsigned cs_nheld;
+	vibefs_baddr_t cs_held[VIBEFS_CACHE_STORE_HELD];
 };
 
 void	vibefs_cache_store_init(struct vibefs_cache_store *s,
 	    struct vibefs_cache *c,
 	    int (*alloc)(void *, vibefs_baddr_t, vibefs_baddr_t *),
 	    void (*free)(void *, vibefs_baddr_t), void *arg);
+/* Frees the nodes held (cs_defer). */
+void	vibefs_cache_store_release(struct vibefs_cache_store *s);
 
 #endif /* !VIBEFS_CACHE_H */
