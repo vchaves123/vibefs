@@ -267,8 +267,7 @@ Cada inode tem 512 bytes: 192 de cabeçalho e 320 de área de dados.
 | 4 | checksum CRC32C | 4 | R08 |
 | 8 | número do próprio inode | 8 | Detecta inode gravado no lugar errado |
 | 16 | versão | 8 | Contador que sobe a cada alteração; usado no replay do journal |
-| 24 | geração | 4 | Identificador NFS (R16) |
-| 28 | `subvol_id` | 4 | R24 |
+| 24 | geração | 8 | Identificador NFS (R16); 64 bits, para que o contador global não dê a volta |
 | 32 | modo (tipo + permissões) | 2 |  |
 | 34 | formato da área de dados | 1 | Ver tabela abaixo |
 | 35 | reservado | 1 |  |
@@ -283,7 +282,8 @@ Cada inode tem 512 bytes: 192 de cabeçalho e 320 de área de dados.
 | 128 | inode pai | 8 | Exato para diretórios; dica para arquivos (primeiro pai, se houver links físicos) |
 | 136 | `xattr_root` | 8 | Reservado (R15) |
 | 144 | época da última cópia | 8 | Reservado para snapshots; zero = nenhum snapshot |
-| 152 | reservado | 40 | Folga para cotas, projeto, cluster |
+| 152 | `subvol_id` | 4 | R24 |
+| 156 | reservado | 36 | Folga para cotas, projeto, cluster |
 
 ### Formatos da área de dados (320 bytes)
 
@@ -634,7 +634,7 @@ DIO sem a trava exclusiva de escrita do inode: várias threads gravam em trechos
 
 ### Pontos do VFS do NetBSD
 
-- vfsops: `mount`, `unmount`, `statvfs`, `sync`, `vget`, e `fhtovp`/`vptofh` para NFS. O identificador tem 16 bytes: inode (8), geração (4), subvolume (4).
+- vfsops: `mount`, `unmount`, `statvfs`, `sync`, `vget`, e `fhtovp`/`vptofh` para NFS. O identificador tem 20 bytes: inode (8), geração (8), subvolume (4).
 - vnodeops: conjunto POSIX completo, `VOP_FALLOCATE`, `VOP_FDISCARD`, `chflags`, travas via `lf_advlock`.
 - Vários discos: um arquivo pode ter extents em discos diferentes. Plano A: `VOP_BMAP` devolve o vnode do disco certo para cada trecho. Plano B: rotina de estratégia própria que divide e despacha a E/S por disco, como ccd e LVM. Precisa ser conferido no código do genfs.
 - Alvo: NetBSD 11 (11.1 na VM de desenvolvimento), branch `netbsd-11`.

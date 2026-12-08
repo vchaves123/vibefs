@@ -342,7 +342,7 @@ r0_build(uint8_t *meta, const struct r0_layout *l,
 		vibefs_le32_set(&inos[s].i_magic, VIBEFS_MAGIC_INODE);
 		vibefs_le64_set(&inos[s].i_ino, slot_ino(l, s));
 		vibefs_le64_set(&inos[s].i_version, 1);
-		vibefs_le32_set(&inos[s].i_gen, 1);
+		vibefs_le64_set(&inos[s].i_gen, 1);
 	}
 	sys_inode_vector(&inos[SLOT_RMAP], l->rmap, l->nrmap, now);
 	sys_inode_vector(&inos[SLOT_FSUM], l->fsum, l->nfsum, now);
