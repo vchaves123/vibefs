@@ -525,6 +525,9 @@ struct vibefs_extent {
 };
 
 #define VIBEFS_EXT_UNWRITTEN	0x1u
+/* Largest file size, and limit of extent offsets (in 4 KiB units). */
+#define VIBEFS_FILE_SIZE_MAX	((uint64_t)INT64_MAX)
+#define VIBEFS_EXT_OFF_MAX	(1ull << 51)
 #define VIBEFS_EXT_FLAGS_MASK	0xffu
 #define VIBEFS_EXT_EPOCH_SHIFT	8		/* 24-bit birth epoch */
 

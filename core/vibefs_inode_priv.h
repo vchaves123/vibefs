@@ -1,0 +1,97 @@
+/*-
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * Copyright (c) 2026 Vicente Melo
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+ * A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+ * HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+ * LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
+/*
+ * Private to vibefs_inode.c (inodes in memory, orphan list) and
+ * vibefs_file.c (data of files). Not for other users of the core.
+ */
+
+#ifndef VIBEFS_INODE_PRIV_H
+#define VIBEFS_INODE_PRIV_H
+
+#include "vibefs_inode.h"
+
+#define IC_BUCKETS	1024		/* power of two */
+
+/* ic_state */
+#define IC_LOADING	0x1		/* being read from the cache */
+#define IC_DYING	0x2		/* being deleted; no new references */
+
+struct vibefs_ic {
+	struct vibefs_ictx *ic_ix;
+	vibefs_ino_t	ic_num;
+	/* The table lock (ix_lock) protects these. */
+	struct vibefs_ic *ic_next;
+	unsigned	ic_refs;
+	unsigned	ic_state;
+	/* ic_dirty is also changed only with ic_lock held. */
+	int		ic_dirty;	/* cache copy is older */
+	vibefs_rwlock_t	ic_io;
+	vibefs_mutex_t	ic_lock;	/* ic_di and what follows */
+	int		ic_orphan;	/* has a DELETE record */
+	int		ic_trec;	/* may keep a stale TRUNCATE record */
+	struct vibefs_inode ic_di;
+};
+
+struct vibefs_ictx {
+	struct vibefs_fs *ix_fs;
+	struct vibefs_cache *ix_cache;
+	struct vibefs_alloc *ix_alloc;		/* NULL: read-only */
+	uint32_t	ix_dpb;			/* 4 KiB blocks per data block */
+	vibefs_mutex_t	ix_lock;		/* table, refs, states */
+	vibefs_cond_t	ix_cv;
+	struct vibefs_ic *ix_tab[IC_BUCKETS];
+	unsigned	ix_count;
+	unsigned	ix_ndirty;
+	vibefs_mutex_t	ix_orphan_lock;
+	vibefs_ino_t	ix_orphan_ino;
+};
+
+/* Writes ic_di to the cache; ic_lock held. */
+int	vibefs_ic_store(struct vibefs_ic *ic);
+/* Sets a time of the inode to now; ic_lock held. */
+void	vibefs_ic_time_now(struct vibefs_time *t);
+
+/* The orphan list. ix_orphan_lock is taken inside. */
+int	vibefs_orphan_set(struct vibefs_ictx *ix, vibefs_ino_t ino,
+	    uint32_t op, uint64_t arg);		/* insert or replace */
+int	vibefs_orphan_del(struct vibefs_ictx *ix, vibefs_ino_t ino);
+
+/* vibefs_file.c */
+/*
+ * Frees all the data of a file about to be deleted (extents and extent
+ * tree, directory tree nodes). ic_lock held, no other user.
+ */
+int	vibefs_file_free_all(struct vibefs_ic *ic);
+/*
+ * Finishes a truncation to size that a crash interrupted: size set, the
+ * rest freed. ic_io is taken inside.
+ */
+int	vibefs_file_resume_truncate(struct vibefs_ic *ic, uint64_t size);
+
+#endif /* !VIBEFS_INODE_PRIV_H */
