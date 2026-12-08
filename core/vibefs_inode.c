@@ -59,6 +59,7 @@ vibefs_ictx_create(struct vibefs_fs *fs, struct vibefs_cache *c,
 	vibefs_mutex_init(&ix->ix_lock);
 	vibefs_cond_init(&ix->ix_cv);
 	vibefs_mutex_init(&ix->ix_orphan_lock);
+	vibefs_rwlock_init(&ix->ix_nslock);
 	*ixp = ix;
 	return 0;
 }
@@ -104,6 +105,7 @@ vibefs_ictx_destroy(struct vibefs_ictx *ix)
 			ic_free(ic);
 		}
 	}
+	vibefs_rwlock_destroy(&ix->ix_nslock);
 	vibefs_mutex_destroy(&ix->ix_orphan_lock);
 	vibefs_cond_destroy(&ix->ix_cv);
 	vibefs_mutex_destroy(&ix->ix_lock);
@@ -403,7 +405,7 @@ int
 vibefs_ic_put(struct vibefs_ic *ic)
 {
 	struct vibefs_ictx *ix = ic->ic_ix;
-	int error = 0, del, tried = 0;
+	int error = 0, del, tried = 0, listed = 0;
 
 	/*
 	 * The last reference is kept while the inode is written, and
@@ -412,6 +414,12 @@ vibefs_ic_put(struct vibefs_ic *ic)
 	 * between, so nothing is touched after the reference is gone,
 	 * except when this thread has marked the inode as dying (then
 	 * ic_get_common waits and nobody else can free it).
+	 *
+	 * A reference dropped while others remain, on a file with no
+	 * links, puts the file in the orphan list first (once): whoever
+	 * holds it now may be the one that deletes it, and a crash before
+	 * that must not leak it. A read-only mount never changes a file,
+	 * deleted or not: the last put just forgets it.
 	 */
 	for (;;) {
 		vibefs_mutex_lock(&ix->ix_lock);
@@ -422,9 +430,23 @@ vibefs_ic_put(struct vibefs_ic *ic)
 			return EINVAL;
 		}
 		if (ic->ic_refs > 1) {
+			if (!listed && ix->ix_alloc != NULL) {
+				vibefs_mutex_unlock(&ix->ix_lock);
+				vibefs_mutex_lock(&ic->ic_lock);
+				if (vibefs_le32_get(&ic->ic_di.i_nlink) == 0 &&
+				    !ic->ic_orphan) {
+					error = vibefs_orphan_set(ix, ic->ic_num,
+					    VIBEFS_ORPHAN_DELETE, 0);
+					if (error == 0)
+						ic->ic_orphan = 1;
+				}
+				vibefs_mutex_unlock(&ic->ic_lock);
+				listed = 1;
+				continue;
+			}
 			ic->ic_refs--;
 			vibefs_mutex_unlock(&ix->ix_lock);
-			return 0;
+			return error;
 		}
 		del = ix->ix_alloc != NULL &&
 		    vibefs_le32_get(&ic->ic_di.i_nlink) == 0;
@@ -546,6 +568,44 @@ vibefs_ic_create(struct vibefs_ictx *ix, const struct vibefs_icreate *cr,
 		return error;
 	}
 	ino = vibefs_le64_get(&di.i_ino);
+	/*
+	 * The entry goes into the table, still loading, before the inode
+	 * is made visible in the cache: a thread that gets the number in
+	 * the meantime (a stale handle) waits for this create instead of
+	 * loading its own copy of the new inode, whose last put would
+	 * delete it. The number may be in the table already: the file
+	 * that had it is being deleted (its inode is free before its entry
+	 * leaves). Wait for that to finish.
+	 */
+	ic->ic_num = ino;
+	ic->ic_refs = 1;
+	ic->ic_state = IC_LOADING;
+	h = ic_hash(ino);
+	for (;;) {
+		vibefs_mutex_lock(&ix->ix_lock);
+		for (o = ix->ix_tab[h]; o != NULL; o = o->ic_next)
+			if (o->ic_num == ino)
+				break;
+		if (o == NULL) {
+			ic->ic_next = ix->ix_tab[h];
+			ix->ix_tab[h] = ic;
+			ix->ix_count++;
+			vibefs_mutex_unlock(&ix->ix_lock);
+			break;
+		}
+		if (o->ic_state != 0) {
+			vibefs_cond_wait(&ix->ix_cv, &ix->ix_lock);
+			vibefs_mutex_unlock(&ix->ix_lock);
+			continue;
+		}
+		vibefs_mutex_unlock(&ix->ix_lock);
+		/* A free inode that is in memory: a bug somewhere. */
+		vibefs_os_log(VIBEFS_LOG_ERR, "inode %#llx allocated while in "
+		    "memory", (unsigned long long)ino);
+		(void)vibefs_alloc_free_inode(ix->ix_alloc, ino);
+		ic_free(ic);
+		return EIO;
+	}
 	vibefs_le16_set(&di.i_mode, cr->cr_mode);
 	di.i_format = type == VIBEFS_S_IFDIR ? VIBEFS_IFMT_DIRINLINE :
 	    type == VIBEFS_S_IFREG || type == VIBEFS_S_IFLNK ?
@@ -565,32 +625,20 @@ vibefs_ic_create(struct vibefs_ictx *ix, const struct vibefs_icreate *cr,
 	vibefs_le32_set(&di.i_subvol, cr->cr_subvol);
 	error = vibefs_cache_write_inode(ix->ix_cache, ino, &di);
 	if (error != 0) {
-		(void)vibefs_alloc_free_inode(ix->ix_alloc, ino);
+		/* Nothing was written: the inode can go back without I/O. */
+		vibefs_mutex_lock(&ix->ix_lock);
+		ic_unlink_table(ix, ic);
+		vibefs_cond_broadcast(&ix->ix_cv);
+		vibefs_mutex_unlock(&ix->ix_lock);
+		(void)vibefs_alloc_abandon_inode(ix->ix_alloc, ino);
 		ic_free(ic);
 		return error;
 	}
-	ic->ic_num = ino;
 	ic->ic_di = di;
-	ic->ic_refs = 1;
-	h = ic_hash(ino);
 	vibefs_mutex_lock(&ix->ix_lock);
-	for (o = ix->ix_tab[h]; o != NULL; o = o->ic_next)
-		if (o->ic_num == ino)
-			break;
-	if (o == NULL) {
-		ic->ic_next = ix->ix_tab[h];
-		ix->ix_tab[h] = ic;
-		ix->ix_count++;
-	}
+	ic->ic_state = 0;
+	vibefs_cond_broadcast(&ix->ix_cv);
 	vibefs_mutex_unlock(&ix->ix_lock);
-	if (o != NULL) {
-		/* A free inode that is in memory: a bug somewhere. */
-		vibefs_os_log(VIBEFS_LOG_ERR, "inode %#llx allocated while in "
-		    "memory", (unsigned long long)ino);
-		(void)vibefs_alloc_free_inode(ix->ix_alloc, ino);
-		ic_free(ic);
-		return EIO;
-	}
 	*icp = ic;
 	return 0;
 }

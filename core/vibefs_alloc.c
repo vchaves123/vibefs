@@ -96,6 +96,8 @@ struct vibefs_alloc {
 	void		*a_arg;
 
 	vibefs_mutex_t	a_pend_lock;	/* taken after region locks */
+	vibefs_cond_t	a_pend_cv;	/* a_inflight reached 0 */
+	unsigned	a_inflight;	/* claimed runs being released */
 	struct pend	*a_pend;
 	size_t		a_npend, a_cappend;
 	uint64_t	a_pending;	/* blocks */
@@ -945,7 +947,13 @@ free_locked(struct vibefs_alloc *a, struct areg *g, uint32_t r,
 	}
 }
 
-/* Frees the pending runs whose sync is done. */
+/*
+ * Frees the pending runs whose sync is done. A claimed run stays in
+ * as_pending, and in a_inflight, until it is back in the bitmap, so
+ * that "nothing pending" means "everything is free" for whoever reads
+ * the statistics, and so that synced() can wait for the runs another
+ * thread is still releasing.
+ */
 static void
 release_ready(struct vibefs_alloc *a)
 {
@@ -964,13 +972,13 @@ release_ready(struct vibefs_alloc *a)
 	if (ready != NULL) {
 		for (i = 0, j = 0, n = 0; i < a->a_npend; i++) {
 			p = &a->a_pend[i];
-			if (p->p_tag < a->a_done) {
+			if (p->p_tag < a->a_done)
 				ready[n++] = *p;
-				a->a_pending -= p->p_n;
-			} else
+			else
 				a->a_pend[j++] = *p;
 		}
 		a->a_npend = j;
+		a->a_inflight += (unsigned)n;
 	}
 	vibefs_mutex_unlock(&a->a_pend_lock);
 
@@ -981,19 +989,29 @@ release_ready(struct vibefs_alloc *a)
 		error = release_locked(a, g, r,
 		    vibefs_baddr_block(ready[i].p_addr), ready[i].p_n);
 		vibefs_mutex_unlock(&g->r_lock);
-		if (error == 0) {
-			vibefs_mutex_lock(&a->a_pend_lock);
+		/* A failed run is pending again before it stops being. */
+		if (error != 0)
+			release_failed(a, r,
+			    vibefs_baddr_block(ready[i].p_addr),
+			    ready[i].p_n, error);
+		vibefs_mutex_lock(&a->a_pend_lock);
+		a->a_pending -= ready[i].p_n;
+		if (error == 0)
 			a->a_released += ready[i].p_n;
-			vibefs_mutex_unlock(&a->a_pend_lock);
-			continue;
-		}
-		release_failed(a, r, vibefs_baddr_block(ready[i].p_addr),
-		    ready[i].p_n, error);
+		if (--a->a_inflight == 0)
+			vibefs_cond_broadcast(&a->a_pend_cv);
+		vibefs_mutex_unlock(&a->a_pend_lock);
 	}
 	if (ready != NULL)
 		vibefs_os_free(ready, n * sizeof(*ready));
 }
 
+/*
+ * A sync is done. When this returns, every run pending before that
+ * sync began is back in the bitmap, including the ones that another
+ * thread (the background writer) claimed and is still releasing.
+ * Nothing here holds a lock that a release needs.
+ */
 static void
 synced(void *arg, uint64_t seq)
 {
@@ -1004,6 +1022,10 @@ synced(void *arg, uint64_t seq)
 		a->a_done = seq;
 	vibefs_mutex_unlock(&a->a_pend_lock);
 	release_ready(a);
+	vibefs_mutex_lock(&a->a_pend_lock);
+	while (a->a_inflight != 0)
+		vibefs_cond_wait(&a->a_pend_cv, &a->a_pend_lock);
+	vibefs_mutex_unlock(&a->a_pend_lock);
 }
 
 /*
@@ -1413,16 +1435,38 @@ vibefs_alloc_inode(struct vibefs_alloc *a, vibefs_ino_t near,
 	return error == ENOSPC && hard != 0 ? hard : error;
 }
 
-int
-vibefs_alloc_free_inode(struct vibefs_alloc *a, vibefs_ino_t ino)
+/* Writes inode ino as a free inode, keeping its version and generation. */
+static int
+inode_blank(struct vibefs_alloc *a, struct areg *g, vibefs_ino_t ino)
+{
+	uint64_t version = 0, gen = 0;
+
+	if (vibefs_cache_read_inode(a->a_cache, ino, g->r_ino) == 0) {
+		version = vibefs_le64_get(&g->r_ino->i_version);
+		gen = vibefs_le64_get(&g->r_ino->i_gen);
+	}
+	memset(g->r_ino, 0, sizeof(*g->r_ino));
+	vibefs_le32_set(&g->r_ino->i_magic, VIBEFS_MAGIC_INODE);
+	vibefs_le64_set(&g->r_ino->i_ino, ino);
+	vibefs_le64_set(&g->r_ino->i_version, version);
+	vibefs_le64_set(&g->r_ino->i_gen, gen);
+	return vibefs_cache_write_inode(a->a_cache, ino, g->r_ino);
+}
+
+/*
+ * Gives back an inode. With written set the inode block is rewritten as a
+ * free inode (keeping its version and generation); without it the block
+ * is left alone, for an inode that was allocated but never written, so
+ * that giving it back needs no I/O on the block.
+ */
+static int
+inode_free(struct vibefs_alloc *a, vibefs_ino_t ino, int written)
 {
 	uint32_t r = vibefs_ino_region(ino), blk = vibefs_ino_block(ino);
 	struct areg *g;
 	struct vibefs_bt_tree t;
 	struct igs s;
 	uint64_t key, mask, bit;
-	uint64_t version = 0;
-	uint64_t gen = 0;
 	vibefs_baddr_t before;
 	int error, tree = 0, whole = 0;
 
@@ -1467,20 +1511,13 @@ vibefs_alloc_free_inode(struct vibefs_alloc *a, vibefs_ino_t ino)
 		    0));
 		if (error != 0)
 			goto out;
-		if (vibefs_cache_read_inode(a->a_cache, ino, g->r_ino) == 0) {
-			version = vibefs_le64_get(&g->r_ino->i_version);
-			gen = vibefs_le64_get(&g->r_ino->i_gen);
-		}
-		memset(g->r_ino, 0, sizeof(*g->r_ino));
-		vibefs_le32_set(&g->r_ino->i_magic, VIBEFS_MAGIC_INODE);
-		vibefs_le64_set(&g->r_ino->i_ino, ino);
-		vibefs_le64_set(&g->r_ino->i_version, version);
-		vibefs_le64_set(&g->r_ino->i_gen, gen);
-		error = vibefs_cache_write_inode(a->a_cache, ino, g->r_ino);
-		if (error != 0) {
-			tree_undo(a, g, r, &t, ig_set(&t, key, mask & ~bit,
-			    0));
-			goto out;
+		if (written) {
+			error = inode_blank(a, g, ino);
+			if (error != 0) {
+				tree_undo(a, g, r, &t, ig_set(&t, key,
+				    mask & ~bit, 0));
+				goto out;
+			}
 		}
 		if (t.bt_dirty)
 			g->r_igroot = t.bt_root;
@@ -1500,6 +1537,18 @@ out:
 		ig_done(&s);
 	vibefs_mutex_unlock(&g->r_lock);
 	return error;
+}
+
+int
+vibefs_alloc_free_inode(struct vibefs_alloc *a, vibefs_ino_t ino)
+{
+	return inode_free(a, ino, 1);
+}
+
+int
+vibefs_alloc_abandon_inode(struct vibefs_alloc *a, vibefs_ino_t ino)
+{
+	return inode_free(a, ino, 0);
 }
 
 /*
@@ -1747,6 +1796,7 @@ vibefs_alloc_create(struct vibefs_fs *fs, struct vibefs_cache *c,
 	vibefs_mutex_init(&a->a_sum_lock);
 	vibefs_mutex_init(&a->a_gen_lock);
 	vibefs_mutex_init(&a->a_pend_lock);
+	vibefs_cond_init(&a->a_pend_cv);
 	a->a_reg = vibefs_os_alloc(a->a_nreg * sizeof(*a->a_reg));
 	a->a_fsum = vibefs_os_alloc(a->a_nfsum * sizeof(*a->a_fsum));
 	a->a_sumbuf = vibefs_os_alloc(VIBEFS_META_SIZE);
@@ -1810,6 +1860,7 @@ vibefs_alloc_destroy(struct vibefs_alloc *a)
 		    sizeof(*a->a_sument));
 	if (a->a_pend != NULL)
 		vibefs_os_free(a->a_pend, a->a_cappend * sizeof(*a->a_pend));
+	vibefs_cond_destroy(&a->a_pend_cv);
 	vibefs_mutex_destroy(&a->a_pend_lock);
 	vibefs_mutex_destroy(&a->a_gen_lock);
 	vibefs_mutex_destroy(&a->a_sum_lock);
