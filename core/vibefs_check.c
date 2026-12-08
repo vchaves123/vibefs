@@ -68,6 +68,7 @@ struct used {
 	uint32_t	u_nlink;
 	uint32_t	u_subvol;
 	uint32_t	u_refs;		/* directory entries naming it */
+	uint32_t	u_orphan_op;	/* operation of its orphan record */
 	unsigned	u_flags;
 };
 
@@ -891,6 +892,7 @@ struct extw {
 	const char	*what;
 	uint64_t	next;		/* first offset after the last extent */
 	uint64_t	blocks;
+	uint64_t	data_end;	/* file size rounded up to a data block, in blocks */
 };
 
 static void
@@ -920,6 +922,12 @@ ext_one(struct extw *w, const struct vibefs_extent *e)
 	    len % dpb != 0 || off % dpb != 0))
 		problem(k, "%s " INO_FMT ": data extent not aligned to the "
 		    "data block", w->what, INO(w->ino));
+	if (off >= VIBEFS_EXT_OFF_MAX || len > VIBEFS_EXT_OFF_MAX - off)
+		problem(k, "%s " INO_FMT ": extent beyond the largest file", w->what,
+		    INO(w->ino));
+	if (!w->meta && !(flags & VIBEFS_EXT_UNWRITTEN) && off >= w->data_end)
+		problem(k, "%s " INO_FMT ": written extent beyond the end of the "
+		    "file", w->what, INO(w->ino));
 	claim(k, addr, len, w->what, w->ino);
 	w->next = off + len;
 	w->blocks += len;
@@ -985,6 +993,13 @@ extents(struct ck *k, const struct vibefs_inode *ino, vibefs_ino_t num,
 	w.ino = num;
 	w.meta = meta;
 	w.what = what;
+	{
+		uint64_t size = vibefs_le64_get(&ino->i_size);
+		uint64_t unit = k->fs->fs_dpb;
+
+		w.data_end = size > VIBEFS_FILE_SIZE_MAX ? 0 :
+		    (size + unit * 4096 - 1) / 4096 / unit * unit;
+	}
 	if (ino->i_format == VIBEFS_IFMT_EXTENTS) {
 		n = vibefs_le16_get(&ino->i_u.ext.ie_count);
 		for (i = 0; i < n && i < VIBEFS_INO_EXTENTS_MAX; i++)
@@ -1328,8 +1343,10 @@ or_rec(void *arg, uint64_t key, const uint8_t *rec, unsigned size)
 	u = used_find(k, key);
 	if (u == NULL)
 		problem(k, "orphan " INO_FMT ": inode not in use", INO(key));
-	else
+	else {
 		u->u_flags |= U_ORPHAN;
+		u->u_orphan_op = op;
+	}
 	return 0;
 }
 
@@ -1693,6 +1710,9 @@ check_file(struct ck *k, const struct used *u)
 	if (vibefs_fs_read_inode(k->fs, u->u_ino, &ino, &chk) != 0 ||
 	    chk != VIBEFS_CHK_OK)
 		return;
+	if (vibefs_le64_get(&ino.i_size) > VIBEFS_FILE_SIZE_MAX)
+		problem(k, "inode " INO_FMT ": size above the largest file",
+		    INO(u->u_ino));
 	inode_common(k, &ino, u->u_ino);
 	if (vibefs_le32_get(&ino.i_iflags) & VIBEFS_IF_SYSTEM)
 		problem(k, "inode " INO_FMT ": has the SYSTEM flag",
@@ -1753,6 +1773,11 @@ pass_totals(struct ck *k)
 				    "named by a directory", INO(u->u_ino));
 			continue;
 		}
+		if ((u->u_flags & U_ORPHAN) && u->u_orphan_op ==
+		    VIBEFS_ORPHAN_TRUNCATE && (u->u_mode & VIBEFS_S_IFMT) !=
+		    VIBEFS_S_IFREG)
+			problem(k, "orphan " INO_FMT ": truncation of a "
+			    "file that is not regular", INO(u->u_ino));
 		if ((u->u_mode & VIBEFS_S_IFMT) == VIBEFS_S_IFDIR) {
 			if (!(u->u_flags & U_VISITED) &&
 			    !(u->u_flags & U_ORPHAN))
@@ -1769,6 +1794,10 @@ pass_totals(struct ck *k)
 			    "any directory", INO(u->u_ino));
 			continue;
 		}
+		if ((u->u_flags & U_ORPHAN) && u->u_orphan_op ==
+		    VIBEFS_ORPHAN_DELETE && (u->u_nlink != 0 || u->u_refs != 0))
+			problem(k, "orphan " INO_FMT ": to be deleted but has %u "
+			    "links", INO(u->u_ino), u->u_nlink);
 		if (u->u_nlink != u->u_refs)
 			problem(k, "inode " INO_FMT ": nlink %u, named by %u "
 			    "entries", INO(u->u_ino), u->u_nlink, u->u_refs);
