@@ -334,11 +334,12 @@ test_writer(void)
 	CHECK(vibefs_cache_write(c, sa(500), w) == 0);
 	for (i = 0; i < 250; i++) {
 		vibefs_cache_get_stats(c, &st);
-		if (st.cs_dirty == 0)
+		/* The count drops before the write ends: wait for the write. */
+		if (st.cs_dirty == 0 && st.cs_writes >= 1)
 			break;
 		ti_sleep_ms(20);
 	}
-	CHECK(st.cs_dirty == 0);
+	CHECK(st.cs_dirty == 0 && st.cs_writes >= 1);
 	CHECK(on_disk(sa(500), 1, w));
 	vibefs_cache_stop(c);
 	vibefs_cache_destroy(c);

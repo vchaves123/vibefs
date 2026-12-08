@@ -29,7 +29,7 @@
 /*
  * Test images: fresh file systems on sparse image files, each disk
  * behind a wrapper that counts reads, writes and flushes and can make
- * writes fail. Include after vibefs_test.h.
+ * writes, or reads, fail. Include after vibefs_test.h.
  */
 
 #ifndef VIBEFS_TESTIMG_H
@@ -63,6 +63,9 @@ struct wdev {
 	 */
 	int		w_fail;
 	uint64_t	w_flo, w_fhi;
+	/* Reads that touch [w_rlo, w_rhi) fail with EIO. */
+	int		w_rfail;
+	uint64_t	w_rlo, w_rhi;
 };
 
 static inline int
@@ -70,10 +73,14 @@ w_read(struct vibefs_dev *dev, uint64_t off, void *buf, size_t len)
 {
 	struct wdev *w = dev->dv_priv;
 
+	int fail;
+
 	vibefs_mutex_lock(&w->w_lock);
-	w->w_reads++;
+	fail = w->w_rfail && off < w->w_rhi && off + len > w->w_rlo;
+	if (!fail)
+		w->w_reads++;
 	vibefs_mutex_unlock(&w->w_lock);
-	return vibefs_dev_read(w->w_inner, off, buf, len);
+	return fail ? EIO : vibefs_dev_read(w->w_inner, off, buf, len);
 }
 
 static inline int
@@ -150,6 +157,17 @@ wdev_set_fail_range(struct wdev *w, int fail, uint64_t lo, uint64_t hi)
 	vibefs_mutex_unlock(&w->w_lock);
 }
 
+/* Reads that touch [lo, hi) fail while fail is set. */
+static inline void
+wdev_set_read_fail(struct wdev *w, int fail, uint64_t lo, uint64_t hi)
+{
+	vibefs_mutex_lock(&w->w_lock);
+	w->w_rfail = fail;
+	w->w_rlo = lo;
+	w->w_rhi = hi;
+	vibefs_mutex_unlock(&w->w_lock);
+}
+
 /* Every write and flush fails while fail is set. */
 static inline void
 wdev_set_fail(struct wdev *w, int fail)
@@ -188,10 +206,10 @@ struct timg {
 	uint32_t	seed;
 };
 
-/* n disks of size bytes each; regions of 256 MiB, data blocks of 4 KiB. */
+/* n disks of size bytes each; regions of 256 MiB, data blocks of 2^dshift. */
 static inline void
-timg_make(struct timg *t, const char *tag, int n, uint64_t size,
-    int multihost)
+timg_make_ex(struct timg *t, const char *tag, int n, uint64_t size,
+    int multihost, unsigned dshift)
 {
 	struct vibefs_mkfs_params p;
 	struct vibefs_mkfs_result res;
@@ -217,7 +235,7 @@ timg_make(struct timg *t, const char *tag, int n, uint64_t size,
 	vibefs_mkfs_defaults(&p);
 	p.mp_name = "test";
 	p.mp_region_shift = 28;
-	p.mp_data_shift = 12;
+	p.mp_data_shift = dshift;
 	p.mp_multihost = multihost;
 	error = vibefs_mkfs(&p, t->dev, (unsigned)n, &res, msg, sizeof(msg));
 	CHECK(error == 0);
@@ -227,6 +245,14 @@ timg_make(struct timg *t, const char *tag, int n, uint64_t size,
 	}
 	t->meta = res.mr_meta_uuid;
 	t->seed = vibefs_meta_crc_seed(&t->meta);
+}
+
+/* Data blocks of 4 KiB. */
+static inline void
+timg_make(struct timg *t, const char *tag, int n, uint64_t size,
+    int multihost)
+{
+	timg_make_ex(t, tag, n, size, multihost, 12);
 }
 
 static inline void
