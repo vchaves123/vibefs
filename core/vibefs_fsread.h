@@ -81,6 +81,10 @@ struct vibefs_fs {
 	uint64_t	fs_r0_pos;
 	uint32_t	fs_nregions;
 	struct vibefs_rmap_entry *fs_rmap;	/* fs_nregions entries */
+	/* Tests only: replaces the SipHash of directory names (NULL: SipHash). */
+	uint64_t	(*fs_dirhash_test)(const uint8_t *name, size_t len);
+	/* Tests only: the highest collision sequence of an entry (0: 65535). */
+	uint32_t	fs_dirseq_max_test;
 };
 
 /*
@@ -134,6 +138,13 @@ int	vibefs_fs_read_inode(struct vibefs_fs *fs, vibefs_ino_t ino,
  */
 int	vibefs_fs_bmap(struct vibefs_fs *fs, const struct vibefs_inode *ino,
 	    uint64_t off, vibefs_baddr_t *addr, uint32_t *contig);
+
+/*
+ * The 64-bit hash of a directory name (A.13): SipHash-2-4 with the
+ * seed of the superblock. The key of an entry is vibefs_dirkey of it.
+ */
+uint64_t vibefs_fs_dirhash(const struct vibefs_fs *fs, const uint8_t *name,
+	    size_t len);
 
 /* Size in blocks of a region, 0 if it does not exist. */
 uint32_t vibefs_fs_region_size(const struct vibefs_fs *fs, uint32_t region);

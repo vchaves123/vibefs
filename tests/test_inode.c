@@ -111,14 +111,37 @@ fs_open(void)
 
 static int quiet_report;
 
+/* The messages of the last check, to see which problem was found. */
+#define NPROBS		40
+static char probs[NPROBS][200];
+static unsigned nprobs;
+
 static void
 report(void *arg, const char *problem)
 {
 	unsigned *n = arg;
 
+	if (*n == 0)
+		nprobs = 0;
+	if (nprobs < NPROBS) {
+		snprintf(probs[nprobs], sizeof(probs[0]), "%s", problem);
+		nprobs++;
+	}
 	(*n)++;
 	if (!quiet_report)
 		fprintf(stderr, "check: %s\n", problem);
+}
+
+/* The last check reported a problem with this text. */
+static int
+said(const char *sub)
+{
+	unsigned i;
+
+	for (i = 0; i < nprobs; i++)
+		if (strstr(probs[i], sub) != NULL)
+			return 1;
+	return 0;
 }
 
 /* Problems vibefs_check finds on the disks; -1 if it cannot check. */
@@ -129,6 +152,7 @@ fs_problems(void)
 	unsigned n = 0, np;
 	int error;
 
+	nprobs = 0;
 	if (fs == NULL)
 		return -1;
 	error = vibefs_check(fs, report, &n, &np);
@@ -933,6 +957,8 @@ test_readonly(void)
  * is no allocator), and the next writable mount reaps it.
  */
 
+static unsigned olist_count(struct vibefs_mount *m);
+
 static void
 test_readonly_orphan(void)
 {
@@ -960,14 +986,28 @@ test_readonly_orphan(void)
 
 	CHECK(mnt(VIBEFS_MNT_RDONLY | VIBEFS_MNT_FORCE, &m) == 0);
 	if (m != NULL) {
+		unsigned w0 = wdev_writes(ti.w[0]);
+
 		CHECK(m->mnt_alloc == NULL);
+		CHECK(olist_count(m) == 1);
 		CHECK(vibefs_ic_get(m->mnt_ictx, ino, &ic) == 0);
+		/* A put that is not the last one registers nothing. */
+		vibefs_ic_ref(ic);
 		CHECK(vibefs_ic_put(ic) == 0);
+		CHECK(vibefs_ictx_count(m->mnt_ictx) == 1);
+		/* The last one frees the copy: no delete, no write, no leak. */
+		CHECK(vibefs_ic_put(ic) == 0);
+		CHECK(vibefs_ictx_count(m->mnt_ictx) == 0);
+		CHECK(olist_count(m) == 1);
 		/* Still there: a second get finds the same data. */
 		CHECK(vibefs_ic_get(m->mnt_ictx, ino, &ic) == 0);
 		CHECK(matches(ic, &mo));
 		CHECK(vibefs_ic_put(ic) == 0);
+		CHECK(vibefs_ictx_count(m->mnt_ictx) == 0);
+		CHECK(olist_count(m) == 1);
+		CHECK(wdev_writes(ti.w[0]) == w0);
 		CHECK(vibefs_unmount(m) == 0);
+		CHECK(wdev_writes(ti.w[0]) == w0);
 	}
 
 	CHECK(mnt(VIBEFS_MNT_FORCE, &m) == 0);
@@ -1741,6 +1781,21 @@ test_orphans(void)
 		CHECK(vibefs_ic_orphan(ics[i]) == 0);
 	}
 	CHECK(olist_count(m) == 200);
+	/*
+	 * The list is a system file: its blocks count its tree nodes, so
+	 * the count grows with the records, and the check agrees.
+	 */
+	settle(m);
+	{
+		struct vibefs_inode od;
+		vibefs_ino_t oino = vibefs_le64_get(
+		    &m->mnt_fs->fs_sb.sb_orphans);
+
+		CHECK(disk_inode(oino, &od) == VIBEFS_CHK_OK);
+		CHECK(vibefs_le64_get(&od.i_blocks) >= 2);
+		CHECK(vibefs_le64_get(&od.i_blocks) <= 40);
+		CHECK(fs_problems() == 0);
+	}
 	for (i = 0; i < 200; i += 2)
 		CHECK(vibefs_ic_put(ics[i]) == 0);
 	CHECK(olist_count(m) == 100);
@@ -1749,6 +1804,16 @@ test_orphans(void)
 	for (i = 1; i < 200; i += 2)
 		CHECK(vibefs_ic_put(ics[i]) == 0);
 	CHECK(olist_count(m) == 0);
+	/* Empty again: the nodes went back, the check still agrees. */
+	settle(m);
+	{
+		struct vibefs_inode od;
+
+		CHECK(disk_inode(vibefs_le64_get(&m->mnt_fs->fs_sb.sb_orphans),
+		    &od) == VIBEFS_CHK_OK);
+		CHECK(vibefs_le64_get(&od.i_blocks) <= 1);
+		CHECK(fs_problems() == 0);
+	}
 	CHECK(vibefs_unmount(m) == 0);
 	CHECK(fs_problems() == 0);
 	free(mo.d);
@@ -2081,16 +2146,13 @@ patch_dmg(struct vibefs_inode *di, void *arg)
 	case 7:		/* link count */
 		vibefs_le32_set(&di->i_nlink, 2);
 		break;
+	case 8:		/* second extent unwritten, ending v past the largest */
+		e = &di->i_u.ext.ie_ext[1];
+		vibefs_le32_set(&e->e_flags, VIBEFS_EXT_UNWRITTEN);
+		vibefs_le64_set(&e->e_off, VIBEFS_EXT_OFF_MAX -
+		    vibefs_le32_get(&e->e_len) + d->v);
+		break;
 	}
-}
-
-static void
-count_report(void *arg, const char *problem)
-{
-	unsigned *n = arg;
-
-	(void)problem;
-	(*n)++;
 }
 
 /* A file linked in the root, damaged on the disk; problems found. */
@@ -2134,7 +2196,10 @@ dmg_case(int kind, uint64_t v, int shape)
 		timg_close(&ti);
 		return -1;
 	}
-	CHECK(vibefs_check(fs, count_report, &n, &np) == 0);
+	nprobs = 0;
+	quiet_report = 1;
+	CHECK(vibefs_check(fs, report, &n, &np) == 0);
+	quiet_report = 0;
 	vibefs_fs_close(fs);
 	timg_close(&ti);
 	return (int)n;
@@ -2145,15 +2210,31 @@ test_damage(void)
 {
 	/* No damage: nothing. */
 	CHECK(dmg_case(-1, 0, 1) == 0);
-	/* A written extent past the end of the file. */
-	CHECK(dmg_case(0, 1000, 1) > 0);
-	CHECK(dmg_case(1, 0, 1) > 0);
-	CHECK(dmg_case(2, 0, 0) > 0);
-	CHECK(dmg_case(3, 0, 1) > 0);
-	CHECK(dmg_case(4, 0, 1) > 0);
-	CHECK(dmg_case(5, 0, 1) > 0);
-	CHECK(dmg_case(6, 0, 1) > 0);
-	CHECK(dmg_case(7, 0, 1) > 0);
+	/*
+	 * A written extent past the end of the file. The second extent
+	 * is the data block that holds byte 1000000: block 240 with
+	 * 64 KiB data blocks, so the size must cover it by one byte.
+	 */
+	CHECK(dmg_case(0, 1000, 1) > 0 && said("written extent beyond the "
+	    "end of the file"));
+	CHECK(dmg_case(0, 240 * 4096, 1) > 0 && said("written extent beyond "
+	    "the end of the file"));
+	CHECK(dmg_case(0, 240 * 4096 + 1, 1) == 0);
+	CHECK(dmg_case(0, 1000000, 1) == 0);
+	/* The largest size is fine, one more is not (and breaks no extent). */
+	CHECK(dmg_case(0, VIBEFS_FILE_SIZE_MAX, 1) == 0);
+	CHECK(dmg_case(4, 0, 1) > 0 && said("size above the largest file"));
+	/* An unwritten extent may end exactly at the largest offset. */
+	CHECK(dmg_case(8, 0, 1) == 0);
+	CHECK(dmg_case(8, 16, 1) > 0 && said("extent beyond the largest "
+	    "file"));
+	CHECK(dmg_case(1, 0, 1) > 0 && said("says") && said("blocks, uses"));
+	CHECK(dmg_case(2, 0, 0) > 0 && said("blocks, uses 0"));
+	CHECK(dmg_case(3, 0, 1) > 0 && said("not aligned to the data block"));
+	CHECK(dmg_case(5, 0, 1) > 0 && said("extent flags"));
+	CHECK(dmg_case(6, 0, 1) > 0 && said("extent beyond the largest "
+	    "file"));
+	CHECK(dmg_case(7, 0, 1) > 0 && said("nlink 2, named by 1 entries"));
 }
 
 /* What the check accepts: unwritten blocks past the end, and orphans. */
@@ -2228,7 +2309,9 @@ test_check_orphans(void)
 	CHECK(orphan_case(0, VIBEFS_ORPHAN_TRUNCATE) == 0);
 	/* Deleting a file that has a link is not, nor truncating a directory. */
 	CHECK(orphan_case(0, VIBEFS_ORPHAN_DELETE) > 0);
+	CHECK(said("to be deleted but has 1 links"));
 	CHECK(orphan_case(1, VIBEFS_ORPHAN_TRUNCATE) > 0);
+	CHECK(said("truncation of a file that is not regular"));
 }
 
 /*
@@ -2696,6 +2779,701 @@ test_small_edges(void)
 	timg_close(&ti);
 }
 
+/*
+ * Truncation and fallocate change the extents, so they take the file's
+ * lock for writing: with several of each, and writers and readers, on one
+ * file, nothing may tear (a reader sees data or zeros, the check finds
+ * nothing wrong afterwards).
+ */
+#define TT_OPS		250
+#define TT_THREADS	8
+
+struct tt {
+	vibefs_thread_t	t;
+	struct vibefs_ic *ic;
+	int		role;
+	uint64_t	rs;
+	unsigned	errors;
+};
+
+static void
+tt_main(void *arg)
+{
+	struct tt *w = arg;
+	uint8_t buf[4096], rb[20000];
+	size_t done, i;
+	unsigned n, ops = w->role == 3 ? 4 * TT_OPS : TT_OPS;
+	uint64_t r;
+
+	memset(buf, 0x77, sizeof(buf));
+	for (n = 0; n < ops; n++) {
+		w->rs = w->rs * 6364136223846793005ull + 1442695040888963407ull;
+		r = w->rs >> 20;
+		switch (w->role) {
+		case 0:
+			if (vibefs_ic_truncate(w->ic, r % 600000) != 0)
+				w->errors++;
+			break;
+		case 1:
+			if (vibefs_ic_fallocate(w->ic, r % 300000,
+			    1 + (r >> 20) % 200000,
+			    (r >> 41) & 1 ? VIBEFS_FALLOC_KEEP_SIZE : 0) != 0)
+				w->errors++;
+			break;
+		case 2:
+			if (vibefs_ic_write(w->ic, (r % 120) * 4096, buf,
+			    sizeof(buf), &done) != 0 || done != sizeof(buf))
+				w->errors++;
+			break;
+		default:
+			if (vibefs_ic_read(w->ic, r % 500000, rb, sizeof(rb),
+			    &done) != 0) {
+				w->errors++;
+				break;
+			}
+			for (i = 0; i < done; i++)
+				if (rb[i] != 0 && rb[i] != 0x77)
+					w->errors++;
+			break;
+		}
+	}
+}
+
+static void
+test_trunc_threads(void)
+{
+	struct vibefs_mount *m;
+	struct vibefs_ic *ic;
+	struct tt ws[TT_THREADS];
+	struct vibefs_iattr a;
+	uint8_t *buf;
+	size_t done, i;
+	unsigned k;
+
+	timg_make(&ti, "ino-truncthreads", 1, 600 * MIB, 0);
+	CHECK(mnt(0, &m) == 0);
+	if (m == NULL) {
+		timg_close(&ti);
+		return;
+	}
+	ic = mkf(m);
+	link_root(m, "f", ic);
+	buf = malloc(4096 * 40);
+	CHECK(buf != NULL);
+	if (buf == NULL) {
+		timg_close(&ti);
+		return;
+	}
+	memset(buf, 0x77, 4096);
+	/* Start with an extent tree. */
+	for (k = 0; k < 40; k++)
+		CHECK(vibefs_ic_write(ic, (uint64_t)k * 8192, buf, 4096,
+		    &done) == 0);
+	CHECK(fmt_of(ic) == VIBEFS_IFMT_EXTTREE);
+	for (k = 0; k < TT_THREADS; k++) {
+		ws[k].ic = ic;
+		ws[k].role = (int)(k % 4);
+		ws[k].rs = 77 + k;
+		ws[k].errors = 0;
+		CHECK(vibefs_thread_create(&ws[k].t, tt_main, &ws[k],
+		    "ino-tt") == 0);
+	}
+	for (k = 0; k < TT_THREADS; k++) {
+		vibefs_thread_join(&ws[k].t);
+		CHECK(ws[k].errors == 0);
+	}
+	/* What is left is data and zeros, up to the size. */
+	vibefs_ic_getattr(ic, &a);
+	free(buf);
+	buf = malloc(a.ia_size + 1);
+	CHECK(buf != NULL);
+	if (buf != NULL) {
+		CHECK(vibefs_ic_read(ic, 0, buf, (size_t)a.ia_size + 1,
+		    &done) == 0 && done == a.ia_size);
+		for (i = 0; i < done; i++)
+			if (buf[i] != 0 && buf[i] != 0x77) {
+				CHECK(0);
+				break;
+			}
+		free(buf);
+	}
+	CHECK(vibefs_ic_put(ic) == 0);
+	CHECK(vibefs_unmount(m) == 0);
+	CHECK(fs_problems() == 0);
+	timg_close(&ti);
+}
+
+/*
+ * Getting an inode while it is deleted: some threads get (by number, and
+ * with the generation) the file that the main thread creates, uses and
+ * drops. Each get must give the file or a clean error, and the last put,
+ * wherever it happens, deletes it. Nothing is left behind.
+ */
+#define GD_N		3
+#define GD_ROUNDS	200
+
+struct gd {
+	vibefs_thread_t	t;
+	struct vibefs_mount *m;
+	volatile vibefs_ino_t *cur;
+	volatile uint64_t *gen;
+	volatile int	*stop;
+	volatile unsigned got, gone;
+	unsigned	bad;
+};
+
+static void
+getter(void *arg)
+{
+	struct gd *g = arg;
+	struct vibefs_ic *ic;
+	struct vibefs_iattr a;
+	uint8_t buf[64];
+	size_t done;
+	vibefs_ino_t ino;
+	unsigned n = 0;
+	int error;
+
+	while (!*g->stop) {
+		ino = *g->cur;
+		if (ino == 0)
+			continue;
+		if (n++ & 1)
+			error = vibefs_ic_get(g->m->mnt_ictx, ino, &ic);
+		else
+			error = vibefs_ic_get_gen(g->m->mnt_ictx, ino,
+			    *g->gen, &ic);
+		if (error == 0) {
+			vibefs_ic_getattr(ic, &a);
+			if (a.ia_ino != ino)
+				g->bad++;
+			if (vibefs_ic_read(ic, 0, buf, sizeof(buf),
+			    &done) != 0)
+				g->bad++;
+			if (vibefs_ic_put(ic) != 0)
+				g->bad++;
+			g->got++;
+		} else if (error == ENOENT || error == ESTALE) {
+			g->gone++;
+		} else {
+			g->bad++;
+		}
+	}
+}
+
+static void
+test_get_delete_race(void)
+{
+	struct vibefs_mount *m;
+	struct vibefs_ic *ic;
+	struct vibefs_iattr a;
+	struct gd gs[GD_N];
+	volatile vibefs_ino_t cur = 0;
+	volatile uint64_t gen = 0;
+	volatile int stop = 0;
+	uint8_t buf[9000];
+	size_t done;
+	unsigned i, k, g0, spin, reused = 0;
+	vibefs_ino_t last = 0;
+	uint64_t fb0;
+
+	timg_make(&ti, "ino-getdel", 1, 600 * MIB, 0);
+	CHECK(mnt(0, &m) == 0);
+	if (m == NULL) {
+		timg_close(&ti);
+		return;
+	}
+	settle(m);
+	fb0 = free_blocks(m);
+	memset(buf, 9, sizeof(buf));
+	for (k = 0; k < GD_N; k++) {
+		memset(&gs[k], 0, sizeof(gs[k]));
+		gs[k].m = m;
+		gs[k].cur = &cur;
+		gs[k].gen = &gen;
+		gs[k].stop = &stop;
+		CHECK(vibefs_thread_create(&gs[k].t, getter, &gs[k],
+		    "ino-getter") == 0);
+	}
+	for (i = 0; i < GD_ROUNDS; i++) {
+		ic = mkf_ex(m, FILE_MODE, 0);
+		if (ic == NULL)
+			break;
+		vibefs_ic_getattr(ic, &a);
+		/* Small files stay inline, others have extents. */
+		CHECK(vibefs_ic_write(ic, 0, buf, i % 3 == 0 ? 50 : 9000,
+		    &done) == 0);
+		if (a.ia_ino == last)
+			reused++;
+		last = a.ia_ino;
+		gen = a.ia_gen;
+		cur = a.ia_ino;
+		/* Wait for a getter to hold it, for a while. */
+		g0 = 0;
+		for (k = 0; k < GD_N; k++)
+			g0 += gs[k].got + gs[k].gone;
+		for (spin = 0; spin < 2000000; spin++) {
+			unsigned g1 = 0;
+
+			for (k = 0; k < GD_N; k++)
+				g1 += gs[k].got + gs[k].gone;
+			if (g1 > g0 + 2)
+				break;
+		}
+		/* The last put deletes (here, or in a getter). */
+		CHECK(vibefs_ic_put(ic) == 0);
+	}
+	stop = 1;
+	for (k = 0; k < GD_N; k++) {
+		vibefs_thread_join(&gs[k].t);
+		CHECK(gs[k].bad == 0);
+	}
+	CHECK(vibefs_ictx_count(m->mnt_ictx) == 0);
+	CHECK(olist_count(m) == 0);
+	settle(m);
+	/* No block is left; inode groups may stay. */
+	CHECK(free_blocks(m) >= fb0 - 8);
+	/* The number comes back: the old file handle is stale now. */
+	CHECK(reused > 0);
+	CHECK(vibefs_unmount(m) == 0);
+	CHECK(fs_problems() == 0);
+	timg_close(&ti);
+}
+
+/*
+ * Garbage in the count of the data area, behind a good checksum: the
+ * limits are exact. 13 extents and 312 bytes of directory entries fit
+ * the inode, one more does not.
+ */
+struct vcount {
+	int		dir;
+	uint32_t	v;
+};
+
+static void
+patch_count(struct vibefs_inode *di, void *arg)
+{
+	struct vcount *c = arg;
+
+	if (!c->dir) {
+		di->i_format = VIBEFS_IFMT_EXTENTS;
+		vibefs_le16_set(&di->i_u.ext.ie_count, (uint16_t)c->v);
+	} else {
+		vibefs_le16_set(&di->i_mode, VIBEFS_S_IFDIR | 0755);
+		di->i_format = VIBEFS_IFMT_DIRINLINE;
+		vibefs_le16_set(&di->i_u.dir.id_used, (uint16_t)c->v);
+	}
+}
+
+static int
+get_patched(vibefs_ino_t ino, int dir, uint32_t v)
+{
+	struct vcount c;
+	struct vibefs_mount *m;
+	struct vibefs_ic *ic = NULL;
+	int error;
+
+	c.dir = dir;
+	c.v = v;
+	patch_inode(ino, patch_count, &c);
+	CHECK(mnt(0, &m) == 0);
+	if (m == NULL)
+		return -1;
+	error = vibefs_ic_get(m->mnt_ictx, ino, &ic);
+	CHECK((error == 0) == (ic != NULL));
+	CHECK(vibefs_ictx_count(m->mnt_ictx) == (ic != NULL ? 1u : 0u));
+	if (ic != NULL)
+		CHECK(vibefs_ic_put(ic) == 0);
+	CHECK(vibefs_unmount(m) == 0);
+	return error;
+}
+
+static void
+test_validate_counts(void)
+{
+	struct vibefs_mount *m;
+	struct vibefs_ic *ic;
+	vibefs_ino_t ino;
+	uint32_t dmax = (uint32_t)sizeof(((struct vibefs_inode *)0)
+	    ->i_u.dir.id_data);
+
+	timg_make(&ti, "ino-validate", 1, 600 * MIB, 0);
+	CHECK(mnt(0, &m) == 0);
+	if (m == NULL) {
+		timg_close(&ti);
+		return;
+	}
+	ic = mkf(m);
+	ino = vibefs_ic_ino(ic);
+	CHECK(vibefs_ic_put(ic) == 0);
+	CHECK(vibefs_unmount(m) == 0);
+	CHECK(get_patched(ino, 0, 0) == 0);
+	CHECK(get_patched(ino, 0, VIBEFS_INO_EXTENTS_MAX) == 0);
+	CHECK(get_patched(ino, 0, VIBEFS_INO_EXTENTS_MAX + 1) == EBADMSG);
+	CHECK(get_patched(ino, 0, 0xffff) == EBADMSG);
+	CHECK(get_patched(ino, 0, 0x8000) == EBADMSG);
+	CHECK(get_patched(ino, 0, VIBEFS_INO_EXTENTS_MAX) == 0);
+	CHECK(get_patched(ino, 1, 0) == 0);
+	CHECK(get_patched(ino, 1, dmax) == 0);
+	CHECK(get_patched(ino, 1, dmax + 1) == EBADMSG);
+	CHECK(get_patched(ino, 1, 0xffff) == EBADMSG);
+	timg_close(&ti);
+}
+
+/*
+ * With 64 KiB data blocks, what is past the end of the file inside the
+ * last data block reads as zeros after every way of growing, even when
+ * the blocks there still hold the old data.
+ */
+static void
+test_tail64(void)
+{
+	struct vibefs_mount *m;
+	struct vibefs_ic *ic;
+	struct model mo;
+	vibefs_ino_t ino;
+	unsigned k;
+
+	timg_make_ex(&ti, "ino-tail64", 1, 600 * MIB, 0, 16);
+	CHECK(mnt(0, &m) == 0);
+	if (m == NULL) {
+		timg_close(&ti);
+		return;
+	}
+	mo_init(&mo, 4 * MIB);
+	ic = mkf(m);
+	ino = vibefs_ic_ino(ic);
+	link_root(m, "f", ic);
+	for (k = 0; k < 4; k++) {
+		/* Two full data blocks of data. */
+		do_write(ic, &mo, 0, 131072, 20 + k);
+		CHECK(fmt_of(ic) != VIBEFS_IFMT_INLINE);
+		/* Inside a block, then on the boundary of a block. */
+		do_trunc(ic, &mo, k < 2 ? 3 * 4096 + 10 : 3 * 4096);
+		CHECK(matches(ic, &mo));
+		switch (k) {
+		case 0:		/* growing with truncate */
+			do_trunc(ic, &mo, 131072);
+			break;
+		case 1:		/* growing with a write past the gap */
+			do_write(ic, &mo, 100000, 10, 4);
+			break;
+		case 2:		/* growing with fallocate */
+			CHECK(vibefs_ic_fallocate(ic, 0, 131072, 0) == 0);
+			mo.size = 131072;
+			break;
+		default:	/* a write that ends in the middle of the gap */
+			do_write(ic, &mo, 3 * 4096 + 5, 20, 5);
+			do_trunc(ic, &mo, 70000);
+			break;
+		}
+		CHECK(matches(ic, &mo));
+		/* And on the disk, after a new mount. */
+		CHECK(vibefs_ic_put(ic) == 0);
+		CHECK(vibefs_unmount(m) == 0);
+		CHECK(mnt(0, &m) == 0);
+		if (m == NULL)
+			break;
+		CHECK(vibefs_ic_get(m->mnt_ictx, ino, &ic) == 0);
+		if (ic == NULL)
+			break;
+		CHECK(matches(ic, &mo));
+		do_trunc(ic, &mo, 0);
+	}
+	if (m != NULL) {
+		if (ic != NULL)
+			CHECK(vibefs_ic_put(ic) == 0);
+		CHECK(vibefs_unmount(m) == 0);
+		CHECK(fs_problems() == 0);
+	}
+	free(mo.d);
+	timg_close(&ti);
+}
+
+/*
+ * A read that crosses a hole into an extent that cannot be read returns
+ * what came before it; a read that starts there gets the error.
+ */
+static void
+test_partial_read(void)
+{
+	struct vibefs_mount *m;
+	struct vibefs_ic *ic;
+	struct model mo;
+	vibefs_ino_t ino;
+	vibefs_baddr_t a1;
+	uint8_t *buf;
+	size_t done;
+	int error;
+
+	timg_make(&ti, "ino-partial", 1, 600 * MIB, 0);
+	CHECK(mnt(0, &m) == 0);
+	if (m == NULL) {
+		timg_close(&ti);
+		return;
+	}
+	mo_init(&mo, MIB);
+	buf = malloc(41 * BS);
+	CHECK(buf != NULL);
+	ic = mkf(m);
+	ino = vibefs_ic_ino(ic);
+	link_root(m, "f", ic);
+	do_write(ic, &mo, 0, BS, 1);
+	do_write(ic, &mo, 40 * BS, BS, 2);
+	CHECK(fmt_of(ic) == VIBEFS_IFMT_EXTENTS);
+	settle(m);
+	a1 = file_addr(ino, 40);
+	CHECK(a1 != 0);
+	if (buf != NULL && a1 != 0) {
+		fail_blocks(m->mnt_fs, a1, 1, 0, 1);
+		/* Block, hole, and then the block that fails. */
+		done = 77;
+		error = vibefs_ic_read(ic, 0, buf, 41 * BS, &done);
+		CHECK(error == 0 && done == 40 * BS);
+		CHECK(memcmp(buf, mo.d, 40 * BS) == 0);
+		/* Starting in the hole, one byte before the block. */
+		done = 77;
+		error = vibefs_ic_read(ic, 40 * BS - 1, buf, 100, &done);
+		CHECK(error == 0 && done == 1 && buf[0] == 0);
+		/* Starting at the block: the error. */
+		done = 77;
+		error = vibefs_ic_read(ic, 40 * BS, buf, BS, &done);
+		CHECK(error == EIO && done == 0);
+		fail_blocks(m->mnt_fs, a1, 1, 0, 0);
+		CHECK(matches(ic, &mo));
+		/* Now the first block fails: nothing at all. */
+		fail_blocks(m->mnt_fs, file_addr(ino, 0), 1, 0, 1);
+		done = 77;
+		error = vibefs_ic_read(ic, 0, buf, 41 * BS, &done);
+		CHECK(error == EIO && done == 0);
+		fail_blocks(m->mnt_fs, file_addr(ino, 0), 1, 0, 0);
+		CHECK(matches(ic, &mo));
+	}
+	free(buf);
+	CHECK(vibefs_ic_put(ic) == 0);
+	CHECK(vibefs_unmount(m) == 0);
+	CHECK(fs_problems() == 0);
+	free(mo.d);
+	timg_close(&ti);
+}
+
+/*
+ * Creating an inode while any one read or write of the device fails
+ * (found by running it once with a trace): the error comes back, and
+ * the inode is not left in use in its group.
+ */
+static int
+cold_mount(struct vibefs_mount **mp)
+{
+	return mnt_cache(0, (uint64_t)VIBEFS_CACHE_BLOCKS_MIN * BS, mp);
+}
+
+static int
+create_trial(int writes, uint64_t off, int arm, uint64_t *rt, unsigned *nrt,
+    uint64_t *wt, unsigned *nwt)
+{
+	struct vibefs_mount *m;
+	struct vibefs_icreate cr;
+	struct vibefs_ic *ic = NULL;
+	struct vibefs_iattr a;
+	int error, level = vibefs_user_log_level;
+
+	CHECK(cold_mount(&m) == 0);
+	if (m == NULL)
+		return -1;
+	vibefs_user_log_level = -1;
+	if (arm) {
+		if (writes)
+			wdev_set_fail_range(ti.w[0], 1, off, off + 1);
+		else
+			wdev_set_read_fail(ti.w[0], 1, off, off + 1);
+	} else
+		wdev_trace(ti.w[0], 1);
+	memset(&cr, 0, sizeof(cr));
+	cr.cr_near = ROOT_INO;
+	cr.cr_mode = FILE_MODE;
+	cr.cr_nlink = 1;
+	cr.cr_parent = ROOT_INO;
+	error = vibefs_ic_create(m->mnt_ictx, &cr, &ic);
+	CHECK((error == 0) == (ic != NULL));
+	if (!arm) {
+		wdev_trace(ti.w[0], 0);
+		*nrt = ti.w[0]->w_nrtrace;
+		*nwt = ti.w[0]->w_nwtrace;
+		memcpy(rt, ti.w[0]->w_rtrace, *nrt * sizeof(*rt));
+		memcpy(wt, ti.w[0]->w_wtrace, *nwt * sizeof(*wt));
+		CHECK(error == 0);
+	} else {
+		wdev_set_fail_range(ti.w[0], 0, 0, 0);
+		wdev_set_read_fail(ti.w[0], 0, 0, 0);
+		CHECK(error == 0 || error == EIO);
+	}
+	vibefs_user_log_level = level;
+	/* A file that was made is not linked: let it go. */
+	if (ic != NULL) {
+		memset(&a, 0, sizeof(a));
+		CHECK(vibefs_ic_setattr(ic, VIBEFS_IA_NLINK, &a) == 0);
+		CHECK(vibefs_ic_put(ic) == 0);
+	}
+	CHECK(vibefs_ictx_count(m->mnt_ictx) == 0);
+	CHECK(vibefs_mount_sync(m) == 0);
+	CHECK(vibefs_unmount(m) == 0);
+	if (fs_problems() != 0) {
+		fprintf(stderr, "create: %s at %#llx gave %d\n", writes ?
+		    "write" : "read", (unsigned long long)off, error);
+		CHECK(0);
+	}
+	return error;
+}
+
+static void
+test_create_eio(void)
+{
+	uint64_t rt[WDEV_TRACE_MAX], wt[WDEV_TRACE_MAX];
+	uint64_t ru[WDEV_TRACE_MAX], wu[WDEV_TRACE_MAX];
+	uint64_t xr[WDEV_TRACE_MAX], xw[WDEV_TRACE_MAX];
+	unsigned nrt, nwt, nru = 0, nwu = 0, xnr, xnw, i, j, failed = 0;
+
+	timg_make(&ti, "ino-createeio", 1, 600 * MIB, 0);
+	CHECK(create_trial(0, 0, 0, rt, &nrt, wt, &nwt) == 0);
+	for (i = 0; i < nrt; i++) {
+		for (j = 0; j < nru && ru[j] != rt[i]; j++)
+			;
+		if (j == nru)
+			ru[nru++] = rt[i];
+	}
+	for (i = 0; i < nwt; i++) {
+		for (j = 0; j < nwu && wu[j] != wt[i]; j++)
+			;
+		if (j == nwu)
+			wu[nwu++] = wt[i];
+	}
+	CHECK(nru > 0 && nwu > 0);
+	for (i = 0; i < nru; i++)
+		if (create_trial(0, ru[i], 1, xr, &xnr, xw, &xnw) != 0)
+			failed++;
+	for (i = 0; i < nwu; i++)
+		if (create_trial(1, wu[i], 1, xr, &xnr, xw, &xnw) != 0)
+			failed++;
+	/* A read that fails reaches the caller at least once. */
+	CHECK(failed > 0);
+	timg_close(&ti);
+}
+
+/*
+ * The file lock, deterministically: while one operation is inside a
+ * (slowed) device write or read, another that changes the file must not
+ * get in, and one that only reads must not get in during a change.
+ * Truncation and fallocate take the lock for writing, so they wait for a
+ * reader that is in the middle of a read; one that took it for reading
+ * would not wait. (A shrink also holds the inode's own lock for its
+ * device write, so a reader would wait for that anyway: the readers are
+ * made the slow side.)
+ */
+struct hold {
+	vibefs_thread_t	t;
+	struct vibefs_ic *ic;
+	int		a;	/* 0: write, 1: shrink in a block, 2: read */
+	volatile int	done;
+	int		error;
+};
+
+static void
+hold_a(void *arg)
+{
+	struct hold *h = arg;
+	uint8_t buf[16 * BS];
+	size_t done;
+
+	memset(buf, 0x31, sizeof(buf));
+	if (h->a == 0)
+		h->error = vibefs_ic_write(h->ic, 0, buf, BS, &done);
+	else if (h->a == 1)
+		h->error = vibefs_ic_truncate(h->ic, 3 * BS + 100);
+	else
+		h->error = vibefs_ic_read(h->ic, 0, buf, sizeof(buf), &done);
+	h->done = 1;
+}
+
+/* b: 0 truncate, 1 fallocate, 2 read (none of them writes the device). */
+static void
+hold_case(int a, int b)
+{
+	struct vibefs_mount *m;
+	struct vibefs_ic *ic;
+	struct hold h;
+	uint8_t buf[BS], big[16 * BS];
+	size_t done;
+	unsigned base, spin;
+	int error = 0;
+
+	timg_make(&ti, "ino-hold", 1, 600 * MIB, 0);
+	CHECK(mnt(0, &m) == 0);
+	if (m == NULL) {
+		timg_close(&ti);
+		return;
+	}
+	ic = mkf(m);
+	link_root(m, "f", ic);
+	memset(big, 0x55, sizeof(big));
+	CHECK(vibefs_ic_write(ic, 0, big, sizeof(big), &done) == 0);
+	CHECK(fmt_of(ic) != VIBEFS_IFMT_INLINE);
+	settle(m);
+	memset(&h, 0, sizeof(h));
+	h.ic = ic;
+	h.a = a;
+	base = a == 2 ? wdev_rslow(ti.w[0]) : wdev_slow(ti.w[0]);
+	if (a == 2)
+		wdev_set_rdelay(ti.w[0], 300);
+	else
+		wdev_set_delay(ti.w[0], 300);
+	CHECK(vibefs_thread_create(&h.t, hold_a, &h, "ino-hold") == 0);
+	/* Wait until it is inside the device operation (so it has the lock). */
+	for (spin = 0; spin < 5000 && (a == 2 ? wdev_rslow(ti.w[0]) :
+	    wdev_slow(ti.w[0])) == base; spin++)
+		usleep(1000);
+	CHECK((a == 2 ? wdev_rslow(ti.w[0]) : wdev_slow(ti.w[0])) != base);
+	switch (b) {
+	case 0:
+		error = vibefs_ic_truncate(ic, 8 * BS);
+		break;
+	case 1:
+		error = vibefs_ic_fallocate(ic, 0, 24 * BS,
+		    VIBEFS_FALLOC_KEEP_SIZE);
+		break;
+	default:
+		wdev_set_rdelay(ti.w[0], 0);
+		error = vibefs_ic_read(ic, 0, buf, sizeof(buf), &done);
+		break;
+	}
+	CHECK(error == 0);
+	/* It returned: the other operation is done (give it a moment). */
+	usleep(40000);
+	if (!h.done)
+		fprintf(stderr, "hold: case %d/%d got in during the operation\n",
+		    a, b);
+	CHECK(h.done);
+	wdev_set_delay(ti.w[0], 0);
+	wdev_set_rdelay(ti.w[0], 0);
+	vibefs_thread_join(&h.t);
+	CHECK(h.error == 0);
+	CHECK(vibefs_ic_put(ic) == 0);
+	CHECK(vibefs_unmount(m) == 0);
+	CHECK(fs_problems() == 0);
+	timg_close(&ti);
+}
+
+static void
+test_hold(void)
+{
+	hold_case(0, 0);
+	hold_case(0, 1);
+	hold_case(0, 2);
+	hold_case(1, 2);
+	hold_case(2, 0);
+	hold_case(2, 1);
+}
+
 int
 main(void)
 {
@@ -2724,5 +3502,12 @@ main(void)
 	test_put_race();
 	test_trunc_fail();
 	test_small_edges();
+	test_trunc_threads();
+	test_get_delete_race();
+	test_validate_counts();
+	test_tail64();
+	test_partial_read();
+	test_create_eio();
+	test_hold();
 	return TEST_DONE("test_inode");
 }

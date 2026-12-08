@@ -70,6 +70,23 @@ struct vibefs_ictx {
 	unsigned	ix_ndirty;
 	vibefs_mutex_t	ix_orphan_lock;
 	vibefs_ino_t	ix_orphan_ino;
+	/*
+	 * Names: taken shared by lookup and readdir, exclusive by every
+	 * operation that changes a directory (vibefs_dir.c). The outermost
+	 * lock of the layer.
+	 */
+	vibefs_rwlock_t	ix_nslock;
+	/*
+	 * Fault injection for the tests of vibefs_dir.c, under ix_nslock
+	 * taken exclusive. Every change to a directory and every change
+	 * to the inode of a file is a step, numbered from 0 as ix_fail_step
+	 * counts them; bit k of ix_fail_pre makes step k (a directory
+	 * change) fail with EIO before it changes anything, and bit k of
+	 * ix_fail_store makes the store of the inode of step k report EIO.
+	 */
+	unsigned	ix_fail_step;
+	unsigned	ix_fail_pre;
+	unsigned	ix_fail_store;
 };
 
 /* Writes ic_di to the cache; ic_lock held. */

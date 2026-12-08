@@ -127,6 +127,12 @@ int	vibefs_alloc_inode(struct vibefs_alloc *a, vibefs_ino_t near,
 	    struct vibefs_inode *ino);
 /* Writes the free form of the inode; an empty group returns its space. */
 int	vibefs_alloc_free_inode(struct vibefs_alloc *a, vibefs_ino_t ino);
+/*
+ * Gives back an inode that vibefs_alloc_inode handed out and the caller
+ * never wrote (its block still has the free inode): no I/O on the block,
+ * so it works when the block cannot be read.
+ */
+int	vibefs_alloc_abandon_inode(struct vibefs_alloc *a, vibefs_ino_t ino);
 
 /*
  * Writes into the cache the free summary entries that changed (a

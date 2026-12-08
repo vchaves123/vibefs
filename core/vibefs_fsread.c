@@ -31,6 +31,7 @@
 #include "vibefs_gpt.h"
 #include "vibefs_label.h"
 #include "vibefs_meta.h"
+#include "vibefs_siphash.h"
 #include "vibefs_uuid.h"
 
 int
@@ -98,6 +99,14 @@ vibefs_fs_probe_dev(struct vibefs_dev *dev, struct vibefs_fs_disk *fd,
 out:
 	vibefs_os_free(sb, 2 * sizeof(*sb));
 	return error;
+}
+
+uint64_t
+vibefs_fs_dirhash(const struct vibefs_fs *fs, const uint8_t *name, size_t len)
+{
+	if (fs->fs_dirhash_test != NULL)
+		return fs->fs_dirhash_test(name, len);
+	return vibefs_siphash24(fs->fs_sb.sb_hash_seed, name, len);
 }
 
 uint32_t

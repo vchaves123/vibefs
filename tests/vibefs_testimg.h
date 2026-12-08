@@ -52,6 +52,8 @@
 #define TI_MAXDISKS	3
 #define TI_MIB		(1ull << 20)
 
+#define WDEV_TRACE_MAX	512
+
 struct wdev {
 	struct vibefs_dev w_dev;
 	struct vibefs_dev *w_inner;
@@ -66,6 +68,14 @@ struct wdev {
 	/* Reads that touch [w_rlo, w_rhi) fail with EIO. */
 	int		w_rfail;
 	uint64_t	w_rlo, w_rhi;
+	/* Offsets of the reads and writes that were tried, while tracing. */
+	int		w_tracing;
+	unsigned	w_nrtrace, w_nwtrace;
+	/* Writes wait this long (ms) before they go on; w_slow counts them. */
+	unsigned	w_delay_ms, w_slow;
+	/* The same for reads. */
+	unsigned	w_rdelay_ms, w_rslow;
+	uint64_t	w_rtrace[WDEV_TRACE_MAX], w_wtrace[WDEV_TRACE_MAX];
 };
 
 static inline int
@@ -74,9 +84,19 @@ w_read(struct vibefs_dev *dev, uint64_t off, void *buf, size_t len)
 	struct wdev *w = dev->dv_priv;
 
 	int fail;
+	unsigned delay;
 
 	vibefs_mutex_lock(&w->w_lock);
+	delay = w->w_rdelay_ms;
+	if (delay != 0)
+		w->w_rslow++;
+	vibefs_mutex_unlock(&w->w_lock);
+	if (delay != 0)
+		usleep(delay * 1000u);
+	vibefs_mutex_lock(&w->w_lock);
 	fail = w->w_rfail && off < w->w_rhi && off + len > w->w_rlo;
+	if (w->w_tracing && w->w_nrtrace < WDEV_TRACE_MAX)
+		w->w_rtrace[w->w_nrtrace++] = off;
 	if (!fail)
 		w->w_reads++;
 	vibefs_mutex_unlock(&w->w_lock);
@@ -88,9 +108,19 @@ w_write(struct vibefs_dev *dev, uint64_t off, const void *buf, size_t len)
 {
 	struct wdev *w = dev->dv_priv;
 	int fail;
+	unsigned delay;
 
 	vibefs_mutex_lock(&w->w_lock);
+	delay = w->w_delay_ms;
+	if (delay != 0)
+		w->w_slow++;
+	vibefs_mutex_unlock(&w->w_lock);
+	if (delay != 0)
+		usleep(delay * 1000u);
+	vibefs_mutex_lock(&w->w_lock);
 	fail = w->w_fail && off >= w->w_flo && off < w->w_fhi;
+	if (w->w_tracing && w->w_nwtrace < WDEV_TRACE_MAX)
+		w->w_wtrace[w->w_nwtrace++] = off;
 	if (!fail)
 		w->w_writes++;
 	vibefs_mutex_unlock(&w->w_lock);
@@ -166,6 +196,59 @@ wdev_set_read_fail(struct wdev *w, int fail, uint64_t lo, uint64_t hi)
 	w->w_rlo = lo;
 	w->w_rhi = hi;
 	vibefs_mutex_unlock(&w->w_lock);
+}
+
+/* Starts (or stops) recording the offsets of reads and writes; starting clears the record. */
+static inline void
+wdev_trace(struct wdev *w, int on)
+{
+	vibefs_mutex_lock(&w->w_lock);
+	w->w_tracing = on;
+	if (on)
+		w->w_nrtrace = w->w_nwtrace = 0;
+	vibefs_mutex_unlock(&w->w_lock);
+}
+
+/* Every write waits ms before it is done (0: no wait). */
+static inline void
+wdev_set_delay(struct wdev *w, unsigned ms)
+{
+	vibefs_mutex_lock(&w->w_lock);
+	w->w_delay_ms = ms;
+	vibefs_mutex_unlock(&w->w_lock);
+}
+
+/* Every read waits ms before it is done (0: no wait). */
+static inline void
+wdev_set_rdelay(struct wdev *w, unsigned ms)
+{
+	vibefs_mutex_lock(&w->w_lock);
+	w->w_rdelay_ms = ms;
+	vibefs_mutex_unlock(&w->w_lock);
+}
+
+/* Reads that started waiting, since the device was made. */
+static inline unsigned
+wdev_rslow(struct wdev *w)
+{
+	unsigned n;
+
+	vibefs_mutex_lock(&w->w_lock);
+	n = w->w_rslow;
+	vibefs_mutex_unlock(&w->w_lock);
+	return n;
+}
+
+/* Writes that started waiting, since the device was made. */
+static inline unsigned
+wdev_slow(struct wdev *w)
+{
+	unsigned n;
+
+	vibefs_mutex_lock(&w->w_lock);
+	n = w->w_slow;
+	vibefs_mutex_unlock(&w->w_lock);
+	return n;
 }
 
 /* Every write and flush fails while fail is set. */
