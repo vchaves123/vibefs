@@ -29,7 +29,7 @@ Todos foram confirmados, exceto o R10, adiado. "Formato desde a 1" significa que
 | R06 | Capacidade | Diretórios com milhões de entradas, busca logarítmica e `readdir` estável durante alterações | 1 | Confirmado |
 | R07 | Capacidade | Vários discos, de tamanhos diferentes, num mesmo sistema de arquivos | 1 | Confirmado |
 | R08 | Integridade | Checksum CRC32C em todos os metadados, detectando blocos corrompidos, trocados ou de outro sistema de arquivos | 1 | Confirmado |
-| R09 | Integridade | Uma queda nunca deixa um bloco usado por dois arquivos nem um arquivo apontando para lixo | 2 (com o journal) | Confirmado |
+| R09 | Integridade | Uma queda nunca deixa um bloco usado por dois arquivos nem um arquivo apontando para lixo | 2 (com o journal); a liberação adiada de blocos já vale na 1 | Confirmado |
 | R10 | Integridade | `fsck` que verifica e repara | Depois | Adiado |
 | R11 | Semântica | POSIX completo: permissões, links físicos e simbólicos, dispositivos, FIFOs, sockets, `rename` atômico, arquivo apagado ainda aberto | 1 | Confirmado |
 | R12 | Semântica | Arquivos esparsos e pré-alocação (`posix_fallocate`) sem gravar zeros | 1 | Confirmado |
@@ -219,20 +219,41 @@ Para cada disco: `dev_uuid`, índice, tamanho e estado. O caminho (`/dev/wd1`) n
 
 - Mapa de bits por região, 1 bit por 4 KiB. Tamanho fixo, fácil de verificar e de casar com o journal de blocos.
 - A dica do maior trecho livre no cabeçalho evita varrer o mapa atrás de espaço contíguo.
-- Um bloco liberado só volta a ficar disponível depois que a transação que o liberou chegou ao disco (R09).
+- Um bloco liberado só volta a ficar disponível depois que a transação que o liberou chegou ao disco (R09). Na fase 1, sem journal, vale o `sync` (ver "Alocador").
 
 ### Inodes
 
 - Não há tabela fixa (R05). Os inodes nascem em grupos de 64, ou 32 KiB contíguos, alocados como qualquer outro bloco.
 - Cada região tem uma árvore de grupos: a chave é o início do grupo e o valor é uma máscara de 64 bits com os inodes livres.
 - Um grupo totalmente livre devolve o espaço à região.
-- Um grupo recriado começa a geração a partir do contador global do superbloco. Assim, um número de inode reaproveitado nunca repete uma geração antiga, e um cliente NFS com identificador velho recebe `ESTALE`.
+- Cada inode alocado recebe a geração do contador global do superbloco. Assim, um número de inode reaproveitado nunca repete uma geração antiga, e um cliente NFS com identificador velho recebe `ESTALE`.
+- O inode liberado fica no disco na forma livre (modo 0), com a mesma geração.
 
 ### Política do alocador
 
 - Diretório novo vai para a região com mais espaço livre.
 - Arquivos e seus inodes ficam na região do diretório pai, nos mesmos grupos de inodes, para manter tudo próximo.
 - Na fase 3, cada servidor aloca nas regiões que possui.
+
+### Alocador
+
+O alocador existe só na montagem de gravação e trabalha sobre o cache de metadados.
+
+- Busca de espaço: primeiro trecho livre a partir de um alvo, dando a volta na região. Se há trecho do tamanho pedido, ele é usado; senão, o maior trecho que não fique abaixo do mínimo pedido.
+- Escolha da região: primeiro a região do alvo. Se ela não tem o espaço, a região ativa com mais blocos livres; no empate, a de menor número.
+- Dados ocupam sempre blocos de dados inteiros e alinhados. Com bloco de dados maior que 4 KiB, um bloco de metadados vai primeiro para um bloco de dados já usado em parte, para não quebrar blocos de dados inteiros.
+- Para cada bloco do mapa de bits, o alocador guarda na memória quantos bits livres ele tem e pula os cheios sem lê-los.
+- Liberação adiada: um bloco liberado só fica livre depois do `sync` seguinte que gravou tudo, o que levou ao disco a mudança que deixou de apontar para ele. Exceção: um bloco alocado e liberado sem que nenhum bloco tenha ido ao disco nesse meio-tempo fica livre na hora, porque nada no disco pode apontar para ele.
+- Sem espaço, mas com blocos pendentes, o alocador faz um `sync` e tenta de novo.
+- Uma queda perde os blocos pendentes: ficam marcados em uso sem dono. É inofensivo, e `vibefsdebug check` aponta.
+- Geração de inodes: toda alocação de inode pega o próximo valor do contador global. O superbloco guarda um teto, reservado em lotes de 65536 (ajustável na montagem) e gravado nos rótulos antes que qualquer geração do lote seja entregue. Na desmontagem limpa, o superbloco guarda o próximo valor; depois de uma queda, o contador recomeça do teto.
+- Resumo de espaço livre: mantido na memória e gravado só no `sync` e na desmontagem. Numa montagem forçada depois de queda, é refeito a partir dos cabeçalhos das regiões.
+- Um cabeçalho de região que discorda do seu mapa de bits é corrigido a partir do mapa na primeira vez que a região é usada.
+- Os blocos que a árvore de grupos de inodes deixa de usar só são liberados depois que o cabeçalho da região, que aponta para a raiz nova, foi para o cache. Se o cabeçalho não pôde ser gravado, esses blocos ficam perdidos, como numa queda.
+- Um bloco do resumo de espaço livre danificado é refeito inteiro, a partir da memória, no `sync` seguinte.
+- Quando um grupo de inodes inteiro é devolvido, os blocos dele só são liberados depois que o cabeçalho da região foi para o cache, como os nós da árvore.
+- Erro de leitura ou de gravação ao mexer numa região: o erro passageiro (sem memória, falha de E/S) não marca a região como danificada, e a busca de espaço segue para a região seguinte; uma região cujos contadores não puderam ser lidos na montagem só é usada se nenhuma outra tiver espaço, e usá-la lê os contadores. A árvore de grupos é copy-on-write e só troca de raiz quando a mudança inteira termina, então uma mudança que falhou sem trocar a raiz não deixa a região danificada (podem sobrar blocos de nós já gravados, que um `vibefsdebug check` recupera). Uma mudança que precisa ser desfeita depois de feita (a geração não pôde ser dada, o inode não pôde ser gravado) é desfeita na árvore, e a região passa a apontar para a raiz que a árvore tem agora, com o cabeçalho regravado antes de os nós das duas mudanças serem liberados. Nó ilegível por estar danificado no disco, raiz que mudou numa mudança que falhou, desfazer que falha, ou mapa de bits que não volta ao que era: a região não é mais usada até a próxima montagem. Região achada danificada ao ser carregada entra na mesma conta. Os blocos que não puderam ser liberados ficam perdidos até um `vibefsdebug check`.
+- Travas: uma por região, que cobre cabeçalho, mapa de bits e árvore de grupos de inodes; uma global para o resumo e outra para o contador de gerações. O alocador nunca segura duas travas de região ao mesmo tempo.
 
 ## Inodes
 
@@ -533,6 +554,7 @@ O WAPBL do NetBSD (`vfs_wapbl.c`) serve de estudo sobre integração com o buffe
 - Interface só por cópia: ler e gravar um bloco inteiro, ler e gravar um inode. Quem chama nunca segura referência a um buffer do cache.
 - Na leitura do disco, o cache confere o checksum. Um bloco com cabeçalho danificado é recusado. Num bloco de inodes, cada slot é conferido sozinho: só o slot danificado é recusado, até ser regravado inteiro.
 - Gravar só marca o bloco como sujo; num bloco de inodes, marca o slot. Versão e checksum são calculados na ida ao disco: o bloco com cabeçalho é selado inteiro, com a versão aumentada; no bloco de inodes, só os slots sujos ganham versão nova e checksum, e os outros seguem como estão no disco.
+- A versão no cache nunca volta: quem grava uma cópia lida antes de outra gravação não baixa a versão que o cache já tem.
 - Despejo: sai primeiro o bloco limpo usado há mais tempo. Se só há sujos, o mais antigo é gravado e então sai.
 - Uma thread grava os blocos sujos a cada 5 segundos (ajustável). Também gravam o `sync`, a desmontagem e a falta de espaço no cache.
 - Cada lote vai em ordem de endereço e termina com flush de todos os discos.
@@ -549,9 +571,9 @@ Na montagem:
 3. A montagem só leitura não grava nada: nem rótulos, nem batimento, nem metadados.
 4. Sistema sujo, montagem de gravação: com `MULTIHOST`, primeiro a conferência do batimento (ver "Proteção multihost"); depois, recusa com mensagem que sugere montar só leitura ou rodar `vibefsdebug check`. `-f` força.
 5. Grava os rótulos como sujos, com geração +1, data e contagem de montagens e a máquina que montou. Só então começam o batimento e o cache.
-6. Se algo falha depois do passo 5, os rótulos voltam a limpo, porque nenhum metadado foi gravado.
+6. Se algo falha depois do passo 5, os rótulos voltam ao estado anterior, porque nenhum metadado foi gravado: limpo, ou sujo se a montagem foi forçada depois de uma queda.
 
-Na desmontagem: para a thread de gravação, grava todos os blocos sujos (ordem de endereço, flush), grava os rótulos limpos (geração +1) e só então para o batimento. Se alguma escrita falha, os rótulos ficam sujos e a desmontagem devolve o erro.
+Na desmontagem: para a thread de gravação, grava o resumo de espaço livre e todos os blocos sujos (ordem de endereço, flush), libera os blocos pendentes do alocador e grava de novo (repetindo enquanto algum `sync` ainda soltar blocos), grava os rótulos limpos (geração +1, com o próximo valor do contador de gerações de inodes) e só então para o batimento. Se alguma escrita falha, ou se o alocador perdeu blocos ou deixou uma região pela metade durante a montagem, os rótulos ficam sujos e a desmontagem devolve o erro.
 
 Ordem de escrita:
 
