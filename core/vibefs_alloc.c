@@ -109,7 +109,7 @@ struct vibefs_alloc {
 };
 
 static unsigned
-popcount64(uint64_t x)
+vibefs_popcount64(uint64_t x)
 {
 	unsigned n = 0;
 
@@ -121,7 +121,7 @@ popcount64(uint64_t x)
 }
 
 static unsigned
-ctz64(uint64_t x)
+vibefs_ctz64(uint64_t x)
 {
 	unsigned n = 0;
 
@@ -367,7 +367,7 @@ ig_count(void *arg, uint64_t key, const uint8_t *rec, unsigned size)
 	(void)key;
 	if (size != sizeof(struct vibefs_igroup_rec))
 		return EBADMSG;
-	*n += popcount64(vibefs_le64_get(&((const struct vibefs_igroup_rec *)
+	*n += vibefs_popcount64(vibefs_le64_get(&((const struct vibefs_igroup_rec *)
 	    (const void *)rec)->ig_free));
 	return 0;
 }
@@ -1345,7 +1345,7 @@ inode_in(struct vibefs_alloc *a, uint32_t r, uint32_t nearb,
 		error = ENOSPC;
 		goto out;
 	}
-	slot = ctz64(mask);
+	slot = vibefs_ctz64(mask);
 	nmask = mask & ~(1ull << slot);
 	before = t.bt_root;
 	error = tree_failed(a, g, r, &t, before, ig_set(&t, key, nmask, 0));
