@@ -79,6 +79,10 @@ struct vibefs_cache {
 	int		c_running, c_stop;
 	uint8_t		*c_stage;
 	struct vibefs_cache_stats c_st;
+	uint64_t	c_sync_seq;	/* syncs started */
+	uint64_t	c_wepoch;	/* blocks handed to the disk */
+	void		(*c_synced)(void *, uint64_t);
+	void		*c_synced_arg;
 };
 
 static unsigned
@@ -216,6 +220,7 @@ write_one(struct vibefs_cache *c, struct cbuf *b)
 	memcpy(c->c_stage, b->b_u.raw, VIBEFS_META_SIZE);
 	dirty_remove(c, b);
 	b->b_flags |= B_WRITING;
+	c->c_wepoch++;
 	vibefs_mutex_unlock(&c->c_lock);
 
 	error = vibefs_fs_write(c->c_fs, addr, c->c_stage);
@@ -443,6 +448,8 @@ vibefs_cache_write(struct vibefs_cache *c, vibefs_baddr_t addr,
     const void *buf)
 {
 	struct cbuf *b;
+	struct vibefs_hdr *h;
+	uint64_t v;
 	int error;
 
 	if (c->c_rdonly)
@@ -450,7 +457,16 @@ vibefs_cache_write(struct vibefs_cache *c, vibefs_baddr_t addr,
 	vibefs_mutex_lock(&c->c_lock);
 	error = get(c, addr, KIND_HDR, 0, 0, &b);
 	if (error == 0) {
+		/*
+		 * The version never goes back: the copy may have been read
+		 * before the writer raised it.
+		 */
+		v = vibefs_le64_get(&((const struct vibefs_hdr *)(const void *)
+		    b->b_u.raw)->h_version);
 		memcpy(b->b_u.raw, buf, VIBEFS_META_SIZE);
+		h = (struct vibefs_hdr *)(void *)b->b_u.raw;
+		if (vibefs_le64_get(&h->h_version) < v)
+			vibefs_le64_set(&h->h_version, v);
 		dirty_add(c, b, 1);
 	}
 	vibefs_mutex_unlock(&c->c_lock);
@@ -489,6 +505,7 @@ vibefs_cache_write_inode(struct vibefs_cache *c, vibefs_ino_t ino,
 {
 	struct cbuf *b;
 	unsigned s = vibefs_ino_slot(ino);
+	uint64_t v;
 	int error;
 
 	if (c->c_rdonly)
@@ -498,9 +515,39 @@ vibefs_cache_write_inode(struct vibefs_cache *c, vibefs_ino_t ino,
 	vibefs_mutex_lock(&c->c_lock);
 	error = get(c, ino_block(ino), KIND_INODES, 0, 1, &b);
 	if (error == 0) {
+		/* As for blocks: the version never goes back. */
+		v = (b->b_bad & (1u << s)) ? 0 :
+		    vibefs_le64_get(&b->b_u.ino[s].i_version);
 		memcpy(&b->b_u.ino[s], in, sizeof(*in));
+		if (vibefs_le64_get(&b->b_u.ino[s].i_version) < v)
+			vibefs_le64_set(&b->b_u.ino[s].i_version, v);
 		b->b_bad &= (uint8_t)~(1u << s);
 		dirty_add(c, b, (uint8_t)(1u << s));
+	}
+	vibefs_mutex_unlock(&c->c_lock);
+	return error;
+}
+
+int
+vibefs_cache_new_inodes(struct vibefs_cache *c, vibefs_baddr_t addr,
+    const struct vibefs_inode *in)
+{
+	struct cbuf *b;
+	unsigned s;
+	int error;
+
+	if (c->c_rdonly)
+		return EROFS;
+	for (s = 0; s < NSLOTS; s++)
+		if (vibefs_le64_get(&in[s].i_ino) != vibefs_ino(
+		    vibefs_baddr_region(addr), vibefs_baddr_block(addr), s))
+			return EINVAL;
+	vibefs_mutex_lock(&c->c_lock);
+	error = get(c, addr, KIND_INODES, 0, 0, &b);
+	if (error == 0) {
+		memcpy(b->b_u.ino, in, sizeof(b->b_u.ino));
+		b->b_bad = 0;
+		dirty_add(c, b, (uint8_t)((1u << NSLOTS) - 1));
 	}
 	vibefs_mutex_unlock(&c->c_lock);
 	return error;
@@ -561,6 +608,7 @@ vibefs_cache_sync(struct vibefs_cache *c)
 	vibefs_baddr_t *addrs = NULL;
 	struct cbuf *b;
 	size_t n, i, room = 0;
+	uint64_t seq;
 	int error, first = 0;
 
 	vibefs_mutex_lock(&c->c_flush);
@@ -583,6 +631,8 @@ vibefs_cache_sync(struct vibefs_cache *c)
 		}
 		room = n;
 	}
+	/* This sync writes everything made dirty before this point. */
+	seq = ++c->c_sync_seq;
 	n = 0;
 	for (b = c->c_dhead; b != NULL; b = b->b_dnext)
 		addrs[n++] = b->b_addr;
@@ -602,7 +652,42 @@ vibefs_cache_sync(struct vibefs_cache *c)
 	vibefs_mutex_unlock(&c->c_flush);
 	if (addrs != NULL)
 		vibefs_os_free(addrs, room * sizeof(*addrs));
+	/* Told with no lock held: the listener may use the cache. */
+	if (first == 0 && c->c_synced != NULL)
+		c->c_synced(c->c_synced_arg, seq);
 	return first;
+}
+
+void
+vibefs_cache_set_synced(struct vibefs_cache *c,
+    void (*fn)(void *arg, uint64_t seq), void *arg)
+{
+	vibefs_mutex_lock(&c->c_lock);
+	c->c_synced = fn;
+	c->c_synced_arg = arg;
+	vibefs_mutex_unlock(&c->c_lock);
+}
+
+uint64_t
+vibefs_cache_sync_seq(struct vibefs_cache *c)
+{
+	uint64_t s;
+
+	vibefs_mutex_lock(&c->c_lock);
+	s = c->c_sync_seq;
+	vibefs_mutex_unlock(&c->c_lock);
+	return s;
+}
+
+uint64_t
+vibefs_cache_write_epoch(struct vibefs_cache *c)
+{
+	uint64_t e;
+
+	vibefs_mutex_lock(&c->c_lock);
+	e = c->c_wepoch;
+	vibefs_mutex_unlock(&c->c_lock);
+	return e;
 }
 
 static void
@@ -701,7 +786,21 @@ st_free(void *arg, vibefs_baddr_t addr)
 	struct vibefs_cache_store *s = arg;
 
 	vibefs_cache_forget(s->cs_cache, addr);
+	if (s->cs_defer && s->cs_nheld < VIBEFS_CACHE_STORE_HELD) {
+		s->cs_held[s->cs_nheld++] = addr;
+		return;
+	}
+	if (s->cs_defer)
+		vibefs_os_log(VIBEFS_LOG_ERR, "B+ tree store: more than %u "
+		    "blocks freed in one change", VIBEFS_CACHE_STORE_HELD);
 	s->cs_free(s->cs_arg, addr);
+}
+
+void
+vibefs_cache_store_release(struct vibefs_cache_store *s)
+{
+	while (s->cs_nheld > 0)
+		s->cs_free(s->cs_arg, s->cs_held[--s->cs_nheld]);
 }
 
 void
