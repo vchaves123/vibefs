@@ -31,10 +31,11 @@
  *
  * A read-write mount marks the labels of every disk dirty (state,
  * generation, mount count and time, this machine) before any metadata
- * is written, then starts the heartbeat if MULTIHOST is on, and the
- * metadata cache with its background writer. Unmounting stops both,
- * writes every dirty block, empties the disk caches, and only then
- * marks the labels clean. Labels are written primary on every disk,
+ * is written, then starts the heartbeat if MULTIHOST is on, the
+ * metadata cache with its background writer and the allocator (whose
+ * free summary is rebuilt after an unclean stop). Unmounting stops
+ * them, writes every dirty block, empties the disk caches, and only
+ * then marks the labels clean. Labels are written primary on every disk,
  * caches emptied, then backup, so one of the two is always whole.
  *
  * Refused: another format version or any incompat feature (phase 1
@@ -49,6 +50,7 @@
 
 #include <stdint.h>
 
+#include "vibefs_alloc.h"
 #include "vibefs_cache.h"
 #include "vibefs_format.h"
 #include "vibefs_fsread.h"
@@ -68,14 +70,17 @@ struct vibefs_mount_args {
 	/* This machine; NULL: vibefs_os_hostid. */
 	const uint8_t	*ma_host_id;		/* 16 bytes */
 	const char	*ma_host_name;
+	uint32_t	ma_gen_batch;		/* 0: VIBEFS_ALLOC_GEN_BATCH */
 };
 
 struct vibefs_mount {
 	struct vibefs_fs *mnt_fs;
 	struct vibefs_cache *mnt_cache;
+	struct vibefs_alloc *mnt_alloc;		/* read-write only */
 	int		mnt_rdonly;
 
 	/* Private. */
+	vibefs_mutex_t	mnt_label_lock;
 	vibefs_uuid_t	mnt_host;
 	uint8_t		mnt_hostname[VIBEFS_HOSTNAME_FIELD];
 	int		mnt_multihost;
@@ -100,13 +105,18 @@ int	vibefs_mount(struct vibefs_dev *const *devs, unsigned ndevs,
 	    const struct vibefs_mount_args *a, struct vibefs_mount **mp,
 	    char *msg, size_t msglen);
 
-/* Writes every dirty block and empties the disk caches. */
+/*
+ * Writes the free summary and every dirty block, and empties the disk
+ * caches.
+ */
 int	vibefs_mount_sync(struct vibefs_mount *m);
 
 /*
- * Unmounts and frees the mount; the devices stay open. If a write
- * fails, the labels stay dirty; the error is returned and the mount is
- * freed anyway.
+ * Unmounts and frees the mount; the devices stay open. Before the labels
+ * say clean: everything is written, the blocks freed meanwhile become
+ * free and that is written too, and the superblock keeps the next inode
+ * generation. If a write fails, the labels stay dirty; the error is
+ * returned and the mount is freed anyway.
  */
 int	vibefs_unmount(struct vibefs_mount *m);
 

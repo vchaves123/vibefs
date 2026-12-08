@@ -259,13 +259,33 @@ out:
 static void
 mount_free(struct vibefs_mount *m)
 {
+	if (m->mnt_alloc != NULL)
+		vibefs_alloc_destroy(m->mnt_alloc);
 	if (m->mnt_cache != NULL)
 		vibefs_cache_destroy(m->mnt_cache);
 	if (m->mnt_fs != NULL)
 		vibefs_fs_close(m->mnt_fs);
 	vibefs_cond_destroy(&m->mnt_hb_cv);
 	vibefs_mutex_destroy(&m->mnt_hb_lock);
+	vibefs_mutex_destroy(&m->mnt_label_lock);
 	vibefs_os_free(m, sizeof(*m));
+}
+
+/*
+ * The allocator reserves another batch of inode generations: the labels
+ * get the new ceiling before any generation of the batch is used.
+ */
+static int
+save_gen(void *arg, uint64_t counter)
+{
+	struct vibefs_mount *m = arg;
+	int error;
+
+	vibefs_mutex_lock(&m->mnt_label_lock);
+	vibefs_le64_set(&m->mnt_fs->fs_sb.sb_inode_gen, counter);
+	error = labels_write(m, VIBEFS_SB_DIRTY, 0);
+	vibefs_mutex_unlock(&m->mnt_label_lock);
+	return error;
 }
 
 int
@@ -274,11 +294,12 @@ vibefs_mount(struct vibefs_dev *const *devs, unsigned ndevs,
     size_t msglen)
 {
 	struct vibefs_cache_params cp;
+	struct vibefs_alloc_params ap;
 	struct vibefs_mount *m;
 	const struct vibefs_sb *sb;
 	char name[256];
 	uint64_t bits;
-	int flags = a->ma_flags, error, alive, labeled = 0;
+	int flags = a->ma_flags, error, alive, labeled = 0, unclean = 0;
 
 	*mp = NULL;
 	msg[0] = '\0';
@@ -290,6 +311,7 @@ vibefs_mount(struct vibefs_dev *const *devs, unsigned ndevs,
 		return ENOMEM;
 	}
 	vibefs_mutex_init(&m->mnt_hb_lock);
+	vibefs_mutex_init(&m->mnt_label_lock);
 	vibefs_cond_init(&m->mnt_hb_cv);
 	m->mnt_rdonly = (flags & VIBEFS_MNT_RDONLY) != 0;
 	m->mnt_hb_interval = a->ma_heartbeat_ns != 0 ? a->ma_heartbeat_ns :
@@ -354,6 +376,7 @@ vibefs_mount(struct vibefs_dev *const *devs, unsigned ndevs,
 			    "read-only and run vibefsdebug check, or force");
 			goto fail;
 		}
+		unclean = vibefs_le32_get(&sb->sb_state) != VIBEFS_SB_CLEAN;
 		error = labels_write(m, VIBEFS_SB_DIRTY, 1);
 		if (error != 0) {
 			snprintf(msg, msglen, "labels cannot be written "
@@ -380,8 +403,26 @@ vibefs_mount(struct vibefs_dev *const *devs, unsigned ndevs,
 	cp.cp_interval_ns = a->ma_writeback_ns;
 	cp.cp_rdonly = m->mnt_rdonly;
 	error = vibefs_cache_create(m->mnt_fs, &cp, &m->mnt_cache);
-	if (error == 0)
-		error = vibefs_cache_start(m->mnt_cache);
+	if (error != 0) {
+		snprintf(msg, msglen, "cache cannot start (errno %d)", error);
+		goto fail;
+	}
+	if (!m->mnt_rdonly) {
+		/* After an unclean stop the free summary is rebuilt. */
+		memset(&ap, 0, sizeof(ap));
+		ap.ap_gen_batch = a->ma_gen_batch;
+		ap.ap_recount = unclean;
+		ap.ap_save_gen = save_gen;
+		ap.ap_arg = m;
+		error = vibefs_alloc_create(m->mnt_fs, m->mnt_cache, &ap,
+		    &m->mnt_alloc);
+		if (error != 0) {
+			snprintf(msg, msglen, "allocator cannot start (errno "
+			    "%d)", error);
+			goto fail;
+		}
+	}
+	error = vibefs_cache_start(m->mnt_cache);
 	if (error != 0) {
 		snprintf(msg, msglen, "cache cannot start (errno %d)", error);
 		goto fail;
@@ -389,9 +430,13 @@ vibefs_mount(struct vibefs_dev *const *devs, unsigned ndevs,
 	*mp = m;
 	return 0;
 fail:
-	/* Nothing but the labels was written: they can say clean again. */
+	/*
+	 * Nothing but the labels was written: they go back to what they
+	 * said (dirty after an unclean stop, even when forced).
+	 */
 	if (labeled)
-		(void)labels_write(m, VIBEFS_SB_CLEAN, 0);
+		(void)labels_write(m, unclean ? VIBEFS_SB_DIRTY :
+		    VIBEFS_SB_CLEAN, 0);
 	hb_stop(m);
 	mount_free(m);
 	return error;
@@ -400,24 +445,70 @@ fail:
 int
 vibefs_mount_sync(struct vibefs_mount *m)
 {
-	return vibefs_cache_sync(m->mnt_cache);
+	int error = 0, e;
+
+	/* The summary is a hint: the blocks are written even if it fails. */
+	if (m->mnt_alloc != NULL)
+		error = vibefs_alloc_flush(m->mnt_alloc);
+	e = vibefs_cache_sync(m->mnt_cache);
+	return error != 0 ? error : e;
 }
 
 int
 vibefs_unmount(struct vibefs_mount *m)
 {
-	int error = 0;
+	struct vibefs_alloc_stats st;
+	uint64_t released;
+	int error = 0, tries;
 
 	if (!m->mnt_rdonly) {
 		/* The heartbeat goes on until the labels say clean. */
 		vibefs_cache_stop(m->mnt_cache);
-		error = vibefs_cache_sync(m->mnt_cache);
-		if (error == 0)
+		/*
+		 * The first sync takes to the disk what freed blocks; once it
+		 * is done they are free, and the next sync writes that. Again
+		 * while a sync still frees something (a retried release).
+		 */
+		error = vibefs_mount_sync(m);
+		for (tries = 0; error == 0 && tries < 4; tries++) {
+			vibefs_alloc_get_stats(m->mnt_alloc, &st);
+			released = st.as_released;
+			error = vibefs_mount_sync(m);
+			vibefs_alloc_get_stats(m->mnt_alloc, &st);
+			if (st.as_released == released)
+				break;
+		}
+		if (error == 0 && tries == 4)
+			error = EIO;	/* the last sync freed blocks again */
+		if (error == 0) {
+			/*
+			 * Blocks the allocator could not free, or a region it
+			 * left half changed: the disk is not what a clean file
+			 * system must be, so the labels stay dirty.
+			 */
+			vibefs_alloc_get_stats(m->mnt_alloc, &st);
+			if (st.as_pending != 0 || st.as_lost != 0 ||
+			    st.as_damaged != 0) {
+				vibefs_os_log(VIBEFS_LOG_ERR, "unmount: %llu "
+				    "freed blocks not freed, %llu leaked, %u "
+				    "regions damaged",
+				    (unsigned long long)st.as_pending,
+				    (unsigned long long)st.as_lost,
+				    st.as_damaged);
+				error = EIO;
+			}
+		}
+		if (error == 0) {
+			vibefs_mutex_lock(&m->mnt_label_lock);
+			vibefs_le64_set(&m->mnt_fs->fs_sb.sb_inode_gen,
+			    st.as_gen_next);
 			error = labels_write(m, VIBEFS_SB_CLEAN, 0);
+			vibefs_mutex_unlock(&m->mnt_label_lock);
+		}
 		hb_stop(m);
 		if (error != 0)
-			vibefs_os_log(VIBEFS_LOG_ERR, "unmount: write failed "
-			    "(errno %d); the file system stays dirty", error);
+			vibefs_os_log(VIBEFS_LOG_ERR, "unmount failed (errno "
+			    "%d); the file system stays dirty", error);
 	}
 	mount_free(m);
 	return error;
