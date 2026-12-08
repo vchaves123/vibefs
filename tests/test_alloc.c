@@ -363,7 +363,7 @@ stats(struct vibefs_mount *m)
 /* A new inode, written in use as a regular file. No CHECK: threads. */
 static int
 inode_new(struct vibefs_mount *m, vibefs_ino_t near, vibefs_ino_t *ino,
-    uint32_t *gen)
+    uint64_t *gen)
 {
 	struct vibefs_inode in;
 	int error;
@@ -372,7 +372,7 @@ inode_new(struct vibefs_mount *m, vibefs_ino_t near, vibefs_ino_t *ino,
 	if (error != 0)
 		return error;
 	*ino = vibefs_le64_get(&in.i_ino);
-	*gen = vibefs_le32_get(&in.i_gen);
+	*gen = vibefs_le64_get(&in.i_gen);
 	if (vibefs_le32_get(&in.i_magic) != VIBEFS_MAGIC_INODE ||
 	    vibefs_le16_get(&in.i_mode) != 0 || *ino == 0)
 		return EBADMSG;
@@ -684,7 +684,7 @@ test_regions(void)
 	uint64_t taken = 0;
 	vibefs_baddr_t x, runs[8];
 	vibefs_ino_t ino;
-	uint32_t gen;
+	uint64_t gen;
 	int error;
 
 	timg_make(&ti, "alloc-regions", 1, 600 * TI_MIB, 0);
@@ -756,7 +756,8 @@ test_enospc(void)
 	vibefs_baddr_t *runs, x;
 	uint32_t *lens, got, nruns = 0, i, finodes;
 	vibefs_ino_t *inos;
-	uint32_t gen, ninos = 0;
+	uint64_t gen;
+	uint32_t ninos = 0;
 	int error;
 
 	timg_make(&ti, "alloc-enospc", 1, 600 * TI_MIB, 0);
@@ -839,7 +840,8 @@ test_inodes(void)
 	struct vibefs_alloc_stats s0;
 	struct vibefs_inode in;
 	vibefs_ino_t inos[70], x, held;
-	uint32_t gens[70], gen, g0, r, first, i;
+	uint64_t gens[70], gen, g0;
+	uint32_t r, first, i;
 	uint64_t ceiling, next, version;
 	uint8_t *hb;
 
@@ -885,7 +887,7 @@ test_inodes(void)
 	CHECK(vibefs_alloc_free_inode(a, inos[10]) == 0);
 	CHECK(vibefs_cache_read_inode(m->mnt_cache, inos[10], &in) == 0 &&
 	    vibefs_le16_get(&in.i_mode) == 0 &&
-	    vibefs_le32_get(&in.i_gen) == gens[10]);
+	    vibefs_le64_get(&in.i_gen) == gens[10]);
 	CHECK(vibefs_alloc_free_inode(a, inos[10]) == EINVAL);
 	CHECK(vibefs_alloc_free_inode(a, vibefs_ino(r, first + 200, 0)) ==
 	    EINVAL);
@@ -894,7 +896,7 @@ test_inodes(void)
 	/* Taken again, with a new generation and a newer version. */
 	CHECK(vibefs_alloc_inode(a, inos[11], &in) == 0 &&
 	    vibefs_le64_get(&in.i_ino) == inos[10] &&
-	    vibefs_le32_get(&in.i_gen) == gens[65] + 1);
+	    vibefs_le64_get(&in.i_gen) == gens[65] + 1);
 	vibefs_le16_set(&in.i_mode, FILE_MODE);
 	vibefs_le32_set(&in.i_nlink, 1);
 	CHECK(vibefs_cache_write_inode(m->mnt_cache, inos[10], &in) == 0);
@@ -1137,7 +1139,7 @@ struct run {
 
 struct hino {
 	vibefs_ino_t	ino;
-	uint32_t	gen;
+	uint64_t	gen;
 };
 
 static struct {
@@ -1152,7 +1154,7 @@ static struct {
 	unsigned	nruns;
 	struct hino	inos[MODEL_INOS];
 	unsigned	ninos;
-	uint32_t	last_gen;
+	uint64_t	last_gen;
 	int		have_gen;
 	unsigned	bad;
 } md;
@@ -1221,7 +1223,7 @@ model_refresh(int full_check)
 		if (vibefs_fs_read_inode(fs, md.inos[i].ino, &in, &chk) != 0 ||
 		    chk != VIBEFS_CHK_OK ||
 		    vibefs_le16_get(&in.i_mode) != FILE_MODE ||
-		    vibefs_le32_get(&in.i_gen) != md.inos[i].gen)
+		    vibefs_le64_get(&in.i_gen) != md.inos[i].gen)
 			bad++;
 	}
 	CHECK(bad == 0);
@@ -1402,7 +1404,7 @@ static void
 model_inode(void)
 {
 	vibefs_ino_t near = 0, ino;
-	uint32_t gen;
+	uint64_t gen;
 	unsigned i;
 	int error;
 
@@ -1536,7 +1538,7 @@ struct worker {
 	unsigned	nruns;
 	vibefs_ino_t	inos[TH_INOS];
 	unsigned	ninos;
-	uint32_t	*gens;
+	uint64_t	*gens;
 	unsigned	ngens;
 };
 
@@ -1594,7 +1596,8 @@ worker(void *arg)
 	struct run *x;
 	vibefs_baddr_t addr;
 	vibefs_ino_t ino;
-	uint32_t want, got, gen, r, unit;
+	uint32_t want, got, r, unit;
+	uint64_t gen;
 	unsigned i, op;
 	int error, kind;
 
@@ -1659,7 +1662,7 @@ worker(void *arg)
 }
 
 static int
-cmp_u32(const void *x, const void *y)
+cmp_u64(const void *x, const void *y)
 {
 	uint32_t a = *(const uint32_t *)x, b = *(const uint32_t *)y;
 
@@ -1671,7 +1674,8 @@ test_threads(void)
 {
 	struct worker *ws;
 	struct vibefs_alloc_stats s0;
-	uint32_t *all, r;
+	uint64_t *all;
+	uint32_t r;
 	unsigned i, j, n = 0, dup = 0;
 
 	timg_make_ex(&ti, "alloc-threads", 1, 600 * TI_MIB, 0, 13);
@@ -1694,20 +1698,20 @@ test_threads(void)
 	for (i = 0; i < TH_N; i++) {
 		ws[i].id = i;
 		ws[i].rs = 1000 + i;
-		ws[i].gens = calloc(TH_OPS, sizeof(uint32_t));
+		ws[i].gens = calloc(TH_OPS, sizeof(uint64_t));
 		CHECK(vibefs_thread_create(&ws[i].t, worker, &ws[i],
 		    "alloc-test") == 0);
 	}
 	for (i = 0; i < TH_N; i++)
 		vibefs_thread_join(&ws[i].t);
-	all = calloc(TH_N * TH_OPS, sizeof(uint32_t));
+	all = calloc(TH_N * TH_OPS, sizeof(uint64_t));
 	for (i = 0; i < TH_N; i++) {
 		CHECK(ws[i].errors == 0 && ws[i].doubles == 0);
 		for (j = 0; j < ws[i].ngens; j++)
 			all[n++] = ws[i].gens[j];
 		free(ws[i].gens);
 	}
-	qsort(all, n, sizeof(*all), cmp_u32);
+	qsort(all, n, sizeof(*all), cmp_u64);
 	for (i = 1; i < n; i++)
 		if (all[i] == all[i - 1])
 			dup++;
@@ -2033,7 +2037,8 @@ test_group_need(void)
 	struct vibefs_alloc *a;
 	vibefs_baddr_t fill;
 	vibefs_ino_t ino[2] = { 0, 0 };
-	uint32_t got, size, gen;
+	uint32_t got, size;
+	uint64_t gen;
 
 	timg_make(&ti, "alloc-gneed", 1, 600 * TI_MIB, 0);
 	CHECK(mnt(0, 0, 0, &m) == 0);
@@ -2078,7 +2083,8 @@ test_inode_near(void)
 	struct vibefs_mount *m;
 	struct vibefs_alloc *a;
 	vibefs_ino_t ino[65], x;
-	uint32_t gen, r, ga, gb, i;
+	uint64_t gen, ga, gb;
+	uint32_t r, i;
 
 	timg_make(&ti, "alloc-near", 1, 600 * TI_MIB, 0);
 	CHECK(mnt(0, 8, 0, &m) == 0);
@@ -2125,7 +2131,8 @@ test_tree_held(void)
 	struct vibefs_alloc_stats s0, s1;
 	vibefs_baddr_t root;
 	vibefs_ino_t ino;
-	uint32_t gen, r;
+	uint64_t gen;
+	uint32_t r;
 
 	timg_make(&ti, "alloc-held", 1, 600 * TI_MIB, 0);
 	CHECK(mnt(0, 0, 0, &m) == 0);
@@ -2182,7 +2189,8 @@ test_tree_bad(void)
 	struct vibefs_alloc_stats s;
 	vibefs_baddr_t root, x;
 	vibefs_ino_t ino[65];
-	uint32_t gen, r, got, i;
+	uint32_t r, got, i;
+	uint64_t gen;
 	vibefs_baddr_t y;
 
 	timg_make(&ti, "alloc-treebad", 1, 600 * TI_MIB, 0);
@@ -2376,7 +2384,8 @@ test_undo_root(void)
 	struct vibefs_inode in;
 	vibefs_ino_t ino[12];
 	vibefs_baddr_t root;
-	uint32_t gen, r, i;
+	uint64_t gen;
+	uint32_t r, i;
 	uint64_t off;
 
 	timg_make(&ti, "alloc-undo", 1, 600 * TI_MIB, 0);
@@ -2443,7 +2452,8 @@ test_tree_eio(void)
 	struct vibefs_alloc_stats s;
 	vibefs_baddr_t root;
 	vibefs_ino_t ino[66];
-	uint32_t gen, r, i;
+	uint64_t gen;
+	uint32_t r, i;
 	uint64_t off;
 
 	timg_make(&ti, "alloc-treeeio", 1, 600 * TI_MIB, 0);
@@ -2496,7 +2506,8 @@ test_load_bad(void)
 	struct vibefs_mount *m;
 	vibefs_baddr_t root;
 	vibefs_ino_t ino;
-	uint32_t gen, r;
+	uint64_t gen;
+	uint32_t r;
 
 	timg_make(&ti, "alloc-loadbad", 1, 600 * TI_MIB, 0);
 	CHECK(mnt(0, 0, 0, &m) == 0);
@@ -2597,6 +2608,41 @@ test_short_run(void)
 	timg_close(&ti);
 }
 
+/* The generation counter does not wrap at 32 bits (R16). */
+static void
+set_gen_high(struct vibefs_sb *sb)
+{
+	vibefs_le64_set(&sb->sb_inode_gen, 0xfffffffeull);
+}
+
+static void
+test_gen64(void)
+{
+	struct vibefs_mount *m;
+	vibefs_ino_t ino[4];
+	uint64_t gen, want = 0xfffffffeull;
+	unsigned i;
+
+	timg_make(&ti, "alloc-gen64", 1, 600 * TI_MIB, 0);
+	timg_edit_labels(&ti, set_gen_high);
+	CHECK(mnt(0, 0, 0, &m) == 0);
+	if (m == NULL) {
+		timg_close(&ti);
+		return;
+	}
+	for (i = 0; i < 4; i++) {
+		CHECK(inode_new(m, 0, &ino[i], &gen) == 0 && gen == want + i);
+	}
+	CHECK(gen == 0x100000001ull);
+	CHECK(stats(m).as_gen_next == 0x100000002ull);
+	for (i = 0; i < 4; i++)
+		CHECK(vibefs_alloc_free_inode(m->mnt_alloc, ino[i]) == 0);
+	CHECK(vibefs_unmount(m) == 0);
+	CHECK(label_gen() == 0x100000002ull);
+	CHECK(fs_problems(0) == 0);
+	timg_close(&ti);
+}
+
 /*
  * A free summary block with a good checksum but a field the checker
  * refuses (entries per block) is made again whole.
@@ -2664,6 +2710,7 @@ main(void)
 	test_tree_eio();
 	test_load_bad();
 	test_short_run();
+	test_gen64();
 	test_sumfields();
 	test_model();
 	test_threads();

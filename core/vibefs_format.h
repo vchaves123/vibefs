@@ -676,8 +676,7 @@ struct vibefs_inode {
 	vibefs_le32_t	i_crc;
 	vibefs_le64_t	i_ino;
 	vibefs_le64_t	i_version;
-	vibefs_le32_t	i_gen;
-	vibefs_le32_t	i_subvol;
+	vibefs_le64_t	i_gen;
 	vibefs_le16_t	i_mode;
 	uint8_t		i_format;		/* VIBEFS_IFMT_* */
 	uint8_t		i_reserved0;
@@ -697,7 +696,8 @@ struct vibefs_inode {
 	vibefs_le64_t	i_parent;
 	vibefs_le64_t	i_xattr_root;		/* reserved */
 	vibefs_le64_t	i_snap_epoch;		/* reserved */
-	uint8_t		i_reserved1[40];
+	vibefs_le32_t	i_subvol;
+	uint8_t		i_reserved1[36];
 	union {
 		uint8_t	raw[VIBEFS_INODE_DATA_SIZE];
 		struct vibefs_ino_extents ext;
@@ -1032,7 +1032,6 @@ VIBEFS_OFF(vibefs_inode, i_crc, 4);
 VIBEFS_OFF(vibefs_inode, i_ino, 8);
 VIBEFS_OFF(vibefs_inode, i_version, 16);
 VIBEFS_OFF(vibefs_inode, i_gen, 24);
-VIBEFS_OFF(vibefs_inode, i_subvol, 28);
 VIBEFS_OFF(vibefs_inode, i_mode, 32);
 VIBEFS_OFF(vibefs_inode, i_format, 34);
 VIBEFS_OFF(vibefs_inode, i_reserved0, 35);
@@ -1052,7 +1051,8 @@ VIBEFS_OFF(vibefs_inode, i_rdev_minor, 124);
 VIBEFS_OFF(vibefs_inode, i_parent, 128);
 VIBEFS_OFF(vibefs_inode, i_xattr_root, 136);
 VIBEFS_OFF(vibefs_inode, i_snap_epoch, 144);
-VIBEFS_OFF(vibefs_inode, i_reserved1, 152);
+VIBEFS_OFF(vibefs_inode, i_subvol, 152);
+VIBEFS_OFF(vibefs_inode, i_reserved1, 156);
 VIBEFS_OFF(vibefs_inode, i_u, VIBEFS_INODE_HDR_SIZE);
 
 VIBEFS_SIZE(vibefs_mbr_part, 16);

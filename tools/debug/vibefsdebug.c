@@ -709,7 +709,7 @@ cmd_inode(struct vibefs_fs *fs, vibefs_ino_t num)
 	printf("check: %s\n", vibefs_chk_str(chk));
 	printf("version: %llu\n",
 	    (unsigned long long)vibefs_le64_get(&ino.i_version));
-	printf("gen: %u\n", vibefs_le32_get(&ino.i_gen));
+	printf("gen: %llu\n", (unsigned long long)vibefs_le64_get(&ino.i_gen));
 	printf("subvol: %u\n", vibefs_le32_get(&ino.i_subvol));
 	printf("mode: %06o\n", mode);
 	printf("type: %s\n", file_type(mode));

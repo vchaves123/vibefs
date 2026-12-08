@@ -705,7 +705,7 @@ ig_rec(void *arg, uint64_t key, const uint8_t *rec, unsigned size)
 				w->nfree += isfree;
 				continue;
 			}
-			if (vibefs_le32_get(&ino->i_gen) >=
+			if (vibefs_le64_get(&ino->i_gen) >=
 			    vibefs_le64_get(&k->fs->fs_sb.sb_inode_gen))
 				problem(k, "inode " INO_FMT ": generation not "
 				    "below the superblock counter", INO(num));

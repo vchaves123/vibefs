@@ -1171,7 +1171,7 @@ vibefs_alloc_bt_free(void *arg, vibefs_baddr_t addr)
  */
 
 static int
-next_gen(struct vibefs_alloc *a, uint32_t *gen)
+next_gen(struct vibefs_alloc *a, uint64_t *gen)
 {
 	uint64_t limit;
 	int error = 0;
@@ -1185,7 +1185,7 @@ next_gen(struct vibefs_alloc *a, uint32_t *gen)
 			a->a_gen_limit = limit;
 	}
 	if (error == 0)
-		*gen = (uint32_t)a->a_gen_next++;
+		*gen = a->a_gen_next++;
 	vibefs_mutex_unlock(&a->a_gen_lock);
 	return error;
 }
@@ -1300,7 +1300,8 @@ inode_in(struct vibefs_alloc *a, uint32_t r, uint32_t nearb,
 	struct igs s;
 	struct firstfree ff;
 	uint64_t key = 0, mask = 0, nmask;
-	uint32_t slot, gen;
+	uint32_t slot;
+	uint64_t gen;
 	vibefs_ino_t ino;
 	vibefs_baddr_t before;
 	int error, ok = 0, tree = 0;
@@ -1366,7 +1367,7 @@ inode_in(struct vibefs_alloc *a, uint32_t r, uint32_t nearb,
 		out->i_version = g->r_ino->i_version;
 	vibefs_le32_set(&out->i_magic, VIBEFS_MAGIC_INODE);
 	vibefs_le64_set(&out->i_ino, ino);
-	vibefs_le32_set(&out->i_gen, gen);
+	vibefs_le64_set(&out->i_gen, gen);
 	(void)hdr_write(a, g, r);
 out:
 	if (tree)
@@ -1421,7 +1422,7 @@ vibefs_alloc_free_inode(struct vibefs_alloc *a, vibefs_ino_t ino)
 	struct igs s;
 	uint64_t key, mask, bit;
 	uint64_t version = 0;
-	uint32_t gen = 0;
+	uint64_t gen = 0;
 	vibefs_baddr_t before;
 	int error, tree = 0, whole = 0;
 
@@ -1468,13 +1469,13 @@ vibefs_alloc_free_inode(struct vibefs_alloc *a, vibefs_ino_t ino)
 			goto out;
 		if (vibefs_cache_read_inode(a->a_cache, ino, g->r_ino) == 0) {
 			version = vibefs_le64_get(&g->r_ino->i_version);
-			gen = vibefs_le32_get(&g->r_ino->i_gen);
+			gen = vibefs_le64_get(&g->r_ino->i_gen);
 		}
 		memset(g->r_ino, 0, sizeof(*g->r_ino));
 		vibefs_le32_set(&g->r_ino->i_magic, VIBEFS_MAGIC_INODE);
 		vibefs_le64_set(&g->r_ino->i_ino, ino);
 		vibefs_le64_set(&g->r_ino->i_version, version);
-		vibefs_le32_set(&g->r_ino->i_gen, gen);
+		vibefs_le64_set(&g->r_ino->i_gen, gen);
 		error = vibefs_cache_write_inode(a->a_cache, ino, g->r_ino);
 		if (error != 0) {
 			tree_undo(a, g, r, &t, ig_set(&t, key, mask & ~bit,

@@ -413,7 +413,7 @@ check_fs(struct img *im, const struct vibefs_mkfs_params *p,
 		/* Slot 7 of one block plus 1 is slot 0 of the next. */
 		CHECK(vibefs_inode_check(&inos[s], seed, sys[0] + (uint64_t)s)
 		    == VIBEFS_CHK_OK);
-		CHECK(vibefs_le32_get(&inos[s].i_gen) == 1);
+		CHECK(vibefs_le64_get(&inos[s].i_gen) == 1);
 		if (s >= 9)
 			CHECK(vibefs_le16_get(&inos[s].i_mode) == 0);
 	}
