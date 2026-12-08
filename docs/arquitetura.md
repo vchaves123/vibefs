@@ -311,6 +311,39 @@ Cada inode tem 512 bytes: 192 de cabeçalho e 320 de área de dados.
 
 Entram na lista de órfãos (árvore B+ de sistema). Depois de uma queda, a montagem libera esses arquivos. Truncamentos gigantes que não terminaram também ficam registrados ali e continuam sozinhos.
 
+- **Registro:** chave = número do inode; valor = operação (1 = apagar, 2 = truncar), 4 bytes reservados e um argumento (para truncar, o tamanho final). A lista é a árvore de sistema da raiz `sb_orphans`; o `i_blocks` do inode dessa raiz conta os nós.
+- **Apagar:** o arquivo sem nenhum link (`nlink == 0`) que continua aberto ganha o registro "apagar" (`vibefs_ic_orphan`). A última referência libera os dados, depois o inode e por fim remove o registro. O registro só é gravado com `nlink == 0`.
+- **Truncar:** diminuir um arquivo que tem árvore de extents grava antes o registro "truncar" (melhor esforço: se não houver espaço para o registro, o truncamento segue sem ele). O registro sai quando a liberação termina, com sucesso ou com erro: um truncamento que falhou e devolveu erro ao chamador não pode ser retomado depois, pois cortaria dados gravados desde então (ou um arquivo novo com o mesmo número de inode). Se o registro não puder ser removido, o inode lembra disso e a exclusão do arquivo o remove. Se o arquivo virar órfão de apagar no meio, o registro "apagar" substitui o de truncar.
+- **Montagem:** a montagem de gravação percorre a lista e conclui cada operação. Um registro "apagar" cujo inode ainda tem links, um registro de inode livre, de diretório, de inode de sistema ou de operação desconhecida é descartado com aviso, sem tocar no inode. A desmontagem repete a passada se não restar nenhum inode em uso na memória. Montagem só de leitura não toca na lista.
+- **Conferência:** um registro "apagar" cujo inode tem `nlink != 0`, ou um registro "truncar" num inode que não é arquivo, é problema. Um arquivo sem links e com registro não é problema.
+
+### Camada de inodes em memória e dados do arquivo
+
+Fica em `core/vibefs_inode.[ch]` e `core/vibefs_file.c`, sem depender do sistema operacional; o VFS (e os diretórios) usam só essa interface.
+
+**Inode em memória (`vibefs_ic`).** Uma tabela por montagem (hash por número de inode) guarda uma cópia do inode por número, com contagem de referências. `vibefs_ic_get` lê pelo cache, confere o inode (checksum, número, modo, formato, tamanho, contagens) e recusa: modo 0 (`ENOENT`, inode livre), inode de sistema (`EPERM`), número fora da região ou do grupo (`EINVAL`) e inode danificado (`EBADMSG`). `vibefs_ic_get_gen` devolve `ESTALE` se a geração difere ou se o arquivo não tem mais links (identificador NFS velho). Duas threads pedindo o mesmo inode esperam a mesma leitura. A última `vibefs_ic_put` de um inode com `nlink == 0` apaga o arquivo (dados, inode, registro de órfão); nos demais casos grava o inode se estiver sujo e libera a cópia. A última referência só é solta na mesma seção sob `ix_lock` que decide o destino do inode (apagar, liberar ou manter sujo), de modo que duas threads que pegam e soltam o mesmo inode nunca liberam a mesma cópia duas vezes. Um inode que não pôde ser gravado (erro de E/S) fica sujo na memória e a próxima `vibefs_mount_sync` (via `vibefs_ictx_flush`) tenta de novo. Montagem só de leitura recusa toda alteração com `EROFS`.
+
+**Atributos.** `vibefs_ic_setattr` altera só o que a máscara pede, valida tudo antes (modo e tipo, flags conhecidas, `SYSTEM` não pode ser ligada, nanossegundos menores que 10^9, `rdev` só em dispositivos) e atualiza o ctime. A versão e o checksum são do cache na gravação, e a versão nunca diminui. Leitura não muda atime; quem chama usa `vibefs_ic_touch` conforme a política de montagem. A aplicação de permissões, de `imutável` e de `só-acréscimo` é do VFS, não desta camada.
+
+**Mapeamento.** A unidade de mapeamento é o bloco de dados (4 KiB × `dpb`). Todo extent de arquivo é múltiplo dela: deslocamento, comprimento e endereço, e nenhum atravessa o fim de uma região. Os quatro formatos:
+
+| Formato | Quando |
+| --- | --- |
+| Inline | Até 320 bytes; i_blocks = 0 |
+| Extents no inode | Até 13 extents |
+| Árvore de extents | A partir do 14º extent: a raiz fica no inode (até 19 ponteiros) e as folhas são blocos |
+| Buraco | Sem extent: lê zeros; um arquivo só de buraco usa o formato de extents com 0 extents |
+
+- **Conversões.** Inline → extents quando o arquivo passa de 320 bytes (ou cresce por truncamento, que cria buraco), e extents → inline quando o arquivo encolhe até 320 bytes ou menos (os bytes voltam para o inode e o bloco é liberado). Extents → árvore ao inserir o 14º. Árvore → extents quando restam no máximo 10 extents numa só folha, ou a árvore fica vazia. A folga entre 10 e 13 evita ir e voltar a cada operação. A conversão para árvore que falta espaço é desfeita: o mapa fica como estava.
+- **Invariante.** Os bytes além do fim do arquivo, dentro de um bloco de dados gravado, são zero. Por isso a primeira gravação num buraco ou num extent "não escrito" completa o resto da unidade com zeros, e diminuir o arquivo zera o resto da unidade em que o novo fim cai. Um extent gravado inteiramente além do fim do arquivo é problema para a conferência; extent "não escrito" além do fim é permitido (`FALLOC_KEEP_SIZE`).
+- **Gravação e leitura por faixa.** Os dados vão direto aos dispositivos, de 4 KiB em 4 KiB (o cache de dados é do SO). Leitura lê buraco e "não escrito" como zeros e devolve o que leu até o erro. Gravação aloca primeiro (blocos inteiros alinhados, perto do bloco anterior do arquivo, juntando com o vizinho quando contíguo), grava os dados, e só então grava o mapa e o inode; faltando espaço ou dando erro antes disso, o mapa não muda (insere antes de substituir). Uma gravação que falha no meio de um pedido grande devolve o que já foi gravado (`done`) sem erro; só a primeira falha devolve erro. Tamanho e deslocamento acima de `INT64_MAX` dão `EFBIG`, e a soma é conferida contra o estouro de 64 bits.
+- **Truncar e `fallocate`.** Diminuir libera os blocos pelo alocador com liberação adiada, depois que o inode já foi gravado com o mapa novo; aumentar só cria buraco. `fallocate` aloca extents "não escritos", aumenta o tamanho (a não ser com `VIBEFS_FALLOC_KEEP_SIZE`) e não regrava o que já está gravado. Não há `PUNCH_HOLE` ainda.
+- **`i_blocks`.** Conta os blocos de 4 KiB dos extents e dos nós da árvore de extents; é conferido por `vibefs_check`.
+
+**Travas.** Ordem total: `ic_io` (trava de leitura e escrita do arquivo: compartilhada para ler, exclusiva para gravar, truncar e `fallocate`) → `ic_lock` (mutex dos campos do inode, solto durante a E/S dos dados) → trava da lista de órfãos → alocador (soma → região → pendências) → cache. A trava da tabela (`ix_lock`) é pega depois de `ic_lock` e nunca é segurada com outra. Gravações simultâneas em arquivos diferentes não se bloqueiam; num mesmo arquivo são serializadas (gravações compartilhadas do CIO ficam para depois).
+
+**Liberação e ordem no disco.** Blocos de dados e nós de árvore removidos só voltam ao alocador depois que o inode (e a árvore) que deixaram de apontá-los foi entregue ao cache; se essa gravação no cache falha, os blocos ficam sem dono até a próxima conferência (aviso no registro) em vez de serem reutilizados.
+
 ## Árvore B+ genérica
 
 Uma só implementação serve a todas as estruturas indexadas.
