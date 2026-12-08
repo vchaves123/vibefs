@@ -7,3 +7,8 @@ operacional diretamente; tudo passa pela interface da camada de SO.
 Inodes em memória, atributos, lista de órfãos e dados de arquivo (leitura,
 gravação, truncamento, `fallocate`): `vibefs_inode.h` (interface),
 `vibefs_inode.c`, `vibefs_file.c` e `vibefs_inode_priv.h` (interno).
+
+Diretórios (`lookup`, criar arquivo, diretório, link simbólico e dispositivo,
+`link`, `unlink`, `rmdir`, `rename`, `readdir` com cookies estáveis) sobre os
+inodes: `vibefs_dir.h` e `vibefs_dir.c`. Uma trava de nomes por montagem
+(`ix_nslock`) serializa as alterações.
