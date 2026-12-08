@@ -758,8 +758,8 @@ pass_igroups(struct ck *k)
 			v.bv_bad = ig_bad;
 			v.bv_arg = &w;
 			if (vibefs_baddr_region(k->igroot[r]) != r)
-				problem(k, "region %u: inode group tree root in "
-				    "region %u", r,
+				problem(k, "region %u: inode group tree "
+				    "root in region %u", r,
 				    vibefs_baddr_region(k->igroot[r]));
 			else if (vibefs_bt_walk_block(&c, k->igroot[r], &v) ==
 			    ENOMEM)
@@ -866,7 +866,8 @@ inode_common(struct ck *k, const struct vibefs_inode *ino, vibefs_ino_t num)
 	case VIBEFS_IFMT_EXTENTS:
 		n = vibefs_le16_get(&ino->i_u.ext.ie_count);
 		if (n > VIBEFS_INO_EXTENTS_MAX)
-			problem(k, "inode " INO_FMT ": %u extents", INO(num), n);
+			problem(k, "inode " INO_FMT ": %u extents", INO(num),
+			    n);
 		else if (!zero(ino->i_u.ext.ie_reserved,
 		    sizeof(ino->i_u.ext.ie_reserved)) ||
 		    !zero(&ino->i_u.ext.ie_ext[n], (VIBEFS_INO_EXTENTS_MAX - n) *
@@ -923,11 +924,11 @@ ext_one(struct extw *w, const struct vibefs_extent *e)
 		problem(k, "%s " INO_FMT ": data extent not aligned to the "
 		    "data block", w->what, INO(w->ino));
 	if (off >= VIBEFS_EXT_OFF_MAX || len > VIBEFS_EXT_OFF_MAX - off)
-		problem(k, "%s " INO_FMT ": extent beyond the largest file", w->what,
-		    INO(w->ino));
+		problem(k, "%s " INO_FMT ": extent beyond the largest file",
+		    w->what, INO(w->ino));
 	if (!w->meta && !(flags & VIBEFS_EXT_UNWRITTEN) && off >= w->data_end)
-		problem(k, "%s " INO_FMT ": written extent beyond the end of the "
-		    "file", w->what, INO(w->ino));
+		problem(k, "%s " INO_FMT ": written extent beyond the end "
+		    "of the file", w->what, INO(w->ino));
 	claim(k, addr, len, w->what, w->ino);
 	w->next = off + len;
 	w->blocks += len;
@@ -1082,8 +1083,8 @@ vector_entries(struct ck *k, const struct sysfile *sf, vibefs_ino_t num,
 
 			if (g >= k->nreg) {
 				if (!zero(e, sizeof(*e)))
-					problem(k, "free summary: entry %u past "
-					    "the end not zero", g);
+					problem(k, "free summary: entry %u "
+					    "past the end not zero", g);
 				break;
 			}
 			if (vibefs_le32_get(&e->fs_flags) & ~VIBEFS_FSUM_VALID)
@@ -1096,8 +1097,8 @@ vector_entries(struct ck *k, const struct sysfile *sf, vibefs_ino_t num,
 			    k->hfree[g] || vibefs_le32_get(&e->fs_free_inodes)
 			    != k->hinodes[g] || vibefs_le32_get(
 			    &e->fs_largest_free) != k->hlargest[g])
-				problem(k, "free summary: entry %u differs from "
-				    "the region header", g);
+				problem(k, "free summary: entry %u differs "
+				    "from the region header", g);
 			break;
 		}
 		case VIBEFS_T_DEVICES: {
@@ -1106,8 +1107,8 @@ vector_entries(struct ck *k, const struct sysfile *sf, vibefs_ino_t num,
 
 			if (g >= fs->fs_ndisks) {
 				if (!zero(e, sizeof(*e)))
-					problem(k, "device table: entry %u past "
-					    "the end not zero", g);
+					problem(k, "device table: entry %u "
+					    "past the end not zero", g);
 				break;
 			}
 			m = &fs->fs_members[g];
@@ -1117,8 +1118,8 @@ vector_entries(struct ck *k, const struct sysfile *sf, vibefs_ino_t num,
 			    vibefs_le64_get(&m->m_size) ||
 			    vibefs_le32_get(&e->d_sector) !=
 			    vibefs_le32_get(&fs->fs_disks[g].fd_sb.sb_dev_sector))
-				problem(k, "device table: entry %u differs from "
-				    "the label", g);
+				problem(k, "device table: entry %u differs "
+				    "from the label", g);
 			if (e->d_state < VIBEFS_DEV_ACTIVE ||
 			    e->d_state > VIBEFS_DEV_REMOVED)
 				problem(k, "device table: entry %u: state %u",
@@ -1200,8 +1201,8 @@ vector_blocks(struct ck *k, const struct sysfile *sf, vibefs_ino_t num,
 			    !zero(hb->hb_reserved1, sizeof(hb->hb_reserved1))))
 				chk = VIBEFS_CHK_FIELD;
 			if (chk != VIBEFS_CHK_OK)
-				problem(k, "heartbeat slot %llu (" BA_FMT "): %s",
-				    (unsigned long long)i, BA(addr),
+				problem(k, "heartbeat slot %llu (" BA_FMT
+				    "): %s", (unsigned long long)i, BA(addr),
 				    vibefs_chk_str(chk));
 			continue;
 		}
@@ -1305,7 +1306,8 @@ sv_rec(void *arg, uint64_t key, const uint8_t *rec, unsigned size)
 	}
 	if (u->u_flags & U_SVROOT) {
 		problem(k, "subvolume %llu: root " INO_FMT " is the root of "
-		    "another subvolume too", (unsigned long long)key, INO(root));
+		    "another subvolume too", (unsigned long long)key,
+		    INO(root));
 		return 0;
 	}
 	u->u_flags |= U_SVROOT;
@@ -1367,7 +1369,8 @@ sys_bad(void *arg, vibefs_baddr_t addr, int chk, const char *why)
 
 	(void)chk;
 	if (addr == 0)
-		problem(w->k, "system tree " INO_FMT ": %s", INO(w->owner), why);
+		problem(w->k, "system tree " INO_FMT ": %s",
+		    INO(w->owner), why);
 	else
 		problem(w->k, "system tree " INO_FMT ": node " BA_FMT ": %s",
 		    INO(w->owner), BA(addr), why);
@@ -1456,7 +1459,8 @@ check_sysfile(struct ck *k, const struct sysfile *sf)
 	blocks = extents(k, &ino, num, 1, sf->name);
 	if (blocks != vibefs_le64_get(&ino.i_blocks))
 		problem(k, "%s: inode says %llu blocks, extents have %llu",
-		    sf->name, (unsigned long long)vibefs_le64_get(&ino.i_blocks),
+		    sf->name,
+		    (unsigned long long)vibefs_le64_get(&ino.i_blocks),
 		    (unsigned long long)blocks);
 	size = vibefs_le64_get(&ino.i_size);
 	if (size % VIBEFS_META_SIZE != 0) {
@@ -1489,6 +1493,8 @@ pass_sysfiles(struct ck *k)
  * Pass 6: directories.
  */
 
+#define GROUP_BUF	4096
+
 struct dirw {
 	struct ck	*k;
 	vibefs_ino_t	dir;
@@ -1497,7 +1503,42 @@ struct dirw {
 	uint32_t	count;
 	uint64_t	prev;
 	int		first;
+	uint32_t	nodes;		/* tree nodes */
+	/*
+	 * The names of the entries of one hash (they follow each other),
+	 * each with its length in front, to find a name twice. A group
+	 * that does not fit is not compared past what fits.
+	 */
+	uint8_t		*gbuf;
+	uint64_t	gkey;
+	size_t		gused;
 };
+
+/* Notes a name and reports it if the same hash already has it. */
+static void
+group_name(struct dirw *w, uint64_t key, const uint8_t *name, unsigned len)
+{
+	uint64_t g = key >> VIBEFS_DIRKEY_SEQ_BITS;
+	size_t p;
+
+	if (w->gused == 0 || g != w->gkey) {
+		w->gkey = g;
+		w->gused = 0;
+	}
+	for (p = 0; p < w->gused; p += 1u + w->gbuf[p])
+		if (w->gbuf[p] == len &&
+		    memcmp(w->gbuf + p + 1, name, len) == 0) {
+			problem(w->k, "directory " INO_FMT ": two entries "
+			    "named \"%.*s\"", INO(w->dir), (int)len,
+			    (const char *)name);
+			return;
+		}
+	if (w->gused + 1u + len <= GROUP_BUF) {
+		w->gbuf[w->gused] = (uint8_t)len;
+		memcpy(w->gbuf + w->gused + 1, name, len);
+		w->gused += 1u + len;
+	}
+}
 
 static void
 dir_entry(struct dirw *w, uint64_t key, vibefs_ino_t ino, unsigned type,
@@ -1524,15 +1565,16 @@ dir_entry(struct dirw *w, uint64_t key, vibefs_ino_t ino, unsigned type,
 		if (name[i] == '/' || name[i] == '\0')
 			break;
 	if (i < len) {
-		problem(k, "directory " INO_FMT ": entry with '/' or NUL in its "
-		    "name", INO(w->dir));
+		problem(k, "directory " INO_FMT ": entry with '/' or NUL in "
+		    "its name", INO(w->dir));
 		return;
 	}
-	h = vibefs_siphash24(k->fs->fs_sb.sb_hash_seed, name, len);
+	h = vibefs_fs_dirhash(k->fs, name, len);
 	if (key >> VIBEFS_DIRKEY_SEQ_BITS !=
 	    vibefs_dirkey(h, 0) >> VIBEFS_DIRKEY_SEQ_BITS)
 		problem(k, "directory " INO_FMT ": key of \"%.*s\" is not its "
 		    "hash", INO(w->dir), (int)len, (const char *)name);
+	group_name(w, key, name, len);
 	u = used_find(k, ino);
 	if (u == NULL) {
 		problem(k, "directory " INO_FMT ": \"%.*s\" names inode "
@@ -1594,6 +1636,7 @@ dir_node(void *arg, vibefs_baddr_t addr, int level)
 	struct dirw *w = arg;
 
 	(void)level;
+	w->nodes++;
 	claim(w->k, addr, 1, "directory tree", w->dir);
 	return w->k->error;
 }
@@ -1639,7 +1682,8 @@ check_dir(struct ck *k, const struct dirwork *dw)
 		problem(k, "directory " INO_FMT ": has the SYSTEM flag",
 		    INO(dw->w_ino));
 	if (vibefs_le32_get(&ino.i_subvol) != dw->w_subvol)
-		problem(k, "directory " INO_FMT ": in subvolume %u, expected %u",
+		problem(k, "directory " INO_FMT ": in subvolume %u, "
+		    "expected %u",
 		    INO(dw->w_ino), vibefs_le32_get(&ino.i_subvol),
 		    dw->w_subvol);
 	if (vibefs_le64_get(&ino.i_parent) != dw->w_parent)
@@ -1647,11 +1691,20 @@ check_dir(struct ck *k, const struct dirwork *dw)
 		    ", expected " INO_FMT, INO(dw->w_ino),
 		    INO(vibefs_le64_get(&ino.i_parent)), INO(dw->w_parent));
 
+	if (vibefs_le64_get(&ino.i_size) != 0)
+		problem(k, "directory " INO_FMT ": size %llu, expected 0",
+		    INO(dw->w_ino),
+		    (unsigned long long)vibefs_le64_get(&ino.i_size));
 	memset(&w, 0, sizeof(w));
 	w.k = k;
 	w.dir = dw->w_ino;
 	w.subvol = dw->w_subvol;
 	w.first = 1;
+	w.gbuf = vibefs_os_alloc(GROUP_BUF);
+	if (w.gbuf == NULL) {
+		k->error = ENOMEM;
+		return;
+	}
 	if (ino.i_format == VIBEFS_IFMT_DIRINLINE) {
 		count = vibefs_le16_get(&ino.i_u.dir.id_count);
 		used = vibefs_le16_get(&ino.i_u.dir.id_used);
@@ -1659,6 +1712,7 @@ check_dir(struct ck *k, const struct dirwork *dw)
 		if (used > sizeof(ino.i_u.dir.id_data)) {
 			problem(k, "directory " INO_FMT ": inline area of %u "
 			    "bytes", INO(dw->w_ino), used);
+			vibefs_os_free(w.gbuf, GROUP_BUF);
 			return;
 		}
 		if (!zero(p + used, sizeof(ino.i_u.dir.id_data) - used))
@@ -1693,9 +1747,15 @@ check_dir(struct ck *k, const struct dirwork *dw)
 		if (vibefs_bt_walk_iroot(&c, &ino.i_u.root, &v) == ENOMEM)
 			k->error = ENOMEM;
 	}
+	vibefs_os_free(w.gbuf, GROUP_BUF);
 	if (vibefs_le32_get(&ino.i_nlink) != 2 + w.nsub)
 		problem(k, "directory " INO_FMT ": nlink %u, expected %u",
 		    INO(dw->w_ino), vibefs_le32_get(&ino.i_nlink), 2 + w.nsub);
+	if (vibefs_le64_get(&ino.i_blocks) != w.nodes)
+		problem(k, "directory " INO_FMT ": inode says %llu blocks, "
+		    "the tree has %u", INO(dw->w_ino),
+		    (unsigned long long)vibefs_le64_get(&ino.i_blocks),
+		    w.nodes);
 }
 
 /* Files named by directories: their own fields and their data. */
@@ -1796,8 +1856,8 @@ pass_totals(struct ck *k)
 		}
 		if ((u->u_flags & U_ORPHAN) && u->u_orphan_op ==
 		    VIBEFS_ORPHAN_DELETE && (u->u_nlink != 0 || u->u_refs != 0))
-			problem(k, "orphan " INO_FMT ": to be deleted but has %u "
-			    "links", INO(u->u_ino), u->u_nlink);
+			problem(k, "orphan " INO_FMT ": to be deleted but has "
+			    "%u links", INO(u->u_ino), u->u_nlink);
 		if (u->u_nlink != u->u_refs)
 			problem(k, "inode " INO_FMT ": nlink %u, named by %u "
 			    "entries", INO(u->u_ino), u->u_nlink, u->u_refs);
