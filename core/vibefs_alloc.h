@@ -1,0 +1,146 @@
+/*-
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * Copyright (c) 2026 Vicente Melo
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+ * A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+ * HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+ * LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
+/*
+ * Block and inode allocator of a read-write mount, on top of the
+ * metadata cache.
+ *
+ * Each region has a lock that covers its header, its bitmap and its
+ * inode group tree; the allocator never holds two of them. The header
+ * is kept in step with the bitmap and the inode groups on every change.
+ *
+ * Space search: first fit from a goal, wrapping around the region; a
+ * run as long as asked if there is one, else the longest one not below
+ * the minimum. When the goal region cannot give it, the active region
+ * with the most free blocks. File data takes whole data blocks, aligned;
+ * with data blocks above 4 KiB, metadata first fills data blocks that
+ * are already partly used.
+ *
+ * Freed blocks are not free at once: they become free after the next
+ * cache sync that wrote everything, the one that took the pointers to
+ * them to the disk. A block allocated and freed before any block went
+ * to the disk is free at once (nothing on the disk can point to it).
+ * Freeing a block means the structures that pointed to it were already
+ * changed in the cache. B+ trees free nodes before that: their stores
+ * hold the nodes (cs_defer) until the owner is written.
+ *
+ * Inode generations come from the global counter; the superblock keeps
+ * a ceiling reserved in batches, written with the labels before any
+ * generation of the batch is handed out.
+ *
+ * The free summary is kept in memory and written at vibefs_alloc_flush
+ * (sync and unmount); after an unclean shutdown it is rebuilt from the
+ * region headers. A region header that disagrees with its bitmap is
+ * corrected from the bitmap the first time the region is used.
+ */
+
+#ifndef VIBEFS_ALLOC_H
+#define VIBEFS_ALLOC_H
+
+#include <stdint.h>
+
+#include "vibefs_cache.h"
+#include "vibefs_format.h"
+#include "vibefs_fsread.h"
+
+#define VIBEFS_ALLOC_GEN_BATCH	65536u
+
+/* What blocks are for. */
+#define VIBEFS_ALLOC_META	0	/* metadata: any 4 KiB blocks */
+#define VIBEFS_ALLOC_DATA	1	/* file data: whole data blocks */
+
+struct vibefs_alloc;
+
+struct vibefs_alloc_params {
+	uint32_t	ap_gen_batch;	/* 0: VIBEFS_ALLOC_GEN_BATCH */
+	int		ap_recount;	/* unclean: rebuild the free summary */
+	/* Writes the labels with this inode generation counter. */
+	int		(*ap_save_gen)(void *arg, uint64_t counter);
+	void		*ap_arg;
+};
+
+struct vibefs_alloc_stats {
+	uint64_t	as_free_blocks;	/* in active regions */
+	uint64_t	as_free_inodes;	/* in existing inode groups */
+	uint64_t	as_pending;	/* freed blocks waiting for a sync */
+	uint64_t	as_released;	/* blocks freed by syncs, in all */
+	uint64_t	as_lost;	/* blocks that could not be freed (leaked) */
+	uint32_t	as_damaged;	/* regions left inconsistent in this mount */
+	uint64_t	as_gen_next;	/* next inode generation */
+};
+
+/* Registers itself with the cache to hear of syncs. */
+int	vibefs_alloc_create(struct vibefs_fs *fs, struct vibefs_cache *c,
+	    const struct vibefs_alloc_params *p, struct vibefs_alloc **ap);
+/* Freed blocks still pending are lost (leaked): sync and flush first. */
+void	vibefs_alloc_destroy(struct vibefs_alloc *a);
+
+/*
+ * A run of blocks in one region, near goal (an address; 0: anywhere),
+ * between min and want blocks long. Data runs are whole data blocks:
+ * want and min must be multiples of the data block, the run starts
+ * aligned to it. Returns 0, ENOSPC, EINVAL or an I/O errno.
+ */
+int	vibefs_alloc_blocks(struct vibefs_alloc *a, vibefs_baddr_t goal,
+	    uint32_t want, uint32_t min, int kind, vibefs_baddr_t *addr,
+	    uint32_t *got);
+/*
+ * Metadata blocks are dropped from the cache. A run that cannot have
+ * been allocated (header or bitmap blocks, past the region, data not in
+ * whole data blocks) is refused and logged.
+ */
+void	vibefs_alloc_free(struct vibefs_alloc *a, vibefs_baddr_t addr,
+	    uint32_t n, int kind);
+
+/*
+ * A free inode, near another one (its group, else its region; 0: the
+ * region with the most free blocks, as for a new directory). *ino gets a
+ * cleared inode with its number, version and new generation; the slot
+ * is in use from now on, and the caller fills and writes the inode.
+ */
+int	vibefs_alloc_inode(struct vibefs_alloc *a, vibefs_ino_t near,
+	    struct vibefs_inode *ino);
+/* Writes the free form of the inode; an empty group returns its space. */
+int	vibefs_alloc_free_inode(struct vibefs_alloc *a, vibefs_ino_t ino);
+
+/*
+ * Writes into the cache the free summary entries that changed (a
+ * damaged summary block is made again whole) and the region headers the
+ * cache could not take before.
+ */
+int	vibefs_alloc_flush(struct vibefs_alloc *a);
+
+void	vibefs_alloc_get_stats(struct vibefs_alloc *a,
+	    struct vibefs_alloc_stats *s);
+
+/* For a B+ tree store (vibefs_cache_store_init): one metadata block. */
+int	vibefs_alloc_bt_alloc(void *a, vibefs_baddr_t hint,
+	    vibefs_baddr_t *addr);
+void	vibefs_alloc_bt_free(void *a, vibefs_baddr_t addr);
+
+#endif /* !VIBEFS_ALLOC_H */
