@@ -1,0 +1,1747 @@
+/*-
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * Copyright (c) 2026 Vicente Melo
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+ * A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+ * HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+ * LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
+/*
+ * Data of regular files and links: the extent map (extents in the
+ * inode, or a B+ tree of them), reading, writing, truncation and
+ * fallocate. See vibefs_inode.h for the rules.
+ *
+ * Everything here runs with the I/O lock of the inode (shared to read,
+ * exclusive to change) and takes ic_lock around the inode and the
+ * extent map; data blocks are read and written with ic_lock released
+ * when only the I/O lock is needed to keep the map still.
+ *
+ * Order of events in a change: data blocks first, then the extent map
+ * and the size in the inode in memory, then the inode is stored in the
+ * cache (fo_commit), and only then are blocks the change gave up handed
+ * to the allocator: nothing on the disk may point to a block when it can
+ * be reused. B+ tree nodes freed by a change are held by the store of
+ * the tree until the same moment.
+ */
+
+#include "vibefs_btree.h"
+#include "vibefs_inode_priv.h"
+#include "vibefs_meta.h"
+
+#define BSHIFT		VIBEFS_META_SHIFT
+#define BSIZE		VIBEFS_META_SIZE
+#define INLINE_MAX	VIBEFS_INODE_DATA_SIZE
+/* 2^63 bytes, in blocks: the offset of an extent stays below it. */
+#define EXT_BLOCKS_MAX	VIBEFS_EXT_OFF_MAX
+/* Longest extent made by merging; a multiple of any data block. */
+#define EXT_LEN_MAX	(1ull << 31)
+/* An extent tree goes back into the inode when it has this few. */
+#define ARR_BACK_MAX	10
+/* Data runs waiting to be freed after a commit. */
+#define FL_MAX		24
+/* Nodes remembered, to give back after a failed conversion. */
+#define NEW_MAX		4
+
+/* An extent in host order. */
+struct ext {
+	uint64_t	off;		/* 4 KiB blocks */
+	vibefs_baddr_t	addr;
+	uint32_t	len;		/* 4 KiB blocks */
+	uint32_t	flags;		/* VIBEFS_EXT_UNWRITTEN or 0 */
+};
+
+/* One operation on one file, with ic_lock held. */
+struct fop {
+	struct vibefs_ic *fo_ic;
+	struct vibefs_ictx *fo_ix;
+	struct vibefs_cache_store fo_st;
+	struct vibefs_bt_tree fo_t;
+	int		fo_releasing;
+	vibefs_baddr_t	fo_new[NEW_MAX];
+	unsigned	fo_nnew;
+	struct {
+		vibefs_baddr_t addr;
+		uint32_t n;
+	} fo_fl[FL_MAX];
+	unsigned	fo_nfl;
+	uint8_t		*fo_buf;	/* one block */
+};
+
+static void
+blocks_add(struct vibefs_ic *ic, uint64_t n)
+{
+	vibefs_le64_set(&ic->ic_di.i_blocks,
+	    vibefs_le64_get(&ic->ic_di.i_blocks) + n);
+}
+
+static void
+blocks_sub(struct vibefs_ic *ic, uint64_t n)
+{
+	uint64_t b = vibefs_le64_get(&ic->ic_di.i_blocks);
+
+	if (n > b) {
+		vibefs_os_log(VIBEFS_LOG_ERR, "inode %#llx: block count %llu "
+		    "below %llu", (unsigned long long)ic->ic_num,
+		    (unsigned long long)b, (unsigned long long)n);
+		n = b;
+	}
+	vibefs_le64_set(&ic->ic_di.i_blocks, b - n);
+}
+
+static uint64_t
+isize(const struct vibefs_ic *ic)
+{
+	return vibefs_le64_get(&ic->ic_di.i_size);
+}
+
+static void
+set_isize(struct vibefs_ic *ic, uint64_t size)
+{
+	vibefs_le64_set(&ic->ic_di.i_size, size);
+}
+
+static uint64_t
+roundup_u(uint64_t v, uint32_t unit)
+{
+	return (v + unit - 1) / unit * unit;
+}
+
+/*
+ * Tree store callbacks: node blocks count in i_blocks, and the last few
+ * taken are remembered.
+ */
+static int
+fo_alloc(void *arg, vibefs_baddr_t hint, vibefs_baddr_t *addr)
+{
+	struct fop *fo = arg;
+	int error;
+
+	error = vibefs_alloc_bt_alloc(fo->fo_ix->ix_alloc, hint, addr);
+	if (error == 0) {
+		blocks_add(fo->fo_ic, 1);
+		if (fo->fo_nnew < NEW_MAX)
+			fo->fo_new[fo->fo_nnew++] = *addr;
+	}
+	return error;
+}
+
+/* Only reached when a node is freed outright: held nodes come here later. */
+static void
+fo_free(void *arg, vibefs_baddr_t addr)
+{
+	struct fop *fo = arg;
+
+	if (!fo->fo_releasing)
+		blocks_sub(fo->fo_ic, 1);
+	vibefs_alloc_bt_free(fo->fo_ix->ix_alloc, addr);
+}
+
+static int
+fo_open(struct fop *fo, struct vibefs_ic *ic)
+{
+	struct vibefs_ictx *ix = ic->ic_ix;
+
+	memset(fo, 0, sizeof(*fo));
+	fo->fo_ic = ic;
+	fo->fo_ix = ix;
+	fo->fo_buf = vibefs_os_alloc(BSIZE);
+	if (fo->fo_buf == NULL)
+		return ENOMEM;
+	vibefs_cache_store_init(&fo->fo_st, ix->ix_cache, fo_alloc, fo_free, fo);
+	fo->fo_st.cs_defer = 1;
+	fo->fo_t.bt_store = &fo->fo_st.cs_store;
+	fo->fo_t.bt_meta = &ix->ix_fs->fs_meta;
+	fo->fo_t.bt_owner = ic->ic_num;
+	fo->fo_t.bt_type = VIBEFS_T_EXTENTS;
+	fo->fo_t.bt_iroot = &ic->ic_di.i_u.root;
+	return 0;
+}
+
+static void
+fo_close(struct fop *fo)
+{
+	if (fo->fo_buf != NULL)
+		vibefs_os_free(fo->fo_buf, BSIZE);
+	fo->fo_buf = NULL;
+}
+
+/*
+ * Stores the inode, then hands over what the changes since the last
+ * commit freed. If the inode cannot be stored the nodes and runs are
+ * leaked (a check finds them): something on the disk may still point
+ * to them.
+ */
+static int
+fo_commit(struct fop *fo)
+{
+	struct vibefs_ic *ic = fo->fo_ic;
+	unsigned i;
+	int error;
+
+	blocks_sub(ic, fo->fo_st.cs_nheld);
+	error = vibefs_ic_store(ic);
+	if (error != 0) {
+		if (fo->fo_st.cs_nheld > 0 || fo->fo_nfl > 0)
+			vibefs_os_log(VIBEFS_LOG_ERR, "inode %#llx: not "
+			    "stored (errno %d); %u tree nodes and %u data "
+			    "runs leaked", (unsigned long long)ic->ic_num,
+			    error, fo->fo_st.cs_nheld, fo->fo_nfl);
+		fo->fo_st.cs_nheld = 0;
+	} else {
+		fo->fo_releasing = 1;
+		vibefs_cache_store_release(&fo->fo_st);
+		fo->fo_releasing = 0;
+		for (i = 0; i < fo->fo_nfl; i++)
+			vibefs_alloc_free(fo->fo_ix->ix_alloc,
+			    fo->fo_fl[i].addr, fo->fo_fl[i].n,
+			    VIBEFS_ALLOC_DATA);
+	}
+	fo->fo_nfl = 0;
+	fo->fo_nnew = 0;
+	return error;
+}
+
+/* Queues a run of data blocks to free after the next commit. */
+static int
+fo_queue_free(struct fop *fo, vibefs_baddr_t addr, uint32_t n)
+{
+	int error = 0;
+
+	if (fo->fo_nfl == FL_MAX)
+		error = fo_commit(fo);
+	fo->fo_fl[fo->fo_nfl].addr = addr;
+	fo->fo_fl[fo->fo_nfl].n = n;
+	fo->fo_nfl++;
+	blocks_sub(fo->fo_ic, n);
+	return error;
+}
+
+/*
+ * Extents.
+ */
+
+static void
+ext_get(const struct vibefs_extent *d, struct ext *e)
+{
+	e->off = vibefs_le64_get(&d->e_off);
+	e->addr = vibefs_le64_get(&d->e_addr);
+	e->len = vibefs_le32_get(&d->e_len);
+	e->flags = vibefs_le32_get(&d->e_flags);
+}
+
+static void
+ext_put(struct vibefs_extent *d, const struct ext *e)
+{
+	vibefs_le64_set(&d->e_off, e->off);
+	vibefs_le64_set(&d->e_addr, e->addr);
+	vibefs_le32_set(&d->e_len, e->len);
+	vibefs_le32_set(&d->e_flags, e->flags);
+}
+
+/* An extent a file may have: whole data blocks, aligned, in a region. */
+static int
+ext_sane(const struct vibefs_ictx *ix, const struct ext *e)
+{
+	uint32_t rsize = vibefs_fs_region_size(ix->ix_fs,
+	    vibefs_baddr_region(e->addr));
+	uint32_t blk = vibefs_baddr_block(e->addr), dpb = ix->ix_dpb;
+
+	if (e->len == 0 || e->off >= EXT_BLOCKS_MAX ||
+	    e->len > EXT_BLOCKS_MAX - e->off)
+		return EBADMSG;
+	if (e->off % dpb != 0 || e->len % dpb != 0 || blk % dpb != 0)
+		return EBADMSG;
+	if (rsize == 0 || blk >= rsize || e->len > rsize - blk)
+		return EBADMSG;
+	if ((e->flags & ~VIBEFS_EXT_UNWRITTEN) != 0)
+		return EBADMSG;
+	return 0;
+}
+
+static int
+ext_can_merge(const struct ext *a, const struct ext *b)
+{
+	return a->flags == b->flags && a->off + a->len == b->off &&
+	    a->addr + a->len == b->addr &&
+	    (uint64_t)a->len + b->len <= EXT_LEN_MAX;
+}
+
+static unsigned
+arr_count(const struct vibefs_ic *ic)
+{
+	return vibefs_le16_get(&ic->ic_di.i_u.ext.ie_count);
+}
+
+/* The map is an array in the inode. */
+static int
+is_arr(const struct vibefs_ic *ic)
+{
+	return ic->ic_di.i_format == VIBEFS_IFMT_EXTENTS;
+}
+
+/* The extent of the tree with the greatest offset <= fb. 0 or ENOENT. */
+static int
+tree_floor(struct fop *fo, uint64_t fb, struct ext *e)
+{
+	struct vibefs_extent d;
+	uint8_t rec[VIBEFS_BT_RECORD_MAX];
+	uint64_t key;
+	unsigned size;
+	int error;
+
+	error = vibefs_bt_find(&fo->fo_t, fb, VIBEFS_BT_FLOOR, &key, rec,
+	    &size);
+	if (error != 0)
+		return error;
+	if (size != sizeof(d))
+		return EBADMSG;
+	memcpy(&d, rec, sizeof(d));
+	ext_get(&d, e);
+	if (e->off != key)
+		return EBADMSG;
+	return ext_sane(fo->fo_ix, e);
+}
+
+/* The extent that covers block fb. 0, ENOENT (a hole) or an error. */
+static int
+em_find(struct fop *fo, uint64_t fb, struct ext *e)
+{
+	struct vibefs_ic *ic = fo->fo_ic;
+	unsigned i, n;
+	int error;
+
+	if (is_arr(ic)) {
+		n = arr_count(ic);
+		if (n > VIBEFS_INO_EXTENTS_MAX)
+			return EBADMSG;
+		for (i = 0; i < n; i++) {
+			ext_get(&ic->ic_di.i_u.ext.ie_ext[i], e);
+			error = ext_sane(fo->fo_ix, e);
+			if (error != 0)
+				return error;
+			if (fb >= e->off && fb - e->off < e->len)
+				return 0;
+		}
+		return ENOENT;
+	}
+	if (ic->ic_di.i_format != VIBEFS_IFMT_EXTTREE)
+		return EINVAL;
+	error = tree_floor(fo, fb, e);
+	if (error != 0)
+		return error;
+	return fb - e->off < e->len ? 0 : ENOENT;
+}
+
+struct nextctx {
+	struct fop	*nc_fo;
+	struct ext	nc_e;
+	int		nc_error;
+};
+
+static int
+em_next_cb(void *arg, uint64_t key, const uint8_t *rec, unsigned size)
+{
+	struct nextctx *c = arg;
+	struct vibefs_extent d;
+
+	if (size != sizeof(d)) {
+		c->nc_error = EBADMSG;
+		return 1;
+	}
+	memcpy(&d, rec, sizeof(d));
+	ext_get(&d, &c->nc_e);
+	if (c->nc_e.off != key)
+		c->nc_error = EBADMSG;
+	else
+		c->nc_error = ext_sane(c->nc_fo->fo_ix, &c->nc_e);
+	return 1;
+}
+
+/* The first extent that starts after block fb. 0 or ENOENT or an error. */
+static int
+em_next(struct fop *fo, uint64_t fb, struct ext *e)
+{
+	struct vibefs_ic *ic = fo->fo_ic;
+	struct nextctx c;
+	struct ext t;
+	unsigned i, n;
+	int error, found = 0;
+
+	if (is_arr(ic)) {
+		n = arr_count(ic);
+		if (n > VIBEFS_INO_EXTENTS_MAX)
+			return EBADMSG;
+		for (i = 0; i < n; i++) {
+			ext_get(&ic->ic_di.i_u.ext.ie_ext[i], &t);
+			error = ext_sane(fo->fo_ix, &t);
+			if (error != 0)
+				return error;
+			if (t.off > fb && (!found || t.off < e->off)) {
+				*e = t;
+				found = 1;
+			}
+		}
+		return found ? 0 : ENOENT;
+	}
+	if (ic->ic_di.i_format != VIBEFS_IFMT_EXTTREE)
+		return EINVAL;
+	c.nc_fo = fo;
+	c.nc_error = 0;
+	error = vibefs_bt_iterate(&fo->fo_t, fb + 1, em_next_cb, &c);
+	if (error == 0)
+		return ENOENT;
+	if (error != 1)
+		return error;
+	if (c.nc_error != 0)
+		return c.nc_error;
+	*e = c.nc_e;
+	return 0;
+}
+
+/* The extent with the greatest offset. */
+static int
+em_last(struct fop *fo, struct ext *e)
+{
+	struct vibefs_ic *ic = fo->fo_ic;
+	unsigned n;
+
+	if (is_arr(ic)) {
+		n = arr_count(ic);
+		if (n > VIBEFS_INO_EXTENTS_MAX)
+			return EBADMSG;
+		if (n == 0)
+			return ENOENT;
+		ext_get(&ic->ic_di.i_u.ext.ie_ext[n - 1], e);
+		return ext_sane(fo->fo_ix, e);
+	}
+	if (ic->ic_di.i_format != VIBEFS_IFMT_EXTTREE)
+		return EINVAL;
+	/* Offsets are below 2^51: a key above them finds the last. */
+	return tree_floor(fo, EXT_BLOCKS_MAX, e);
+}
+
+static void
+arr_put(struct vibefs_ic *ic, const struct ext *e)
+{
+	struct vibefs_ino_extents *x = &ic->ic_di.i_u.ext;
+	struct ext t;
+	unsigned n = arr_count(ic), i;
+
+	for (i = 0; i < n; i++) {
+		ext_get(&x->ie_ext[i], &t);
+		if (t.off > e->off)
+			break;
+	}
+	memmove(&x->ie_ext[i + 1], &x->ie_ext[i],
+	    (n - i) * sizeof(x->ie_ext[0]));
+	ext_put(&x->ie_ext[i], e);
+	vibefs_le16_set(&x->ie_count, (uint16_t)(n + 1));
+}
+
+static int
+arr_idx(const struct vibefs_ic *ic, uint64_t off)
+{
+	const struct vibefs_ino_extents *x = &ic->ic_di.i_u.ext;
+	unsigned n = arr_count(ic), i;
+
+	for (i = 0; i < n; i++)
+		if (vibefs_le64_get(&x->ie_ext[i].e_off) == off)
+			return (int)i;
+	return -1;
+}
+
+static int
+arr_set(struct vibefs_ic *ic, const struct ext *e)
+{
+	int i = arr_idx(ic, e->off);
+
+	if (i < 0)
+		return EBADMSG;
+	ext_put(&ic->ic_di.i_u.ext.ie_ext[i], e);
+	return 0;
+}
+
+static int
+arr_del(struct vibefs_ic *ic, uint64_t off)
+{
+	struct vibefs_ino_extents *x = &ic->ic_di.i_u.ext;
+	unsigned n = arr_count(ic);
+	int i = arr_idx(ic, off);
+
+	if (i < 0)
+		return EBADMSG;
+	memmove(&x->ie_ext[i], &x->ie_ext[i + 1],
+	    (n - (unsigned)i - 1) * sizeof(x->ie_ext[0]));
+	memset(&x->ie_ext[n - 1], 0, sizeof(x->ie_ext[0]));
+	vibefs_le16_set(&x->ie_count, (uint16_t)(n - 1));
+	return 0;
+}
+
+/*
+ * The 13 extents of the inode become a B+ tree with the root in the
+ * inode. Nothing changes if it fails.
+ */
+static int
+em_to_tree(struct fop *fo)
+{
+	struct vibefs_ic *ic = fo->fo_ic;
+	struct vibefs_inode saved;
+	struct vibefs_extent d[VIBEFS_INO_EXTENTS_MAX];
+	unsigned n = arr_count(ic), i;
+	uint64_t off;
+	int error = 0;
+
+	memcpy(&saved, &ic->ic_di, sizeof(saved));
+	memcpy(d, ic->ic_di.i_u.ext.ie_ext, sizeof(d));
+	memset(&ic->ic_di.i_u, 0, sizeof(ic->ic_di.i_u));
+	ic->ic_di.i_format = VIBEFS_IFMT_EXTTREE;
+	vibefs_le16_set(&ic->ic_di.i_u.root.ir_level, 1);
+	fo->fo_nnew = 0;
+	for (i = 0; i < n && error == 0; i++) {
+		off = vibefs_le64_get(&d[i].e_off);
+		error = vibefs_bt_insert(&fo->fo_t, off, &d[i], sizeof(d[i]));
+	}
+	if (error != 0) {
+		memcpy(&ic->ic_di, &saved, sizeof(saved));
+		/* Everything the tree took here was ours; give it back. */
+		fo->fo_st.cs_nheld = 0;
+		for (i = 0; i < fo->fo_nnew; i++) {
+			vibefs_cache_forget(fo->fo_ix->ix_cache, fo->fo_new[i]);
+			vibefs_alloc_bt_free(fo->fo_ix->ix_alloc,
+			    fo->fo_new[i]);
+		}
+		fo->fo_nnew = 0;
+	}
+	return error;
+}
+
+static int
+em_put(struct fop *fo, const struct ext *e)
+{
+	struct vibefs_ic *ic = fo->fo_ic;
+	struct vibefs_extent d;
+	int error;
+
+	if (is_arr(ic)) {
+		if (arr_count(ic) < VIBEFS_INO_EXTENTS_MAX) {
+			arr_put(ic, e);
+			return 0;
+		}
+		error = em_to_tree(fo);
+		if (error != 0)
+			return error;
+	}
+	ext_put(&d, e);
+	error = vibefs_bt_insert(&fo->fo_t, e->off, &d, sizeof(d));
+	return error == EEXIST ? EBADMSG : error;
+}
+
+/* Replaces the extent that has the same offset. */
+static int
+em_upd(struct fop *fo, const struct ext *e)
+{
+	struct vibefs_ic *ic = fo->fo_ic;
+	struct vibefs_extent d;
+	int error;
+
+	if (is_arr(ic))
+		return arr_set(ic, e);
+	ext_put(&d, e);
+	error = vibefs_bt_replace(&fo->fo_t, e->off, &d, sizeof(d));
+	return error == ENOENT ? EBADMSG : error;
+}
+
+struct backctx {
+	struct vibefs_extent b_d[ARR_BACK_MAX];
+	unsigned	b_n;
+	int		b_stop;
+};
+
+static int
+back_cb(void *arg, uint64_t key, const uint8_t *rec, unsigned size)
+{
+	struct backctx *b = arg;
+
+	(void)key;
+	if (b->b_n == ARR_BACK_MAX || size != sizeof(b->b_d[0])) {
+		b->b_stop = 1;
+		return 1;
+	}
+	memcpy(&b->b_d[b->b_n++], rec, size);
+	return 0;
+}
+
+/*
+ * After a delete: an empty tree, or one leaf with few extents, goes
+ * back into the inode. Failing to do it is not an error: the tree is
+ * still right.
+ */
+static void
+em_tree_to_arr(struct fop *fo)
+{
+	struct vibefs_ic *ic = fo->fo_ic;
+	struct vibefs_ino_btroot *r = &ic->ic_di.i_u.root;
+	struct backctx b;
+	vibefs_baddr_t leaf;
+
+	if (ic->ic_di.i_format != VIBEFS_IFMT_EXTTREE)
+		return;
+	if (vibefs_le16_get(&r->ir_count) == 0) {
+		memset(&ic->ic_di.i_u, 0, sizeof(ic->ic_di.i_u));
+		ic->ic_di.i_format = VIBEFS_IFMT_EXTENTS;
+		return;
+	}
+	if (vibefs_le16_get(&r->ir_level) != 1 ||
+	    vibefs_le16_get(&r->ir_count) != 1)
+		return;
+	leaf = vibefs_le64_get(&r->ir_ptrs[0].p_child);
+	memset(&b, 0, sizeof(b));
+	if (vibefs_bt_iterate(&fo->fo_t, 0, back_cb, &b) != 0 || b.b_stop ||
+	    b.b_n == 0)
+		return;
+	memset(&ic->ic_di.i_u, 0, sizeof(ic->ic_di.i_u));
+	ic->ic_di.i_format = VIBEFS_IFMT_EXTENTS;
+	memcpy(ic->ic_di.i_u.ext.ie_ext, b.b_d, b.b_n * sizeof(b.b_d[0]));
+	vibefs_le16_set(&ic->ic_di.i_u.ext.ie_count, (uint16_t)b.b_n);
+	/* Held until the inode is stored; counted out of i_blocks then. */
+	fo->fo_st.cs_store.bs_free(fo->fo_st.cs_store.bs_arg, leaf);
+}
+
+static int
+em_del(struct fop *fo, uint64_t off)
+{
+	struct vibefs_ic *ic = fo->fo_ic;
+	int error;
+
+	if (is_arr(ic))
+		return arr_del(ic, off);
+	error = vibefs_bt_delete(&fo->fo_t, off);
+	if (error == ENOENT)
+		return EBADMSG;
+	if (error == 0)
+		em_tree_to_arr(fo);
+	return error;
+}
+
+/*
+ * A merge extended *e by len blocks but could not remove the
+ * neighbour: shrinks it back so that no two extents cover the same
+ * blocks. If that fails too the map is left overlapping; this is
+ * logged and vibefs_check reports it.
+ */
+static void
+em_undo_merge(struct fop *fo, struct ext *e, uint32_t len)
+{
+	int error;
+
+	e->len -= len;
+	error = em_upd(fo, e);
+	if (error != 0)
+		vibefs_os_log(VIBEFS_LOG_ERR, "inode %#llx: extents "
+		    "overlap after a failed merge (errno %d)",
+		    (unsigned long long)fo->fo_ic->ic_num, error);
+}
+
+/*
+ * Merges the extent at off with the ones before and after it when they
+ * continue it on disk, with the same flags.
+ */
+static int
+em_coalesce(struct fop *fo, uint64_t off)
+{
+	struct ext cur, p, n;
+	int error;
+
+	error = em_find(fo, off, &cur);
+	if (error != 0)
+		return error == ENOENT ? EBADMSG : error;
+	if (cur.off > 0) {
+		error = em_find(fo, cur.off - 1, &p);
+		if (error != 0 && error != ENOENT)
+			return error;
+		if (error == 0 && ext_can_merge(&p, &cur)) {
+			p.len += cur.len;
+			error = em_upd(fo, &p);
+			if (error != 0)
+				return error;
+			error = em_del(fo, cur.off);
+			if (error != 0) {
+				em_undo_merge(fo, &p, cur.len);
+				return error;
+			}
+			cur = p;
+		}
+	}
+	error = em_find(fo, cur.off + cur.len, &n);
+	if (error == ENOENT)
+		return 0;
+	if (error != 0)
+		return error;
+	if (n.off == cur.off + cur.len && ext_can_merge(&cur, &n)) {
+		cur.len += n.len;
+		error = em_upd(fo, &cur);
+		if (error != 0)
+			return error;
+		error = em_del(fo, n.off);
+		if (error != 0)
+			em_undo_merge(fo, &cur, n.len);
+	}
+	return error;
+}
+
+/* Adds an extent whose blocks the file did not have. */
+static int
+em_add_new(struct fop *fo, const struct ext *e)
+{
+	int error;
+
+	error = em_put(fo, e);
+	if (error != 0)
+		return error;
+	blocks_add(fo->fo_ic, e->len);
+	error = em_coalesce(fo, e->off);
+	if (error != 0)
+		vibefs_os_log(VIBEFS_LOG_WARN, "inode %#llx: extents not "
+		    "merged (errno %d)", (unsigned long long)fo->fo_ic->ic_num,
+		    error);
+	return 0;
+}
+
+/*
+ * The unwritten extent u has blocks a to a + n written now (whole data
+ * blocks): it is cut in up to three. New pieces are inserted before the
+ * old extent is changed, so that running out of space leaves it as it
+ * was.
+ */
+static int
+em_mark_written(struct fop *fo, const struct ext *u, uint64_t a, uint32_t n)
+{
+	struct ext mid, post, pre;
+	uint32_t pre_len = (uint32_t)(a - u->off);
+	uint64_t post_off = a + n;
+	uint32_t post_len = (uint32_t)(u->off + u->len - post_off);
+	int error, have_post = 0;
+
+	mid.off = a;
+	mid.addr = u->addr + pre_len;
+	mid.len = n;
+	mid.flags = 0;
+	post.off = post_off;
+	post.addr = u->addr + pre_len + n;
+	post.len = post_len;
+	post.flags = u->flags;
+	pre = *u;
+	pre.len = pre_len;
+
+	if (post_len > 0) {
+		error = em_put(fo, &post);
+		if (error != 0)
+			return error;
+		have_post = 1;
+	}
+	if (pre_len > 0) {
+		error = em_put(fo, &mid);
+		if (error != 0) {
+			if (have_post)
+				(void)em_del(fo, post.off);
+			return error;
+		}
+		error = em_upd(fo, &pre);
+		if (error != 0) {
+			(void)em_del(fo, mid.off);
+			if (have_post)
+				(void)em_del(fo, post.off);
+			return error;
+		}
+	} else {
+		error = em_upd(fo, &mid);	/* same key as u */
+		if (error != 0) {
+			if (have_post)
+				(void)em_del(fo, post.off);
+			return error;
+		}
+	}
+	error = em_coalesce(fo, mid.off);
+	if (error != 0)
+		vibefs_os_log(VIBEFS_LOG_WARN, "inode %#llx: extents not "
+		    "merged (errno %d)", (unsigned long long)fo->fo_ic->ic_num,
+		    error);
+	return 0;
+}
+
+/*
+ * Data blocks.
+ */
+
+/*
+ * Writes blocks fb to fb + n of a run at addr with the bytes of
+ * [wstart, wend), which src holds (src is the byte wstart). A block the
+ * range covers entirely goes straight out; one it covers in part is
+ * read first (a written block) or completed with zeros (fresh: new,
+ * or unwritten, so with nothing on the disk worth keeping); a block it
+ * does not touch is written with zeros if fresh, else left alone.
+ */
+static int
+fo_wblocks(struct fop *fo, int fresh, vibefs_baddr_t addr, uint64_t fb,
+    uint32_t n, uint64_t wstart, uint64_t wend, const uint8_t *src)
+{
+	struct vibefs_fs *fs = fo->fo_ix->ix_fs;
+	uint64_t bs, be, cs, ce;
+	uint32_t i;
+	int error;
+
+	for (i = 0; i < n; i++) {
+		bs = (fb + i) << BSHIFT;
+		be = bs + BSIZE;
+		cs = bs > wstart ? bs : wstart;
+		ce = be < wend ? be : wend;
+		if (cs >= ce) {
+			if (!fresh)
+				continue;
+			memset(fo->fo_buf, 0, BSIZE);
+			error = vibefs_fs_write(fs, addr + i, fo->fo_buf);
+		} else if (cs == bs && ce == be) {
+			error = vibefs_fs_write(fs, addr + i, src + (bs -
+			    wstart));
+		} else {
+			if (fresh)
+				memset(fo->fo_buf, 0, BSIZE);
+			else {
+				error = vibefs_fs_read(fs, addr + i,
+				    fo->fo_buf);
+				if (error != 0)
+					return error;
+			}
+			memcpy(fo->fo_buf + (cs - bs), src + (cs - wstart),
+			    ce - cs);
+			error = vibefs_fs_write(fs, addr + i, fo->fo_buf);
+		}
+		if (error != 0)
+			return error;
+	}
+	return 0;
+}
+
+/* The bytes of [rstart, rend) from blocks fb to fb + n of a run. */
+static int
+fo_rblocks(struct fop *fo, vibefs_baddr_t addr, uint64_t fb, uint32_t n,
+    uint64_t rstart, uint64_t rend, uint8_t *dst)
+{
+	struct vibefs_fs *fs = fo->fo_ix->ix_fs;
+	uint64_t bs, be, cs, ce;
+	uint32_t i;
+	int error;
+
+	for (i = 0; i < n; i++) {
+		bs = (fb + i) << BSHIFT;
+		be = bs + BSIZE;
+		cs = bs > rstart ? bs : rstart;
+		ce = be < rend ? be : rend;
+		if (cs >= ce)
+			continue;
+		if (cs == bs && ce == be) {
+			error = vibefs_fs_read(fs, addr + i, dst + (bs -
+			    rstart));
+		} else {
+			error = vibefs_fs_read(fs, addr + i, fo->fo_buf);
+			if (error == 0)
+				memcpy(dst + (cs - rstart), fo->fo_buf +
+				    (cs - bs), ce - cs);
+		}
+		if (error != 0)
+			return error;
+	}
+	return 0;
+}
+
+/*
+ * Allocation.
+ */
+
+/* Near the end of the block before ufb, else near the inode. */
+static vibefs_baddr_t
+fo_goal(struct fop *fo, uint64_t ufb)
+{
+	struct ext p;
+
+	if (ufb > 0 && em_find(fo, ufb - 1, &p) == 0)
+		return p.addr + p.len;
+	return vibefs_baddr(vibefs_ino_region(fo->fo_ic->ic_num),
+	    vibefs_ino_block(fo->fo_ic->ic_num));
+}
+
+/* A run of whole data blocks, as many as can be had up to want. */
+static int
+fo_alloc_run(struct fop *fo, uint64_t ufb, uint64_t want,
+    vibefs_baddr_t *addr, uint32_t *got)
+{
+	struct vibefs_ictx *ix = fo->fo_ix;
+	uint32_t dpb = ix->ix_dpb;
+	uint32_t cap = ix->ix_fs->fs_full / dpb * dpb;
+	uint32_t w;
+	int error;
+
+	w = want > cap ? cap : (uint32_t)want;
+	error = vibefs_alloc_blocks(ix->ix_alloc, fo_goal(fo, ufb), w, dpb,
+	    VIBEFS_ALLOC_DATA, addr, got);
+	if (error != 0)
+		return error;
+	if (*got == 0 || *got > w || *got % dpb != 0 ||
+	    vibefs_baddr_block(*addr) % dpb != 0) {
+		vibefs_os_log(VIBEFS_LOG_ERR, "allocator gave %u blocks at "
+		    "%#llx for %u", *got, (unsigned long long)*addr, w);
+		if (*got != 0 && *got <= w)
+			vibefs_alloc_free(ix->ix_alloc, *addr, *got,
+			    VIBEFS_ALLOC_DATA);
+		return EIO;
+	}
+	return 0;
+}
+
+/*
+ * An inline file becomes one with extents. Whatever bytes it has go to
+ * a data block, written before the inode changes.
+ */
+static int
+fo_inline_to_extents(struct fop *fo)
+{
+	struct vibefs_ic *ic = fo->fo_ic;
+	struct vibefs_ictx *ix = fo->fo_ix;
+	uint8_t data[INLINE_MAX];
+	uint64_t size = isize(ic);
+	vibefs_baddr_t addr = 0;
+	uint32_t got = 0, i;
+	int error;
+
+	if (size > INLINE_MAX)
+		return EBADMSG;
+	if (size > 0) {
+		memcpy(data, ic->ic_di.i_u.raw, size);
+		error = vibefs_alloc_blocks(ix->ix_alloc,
+		    vibefs_baddr(vibefs_ino_region(ic->ic_num),
+		    vibefs_ino_block(ic->ic_num)), ix->ix_dpb, ix->ix_dpb,
+		    VIBEFS_ALLOC_DATA, &addr, &got);
+		if (error != 0)
+			return error;
+		if (got != ix->ix_dpb) {
+			vibefs_alloc_free(ix->ix_alloc, addr, got,
+			    VIBEFS_ALLOC_DATA);
+			return EIO;
+		}
+		memset(fo->fo_buf, 0, BSIZE);
+		memcpy(fo->fo_buf, data, size);
+		error = vibefs_fs_write(ix->ix_fs, addr, fo->fo_buf);
+		memset(fo->fo_buf, 0, BSIZE);
+		for (i = 1; error == 0 && i < got; i++)
+			error = vibefs_fs_write(ix->ix_fs, addr + i,
+			    fo->fo_buf);
+		if (error != 0) {
+			vibefs_alloc_free(ix->ix_alloc, addr, got,
+			    VIBEFS_ALLOC_DATA);
+			return error;
+		}
+	}
+	memset(&ic->ic_di.i_u, 0, sizeof(ic->ic_di.i_u));
+	ic->ic_di.i_format = VIBEFS_IFMT_EXTENTS;
+	if (size > 0) {
+		struct ext e;
+
+		e.off = 0;
+		e.addr = addr;
+		e.len = got;
+		e.flags = 0;
+		arr_put(ic, &e);
+		blocks_add(ic, got);
+	}
+	return 0;
+}
+
+static void
+touch_mc(struct vibefs_ic *ic)
+{
+	vibefs_ic_time_now(&ic->ic_di.i_mtime);
+	vibefs_ic_time_now(&ic->ic_di.i_ctime);
+}
+
+/* What data operations accept. */
+static int
+file_check(const struct vibefs_ic *ic, int mutating)
+{
+	uint16_t type = vibefs_le16_get(&ic->ic_di.i_mode) & VIBEFS_S_IFMT;
+
+	if (type == VIBEFS_S_IFDIR)
+		return EISDIR;
+	if (type != VIBEFS_S_IFREG && type != VIBEFS_S_IFLNK)
+		return EINVAL;
+	if (mutating && ic->ic_ix->ix_alloc == NULL)
+		return EROFS;
+	return 0;
+}
+
+/*
+ * Reading.
+ */
+
+int
+vibefs_ic_read(struct vibefs_ic *ic, uint64_t off, void *buf, size_t len,
+    size_t *done)
+{
+	struct fop fo;
+	struct ext e, nx;
+	uint8_t *dst = buf;
+	uint64_t pos, end, size, fb, seg_end, nb, hole_end;
+	int error, rc, rc2;
+
+	*done = 0;
+	error = file_check(ic, 0);
+	if (error != 0 || len == 0)
+		return error;
+	vibefs_rwlock_rdlock(&ic->ic_io);
+	error = fo_open(&fo, ic);
+	if (error != 0) {
+		vibefs_rwlock_unlock(&ic->ic_io);
+		return error;
+	}
+	vibefs_mutex_lock(&ic->ic_lock);
+	size = isize(ic);
+	if (off >= size) {
+		vibefs_mutex_unlock(&ic->ic_lock);
+		goto out;
+	}
+	if (len > size - off)
+		len = (size_t)(size - off);
+	if (ic->ic_di.i_format == VIBEFS_IFMT_INLINE) {
+		memcpy(dst, ic->ic_di.i_u.raw + off, len);
+		vibefs_mutex_unlock(&ic->ic_lock);
+		*done = len;
+		goto out;
+	}
+	vibefs_mutex_unlock(&ic->ic_lock);
+
+	pos = off;
+	end = off + len;
+	while (pos < end) {
+		fb = pos >> BSHIFT;
+		vibefs_mutex_lock(&ic->ic_lock);
+		rc = em_find(&fo, fb, &e);
+		rc2 = 0;
+		if (rc == ENOENT)
+			rc2 = em_next(&fo, fb, &nx);
+		vibefs_mutex_unlock(&ic->ic_lock);
+		if (rc != 0 && rc != ENOENT) {
+			error = rc;
+			break;
+		}
+		if (rc2 != 0 && rc2 != ENOENT) {
+			error = rc2;
+			break;
+		}
+		if (rc == 0) {
+			seg_end = e.off + e.len;
+			if (seg_end > ((end + BSIZE - 1) >> BSHIFT))
+				seg_end = (end + BSIZE - 1) >> BSHIFT;
+			nb = (seg_end << BSHIFT) < end ? (seg_end << BSHIFT) -
+			    pos : end - pos;
+			if (e.flags & VIBEFS_EXT_UNWRITTEN)
+				memset(dst + (pos - off), 0, (size_t)nb);
+			else
+				error = fo_rblocks(&fo, e.addr + (fb - e.off),
+				    fb, (uint32_t)(seg_end - fb), pos, pos + nb,
+				    dst + (pos - off));
+		} else {
+			hole_end = rc2 == 0 ? nx.off << BSHIFT : end;
+			if (hole_end > end)
+				hole_end = end;
+			nb = hole_end - pos;
+			memset(dst + (pos - off), 0, (size_t)nb);
+		}
+		if (error != 0)
+			break;
+		pos += nb;
+	}
+	*done = (size_t)(pos - off);
+	if (*done > 0)
+		error = 0;
+out:
+	fo_close(&fo);
+	vibefs_rwlock_unlock(&ic->ic_io);
+	return error;
+}
+
+/*
+ * Writing.
+ */
+
+/*
+ * Writes the part of [pos, end) that lies in one extent or one hole,
+ * and puts the map right. src is the byte pos. *nbytes: how many.
+ */
+static int
+fo_write_chunk(struct fop *fo, uint64_t pos, uint64_t end, const uint8_t *src,
+    uint64_t *nbytes)
+{
+	struct vibefs_ic *ic = fo->fo_ic;
+	struct vibefs_ictx *ix = fo->fo_ix;
+	uint32_t dpb = ix->ix_dpb, got;
+	uint64_t fb = pos >> BSHIFT, last_fb = (end + BSIZE - 1) >> BSHIFT;
+	uint64_t seg_end, ustart, uend, hole_end, nb;
+	struct ext e, nx, ne;
+	vibefs_baddr_t addr;
+	int error, rc;
+
+	rc = em_find(fo, fb, &e);
+	if (rc != 0 && rc != ENOENT)
+		return rc;
+	if (rc == 0) {
+		seg_end = e.off + e.len;
+		if (seg_end > last_fb)
+			seg_end = last_fb;
+		if (!(e.flags & VIBEFS_EXT_UNWRITTEN)) {
+			nb = (seg_end << BSHIFT) < end ?
+			    (seg_end << BSHIFT) - pos : end - pos;
+			vibefs_mutex_unlock(&ic->ic_lock);
+			error = fo_wblocks(fo, 0, e.addr + (fb - e.off), fb,
+			    (uint32_t)(seg_end - fb), pos, pos + nb, src);
+			vibefs_mutex_lock(&ic->ic_lock);
+			if (error == 0)
+				*nbytes = nb;
+			return error;
+		}
+		/* Unwritten: the data blocks it touches are all written. */
+		ustart = fb - fb % dpb;
+		uend = roundup_u(seg_end, dpb);
+		nb = (uend << BSHIFT) < end ? (uend << BSHIFT) - pos :
+		    end - pos;
+		vibefs_mutex_unlock(&ic->ic_lock);
+		error = fo_wblocks(fo, 1, e.addr + (ustart - e.off), ustart,
+		    (uint32_t)(uend - ustart), pos, pos + nb, src);
+		vibefs_mutex_lock(&ic->ic_lock);
+		if (error == 0)
+			error = em_mark_written(fo, &e, ustart,
+			    (uint32_t)(uend - ustart));
+		if (error == 0)
+			*nbytes = nb;
+		return error;
+	}
+
+	/* A hole: take blocks for as much of it as the write needs. */
+	rc = em_next(fo, fb, &nx);
+	if (rc != 0 && rc != ENOENT)
+		return rc;
+	hole_end = rc == 0 ? nx.off : EXT_BLOCKS_MAX;
+	ustart = fb - fb % dpb;
+	uend = roundup_u(last_fb, dpb);
+	if (uend > hole_end)
+		uend = hole_end;
+	error = fo_alloc_run(fo, ustart, uend - ustart, &addr, &got);
+	if (error != 0)
+		return error;
+	nb = ((ustart + got) << BSHIFT) < end ?
+	    ((ustart + got) << BSHIFT) - pos : end - pos;
+	vibefs_mutex_unlock(&ic->ic_lock);
+	error = fo_wblocks(fo, 1, addr, ustart, got, pos, pos + nb, src);
+	vibefs_mutex_lock(&ic->ic_lock);
+	if (error == 0) {
+		ne.off = ustart;
+		ne.addr = addr;
+		ne.len = got;
+		ne.flags = 0;
+		error = em_add_new(fo, &ne);
+	}
+	if (error != 0) {
+		vibefs_alloc_free(ix->ix_alloc, addr, got, VIBEFS_ALLOC_DATA);
+		return error;
+	}
+	*nbytes = nb;
+	return 0;
+}
+
+int
+vibefs_ic_write(struct vibefs_ic *ic, uint64_t off, const void *buf,
+    size_t len, size_t *done)
+{
+	struct fop fo;
+	const uint8_t *src = buf;
+	uint64_t pos, end, nb;
+	int error, e;
+
+	*done = 0;
+	error = file_check(ic, 1);
+	if (error != 0 || len == 0)
+		return error;
+	if (off > (uint64_t)INT64_MAX || len > (uint64_t)INT64_MAX - off)
+		return EFBIG;
+	end = off + len;
+	vibefs_rwlock_wrlock(&ic->ic_io);
+	error = fo_open(&fo, ic);
+	if (error != 0) {
+		vibefs_rwlock_unlock(&ic->ic_io);
+		return error;
+	}
+	vibefs_mutex_lock(&ic->ic_lock);
+	pos = off;
+	if (ic->ic_di.i_format == VIBEFS_IFMT_INLINE) {
+		if (end <= INLINE_MAX) {
+			memcpy(ic->ic_di.i_u.raw + off, src, len);
+			if (end > isize(ic))
+				set_isize(ic, end);
+			touch_mc(ic);
+			pos = end;
+			error = vibefs_ic_store(ic);
+			goto done;
+		}
+		error = fo_inline_to_extents(&fo);
+	}
+	while (error == 0 && pos < end) {
+		error = fo_write_chunk(&fo, pos, end, src + (pos - off), &nb);
+		if (error != 0)
+			break;
+		pos += nb;
+		if (pos > isize(ic))
+			set_isize(ic, pos);
+		touch_mc(ic);
+		error = fo_commit(&fo);
+	}
+	/* A conversion or a failed chunk may have left changes to store. */
+	if (pos > off)
+		touch_mc(ic);
+	e = fo_commit(&fo);
+	if (error == 0)
+		error = e;
+done:
+	vibefs_mutex_unlock(&ic->ic_lock);
+	fo_close(&fo);
+	vibefs_rwlock_unlock(&ic->ic_io);
+	*done = (size_t)(pos - off);
+	if (*done > 0 && *done < len && error != 0)
+		return 0;
+	if (*done == len)
+		return 0;
+	return error;
+}
+
+/*
+ * Truncation.
+ */
+
+/*
+ * Frees everything from block ufb (a multiple of the data block) on:
+ * whole extents, and the end of one that straddles it. The inode is
+ * stored before the blocks go to the allocator, a batch at a time.
+ */
+static int
+fo_trim(struct fop *fo, uint64_t ufb)
+{
+	struct ext e;
+	uint32_t keep, tail;
+	int error, ce;
+
+	for (;;) {
+		error = em_last(fo, &e);
+		if (error == ENOENT) {
+			error = 0;
+			break;
+		}
+		if (error != 0)
+			break;
+		if (e.off + e.len <= ufb)
+			break;
+		if (e.off >= ufb) {
+			error = em_del(fo, e.off);
+			if (error == 0)
+				error = fo_queue_free(fo, e.addr, e.len);
+		} else {
+			keep = (uint32_t)(ufb - e.off);
+			tail = e.len - keep;
+			e.len = keep;
+			error = em_upd(fo, &e);
+			if (error == 0)
+				error = fo_queue_free(fo, e.addr + keep, tail);
+		}
+		if (error != 0)
+			break;
+	}
+	ce = fo_commit(fo);
+	return error != 0 ? error : ce;
+}
+
+/*
+ * Zeros from the new end of the file to the end of its data block, if
+ * the block is written: what is past the end of a file is always zero.
+ */
+static int
+fo_zero_tail(struct fop *fo, uint64_t newsize)
+{
+	struct vibefs_fs *fs = fo->fo_ix->ix_fs;
+	uint32_t dpb = fo->fo_ix->ix_dpb, off_in;
+	uint64_t fb = newsize >> BSHIFT, end_fb, b;
+	struct ext e;
+	vibefs_baddr_t a;
+	int error;
+
+	if (newsize % ((uint64_t)dpb << BSHIFT) == 0)
+		return 0;
+	error = em_find(fo, fb, &e);
+	if (error == ENOENT)
+		return 0;
+	if (error != 0)
+		return error;
+	if (e.flags & VIBEFS_EXT_UNWRITTEN)
+		return 0;
+	end_fb = fb - fb % dpb + dpb;
+	a = e.addr + (fb - e.off);
+	off_in = (uint32_t)(newsize & (BSIZE - 1));
+	b = fb;
+	if (off_in != 0) {
+		error = vibefs_fs_read(fs, a, fo->fo_buf);
+		if (error != 0)
+			return error;
+		memset(fo->fo_buf + off_in, 0, BSIZE - off_in);
+		error = vibefs_fs_write(fs, a, fo->fo_buf);
+		if (error != 0)
+			return error;
+		b++;
+		a++;
+	}
+	memset(fo->fo_buf, 0, BSIZE);
+	for (; b < end_fb; b++, a++) {
+		error = vibefs_fs_write(fs, a, fo->fo_buf);
+		if (error != 0)
+			return error;
+	}
+	return 0;
+}
+
+/*
+ * A file with extents shrinks to at most INLINE_MAX bytes: its first
+ * bytes go into the inode, which then has no blocks.
+ */
+static int
+fo_shrink_inline(struct fop *fo, uint64_t newsize)
+{
+	struct vibefs_ic *ic = fo->fo_ic;
+	uint8_t data[INLINE_MAX];
+	struct ext e;
+	int error, rc;
+
+	error = fo_trim(fo, fo->fo_ix->ix_dpb);
+	if (error != 0)
+		return error;
+	memset(data, 0, sizeof(data));
+	rc = 0;
+	if (newsize > 0) {
+		rc = em_find(fo, 0, &e);
+		if (rc != 0 && rc != ENOENT)
+			return rc;
+		if (rc == 0 && !(e.flags & VIBEFS_EXT_UNWRITTEN)) {
+			error = vibefs_fs_read(fo->fo_ix->ix_fs, e.addr,
+			    fo->fo_buf);
+			if (error != 0)
+				return error;
+			memcpy(data, fo->fo_buf, newsize);
+		}
+	} else {
+		rc = em_find(fo, 0, &e);
+		if (rc != 0 && rc != ENOENT)
+			return rc;
+	}
+	if (rc == 0) {
+		error = em_del(fo, e.off);
+		if (error != 0)
+			return error;
+		error = fo_queue_free(fo, e.addr, e.len);
+		if (error != 0)
+			return error;
+	}
+	if (!is_arr(ic) || arr_count(ic) != 0) {
+		vibefs_os_log(VIBEFS_LOG_ERR, "inode %#llx: extents left "
+		    "when shrinking to inline", (unsigned long long)ic->ic_num);
+		return EBADMSG;
+	}
+	memset(&ic->ic_di.i_u, 0, sizeof(ic->ic_di.i_u));
+	ic->ic_di.i_format = VIBEFS_IFMT_INLINE;
+	memcpy(ic->ic_di.i_u.raw, data, newsize);
+	set_isize(ic, newsize);
+	touch_mc(ic);
+	return fo_commit(fo);
+}
+
+/* ic_lock held, newsize below the size. */
+static int
+fo_shrink(struct fop *fo, uint64_t newsize)
+{
+	struct vibefs_ic *ic = fo->fo_ic;
+	struct vibefs_ictx *ix = fo->fo_ix;
+	int error, e, listed = 0;
+
+	if (ic->ic_di.i_format == VIBEFS_IFMT_INLINE) {
+		memset(ic->ic_di.i_u.raw + newsize, 0, INLINE_MAX - newsize);
+		set_isize(ic, newsize);
+		touch_mc(ic);
+		return fo_commit(fo);
+	}
+	/*
+	 * A tree can take many steps to free: the orphan list remembers the
+	 * truncation, so a crash does not leave it half way. Failing to
+	 * list it does not stop the truncation.
+	 */
+	if (ic->ic_di.i_format == VIBEFS_IFMT_EXTTREE && !ic->ic_orphan) {
+		if (vibefs_orphan_set(ix, ic->ic_num, VIBEFS_ORPHAN_TRUNCATE,
+		    newsize) == 0)
+			listed = 1;
+	}
+	if (newsize <= INLINE_MAX)
+		error = fo_shrink_inline(fo, newsize);
+	else {
+		error = fo_zero_tail(fo, newsize);
+		if (error == 0) {
+			set_isize(ic, newsize);
+			touch_mc(ic);
+			error = fo_trim(fo, roundup_u((newsize + BSIZE - 1) >>
+			    BSHIFT, ix->ix_dpb));
+		}
+	}
+	/*
+	 * The record goes away whether the truncation worked or not: one
+	 * left behind by a failed truncate would be applied later, after
+	 * the caller was told it did not happen, and could cut data
+	 * written since (or a new file with the same inode number). If
+	 * it cannot be removed, ic_trec makes the delete of the file
+	 * remove it.
+	 */
+	if (listed && !ic->ic_orphan) {
+		e = vibefs_orphan_del(ix, ic->ic_num);
+		if (e != 0 && e != ENOENT) {
+			ic->ic_trec = 1;
+			vibefs_os_log(VIBEFS_LOG_WARN, "inode %#llx: orphan "
+			    "record not removed (errno %d)",
+			    (unsigned long long)ic->ic_num, e);
+		}
+	}
+	return error;
+}
+
+int
+vibefs_ic_truncate(struct vibefs_ic *ic, uint64_t size)
+{
+	struct fop fo;
+	uint64_t cur;
+	int error;
+
+	error = file_check(ic, 1);
+	if (error != 0)
+		return error;
+	if (size > (uint64_t)INT64_MAX)
+		return EFBIG;
+	vibefs_rwlock_wrlock(&ic->ic_io);
+	error = fo_open(&fo, ic);
+	if (error != 0) {
+		vibefs_rwlock_unlock(&ic->ic_io);
+		return error;
+	}
+	vibefs_mutex_lock(&ic->ic_lock);
+	cur = isize(ic);
+	if (size == cur)
+		error = 0;
+	else if (size < cur)
+		error = fo_shrink(&fo, size);
+	else {
+		if (ic->ic_di.i_format == VIBEFS_IFMT_INLINE &&
+		    size > INLINE_MAX)
+			error = fo_inline_to_extents(&fo);
+		if (error == 0) {
+			set_isize(ic, size);
+			touch_mc(ic);
+			error = fo_commit(&fo);
+		}
+	}
+	vibefs_mutex_unlock(&ic->ic_lock);
+	fo_close(&fo);
+	vibefs_rwlock_unlock(&ic->ic_io);
+	return error;
+}
+
+int
+vibefs_file_resume_truncate(struct vibefs_ic *ic, uint64_t size)
+{
+	struct fop fo;
+	int error;
+
+	error = file_check(ic, 1);
+	if (error == EISDIR)
+		error = EINVAL;
+	if (error != 0)
+		return error;
+	if (size > (uint64_t)INT64_MAX)
+		return EINVAL;
+	vibefs_rwlock_wrlock(&ic->ic_io);
+	error = fo_open(&fo, ic);
+	if (error != 0) {
+		vibefs_rwlock_unlock(&ic->ic_io);
+		return error;
+	}
+	vibefs_mutex_lock(&ic->ic_lock);
+	if (isize(ic) > size)
+		error = fo_shrink(&fo, size);
+	else if (ic->ic_di.i_format != VIBEFS_IFMT_INLINE) {
+		/* The size was set; what is left is the freeing. */
+		error = fo_zero_tail(&fo, size);
+		if (error == 0)
+			error = fo_trim(&fo, roundup_u((size + BSIZE - 1) >>
+			    BSHIFT, fo.fo_ix->ix_dpb));
+	}
+	vibefs_mutex_unlock(&ic->ic_lock);
+	fo_close(&fo);
+	vibefs_rwlock_unlock(&ic->ic_io);
+	return error;
+}
+
+/*
+ * fallocate.
+ */
+
+int
+vibefs_ic_fallocate(struct vibefs_ic *ic, uint64_t off, uint64_t len,
+    int flags)
+{
+	struct fop fo;
+	struct ext e, nx, ne;
+	uint32_t dpb, got;
+	uint64_t end, fb, end_fb, hole_end, uend;
+	vibefs_baddr_t addr;
+	int error, rc, ce;
+
+	error = file_check(ic, 1);
+	if (error != 0)
+		return error;
+	if ((flags & ~VIBEFS_FALLOC_KEEP_SIZE) != 0 || len == 0)
+		return EINVAL;
+	if (off > (uint64_t)INT64_MAX || len > (uint64_t)INT64_MAX - off)
+		return EFBIG;
+	end = off + len;
+	vibefs_rwlock_wrlock(&ic->ic_io);
+	error = fo_open(&fo, ic);
+	if (error != 0) {
+		vibefs_rwlock_unlock(&ic->ic_io);
+		return error;
+	}
+	dpb = fo.fo_ix->ix_dpb;
+	vibefs_mutex_lock(&ic->ic_lock);
+	if (ic->ic_di.i_format == VIBEFS_IFMT_INLINE) {
+		if (end > INLINE_MAX)
+			error = fo_inline_to_extents(&fo);
+		else {
+			if (!(flags & VIBEFS_FALLOC_KEEP_SIZE) &&
+			    end > isize(ic))
+				set_isize(ic, end);
+			touch_mc(ic);
+			error = fo_commit(&fo);
+			goto out;
+		}
+	}
+	fb = (off >> BSHIFT) / dpb * dpb;
+	end_fb = roundup_u((end + BSIZE - 1) >> BSHIFT, dpb);
+	while (error == 0 && fb < end_fb) {
+		rc = em_find(&fo, fb, &e);
+		if (rc == 0) {
+			fb = e.off + e.len;
+			continue;
+		}
+		if (rc != ENOENT) {
+			error = rc;
+			break;
+		}
+		rc = em_next(&fo, fb, &nx);
+		if (rc != 0 && rc != ENOENT) {
+			error = rc;
+			break;
+		}
+		hole_end = rc == 0 ? nx.off : EXT_BLOCKS_MAX;
+		uend = end_fb < hole_end ? end_fb : hole_end;
+		error = fo_alloc_run(&fo, fb, uend - fb, &addr, &got);
+		if (error != 0)
+			break;
+		ne.off = fb;
+		ne.addr = addr;
+		ne.len = got;
+		ne.flags = VIBEFS_EXT_UNWRITTEN;
+		error = em_add_new(&fo, &ne);
+		if (error != 0) {
+			vibefs_alloc_free(fo.fo_ix->ix_alloc, addr, got,
+			    VIBEFS_ALLOC_DATA);
+			break;
+		}
+		fb += got;
+		touch_mc(ic);
+		error = fo_commit(&fo);
+	}
+	if (error == 0 && !(flags & VIBEFS_FALLOC_KEEP_SIZE) &&
+	    end > isize(ic))
+		set_isize(ic, end);
+	touch_mc(ic);
+	ce = fo_commit(&fo);
+	if (error == 0)
+		error = ce;
+out:
+	vibefs_mutex_unlock(&ic->ic_lock);
+	fo_close(&fo);
+	vibefs_rwlock_unlock(&ic->ic_io);
+	return error;
+}
+
+/*
+ * Deletion.
+ */
+
+struct nlist {
+	struct vibefs_ictx *nl_ix;
+	struct vibefs_bt_ctx nl_c;
+	vibefs_baddr_t	*nl_a;
+	size_t		nl_n, nl_cap;
+};
+
+static int
+nl_add(struct nlist *l, vibefs_baddr_t addr)
+{
+	vibefs_baddr_t *na;
+	size_t ncap;
+
+	if (l->nl_n == l->nl_cap) {
+		ncap = l->nl_cap == 0 ? 16 : l->nl_cap * 2;
+		na = vibefs_os_alloc(ncap * sizeof(*na));
+		if (na == NULL)
+			return ENOMEM;
+		if (l->nl_a != NULL) {
+			memcpy(na, l->nl_a, l->nl_n * sizeof(*na));
+			vibefs_os_free(l->nl_a, l->nl_cap * sizeof(*na));
+		}
+		l->nl_a = na;
+		l->nl_cap = ncap;
+	}
+	l->nl_a[l->nl_n++] = addr;
+	return 0;
+}
+
+/* Every node below addr, read through the cache. */
+static int
+nl_collect(struct nlist *l, vibefs_baddr_t addr, int level, unsigned depth)
+{
+	struct vibefs_bt_node *n;
+	const char *why;
+	unsigned i, count;
+	int error;
+
+	if (depth > VIBEFS_BT_LEVEL_MAX)
+		return EBADMSG;
+	error = nl_add(l, addr);
+	if (error != 0)
+		return error;
+	n = vibefs_os_alloc(sizeof(*n));
+	if (n == NULL)
+		return ENOMEM;
+	error = vibefs_cache_read(l->nl_ix->ix_cache, addr,
+	    VIBEFS_MAGIC_BTNODE, n);
+	if (error == 0 && vibefs_bt_node_check_fields(n, &l->nl_c, level,
+	    &why) != VIBEFS_CHK_OK)
+		error = EBADMSG;
+	if (error == 0 && level > 0) {
+		count = vibefs_le16_get(&((const struct vibefs_hdr_btree *)
+		    n->bt_hdr.h_specific)->hn_nitems);
+		for (i = 0; i < count && error == 0; i++)
+			error = nl_collect(l, vibefs_le64_get(
+			    &n->bt_u.ptrs[i].p_child), level - 1, depth + 1);
+	}
+	vibefs_os_free(n, sizeof(*n));
+	return error;
+}
+
+/*
+ * The nodes of a directory tree of a directory being deleted: the root
+ * goes back to empty, the inode is stored, and then the nodes are freed.
+ */
+static int
+free_dirtree(struct vibefs_ic *ic)
+{
+	struct vibefs_ictx *ix = ic->ic_ix;
+	struct vibefs_ino_btroot *r = &ic->ic_di.i_u.root;
+	struct nlist l;
+	unsigned i, count, lvl;
+	size_t k;
+	int error = 0;
+
+	memset(&l, 0, sizeof(l));
+	l.nl_ix = ix;
+	l.nl_c.bc_meta = &ix->ix_fs->fs_meta;
+	l.nl_c.bc_seed = ix->ix_fs->fs_seed;
+	l.nl_c.bc_owner = ic->ic_num;
+	l.nl_c.bc_type = VIBEFS_T_DIR;
+	count = vibefs_le16_get(&r->ir_count);
+	lvl = vibefs_le16_get(&r->ir_level);
+	for (i = 0; i < count && error == 0; i++)
+		error = nl_collect(&l, vibefs_le64_get(&r->ir_ptrs[i].p_child),
+		    (int)lvl - 1, 0);
+	if (error == 0) {
+		memset(&ic->ic_di.i_u, 0, sizeof(ic->ic_di.i_u));
+		vibefs_le16_set(&r->ir_level, 1);
+		blocks_sub(ic, l.nl_n);
+		error = vibefs_ic_store(ic);
+		if (error == 0) {
+			for (k = 0; k < l.nl_n; k++) {
+				vibefs_cache_forget(ix->ix_cache, l.nl_a[k]);
+				vibefs_alloc_bt_free(ix->ix_alloc, l.nl_a[k]);
+			}
+		} else
+			vibefs_os_log(VIBEFS_LOG_ERR, "directory %#llx: %zu "
+			    "nodes leaked", (unsigned long long)ic->ic_num,
+			    l.nl_n);
+	}
+	if (l.nl_a != NULL)
+		vibefs_os_free(l.nl_a, l.nl_cap * sizeof(*l.nl_a));
+	return error;
+}
+
+int
+vibefs_file_free_all(struct vibefs_ic *ic)
+{
+	struct fop fo;
+	uint16_t type = vibefs_le16_get(&ic->ic_di.i_mode) & VIBEFS_S_IFMT;
+	int error;
+
+	if (type == VIBEFS_S_IFDIR) {
+		if (ic->ic_di.i_format == VIBEFS_IFMT_DIRTREE &&
+		    vibefs_le16_get(&ic->ic_di.i_u.root.ir_count) != 0)
+			return free_dirtree(ic);
+		return 0;
+	}
+	if (type != VIBEFS_S_IFREG && type != VIBEFS_S_IFLNK)
+		return 0;
+	if (ic->ic_di.i_format != VIBEFS_IFMT_EXTENTS &&
+	    ic->ic_di.i_format != VIBEFS_IFMT_EXTTREE)
+		return 0;
+	error = fo_open(&fo, ic);
+	if (error != 0)
+		return error;
+	error = fo_trim(&fo, 0);
+	fo_close(&fo);
+	return error;
+}

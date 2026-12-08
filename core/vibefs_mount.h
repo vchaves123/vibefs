@@ -54,6 +54,7 @@
 #include "vibefs_cache.h"
 #include "vibefs_format.h"
 #include "vibefs_fsread.h"
+#include "vibefs_inode.h"
 #include "vibefs_os.h"
 
 #define VIBEFS_MNT_RDONLY	0x1
@@ -77,6 +78,7 @@ struct vibefs_mount {
 	struct vibefs_fs *mnt_fs;
 	struct vibefs_cache *mnt_cache;
 	struct vibefs_alloc *mnt_alloc;		/* read-write only */
+	struct vibefs_ictx *mnt_ictx;		/* inodes and file data */
 	int		mnt_rdonly;
 
 	/* Private. */
@@ -106,8 +108,8 @@ int	vibefs_mount(struct vibefs_dev *const *devs, unsigned ndevs,
 	    char *msg, size_t msglen);
 
 /*
- * Writes the free summary and every dirty block, and empties the disk
- * caches.
+ * Writes the inodes whose last write to the cache failed, the free summary
+ * and every dirty block, and empties the disk caches.
  */
 int	vibefs_mount_sync(struct vibefs_mount *m);
 

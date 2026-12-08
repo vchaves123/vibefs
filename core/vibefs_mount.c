@@ -259,6 +259,8 @@ out:
 static void
 mount_free(struct vibefs_mount *m)
 {
+	if (m->mnt_ictx != NULL)
+		vibefs_ictx_destroy(m->mnt_ictx);
 	if (m->mnt_alloc != NULL)
 		vibefs_alloc_destroy(m->mnt_alloc);
 	if (m->mnt_cache != NULL)
@@ -296,6 +298,7 @@ vibefs_mount(struct vibefs_dev *const *devs, unsigned ndevs,
 	struct vibefs_cache_params cp;
 	struct vibefs_alloc_params ap;
 	struct vibefs_mount *m;
+	unsigned nreaped;
 	const struct vibefs_sb *sb;
 	char name[256];
 	uint64_t bits;
@@ -422,10 +425,28 @@ vibefs_mount(struct vibefs_dev *const *devs, unsigned ndevs,
 			goto fail;
 		}
 	}
+	error = vibefs_ictx_create(m->mnt_fs, m->mnt_cache, m->mnt_alloc,
+	    &m->mnt_ictx);
+	if (error != 0) {
+		snprintf(msg, msglen, "inode layer cannot start (errno %d)",
+		    error);
+		goto fail;
+	}
 	error = vibefs_cache_start(m->mnt_cache);
 	if (error != 0) {
 		snprintf(msg, msglen, "cache cannot start (errno %d)", error);
 		goto fail;
+	}
+	if (!m->mnt_rdonly) {
+		/*
+		 * Files deleted while open, and truncations that did not
+		 * finish, before the last stop. Failing is not fatal: the
+		 * records stay for the next mount.
+		 */
+		error = vibefs_orphans_reap(m->mnt_ictx, &nreaped);
+		if (error != 0)
+			vibefs_os_log(VIBEFS_LOG_WARN, "mount: orphan list: "
+			    "%u done, then errno %d", nreaped, error);
 	}
 	*mp = m;
 	return 0;
@@ -447,9 +468,15 @@ vibefs_mount_sync(struct vibefs_mount *m)
 {
 	int error = 0, e;
 
+	/* Inodes the cache refused come first: the sync must carry them. */
+	if (m->mnt_ictx != NULL)
+		error = vibefs_ictx_flush(m->mnt_ictx);
 	/* The summary is a hint: the blocks are written even if it fails. */
-	if (m->mnt_alloc != NULL)
-		error = vibefs_alloc_flush(m->mnt_alloc);
+	if (m->mnt_alloc != NULL) {
+		e = vibefs_alloc_flush(m->mnt_alloc);
+		if (error == 0)
+			error = e;
+	}
 	e = vibefs_cache_sync(m->mnt_cache);
 	return error != 0 ? error : e;
 }
@@ -459,11 +486,25 @@ vibefs_unmount(struct vibefs_mount *m)
 {
 	struct vibefs_alloc_stats st;
 	uint64_t released;
+	unsigned nreaped;
 	int error = 0, tries;
 
 	if (!m->mnt_rdonly) {
 		/* The heartbeat goes on until the labels say clean. */
 		vibefs_cache_stop(m->mnt_cache);
+		/*
+		 * Nobody holds a file any more: what was deleted while open
+		 * is deleted now. With inodes still in memory it waits for
+		 * the next mount.
+		 */
+		if (vibefs_ictx_count(m->mnt_ictx) == 0) {
+			error = vibefs_orphans_reap(m->mnt_ictx, &nreaped);
+			if (error != 0)
+				vibefs_os_log(VIBEFS_LOG_WARN, "unmount: orphan "
+				    "list: %u done, then errno %d", nreaped,
+				    error);
+			error = 0;
+		}
 		/*
 		 * The first sync takes to the disk what freed blocks; once it
 		 * is done they are free, and the next sync writes that. Again
