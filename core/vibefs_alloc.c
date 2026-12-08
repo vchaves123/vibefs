@@ -1,0 +1,1843 @@
+/*-
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * Copyright (c) 2026 Vicente Melo
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+ * A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+ * HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+ * LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
+#include "vibefs_alloc.h"
+#include "vibefs_btree.h"
+#include "vibefs_meta.h"
+#include "vibefs_os.h"
+
+#define BITS		VIBEFS_BITMAP_BITS
+#define GROUP		VIBEFS_INODE_GROUP_BLOCKS
+#define NFRESH		64
+#define NONE		UINT32_MAX
+/* Free blocks a region needs for a new inode group and its tree. */
+#define GROUP_NEED	(GROUP + 2 * VIBEFS_BT_LEVEL_MAX + 2)
+
+/* Blocks freed, waiting for sync number p_tag + 1 or later. */
+struct pend {
+	vibefs_baddr_t	p_addr;
+	uint32_t	p_n;
+	uint64_t	p_tag;
+};
+
+/* Blocks allocated while nothing went to the disk. */
+struct fresh {
+	vibefs_baddr_t	f_addr;
+	uint32_t	f_n;
+};
+
+/* A free summary entry about to be written. */
+struct sument {
+	uint32_t	free, ifree, largest;
+	int		valid, dirty;
+};
+
+struct areg {
+	vibefs_mutex_t	r_lock;
+	uint32_t	r_size;		/* 4 KiB blocks */
+	int		r_active;	/* exists and is active */
+	int		r_loaded;	/* bitmap checked against the header */
+	int		r_bad;		/* cannot be used */
+	int		r_valid;	/* the counters below are known */
+	int		r_sumdirty;	/* summary entry to write */
+	int		r_hdrdirty;	/* header still to write (it failed) */
+	uint32_t	r_free, r_ifree, r_largest;
+	vibefs_baddr_t	r_igroot;
+	uint32_t	r_igcursor;	/* a group that had free inodes */
+	uint32_t	*r_bmfree;	/* free bits in each bitmap block */
+	int64_t		r_bbidx;	/* bitmap block in r_bb, -1 none */
+	uint8_t		*r_bb;		/* scratch: bitmap block, inodes */
+	uint8_t		*r_hb;		/* scratch: header */
+	struct vibefs_inode *r_ino;	/* scratch: one inode */
+};
+
+struct vibefs_alloc {
+	struct vibefs_fs *a_fs;
+	struct vibefs_cache *a_cache;
+	uint32_t	a_nreg, a_nbm, a_dpb;
+	struct areg	*a_reg;
+
+	vibefs_mutex_t	a_sum_lock;	/* taken before region locks */
+	vibefs_ino_t	a_fsum_ino;
+	uint32_t	a_nfsum;
+	vibefs_baddr_t	*a_fsum;
+	uint8_t		*a_sumbuf;
+	struct sument	*a_sument;	/* VIBEFS_FSUM_PER_BLOCK entries */
+
+	vibefs_mutex_t	a_gen_lock;
+	uint64_t	a_gen_next, a_gen_limit;
+	uint32_t	a_gen_batch;
+	int		(*a_save_gen)(void *, uint64_t);
+	void		*a_arg;
+
+	vibefs_mutex_t	a_pend_lock;	/* taken after region locks */
+	struct pend	*a_pend;
+	size_t		a_npend, a_cappend;
+	uint64_t	a_pending;	/* blocks */
+	uint64_t	a_released;	/* blocks freed by syncs, in all */
+	uint64_t	a_lost;		/* blocks that cannot be freed */
+	uint32_t	a_damaged;	/* regions made bad in this mount */
+	uint64_t	a_done;		/* last sync that wrote everything */
+	struct fresh	a_fresh[NFRESH];
+	unsigned	a_nfresh, a_freshpos;
+	uint64_t	a_fresh_epoch;
+};
+
+static unsigned
+popcount64(uint64_t x)
+{
+	unsigned n = 0;
+
+	while (x != 0) {
+		x &= x - 1;
+		n++;
+	}
+	return n;
+}
+
+static unsigned
+ctz64(uint64_t x)
+{
+	unsigned n = 0;
+
+	while (!(x & 1)) {
+		x >>= 1;
+		n++;
+	}
+	return n;
+}
+
+static int
+bm_bit(const uint8_t *bits, uint32_t i)
+{
+	return (bits[i / 8] >> (i % 8)) & 1;
+}
+
+static uint8_t *
+bm_bits(uint8_t *blk)
+{
+	return ((struct vibefs_bitmap_block *)(void *)blk)->bm_bits;
+}
+
+/*
+ * Region state.
+ */
+
+/* Bitmap block idx into r_bb, for reading bits. */
+static int
+bm_load(struct vibefs_alloc *a, struct areg *g, uint32_t r, uint32_t idx)
+{
+	int error;
+
+	if (g->r_bbidx == (int64_t)idx)
+		return 0;
+	g->r_bbidx = -1;
+	error = vibefs_cache_read(a->a_cache, vibefs_baddr(r, 1 + idx),
+	    VIBEFS_MAGIC_BITMAP, g->r_bb);
+	if (error == 0)
+		g->r_bbidx = idx;
+	return error;
+}
+
+/*
+ * Writes the counters and the tree root into the region header. The
+ * memory copy is what counts: if the cache cannot take the header now
+ * (no memory, an I/O error making room), it is written again on the
+ * next use of the region and at vibefs_alloc_flush. Returns that error.
+ */
+static int
+hdr_write(struct vibefs_alloc *a, struct areg *g, uint32_t r)
+{
+	struct vibefs_region_hdr *rh = (struct vibefs_region_hdr *)(void *)
+	    g->r_hb;
+	int error;
+
+	g->r_sumdirty = 1;
+	error = vibefs_cache_read(a->a_cache, vibefs_baddr(r, 0),
+	    VIBEFS_MAGIC_REGION, g->r_hb);
+	if (error == 0) {
+		vibefs_le32_set(&rh->rh_free_blocks, g->r_free);
+		vibefs_le32_set(&rh->rh_free_inodes, g->r_ifree);
+		vibefs_le32_set(&rh->rh_largest_free, g->r_largest);
+		vibefs_le64_set(&rh->rh_igroup_root, g->r_igroot);
+		error = vibefs_cache_write(a->a_cache, vibefs_baddr(r, 0),
+		    g->r_hb);
+	}
+	if (error != 0 && !g->r_hdrdirty)
+		vibefs_os_log(VIBEFS_LOG_WARN, "region %u: header cannot be "
+		    "written now (errno %d)", r, error);
+	g->r_hdrdirty = error != 0;
+	return error;
+}
+
+/* Blocks of region r that can no longer be freed in this mount. */
+static void
+lost(struct vibefs_alloc *a, uint32_t r, uint32_t n, const char *why)
+{
+	vibefs_os_log(VIBEFS_LOG_ERR, "region %u: %u blocks leaked (%s)", r, n,
+	    why);
+	vibefs_mutex_lock(&a->a_pend_lock);
+	a->a_lost += n;
+	vibefs_mutex_unlock(&a->a_pend_lock);
+}
+
+/*
+ * Region lock held: the region was left inconsistent (a change that
+ * failed half way) and is not used again in this mount.
+ */
+static void
+region_bad(struct vibefs_alloc *a, struct areg *g, uint32_t r,
+    const char *why, int error)
+{
+	vibefs_os_log(VIBEFS_LOG_ERR, "region %u: %s (errno %d); not used "
+	    "again until remounted", r, why, error);
+	if (!g->r_bad) {
+		vibefs_mutex_lock(&a->a_pend_lock);
+		a->a_damaged++;
+		vibefs_mutex_unlock(&a->a_pend_lock);
+	}
+	g->r_bad = 1;
+	g->r_valid = 0;
+	g->r_sumdirty = 1;
+}
+
+/*
+ * A tree change that failed.  The tree is copy-on-write and its root moves
+ * only when the whole change is done, so a failure that left the root
+ * where it was (out of space, no memory, an I/O error) changed nothing the
+ * region depends on, though nodes already written may be leaked.  A root
+ * that moved on a failure is not understood, and a node that is not what
+ * it should be (EBADMSG, EINVAL) is damage on the disk: either way the
+ * region is retired.
+ */
+static int
+tree_failed(struct vibefs_alloc *a, struct areg *g, uint32_t r,
+    const struct vibefs_bt_tree *t, vibefs_baddr_t before, int error)
+{
+	if (error == 0)
+		return 0;
+	if (t->bt_root != before || error == EBADMSG || error == EINVAL)
+		region_bad(a, g, r, "inode group tree change failed", error);
+	else if (error != ENOSPC && error != ENOENT && error != EEXIST)
+		vibefs_os_log(VIBEFS_LOG_WARN, "region %u: inode group tree "
+		    "change failed (errno %d), nothing changed", r, error);
+	return error;
+}
+
+/*
+ * Undo a tree change that has to be taken back: the tree is where it is
+ * now, so the region's root and the header follow it, and the nodes the
+ * two changes released go back together.  If the undo failed, the region
+ * is left alone from now on.
+ */
+static void
+tree_undo(struct vibefs_alloc *a, struct areg *g, uint32_t r,
+    const struct vibefs_bt_tree *t, int error)
+{
+	if (error != 0) {
+		region_bad(a, g, r, "inode group tree undo failed", error);
+		return;
+	}
+	g->r_igroot = t->bt_root;
+	(void)hdr_write(a, g, r);
+}
+
+static int
+scratch(struct vibefs_alloc *a, struct areg *g)
+{
+	if (g->r_bmfree == NULL)
+		g->r_bmfree = vibefs_os_alloc(a->a_nbm * sizeof(uint32_t));
+	if (g->r_bb == NULL)
+		g->r_bb = vibefs_os_alloc(VIBEFS_META_SIZE);
+	if (g->r_hb == NULL)
+		g->r_hb = vibefs_os_alloc(VIBEFS_META_SIZE);
+	if (g->r_ino == NULL)
+		g->r_ino = vibefs_os_alloc(sizeof(*g->r_ino));
+	if (g->r_bmfree == NULL || g->r_bb == NULL || g->r_hb == NULL ||
+	    g->r_ino == NULL)
+		return ENOMEM;
+	return 0;
+}
+
+/* Inode group tree of a region, whose nodes stay in the region. */
+struct igs {
+	struct vibefs_cache_store g_st;
+	struct vibefs_alloc *g_a;
+	uint32_t	g_r;
+};
+
+static int	region_alloc(struct vibefs_alloc *, struct areg *, uint32_t,
+		    uint32_t, uint32_t, uint32_t, int, uint32_t *, uint32_t *);
+static void	free_locked(struct vibefs_alloc *, struct areg *, uint32_t,
+		    uint32_t, uint32_t);
+
+static int
+ig_alloc(void *arg, vibefs_baddr_t hint, vibefs_baddr_t *addr)
+{
+	struct igs *s = arg;
+	struct areg *g = &s->g_a->a_reg[s->g_r];
+	uint32_t start, got;
+	int error;
+
+	error = region_alloc(s->g_a, g, s->g_r, vibefs_baddr_region(hint) ==
+	    s->g_r ? vibefs_baddr_block(hint) : 0, 1, 1, VIBEFS_ALLOC_META,
+	    &start, &got);
+	if (error == 0)
+		*addr = vibefs_baddr(s->g_r, start);
+	return error;
+}
+
+static void
+ig_free(void *arg, vibefs_baddr_t addr)
+{
+	struct igs *s = arg;
+
+	free_locked(s->g_a, &s->g_a->a_reg[s->g_r], s->g_r,
+	    vibefs_baddr_block(addr), 1);
+}
+
+/*
+ * The tree of a region. Nodes it frees are held until ig_done, after
+ * the header has the new root: only then is nothing left pointing to
+ * them.
+ */
+static void
+ig_tree(struct vibefs_alloc *a, uint32_t r, struct igs *s,
+    struct vibefs_bt_tree *t)
+{
+	s->g_a = a;
+	s->g_r = r;
+	vibefs_cache_store_init(&s->g_st, a->a_cache, ig_alloc, ig_free, s);
+	s->g_st.cs_defer = 1;
+	memset(t, 0, sizeof(*t));
+	t->bt_store = &s->g_st.cs_store;
+	t->bt_meta = &a->a_fs->fs_meta;
+	t->bt_owner = vibefs_baddr(r, 0);
+	t->bt_type = VIBEFS_T_INODE_GROUPS;
+	t->bt_root = a->a_reg[r].r_igroot;
+}
+
+/*
+ * End of a change to the tree, region lock held: frees its old nodes.
+ * If the header could not be written, or the change failed half way,
+ * something may still point to them: better lost.
+ */
+static void
+ig_done(struct igs *s)
+{
+	struct areg *g = &s->g_a->a_reg[s->g_r];
+
+	if (s->g_st.cs_nheld > 0 && (g->r_hdrdirty || g->r_bad)) {
+		lost(s->g_a, s->g_r, s->g_st.cs_nheld, "inode group tree");
+		s->g_st.cs_nheld = 0;
+	}
+	vibefs_cache_store_release(&s->g_st);
+}
+
+static int
+ig_count(void *arg, uint64_t key, const uint8_t *rec, unsigned size)
+{
+	uint32_t *n = arg;
+
+	(void)key;
+	if (size != sizeof(struct vibefs_igroup_rec))
+		return EBADMSG;
+	*n += popcount64(vibefs_le64_get(&((const struct vibefs_igroup_rec *)
+	    (const void *)rec)->ig_free));
+	return 0;
+}
+
+/*
+ * First use of a region: the header against the bitmap and the inode
+ * groups. What disagrees is corrected from the bitmap and the groups.
+ */
+static int
+region_load(struct vibefs_alloc *a, struct areg *g, uint32_t r)
+{
+	const struct vibefs_region_hdr *rh;
+	const struct vibefs_bitmap_block *bm;
+	const struct vibefs_hdr_bitmap *hb;
+	struct vibefs_bt_tree t;
+	struct igs s;
+	uint32_t idx, i, end, nfree = 0, run = 0, best = 0, ifree = 0, n;
+	int error;
+
+	if (g->r_bad || !g->r_active)
+		return ENOSPC;
+	if (g->r_loaded) {
+		if (g->r_hdrdirty)
+			(void)hdr_write(a, g, r);
+		return 0;
+	}
+	error = scratch(a, g);
+	if (error != 0)
+		return error;
+	g->r_bbidx = -1;
+	rh = (const struct vibefs_region_hdr *)(const void *)g->r_hb;
+	error = vibefs_cache_read(a->a_cache, vibefs_baddr(r, 0),
+	    VIBEFS_MAGIC_REGION, g->r_hb);
+	if (error == 0 && (vibefs_le32_get(&rh->rh_region) != r ||
+	    vibefs_le32_get(&rh->rh_size) != g->r_size ||
+	    vibefs_le32_get(&rh->rh_bitmap_blocks) != a->a_nbm ||
+	    rh->rh_state != VIBEFS_REGION_ACTIVE))
+		error = EBADMSG;
+	for (idx = 0; idx < a->a_nbm && error == 0; idx++) {
+		error = bm_load(a, g, r, idx);
+		if (error != 0)
+			break;
+		bm = (const struct vibefs_bitmap_block *)(const void *)g->r_bb;
+		hb = (const struct vibefs_hdr_bitmap *)bm->bm_hdr.h_specific;
+		if (vibefs_le64_get(&bm->bm_hdr.h_owner) != vibefs_baddr(r, 0) ||
+		    vibefs_le32_get(&hb->hb_first) != idx * BITS) {
+			error = EBADMSG;
+			break;
+		}
+		end = g->r_size - idx * BITS < BITS ? g->r_size - idx * BITS :
+		    BITS;
+		if ((uint64_t)idx * BITS >= g->r_size)
+			end = 0;
+		n = 0;
+		for (i = 0; i < end; i++) {
+			if (bm_bit(bm->bm_bits, i)) {
+				if (run > best)
+					best = run;
+				run = 0;
+			} else {
+				n++;
+				run++;
+			}
+		}
+		g->r_bmfree[idx] = n;
+		nfree += n;
+	}
+	if (run > best)
+		best = run;
+	if (error == 0) {
+		g->r_igroot = vibefs_le64_get(&rh->rh_igroup_root);
+		if (g->r_igroot != 0) {
+			ig_tree(a, r, &s, &t);
+			error = vibefs_bt_iterate(&t, 0, ig_count, &ifree);
+		}
+	}
+	if (error != 0 && error != EBADMSG && error != EINVAL) {
+		/* No memory, an I/O error: the next use tries again. */
+		vibefs_os_log(VIBEFS_LOG_WARN, "region %u cannot be loaded now "
+		    "(errno %d)", r, error);
+		g->r_bbidx = -1;
+		return error;
+	}
+	if (error != 0) {
+		region_bad(a, g, r, "damaged, cannot be used for allocation",
+		    error);
+		return ENOSPC;
+	}
+	g->r_loaded = 1;
+	g->r_valid = 1;
+	if (vibefs_le32_get(&rh->rh_free_blocks) != nfree ||
+	    vibefs_le32_get(&rh->rh_free_inodes) != ifree ||
+	    vibefs_le32_get(&rh->rh_largest_free) > best) {
+		vibefs_os_log(VIBEFS_LOG_WARN, "region %u: header corrected "
+		    "from the bitmap (free blocks %u, not %u; free inodes "
+		    "%u, not %u)", r, nfree, vibefs_le32_get(
+		    &rh->rh_free_blocks), ifree, vibefs_le32_get(
+		    &rh->rh_free_inodes));
+		g->r_free = nfree;
+		g->r_ifree = ifree;
+		g->r_largest = best;
+		(void)hdr_write(a, g, r);
+		return 0;
+	}
+	if (g->r_free != nfree || g->r_ifree != ifree ||
+	    g->r_largest != vibefs_le32_get(&rh->rh_largest_free))
+		g->r_sumdirty = 1;
+	g->r_free = nfree;
+	g->r_ifree = ifree;
+	g->r_largest = vibefs_le32_get(&rh->rh_largest_free);
+	return 0;
+}
+
+/* One try at bits_change; *upto: where the block that failed starts. */
+static int
+bits_apply(struct vibefs_alloc *a, struct areg *g, uint32_t r,
+    uint32_t start, uint32_t n, int set, uint32_t *changed, uint32_t *upto)
+{
+	uint32_t pos = start, end = start + n, idx, i, stop, c;
+	uint8_t *bits;
+	int error;
+
+	*changed = 0;
+	while (pos < end) {
+		*upto = pos;
+		idx = pos / BITS;
+		g->r_bbidx = -1;
+		error = vibefs_cache_read(a->a_cache, vibefs_baddr(r, 1 + idx),
+		    VIBEFS_MAGIC_BITMAP, g->r_bb);
+		if (error != 0)
+			return error;
+		bits = bm_bits(g->r_bb);
+		stop = (idx + 1) * BITS < end ? (idx + 1) * BITS : end;
+		c = 0;
+		for (; pos < stop; pos++) {
+			i = pos % BITS;
+			if (bm_bit(bits, i) == set)
+				continue;
+			bits[i / 8] ^= (uint8_t)(1u << (i % 8));
+			c++;
+		}
+		error = vibefs_cache_write(a->a_cache, vibefs_baddr(r, 1 + idx),
+		    g->r_bb);
+		if (error != 0)
+			return error;
+		g->r_bbidx = idx;
+		if (set)
+			g->r_bmfree[idx] -= c;
+		else
+			g->r_bmfree[idx] += c;
+		*changed += c;
+	}
+	*upto = end;
+	return 0;
+}
+
+/*
+ * Bits of a region: set (allocate) or clear (free) a run, a bitmap block
+ * at a time. Returns how many changed; the others were already as asked.
+ * If a bitmap block cannot be changed, those already changed are put
+ * back; if even that fails, the region is not used again in this mount.
+ */
+static int
+bits_change(struct vibefs_alloc *a, struct areg *g, uint32_t r,
+    uint32_t start, uint32_t n, int set, uint32_t *changed)
+{
+	uint32_t upto = start, c2, u2;
+	int error;
+
+	error = bits_apply(a, g, r, start, n, set, changed, &upto);
+	if (error == 0 || upto == start)
+		return error;
+	if (*changed == upto - start && bits_apply(a, g, r, start,
+	    upto - start, !set, &c2, &u2) == 0 && c2 == upto - start) {
+		*changed = 0;
+		return error;
+	}
+	vibefs_os_log(VIBEFS_LOG_ERR, "region %u: bitmap left half changed "
+	    "(blocks %u-%u)", r, start, upto - 1);
+	region_bad(a, g, r, "bitmap change failed", error);
+	*changed = 0;
+	return error;
+}
+
+/* Is block pos of the region in use? */
+static int
+bit_used(struct vibefs_alloc *a, struct areg *g, uint32_t r, uint32_t pos,
+    int *used)
+{
+	int error;
+
+	if (pos >= g->r_size) {
+		*used = 1;
+		return 0;
+	}
+	error = bm_load(a, g, r, pos / BITS);
+	if (error == 0)
+		*used = bm_bit(bm_bits(g->r_bb), pos % BITS);
+	return error;
+}
+
+/*
+ * Searching a region.
+ */
+
+struct scan {
+	uint32_t	s_want, s_min, s_align;
+	uint32_t	s_dpb;		/* > 1: metadata keeps to used slots */
+	int		s_data;
+	int		s_found;
+	uint32_t	s_start, s_len;
+	uint32_t	s_fstart, s_flen;	/* fallback */
+	uint32_t	s_largest;		/* longest run seen */
+	/*
+	 * Where the first pass starts, in the middle of a run perhaps;
+	 * s_cutlo is where the run really starts, as far as data block
+	 * packing needs to know.
+	 */
+	uint32_t	s_cut, s_cutlo;
+};
+
+/* Does [p, p + n) leave every data block it touches no worse? */
+static int
+slots_kept(uint32_t dpb, uint32_t p, uint32_t n, uint32_t rs, uint32_t re)
+{
+	uint32_t k, ends[2];
+	uint64_t lo, hi;
+	int i;
+
+	ends[0] = p / dpb;
+	ends[1] = (p + n - 1) / dpb;
+	for (i = 0; i < 2; i++) {
+		k = ends[i];
+		lo = (uint64_t)k * dpb;
+		hi = lo + dpb;
+		/* Already partly used, or wholly taken by the run. */
+		if (lo < rs || hi > re)
+			continue;
+		if (p <= lo && hi <= (uint64_t)p + n)
+			continue;
+		return 0;
+	}
+	return 1;
+}
+
+/* A free run [rs, re). Returns 1 when the search can stop. */
+static int
+consider(struct scan *s, uint32_t rs, uint32_t re)
+{
+	uint32_t p, len, lb = rs == s->s_cut ? s->s_cutlo : rs;
+
+	if (re - rs > s->s_largest)
+		s->s_largest = re - rs;
+	if (s->s_data) {
+		p = (rs + s->s_align - 1) / s->s_align * s->s_align;
+		if (p >= re || p < rs)
+			return 0;
+		len = (re - p) / s->s_align * s->s_align;
+	} else {
+		p = rs;
+		len = re - rs;
+	}
+	if (len >= s->s_want) {
+		if (s->s_dpb > 1) {
+			if (slots_kept(s->s_dpb, rs, s->s_want, lb, re)) {
+				p = rs;
+			} else if (slots_kept(s->s_dpb, re - s->s_want,
+			    s->s_want, lb, re)) {
+				p = re - s->s_want;
+			} else {
+				if (s->s_flen < s->s_want) {
+					s->s_fstart = rs;
+					s->s_flen = s->s_want;
+				}
+				return 0;
+			}
+		}
+		s->s_found = 1;
+		s->s_start = p;
+		s->s_len = s->s_want;
+		return 1;
+	}
+	if (len >= s->s_min && len > s->s_flen) {
+		s->s_fstart = p;
+		s->s_flen = len;
+	}
+	return 0;
+}
+
+/* Scans [lo, hi) of the region for free runs. */
+static int
+scan_range(struct vibefs_alloc *a, struct areg *g, uint32_t r,
+    struct scan *s, uint32_t lo, uint32_t hi)
+{
+	uint32_t pos = lo, idx, i, bend;
+	int64_t run = -1;
+	uint8_t byte, *bits;
+	int error;
+
+	while (pos < hi) {
+		idx = pos / BITS;
+		bend = (idx + 1) * BITS < hi ? (idx + 1) * BITS : hi;
+		if (g->r_bmfree[idx] == 0) {
+			if (run >= 0 && consider(s, (uint32_t)run, pos))
+				return 0;
+			run = -1;
+			pos = bend;
+			continue;
+		}
+		error = bm_load(a, g, r, idx);
+		if (error != 0)
+			return error;
+		bits = bm_bits(g->r_bb);
+		while (pos < bend) {
+			i = pos % BITS;
+			byte = bits[i / 8];
+			if (i % 8 == 0 && bend - pos >= 8 &&
+			    (byte == 0 || byte == 0xff)) {
+				if (byte == 0) {
+					if (run < 0)
+						run = pos;
+				} else {
+					if (run >= 0 && consider(s,
+					    (uint32_t)run, pos))
+						return 0;
+					run = -1;
+				}
+				pos += 8;
+				continue;
+			}
+			if ((byte >> (i % 8)) & 1) {
+				if (run >= 0 && consider(s, (uint32_t)run, pos))
+					return 0;
+				run = -1;
+			} else if (run < 0)
+				run = pos;
+			pos++;
+		}
+	}
+	if (run >= 0)
+		(void)consider(s, (uint32_t)run, hi);
+	return 0;
+}
+
+/* Fresh blocks: allocated while no block went to the disk. */
+static void
+fresh_add(struct vibefs_alloc *a, uint32_t r, uint32_t start, uint32_t n)
+{
+	uint64_t e;
+
+	vibefs_mutex_lock(&a->a_pend_lock);
+	e = vibefs_cache_write_epoch(a->a_cache);
+	if (e != a->a_fresh_epoch) {
+		a->a_nfresh = 0;
+		a->a_freshpos = 0;
+		a->a_fresh_epoch = e;
+	}
+	a->a_fresh[a->a_freshpos].f_addr = vibefs_baddr(r, start);
+	a->a_fresh[a->a_freshpos].f_n = n;
+	a->a_freshpos = (a->a_freshpos + 1) % NFRESH;
+	if (a->a_nfresh < NFRESH)
+		a->a_nfresh++;
+	vibefs_mutex_unlock(&a->a_pend_lock);
+}
+
+/*
+ * Allocates in one region, its lock held: between min and want blocks,
+ * from goal on. Data runs are aligned whole data blocks.
+ */
+static int
+region_alloc(struct vibefs_alloc *a, struct areg *g, uint32_t r,
+    uint32_t goal, uint32_t want, uint32_t min, int kind, uint32_t *startp,
+    uint32_t *gotp)
+{
+	struct scan s;
+	uint32_t start, n, changed, lo, b;
+	int error, used;
+
+	error = region_load(a, g, r);
+	if (error != 0)
+		return error;
+	if (g->r_free < min)
+		return ENOSPC;
+	memset(&s, 0, sizeof(s));
+	s.s_want = want;
+	s.s_min = min;
+	s.s_data = kind == VIBEFS_ALLOC_DATA;
+	s.s_align = s.s_data ? a->a_dpb : 1;
+	s.s_dpb = !s.s_data && a->a_dpb > 1 && min == want ? a->a_dpb : 1;
+	if (goal >= g->r_size)
+		goal = 0;
+	s.s_cut = s.s_cutlo = goal;
+	if (goal > 0 && s.s_dpb > 1) {
+		/* Free blocks before the goal in its data block: not used. */
+		lo = goal / s.s_dpb * s.s_dpb;
+		for (b = goal, used = 0; b > lo && !used; b--) {
+			error = bit_used(a, g, r, b - 1, &used);
+			if (error != 0)
+				return error;
+		}
+		if (!used)
+			s.s_cutlo = lo;
+	}
+	error = scan_range(a, g, r, &s, goal, g->r_size);
+	if (error == 0 && !s.s_found && goal > 0) {
+		/*
+		 * Around to the start, now the whole region: a run across
+		 * the goal is seen whole.
+		 */
+		s.s_cut = NONE;
+		error = scan_range(a, g, r, &s, 0, g->r_size);
+	}
+	if (error != 0)
+		return error;
+	if (!s.s_found) {
+		/* Every run was seen: the hint can be the longest. */
+		if (g->r_largest != s.s_largest) {
+			g->r_largest = s.s_largest;
+			(void)hdr_write(a, g, r);
+		}
+		if (s.s_flen < min || s.s_flen == 0)
+			return ENOSPC;
+		s.s_start = s.s_fstart;
+		s.s_len = s.s_flen;
+	}
+	start = s.s_start;
+	n = s.s_len;
+
+	/*
+	 * Longest-run hint, kept a lower bound: taking n blocks from the
+	 * start of a run leaves its rest; from its middle, at least half.
+	 */
+	used = 1;
+	if (start > 0) {
+		error = bit_used(a, g, r, start - 1, &used);
+		if (error != 0)
+			return error;
+	}
+	error = bits_change(a, g, r, start, n, 1, &changed);
+	if (error != 0)
+		return error;
+	if (changed != n)
+		vibefs_os_log(VIBEFS_LOG_ERR, "region %u: blocks %u-%u were "
+		    "not all free", r, start, start + n - 1);
+	g->r_free -= changed;
+	if (g->r_largest <= n)
+		g->r_largest = 0;
+	else if (used)
+		g->r_largest -= n;
+	else
+		g->r_largest = (g->r_largest - n) / 2;
+	(void)hdr_write(a, g, r);
+	fresh_add(a, r, start, n);
+	*startp = start;
+	*gotp = n;
+	return 0;
+}
+
+/* Frees a run now, region lock held. */
+static int
+release_locked(struct vibefs_alloc *a, struct areg *g, uint32_t r,
+    uint32_t start, uint32_t n)
+{
+	uint32_t changed;
+	int error;
+
+	error = region_load(a, g, r);
+	if (error != 0)
+		return error;
+	error = bits_change(a, g, r, start, n, 0, &changed);
+	if (error != 0)
+		return error;
+	if (changed != n)
+		vibefs_os_log(VIBEFS_LOG_ERR, "region %u: blocks %u-%u were "
+		    "not all in use when freed", r, start, start + n - 1);
+	g->r_free += changed;
+	if (g->r_largest < n)
+		g->r_largest = n;
+	(void)hdr_write(a, g, r);
+	return 0;
+}
+
+static int
+pend_add(struct vibefs_alloc *a, vibefs_baddr_t addr, uint32_t n,
+    uint64_t tag)
+{
+	struct pend *np;
+	size_t cap;
+
+	if (a->a_npend == a->a_cappend) {
+		cap = a->a_cappend == 0 ? 64 : a->a_cappend * 2;
+		np = vibefs_os_alloc(cap * sizeof(*np));
+		if (np == NULL)
+			return ENOMEM;
+		if (a->a_npend > 0)
+			memcpy(np, a->a_pend, a->a_npend * sizeof(*np));
+		if (a->a_pend != NULL)
+			vibefs_os_free(a->a_pend, a->a_cappend * sizeof(*np));
+		a->a_pend = np;
+		a->a_cappend = cap;
+	}
+	a->a_pend[a->a_npend].p_addr = addr;
+	a->a_pend[a->a_npend].p_n = n;
+	a->a_pend[a->a_npend].p_tag = tag;
+	a->a_npend++;
+	a->a_pending += n;
+	return 0;
+}
+
+/*
+ * Decides how a run is freed: at once if it is fresh, else after the
+ * next sync. Returns 1 for at once.
+ */
+static int
+free_when(struct vibefs_alloc *a, vibefs_baddr_t addr, uint32_t n)
+{
+	const struct fresh *f;
+	unsigned i;
+	int now = 0;
+
+	vibefs_mutex_lock(&a->a_pend_lock);
+	if (vibefs_cache_write_epoch(a->a_cache) == a->a_fresh_epoch) {
+		for (i = 0; i < a->a_nfresh && !now; i++) {
+			f = &a->a_fresh[i];
+			if (f->f_addr <= addr && addr + n <= f->f_addr + f->f_n)
+				now = 1;
+		}
+	} else {
+		a->a_nfresh = 0;
+		a->a_freshpos = 0;
+	}
+	if (!now && pend_add(a, addr, n,
+	    vibefs_cache_sync_seq(a->a_cache)) != 0) {
+		a->a_lost += n;
+		vibefs_os_log(VIBEFS_LOG_ERR, "out of memory: blocks %#llx+%u "
+		    "leaked", (unsigned long long)addr, n);
+	}
+	vibefs_mutex_unlock(&a->a_pend_lock);
+	return now;
+}
+
+/*
+ * A run whose release failed: pending again, for the next sync. In a
+ * bad region (ENOSPC) or with no memory to keep it, it is lost.
+ */
+static void
+release_failed(struct vibefs_alloc *a, uint32_t r, uint32_t start,
+    uint32_t n, int error)
+{
+	int kept = 0;
+
+	vibefs_mutex_lock(&a->a_pend_lock);
+	if (error != ENOSPC)
+		kept = pend_add(a, vibefs_baddr(r, start), n, 0) == 0;
+	if (!kept)
+		a->a_lost += n;
+	vibefs_mutex_unlock(&a->a_pend_lock);
+	vibefs_os_log(VIBEFS_LOG_ERR, "region %u: blocks %u+%u %s (errno %d)",
+	    r, start, n, kept ? "stay pending" : "leaked", error);
+}
+
+static void
+free_locked(struct vibefs_alloc *a, struct areg *g, uint32_t r,
+    uint32_t start, uint32_t n)
+{
+	uint32_t i;
+	int error;
+
+	for (i = 0; i < n; i++)
+		vibefs_cache_forget(a->a_cache, vibefs_baddr(r, start + i));
+	if (free_when(a, vibefs_baddr(r, start), n)) {
+		error = release_locked(a, g, r, start, n);
+		if (error != 0)
+			release_failed(a, r, start, n, error);
+	}
+}
+
+/* Frees the pending runs whose sync is done. */
+static void
+release_ready(struct vibefs_alloc *a)
+{
+	struct pend *ready = NULL, *p;
+	struct areg *g;
+	size_t n = 0, i, j;
+	uint32_t r;
+	int error;
+
+	vibefs_mutex_lock(&a->a_pend_lock);
+	for (i = 0; i < a->a_npend; i++)
+		if (a->a_pend[i].p_tag < a->a_done)
+			n++;
+	if (n > 0)
+		ready = vibefs_os_alloc(n * sizeof(*ready));
+	if (ready != NULL) {
+		for (i = 0, j = 0, n = 0; i < a->a_npend; i++) {
+			p = &a->a_pend[i];
+			if (p->p_tag < a->a_done) {
+				ready[n++] = *p;
+				a->a_pending -= p->p_n;
+			} else
+				a->a_pend[j++] = *p;
+		}
+		a->a_npend = j;
+	}
+	vibefs_mutex_unlock(&a->a_pend_lock);
+
+	for (i = 0; i < n && ready != NULL; i++) {
+		r = vibefs_baddr_region(ready[i].p_addr);
+		g = &a->a_reg[r];
+		vibefs_mutex_lock(&g->r_lock);
+		error = release_locked(a, g, r,
+		    vibefs_baddr_block(ready[i].p_addr), ready[i].p_n);
+		vibefs_mutex_unlock(&g->r_lock);
+		if (error == 0) {
+			vibefs_mutex_lock(&a->a_pend_lock);
+			a->a_released += ready[i].p_n;
+			vibefs_mutex_unlock(&a->a_pend_lock);
+			continue;
+		}
+		release_failed(a, r, vibefs_baddr_block(ready[i].p_addr),
+		    ready[i].p_n, error);
+	}
+	if (ready != NULL)
+		vibefs_os_free(ready, n * sizeof(*ready));
+}
+
+static void
+synced(void *arg, uint64_t seq)
+{
+	struct vibefs_alloc *a = arg;
+
+	vibefs_mutex_lock(&a->a_pend_lock);
+	if (seq > a->a_done)
+		a->a_done = seq;
+	vibefs_mutex_unlock(&a->a_pend_lock);
+	release_ready(a);
+}
+
+/*
+ * Choosing a region.
+ */
+
+/*
+ * The active region with the most free blocks, at least min.  A region
+ * whose counters could not be read yet is the last resort: using it
+ * reads them.
+ */
+static uint32_t
+best_region(struct vibefs_alloc *a, uint32_t min, int inodes,
+    const uint8_t *tried)
+{
+	struct areg *g;
+	uint32_t r, best = NONE, most = 0, f, unknown = NONE;
+	int ok;
+
+	for (r = 0; r < a->a_nreg; r++) {
+		if (tried != NULL && (tried[r / 8] >> (r % 8)) & 1)
+			continue;
+		g = &a->a_reg[r];
+		vibefs_mutex_lock(&g->r_lock);
+		f = g->r_free;
+		ok = g->r_active && !g->r_bad && g->r_valid &&
+		    (f >= min || (inodes && g->r_ifree > 0));
+		if (g->r_active && !g->r_bad && !g->r_valid &&
+		    unknown == NONE)
+			unknown = r;
+		vibefs_mutex_unlock(&g->r_lock);
+		if (ok && (best == NONE || f > most)) {
+			best = r;
+			most = f;
+		}
+	}
+	return best != NONE ? best : unknown;
+}
+
+static int
+in_region(const struct vibefs_alloc *a, uint32_t r)
+{
+	return r < a->a_nreg && a->a_reg[r].r_active;
+}
+
+int
+vibefs_alloc_blocks(struct vibefs_alloc *a, vibefs_baddr_t goal,
+    uint32_t want, uint32_t min, int kind, vibefs_baddr_t *addr,
+    uint32_t *got)
+{
+	struct areg *g;
+	uint8_t *tried = NULL;
+	size_t tsize = (a->a_nreg + 7) / 8;
+	uint32_t r, start, n;
+	int error = ENOSPC, round, hard = 0;
+	uint64_t pending;
+
+	if (min == 0 || min > want || want > a->a_fs->fs_full ||
+	    (kind != VIBEFS_ALLOC_META && kind != VIBEFS_ALLOC_DATA) ||
+	    (kind == VIBEFS_ALLOC_DATA && (want % a->a_dpb != 0 ||
+	    min % a->a_dpb != 0)))
+		return EINVAL;
+	for (round = 0; round < 2 && error == ENOSPC; round++) {
+		if (round == 1) {
+			/* Out of space: a sync frees what is pending. */
+			vibefs_mutex_lock(&a->a_pend_lock);
+			pending = a->a_pending;
+			vibefs_mutex_unlock(&a->a_pend_lock);
+			if (pending == 0)
+				break;
+			(void)vibefs_cache_sync(a->a_cache);
+			if (tried != NULL)
+				memset(tried, 0, tsize);
+		}
+		r = goal != 0 && in_region(a, vibefs_baddr_region(goal)) ?
+		    vibefs_baddr_region(goal) : best_region(a, min, 0, NULL);
+		while (r != NONE) {
+			g = &a->a_reg[r];
+			vibefs_mutex_lock(&g->r_lock);
+			error = region_alloc(a, g, r, vibefs_baddr_region(goal)
+			    == r ? vibefs_baddr_block(goal) : 0, want, min, kind,
+			    &start, &n);
+			vibefs_mutex_unlock(&g->r_lock);
+			if (error == 0)
+				break;
+			if (error != ENOSPC) {
+				/* Unreadable, say: the next region. */
+				if (hard == 0)
+					hard = error;
+				error = ENOSPC;
+			}
+			if (tried == NULL) {
+				tried = vibefs_os_alloc(tsize);
+				if (tried == NULL)
+					return ENOMEM;
+				memset(tried, 0, tsize);
+			}
+			tried[r / 8] |= (uint8_t)(1u << (r % 8));
+			r = best_region(a, min, 0, tried);
+		}
+		if (r == NONE)
+			error = ENOSPC;
+	}
+	if (tried != NULL)
+		vibefs_os_free(tried, tsize);
+	if (error == ENOSPC && hard != 0)
+		error = hard;
+	if (error == 0) {
+		*addr = vibefs_baddr(r, start);
+		*got = n;
+	}
+	return error;
+}
+
+void
+vibefs_alloc_free(struct vibefs_alloc *a, vibefs_baddr_t addr, uint32_t n,
+    int kind)
+{
+	uint32_t r = vibefs_baddr_region(addr), b = vibefs_baddr_block(addr);
+	uint32_t i;
+	struct areg *g;
+	int error;
+
+	if (n == 0)
+		return;
+	if (!in_region(a, r) || b < 1 + a->a_nbm || b >= a->a_reg[r].r_size ||
+	    n > a->a_reg[r].r_size - b || (kind != VIBEFS_ALLOC_META &&
+	    kind != VIBEFS_ALLOC_DATA) || (kind == VIBEFS_ALLOC_DATA &&
+	    (b % a->a_dpb != 0 || n % a->a_dpb != 0))) {
+		vibefs_os_log(VIBEFS_LOG_ERR, "free of blocks %#llx+%u (kind %d) "
+		    "refused: not blocks that can be allocated",
+		    (unsigned long long)addr, n, kind);
+		return;
+	}
+	if (kind == VIBEFS_ALLOC_META)
+		for (i = 0; i < n; i++)
+			vibefs_cache_forget(a->a_cache, addr + i);
+	if (!free_when(a, addr, n))
+		return;
+	g = &a->a_reg[r];
+	vibefs_mutex_lock(&g->r_lock);
+	error = release_locked(a, g, r, b, n);
+	if (error != 0)
+		release_failed(a, r, b, n, error);
+	vibefs_mutex_unlock(&g->r_lock);
+}
+
+int
+vibefs_alloc_bt_alloc(void *arg, vibefs_baddr_t hint, vibefs_baddr_t *addr)
+{
+	uint32_t got;
+
+	return vibefs_alloc_blocks(arg, hint, 1, 1, VIBEFS_ALLOC_META, addr,
+	    &got);
+}
+
+void
+vibefs_alloc_bt_free(void *arg, vibefs_baddr_t addr)
+{
+	vibefs_alloc_free(arg, addr, 1, VIBEFS_ALLOC_META);
+}
+
+/*
+ * Inodes.
+ */
+
+static int
+next_gen(struct vibefs_alloc *a, uint32_t *gen)
+{
+	uint64_t limit;
+	int error = 0;
+
+	vibefs_mutex_lock(&a->a_gen_lock);
+	if (a->a_gen_next >= a->a_gen_limit) {
+		limit = a->a_gen_next + a->a_gen_batch;
+		if (a->a_save_gen != NULL)
+			error = a->a_save_gen(a->a_arg, limit);
+		if (error == 0)
+			a->a_gen_limit = limit;
+	}
+	if (error == 0)
+		*gen = (uint32_t)a->a_gen_next++;
+	vibefs_mutex_unlock(&a->a_gen_lock);
+	return error;
+}
+
+struct firstfree {
+	uint64_t	key;
+	uint64_t	mask;
+};
+
+static int
+ig_first_free(void *arg, uint64_t key, const uint8_t *rec, unsigned size)
+{
+	struct firstfree *f = arg;
+	uint64_t mask;
+
+	if (size != sizeof(struct vibefs_igroup_rec))
+		return EBADMSG;
+	mask = vibefs_le64_get(&((const struct vibefs_igroup_rec *)
+	    (const void *)rec)->ig_free);
+	if (mask == 0)
+		return 0;
+	f->key = key;
+	f->mask = mask;
+	return 1;
+}
+
+/* A group record; the header scratch holds it (records reach 2000 bytes). */
+static int
+ig_get(struct areg *g, struct vibefs_bt_tree *t, uint64_t key, int how,
+    uint64_t *found, uint64_t *mask)
+{
+	const struct vibefs_igroup_rec *rec;
+	unsigned size;
+	int error;
+
+	error = vibefs_bt_find(t, key, how, found, g->r_hb, &size);
+	rec = (const struct vibefs_igroup_rec *)(const void *)g->r_hb;
+	if (error == 0 && size != sizeof(*rec))
+		error = EBADMSG;
+	if (error == 0)
+		*mask = vibefs_le64_get(&rec->ig_free);
+	return error;
+}
+
+static int
+ig_set(struct vibefs_bt_tree *t, uint64_t key, uint64_t mask, int insert)
+{
+	struct vibefs_igroup_rec rec;
+
+	vibefs_le64_set(&rec.ig_free, mask);
+	return insert ? vibefs_bt_insert(t, key, &rec, sizeof(rec)) :
+	    vibefs_bt_replace(t, key, &rec, sizeof(rec));
+}
+
+/* A new group of free inodes near goal; its lock held. */
+static int
+group_new(struct vibefs_alloc *a, struct areg *g, uint32_t r, uint32_t goal,
+    struct vibefs_bt_tree *t)
+{
+	struct vibefs_inode *in;
+	uint32_t start, got, b, s;
+	vibefs_baddr_t before;
+	int error;
+
+	if (g->r_free < GROUP_NEED)
+		return ENOSPC;
+	error = region_alloc(a, g, r, goal, GROUP, GROUP, VIBEFS_ALLOC_META,
+	    &start, &got);
+	if (error != 0)
+		return error;
+	in = (struct vibefs_inode *)(void *)g->r_bb;
+	for (b = 0; b < GROUP && error == 0; b++) {
+		g->r_bbidx = -1;
+		memset(in, 0, VIBEFS_META_SIZE);
+		for (s = 0; s < VIBEFS_INODES_PER_BLOCK; s++) {
+			vibefs_le32_set(&in[s].i_magic, VIBEFS_MAGIC_INODE);
+			vibefs_le64_set(&in[s].i_ino, vibefs_ino(r, start + b,
+			    s));
+		}
+		error = vibefs_cache_new_inodes(a->a_cache,
+		    vibefs_baddr(r, start + b), in);
+	}
+	g->r_bbidx = -1;
+	if (error != 0) {
+		free_locked(a, g, r, start, GROUP);
+		return error;
+	}
+	before = t->bt_root;
+	error = tree_failed(a, g, r, t, before, ig_set(t, start, ~0ull, 1));
+	if (error != 0) {
+		if (g->r_bad)
+			lost(a, r, GROUP, "the tree may name the group");
+		else
+			free_locked(a, g, r, start, GROUP);
+		return error;
+	}
+	if (t->bt_dirty)
+		g->r_igroot = t->bt_root;
+	g->r_ifree += VIBEFS_INODE_GROUP;
+	g->r_igcursor = start;
+	(void)hdr_write(a, g, r);
+	return 0;
+}
+
+/* An inode in region r, near block nearb (0: anywhere). */
+static int
+inode_in(struct vibefs_alloc *a, uint32_t r, uint32_t nearb,
+    struct vibefs_inode *out)
+{
+	struct areg *g = &a->a_reg[r];
+	struct vibefs_bt_tree t;
+	struct igs s;
+	struct firstfree ff;
+	uint64_t key = 0, mask = 0, nmask;
+	uint32_t slot, gen;
+	vibefs_ino_t ino;
+	vibefs_baddr_t before;
+	int error, ok = 0, tree = 0;
+
+	vibefs_mutex_lock(&g->r_lock);
+	error = region_load(a, g, r);
+	if (error != 0)
+		goto out;
+	ig_tree(a, r, &s, &t);
+	tree = 1;
+	if (g->r_ifree == 0) {
+		error = group_new(a, g, r, nearb != 0 ? nearb : g->r_igcursor,
+		    &t);
+		if (error != 0)
+			goto out;
+	}
+	if (nearb != 0 && ig_get(g, &t, nearb, VIBEFS_BT_FLOOR, &key, &mask) ==
+	    0 && nearb < key + GROUP && mask != 0)
+		ok = 1;
+	if (!ok && g->r_igcursor != 0 && ig_get(g, &t, g->r_igcursor,
+	    VIBEFS_BT_EXACT, &key, &mask) == 0 && mask != 0)
+		ok = 1;
+	if (!ok) {
+		ff.mask = 0;
+		error = vibefs_bt_iterate(&t, 0, ig_first_free, &ff);
+		if (error == 1)
+			error = 0;
+		if (error != 0)
+			goto out;
+		if (ff.mask != 0) {
+			key = ff.key;
+			mask = ff.mask;
+			ok = 1;
+		}
+	}
+	if (!ok) {
+		vibefs_os_log(VIBEFS_LOG_ERR, "region %u: header says %u free "
+		    "inodes, the groups have none", r, g->r_ifree);
+		g->r_ifree = 0;
+		(void)hdr_write(a, g, r);
+		error = ENOSPC;
+		goto out;
+	}
+	slot = ctz64(mask);
+	nmask = mask & ~(1ull << slot);
+	before = t.bt_root;
+	error = tree_failed(a, g, r, &t, before, ig_set(&t, key, nmask, 0));
+	if (error != 0)
+		goto out;
+	error = next_gen(a, &gen);
+	if (error != 0) {
+		tree_undo(a, g, r, &t, ig_set(&t, key, mask, 0));
+		goto out;
+	}
+	if (t.bt_dirty)
+		g->r_igroot = t.bt_root;
+	g->r_ifree--;
+	g->r_igcursor = nmask != 0 ? (uint32_t)key : 0;
+	ino = vibefs_ino(r, (uint32_t)key + slot / VIBEFS_INODES_PER_BLOCK,
+	    slot % VIBEFS_INODES_PER_BLOCK);
+	memset(out, 0, sizeof(*out));
+	if (vibefs_cache_read_inode(a->a_cache, ino, g->r_ino) == 0)
+		out->i_version = g->r_ino->i_version;
+	vibefs_le32_set(&out->i_magic, VIBEFS_MAGIC_INODE);
+	vibefs_le64_set(&out->i_ino, ino);
+	vibefs_le32_set(&out->i_gen, gen);
+	(void)hdr_write(a, g, r);
+out:
+	if (tree)
+		ig_done(&s);
+	vibefs_mutex_unlock(&g->r_lock);
+	return error;
+}
+
+int
+vibefs_alloc_inode(struct vibefs_alloc *a, vibefs_ino_t near,
+    struct vibefs_inode *ino)
+{
+	uint8_t *tried = NULL;
+	size_t tsize = (a->a_nreg + 7) / 8;
+	uint32_t r, nr = vibefs_ino_region(near);
+	int error = ENOSPC, hard = 0;
+
+	r = near != 0 && in_region(a, nr) ? nr :
+	    best_region(a, GROUP_NEED, 1, NULL);
+	while (r != NONE) {
+		error = inode_in(a, r, r == nr && near != 0 ?
+		    vibefs_ino_block(near) : 0, ino);
+		if (error == 0)
+			break;
+		if (error != ENOSPC) {
+			if (hard == 0)
+				hard = error;
+			error = ENOSPC;
+		}
+		if (tried == NULL) {
+			tried = vibefs_os_alloc(tsize);
+			if (tried == NULL)
+				return ENOMEM;
+			memset(tried, 0, tsize);
+		}
+		tried[r / 8] |= (uint8_t)(1u << (r % 8));
+		r = best_region(a, GROUP_NEED, 1, tried);
+	}
+	if (tried != NULL)
+		vibefs_os_free(tried, tsize);
+	if (r == NONE)
+		error = ENOSPC;
+	return error == ENOSPC && hard != 0 ? hard : error;
+}
+
+int
+vibefs_alloc_free_inode(struct vibefs_alloc *a, vibefs_ino_t ino)
+{
+	uint32_t r = vibefs_ino_region(ino), blk = vibefs_ino_block(ino);
+	struct areg *g;
+	struct vibefs_bt_tree t;
+	struct igs s;
+	uint64_t key, mask, bit;
+	uint64_t version = 0;
+	uint32_t gen = 0;
+	vibefs_baddr_t before;
+	int error, tree = 0, whole = 0;
+
+	if (!in_region(a, r))
+		return EINVAL;
+	g = &a->a_reg[r];
+	vibefs_mutex_lock(&g->r_lock);
+	error = region_load(a, g, r);
+	if (error != 0)
+		goto out;
+	ig_tree(a, r, &s, &t);
+	tree = 1;
+	error = ig_get(g, &t, blk, VIBEFS_BT_FLOOR, &key, &mask);
+	if (error == ENOENT || (error == 0 && blk >= key + GROUP))
+		error = EINVAL;
+	if (error != 0)
+		goto out;
+	bit = 1ull << ((blk - key) * VIBEFS_INODES_PER_BLOCK +
+	    vibefs_ino_slot(ino));
+	if (mask & bit) {
+		error = EINVAL;
+		goto out;
+	}
+	mask |= bit;
+	if (mask == ~0ull) {
+		/* The whole group is free: its space goes back. */
+		before = t.bt_root;
+		error = tree_failed(a, g, r, &t, before,
+		    vibefs_bt_delete(&t, key));
+		if (error != 0)
+			goto out;
+		if (t.bt_dirty)
+			g->r_igroot = t.bt_root;
+		g->r_ifree -= VIBEFS_INODE_GROUP - 1;
+		if (g->r_igcursor == key)
+			g->r_igcursor = 0;
+		whole = 1;
+	} else {
+		/* The group first: a failure leaves the inode as it was. */
+		before = t.bt_root;
+		error = tree_failed(a, g, r, &t, before, ig_set(&t, key, mask,
+		    0));
+		if (error != 0)
+			goto out;
+		if (vibefs_cache_read_inode(a->a_cache, ino, g->r_ino) == 0) {
+			version = vibefs_le64_get(&g->r_ino->i_version);
+			gen = vibefs_le32_get(&g->r_ino->i_gen);
+		}
+		memset(g->r_ino, 0, sizeof(*g->r_ino));
+		vibefs_le32_set(&g->r_ino->i_magic, VIBEFS_MAGIC_INODE);
+		vibefs_le64_set(&g->r_ino->i_ino, ino);
+		vibefs_le64_set(&g->r_ino->i_version, version);
+		vibefs_le32_set(&g->r_ino->i_gen, gen);
+		error = vibefs_cache_write_inode(a->a_cache, ino, g->r_ino);
+		if (error != 0) {
+			tree_undo(a, g, r, &t, ig_set(&t, key, mask & ~bit,
+			    0));
+			goto out;
+		}
+		if (t.bt_dirty)
+			g->r_igroot = t.bt_root;
+		g->r_ifree++;
+		g->r_igcursor = (uint32_t)key;
+	}
+	(void)hdr_write(a, g, r);
+	if (whole) {
+		/* Only the header named it last: now it can go. */
+		if (g->r_hdrdirty)
+			lost(a, r, GROUP, "inode group, header not written");
+		else
+			free_locked(a, g, r, (uint32_t)key, GROUP);
+	}
+out:
+	if (tree)
+		ig_done(&s);
+	vibefs_mutex_unlock(&g->r_lock);
+	return error;
+}
+
+/*
+ * Free summary.
+ */
+
+/* Free summary block i, in a_sumbuf, is what the checker wants. */
+static int
+sumblock_ok(const struct vibefs_alloc *a, uint32_t i)
+{
+	const struct vibefs_sysfile_block *sf =
+	    (const struct vibefs_sysfile_block *)(const void *)a->a_sumbuf;
+	const struct vibefs_hdr_sysfile *hs =
+	    (const struct vibefs_hdr_sysfile *)sf->sf_hdr.h_specific;
+
+	return vibefs_le64_get(&sf->sf_hdr.h_owner) == a->a_fsum_ino &&
+	    vibefs_le16_get(&sf->sf_hdr.h_type) == VIBEFS_T_FREE_SUMMARY &&
+	    vibefs_le16_get(&sf->sf_hdr.h_level) == 0 &&
+	    vibefs_le32_get(&hs->hs_first) == i * VIBEFS_FSUM_PER_BLOCK &&
+	    vibefs_le16_get(&hs->hs_entsize) ==
+	    sizeof(struct vibefs_fsum_entry) &&
+	    vibefs_le16_get(&hs->hs_perblock) == VIBEFS_FSUM_PER_BLOCK &&
+	    vibefs_le32_get(&hs->hs_reserved) == 0;
+}
+
+static int	from_header(struct vibefs_alloc *, struct areg *, uint32_t);
+
+int
+vibefs_alloc_flush(struct vibefs_alloc *a)
+{
+	struct vibefs_sysfile_block *sf;
+	struct vibefs_hdr_sysfile *hs;
+	struct vibefs_fsum_entry *e;
+	struct sument *v = a->a_sument;
+	struct areg *g;
+	uint32_t i, j, rr, n;
+	int error, first = 0, any;
+
+	vibefs_mutex_lock(&a->a_sum_lock);
+	/* Region headers the cache could not take before. */
+	for (rr = 0; rr < a->a_nreg; rr++) {
+		g = &a->a_reg[rr];
+		vibefs_mutex_lock(&g->r_lock);
+		error = g->r_hdrdirty ? hdr_write(a, g, rr) : 0;
+		/* Counters not read at mount: from the header now. */
+		if (error == 0 && g->r_active && !g->r_bad && !g->r_valid)
+			error = from_header(a, g, rr);
+		vibefs_mutex_unlock(&g->r_lock);
+		if (error != 0 && first == 0)
+			first = error;
+	}
+	sf = (struct vibefs_sysfile_block *)(void *)a->a_sumbuf;
+	hs = (struct vibefs_hdr_sysfile *)sf->sf_hdr.h_specific;
+	for (i = 0; i < a->a_nfsum; i++) {
+		n = a->a_nreg - i * VIBEFS_FSUM_PER_BLOCK;
+		if (n > VIBEFS_FSUM_PER_BLOCK)
+			n = VIBEFS_FSUM_PER_BLOCK;
+		any = 0;
+		for (j = 0; j < n; j++) {
+			g = &a->a_reg[i * VIBEFS_FSUM_PER_BLOCK + j];
+			vibefs_mutex_lock(&g->r_lock);
+			v[j].dirty = g->r_sumdirty;
+			v[j].valid = g->r_valid && g->r_active && !g->r_bad;
+			v[j].free = g->r_free;
+			v[j].ifree = g->r_ifree;
+			v[j].largest = g->r_largest;
+			g->r_sumdirty = 0;
+			vibefs_mutex_unlock(&g->r_lock);
+			any |= v[j].dirty;
+		}
+		if (!any)
+			continue;
+		error = vibefs_cache_read(a->a_cache, a->a_fsum[i],
+		    VIBEFS_MAGIC_SYSFILE, a->a_sumbuf);
+		if (error == EBADMSG || (error == 0 && !sumblock_ok(a, i))) {
+			/* Damaged: made again, whole, from memory. */
+			vibefs_os_log(VIBEFS_LOG_WARN, "free summary block %u "
+			    "rewritten", i);
+			memset(a->a_sumbuf, 0, VIBEFS_META_SIZE);
+			vibefs_hdr_init(&sf->sf_hdr, VIBEFS_MAGIC_SYSFILE,
+			    a->a_fsum[i], 1, &a->a_fs->fs_meta, a->a_fsum_ino,
+			    VIBEFS_T_FREE_SUMMARY, 0);
+			vibefs_le32_set(&hs->hs_first, i * VIBEFS_FSUM_PER_BLOCK);
+			vibefs_le16_set(&hs->hs_entsize,
+			    sizeof(struct vibefs_fsum_entry));
+			vibefs_le16_set(&hs->hs_perblock, VIBEFS_FSUM_PER_BLOCK);
+			for (j = 0; j < n; j++)
+				v[j].dirty = 1;
+			error = 0;
+		}
+		if (error == 0) {
+			for (j = 0; j < n; j++) {
+				if (!v[j].dirty)
+					continue;
+				e = &sf->sf_u.fsum[j];
+				memset(e, 0, sizeof(*e));
+				if (!v[j].valid)
+					continue;
+				vibefs_le32_set(&e->fs_free_blocks, v[j].free);
+				vibefs_le32_set(&e->fs_free_inodes, v[j].ifree);
+				vibefs_le32_set(&e->fs_largest_free,
+				    v[j].largest);
+				vibefs_le32_set(&e->fs_flags, VIBEFS_FSUM_VALID);
+			}
+			error = vibefs_cache_write(a->a_cache, a->a_fsum[i],
+			    a->a_sumbuf);
+		}
+		if (error == 0)
+			continue;
+		if (first == 0)
+			first = error;
+		for (j = 0; j < n; j++) {
+			if (!v[j].dirty)
+				continue;
+			rr = i * VIBEFS_FSUM_PER_BLOCK + j;
+			vibefs_mutex_lock(&a->a_reg[rr].r_lock);
+			a->a_reg[rr].r_sumdirty = 1;
+			vibefs_mutex_unlock(&a->a_reg[rr].r_lock);
+		}
+	}
+	vibefs_mutex_unlock(&a->a_sum_lock);
+	return first;
+}
+
+/*
+ * Counters of a region from its header, in a_sumbuf. A damaged header
+ * makes the region bad; another error (no memory, I/O) leaves it not
+ * valid, to be read on its first use or at the next flush.
+ */
+static int
+from_header(struct vibefs_alloc *a, struct areg *g, uint32_t r)
+{
+	const struct vibefs_region_hdr *rh;
+	uint8_t *buf = a->a_sumbuf;
+	int error;
+
+	error = vibefs_cache_read(a->a_cache, vibefs_baddr(r, 0),
+	    VIBEFS_MAGIC_REGION, buf);
+	rh = (const struct vibefs_region_hdr *)(const void *)buf;
+	if (error == 0 && (vibefs_le32_get(&rh->rh_region) != r ||
+	    vibefs_le32_get(&rh->rh_size) != g->r_size))
+		error = EBADMSG;
+	if (error != 0) {
+		if (error == EBADMSG || error == EINVAL)
+			region_bad(a, g, r, "header cannot be read", error);
+		else
+			vibefs_os_log(VIBEFS_LOG_WARN, "region %u: header "
+			    "cannot be read now (errno %d)", r, error);
+		g->r_valid = 0;
+	} else {
+		g->r_free = vibefs_le32_get(&rh->rh_free_blocks);
+		g->r_ifree = vibefs_le32_get(&rh->rh_free_inodes);
+		g->r_largest = vibefs_le32_get(&rh->rh_largest_free);
+		g->r_valid = 1;
+	}
+	g->r_sumdirty = 1;
+	return g->r_bad ? 0 : error;
+}
+
+/* Summary entries from the disk; those not valid come from headers. */
+static int
+summary_load(struct vibefs_alloc *a, int recount)
+{
+	const struct vibefs_sysfile_block *sf;
+	const struct vibefs_fsum_entry *e;
+	struct vibefs_inode *ino;
+	struct areg *g;
+	uint32_t i, j, r, n;
+	int error, chk, blockok;
+
+	ino = vibefs_os_alloc(sizeof(*ino));
+	if (ino == NULL)
+		return ENOMEM;
+	error = vibefs_fs_read_inode(a->a_fs, a->a_fsum_ino, ino, &chk);
+	if (error == 0 && chk != VIBEFS_CHK_OK)
+		error = EBADMSG;
+	for (i = 0; i < a->a_nfsum && error == 0; i++)
+		error = vibefs_fs_bmap(a->a_fs, ino, i, &a->a_fsum[i], NULL);
+	vibefs_os_free(ino, sizeof(*ino));
+	if (error != 0)
+		return error == ENOENT ? EBADMSG : error;
+
+	sf = (const struct vibefs_sysfile_block *)(const void *)a->a_sumbuf;
+	for (i = 0; i < a->a_nfsum; i++) {
+		n = a->a_nreg - i * VIBEFS_FSUM_PER_BLOCK;
+		if (n > VIBEFS_FSUM_PER_BLOCK)
+			n = VIBEFS_FSUM_PER_BLOCK;
+		blockok = !recount && vibefs_cache_read(a->a_cache,
+		    a->a_fsum[i], VIBEFS_MAGIC_SYSFILE, a->a_sumbuf) == 0 &&
+		    sumblock_ok(a, i);
+		for (j = 0; j < n; j++) {
+			r = i * VIBEFS_FSUM_PER_BLOCK + j;
+			g = &a->a_reg[r];
+			if (!g->r_active)
+				continue;
+			e = &sf->sf_u.fsum[j];
+			if (blockok && (vibefs_le32_get(&e->fs_flags) &
+			    VIBEFS_FSUM_VALID)) {
+				g->r_free = vibefs_le32_get(&e->fs_free_blocks);
+				g->r_ifree = vibefs_le32_get(&e->fs_free_inodes);
+				g->r_largest = vibefs_le32_get(
+				    &e->fs_largest_free);
+				g->r_valid = 1;
+			}
+		}
+		/* Headers last: they reuse a_sumbuf. */
+		for (j = 0; j < n; j++) {
+			r = i * VIBEFS_FSUM_PER_BLOCK + j;
+			g = &a->a_reg[r];
+			if (g->r_active && !g->r_valid)
+				(void)from_header(a, g, r);
+		}
+	}
+	return 0;
+}
+
+int
+vibefs_alloc_create(struct vibefs_fs *fs, struct vibefs_cache *c,
+    const struct vibefs_alloc_params *p, struct vibefs_alloc **ap)
+{
+	struct vibefs_alloc *a;
+	uint32_t r;
+	int error;
+
+	*ap = NULL;
+	a = vibefs_os_alloc(sizeof(*a));
+	if (a == NULL)
+		return ENOMEM;
+	memset(a, 0, sizeof(*a));
+	a->a_fs = fs;
+	a->a_cache = c;
+	a->a_nreg = fs->fs_nregions;
+	a->a_nbm = vibefs_bitmap_blocks(fs->fs_full);
+	a->a_dpb = fs->fs_dpb;
+	a->a_fsum_ino = vibefs_le64_get(&fs->fs_sb.sb_free_summary);
+	a->a_nfsum = (a->a_nreg + VIBEFS_FSUM_PER_BLOCK - 1) /
+	    VIBEFS_FSUM_PER_BLOCK;
+	a->a_gen_batch = p->ap_gen_batch != 0 ? p->ap_gen_batch :
+	    VIBEFS_ALLOC_GEN_BATCH;
+	a->a_gen_next = a->a_gen_limit =
+	    vibefs_le64_get(&fs->fs_sb.sb_inode_gen);
+	a->a_save_gen = p->ap_save_gen;
+	a->a_arg = p->ap_arg;
+	a->a_fresh_epoch = UINT64_MAX;
+	vibefs_mutex_init(&a->a_sum_lock);
+	vibefs_mutex_init(&a->a_gen_lock);
+	vibefs_mutex_init(&a->a_pend_lock);
+	a->a_reg = vibefs_os_alloc(a->a_nreg * sizeof(*a->a_reg));
+	a->a_fsum = vibefs_os_alloc(a->a_nfsum * sizeof(*a->a_fsum));
+	a->a_sumbuf = vibefs_os_alloc(VIBEFS_META_SIZE);
+	a->a_sument = vibefs_os_alloc(VIBEFS_FSUM_PER_BLOCK *
+	    sizeof(*a->a_sument));
+	if (a->a_reg == NULL || a->a_fsum == NULL || a->a_sumbuf == NULL ||
+	    a->a_sument == NULL) {
+		if (a->a_reg != NULL)
+			vibefs_os_free(a->a_reg, a->a_nreg * sizeof(*a->a_reg));
+		a->a_reg = NULL;
+		vibefs_alloc_destroy(a);
+		return ENOMEM;
+	}
+	memset(a->a_reg, 0, a->a_nreg * sizeof(*a->a_reg));
+	for (r = 0; r < a->a_nreg; r++) {
+		vibefs_mutex_init(&a->a_reg[r].r_lock);
+		a->a_reg[r].r_size = vibefs_fs_region_size(fs, r);
+		a->a_reg[r].r_active = a->a_reg[r].r_size != 0 &&
+		    fs->fs_rmap[r].rm_state == VIBEFS_REGION_ACTIVE;
+		a->a_reg[r].r_bbidx = -1;
+	}
+	error = summary_load(a, p->ap_recount);
+	if (error != 0) {
+		vibefs_alloc_destroy(a);
+		return error;
+	}
+	vibefs_cache_set_synced(c, synced, a);
+	*ap = a;
+	return 0;
+}
+
+void
+vibefs_alloc_destroy(struct vibefs_alloc *a)
+{
+	struct areg *g;
+	uint32_t r;
+
+	if (a->a_reg != NULL) {
+		vibefs_cache_set_synced(a->a_cache, NULL, NULL);
+		for (r = 0; r < a->a_nreg; r++) {
+			g = &a->a_reg[r];
+			if (g->r_bmfree != NULL)
+				vibefs_os_free(g->r_bmfree,
+				    a->a_nbm * sizeof(uint32_t));
+			if (g->r_bb != NULL)
+				vibefs_os_free(g->r_bb, VIBEFS_META_SIZE);
+			if (g->r_hb != NULL)
+				vibefs_os_free(g->r_hb, VIBEFS_META_SIZE);
+			if (g->r_ino != NULL)
+				vibefs_os_free(g->r_ino, sizeof(*g->r_ino));
+			vibefs_mutex_destroy(&g->r_lock);
+		}
+		vibefs_os_free(a->a_reg, a->a_nreg * sizeof(*a->a_reg));
+	}
+	if (a->a_fsum != NULL)
+		vibefs_os_free(a->a_fsum, a->a_nfsum * sizeof(*a->a_fsum));
+	if (a->a_sumbuf != NULL)
+		vibefs_os_free(a->a_sumbuf, VIBEFS_META_SIZE);
+	if (a->a_sument != NULL)
+		vibefs_os_free(a->a_sument, VIBEFS_FSUM_PER_BLOCK *
+		    sizeof(*a->a_sument));
+	if (a->a_pend != NULL)
+		vibefs_os_free(a->a_pend, a->a_cappend * sizeof(*a->a_pend));
+	vibefs_mutex_destroy(&a->a_pend_lock);
+	vibefs_mutex_destroy(&a->a_gen_lock);
+	vibefs_mutex_destroy(&a->a_sum_lock);
+	vibefs_os_free(a, sizeof(*a));
+}
+
+void
+vibefs_alloc_get_stats(struct vibefs_alloc *a, struct vibefs_alloc_stats *s)
+{
+	struct areg *g;
+	uint32_t r;
+
+	memset(s, 0, sizeof(*s));
+	for (r = 0; r < a->a_nreg; r++) {
+		g = &a->a_reg[r];
+		vibefs_mutex_lock(&g->r_lock);
+		if (g->r_active && !g->r_bad && g->r_valid) {
+			s->as_free_blocks += g->r_free;
+			s->as_free_inodes += g->r_ifree;
+		}
+		vibefs_mutex_unlock(&g->r_lock);
+	}
+	vibefs_mutex_lock(&a->a_pend_lock);
+	s->as_pending = a->a_pending;
+	s->as_released = a->a_released;
+	s->as_lost = a->a_lost;
+	s->as_damaged = a->a_damaged;
+	vibefs_mutex_unlock(&a->a_pend_lock);
+	vibefs_mutex_lock(&a->a_gen_lock);
+	s->as_gen_next = a->a_gen_next;
+	vibefs_mutex_unlock(&a->a_gen_lock);
+}

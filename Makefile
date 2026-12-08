@@ -67,12 +67,12 @@ CORE_HDRS=	core/vibefs_endian.h core/vibefs_format.h core/vibefs_crc.h \
 		core/vibefs_meta.h core/vibefs_gpt.h core/vibefs_label.h \
 		core/vibefs_region.h core/vibefs_mkfs.h core/vibefs_btree.h \
 		core/vibefs_fsread.h core/vibefs_check.h core/vibefs_cache.h \
-		core/vibefs_mount.h
+		core/vibefs_mount.h core/vibefs_alloc.h
 CORE_SRCS=	core/vibefs_crc.c core/vibefs_siphash.c core/vibefs_uuid.c \
 		core/vibefs_meta.c core/vibefs_gpt.c core/vibefs_label.c \
 		core/vibefs_region.c core/vibefs_mkfs.c core/vibefs_btree.c \
 		core/vibefs_btwrite.c core/vibefs_fsread.c core/vibefs_check.c \
-		core/vibefs_cache.c core/vibefs_mount.c
+		core/vibefs_cache.c core/vibefs_mount.c core/vibefs_alloc.c
 OSUSER_HDRS=	os/user/vibefs_os_types.h os/user/vibefs_user.h
 OSUSER_SRCS=	os/user/vibefs_os_user.c os/user/vibefs_user_dev.c
 
@@ -84,11 +84,13 @@ LIBS=		-pthread
 # Test programs, one per source file in tests/. Each one is linked with
 # all of LIB_SRCS.
 TESTS=		test_platform test_format test_crc test_siphash test_os_user \
-		test_uuid test_mkfs test_check test_btree test_cache test_mount
+		test_uuid test_mkfs test_check test_btree test_cache test_mount \
+		test_alloc
 TEST_PROGS=	$(BUILD)/test_platform $(BUILD)/test_format \
 		$(BUILD)/test_crc $(BUILD)/test_siphash $(BUILD)/test_os_user \
 		$(BUILD)/test_uuid $(BUILD)/test_mkfs $(BUILD)/test_check \
-		$(BUILD)/test_btree $(BUILD)/test_cache $(BUILD)/test_mount
+		$(BUILD)/test_btree $(BUILD)/test_cache $(BUILD)/test_mount \
+		$(BUILD)/test_alloc
 TEST_HDRS=	tests/vibefs_test.h tests/vibefs_testimg.h
 TEST_DEPS=	$(LIB_HDRS) $(LIB_SRCS) $(TEST_HDRS)
 # Shell tests, run with the build directory as argument.
@@ -175,6 +177,12 @@ $(BUILD)/test_cache: tests/test_cache.c $(TEST_DEPS)
 $(BUILD)/test_mount: tests/test_mount.c $(TEST_DEPS)
 	@mkdir -p $(BUILD)
 	$(CC) $(VFS_CFLAGS) $(CFLAGS) -o $@ tests/test_mount.c $(LIB_SRCS) \
+	    $(VFS_LDFLAGS) $(LDFLAGS) $(LIBS)
+	$(SANMARK) $@
+
+$(BUILD)/test_alloc: tests/test_alloc.c $(TEST_DEPS)
+	@mkdir -p $(BUILD)
+	$(CC) $(VFS_CFLAGS) $(CFLAGS) -o $@ tests/test_alloc.c $(LIB_SRCS) \
 	    $(VFS_LDFLAGS) $(LDFLAGS) $(LIBS)
 	$(SANMARK) $@
 
