@@ -640,6 +640,11 @@ vibefs_mkfs(const struct vibefs_mkfs_params *p,
 	    (uint32_t)md[crit_dev].md_nregions - 1;
 	crit_size = region_size(&md[crit_dev], md[crit_dev].md_nregions - 1,
 	    full);
+	/*
+	 * crit_size < crit_n only guards the subtraction below: a last
+	 * region always holds more than 64 data blocks, so no size that
+	 * mkfs lays out can reach it.
+	 */
 	if (crit_size < crit_n ||
 	    (crit_region == 0 ? DIV_UP((uint64_t)l.end, dpb) * dpb + dpb :
 	    1 + vibefs_bitmap_blocks(full)) > crit_size - crit_n) {
