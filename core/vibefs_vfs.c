@@ -481,6 +481,7 @@ struct sa_arg {
 	const struct vibefs_vsetattr *sa;
 	unsigned	mask;		/* what the caller asks for */
 	int		killpriv;	/* the size changed: clear setuid/setgid */
+	int		fwrite;		/* the file is open for writing */
 	struct vibefs_timespec now;
 };
 
@@ -525,7 +526,8 @@ sa_decide(void *arg, const struct vibefs_iattr *cur, unsigned *mask,
 			return EISDIR;
 		if (type != VIBEFS_S_IFREG)
 			return EINVAL;
-		error = perm_ok(cr, cur, VIBEFS_ACC_W);
+		/* An open file that was opened for writing is the permission. */
+		error = x->fwrite ? 0 : perm_ok(cr, cur, VIBEFS_ACC_W);
 		if (error != 0)
 			return error;
 		if (sa->sa_size > (uint64_t)INT64_MAX)
@@ -595,9 +597,9 @@ sa_decide(void *arg, const struct vibefs_iattr *cur, unsigned *mask,
 	return 0;
 }
 
-int
-vibefs_vfs_setattr(struct vibefs_vfs *v, const struct vibefs_cred *cr,
-    struct vibefs_ic *node, const struct vibefs_vsetattr *sa)
+static int
+setattr_common(struct vibefs_vfs *v, const struct vibefs_cred *cr,
+    struct vibefs_ic *node, const struct vibefs_vsetattr *sa, int fwrite)
 {
 	struct sa_arg x;
 	int error;
@@ -618,6 +620,7 @@ vibefs_vfs_setattr(struct vibefs_vfs *v, const struct vibefs_cred *cr,
 	x.cr = cr;
 	x.sa = sa;
 	x.mask = sa->sa_mask;
+	x.fwrite = fwrite;
 	vibefs_os_realtime(&x.now);
 	if (x.now.ts_nsec >= NSEC_PER_SEC)
 		x.now.ts_nsec = NSEC_PER_SEC - 1;
@@ -634,6 +637,21 @@ vibefs_vfs_setattr(struct vibefs_vfs *v, const struct vibefs_cred *cr,
 		    sa_decide, &x), 1);
 	}
 	return done(v, vibefs_ic_modify(node, sa_decide, &x), 1);
+}
+
+int
+vibefs_vfs_setattr(struct vibefs_vfs *v, const struct vibefs_cred *cr,
+    struct vibefs_ic *node, const struct vibefs_vsetattr *sa)
+{
+	return setattr_common(v, cr, node, sa, 0);
+}
+
+int
+vibefs_vfs_fsetattr(struct vibefs_vfs *v, const struct vibefs_cred *cr,
+    struct vibefs_vfile *f, const struct vibefs_vsetattr *sa)
+{
+	return setattr_common(v, cr, f->vf_ic, sa,
+	    (f->vf_flags & VIBEFS_OPEN_WRITE) != 0);
 }
 
 int
@@ -955,14 +973,17 @@ mv_guard(void *arg, struct vibefs_ic *odir, struct vibefs_ic *src,
 }
 
 int
-vibefs_vfs_rename(struct vibefs_vfs *v, const struct vibefs_cred *cr,
+vibefs_vfs_rename2(struct vibefs_vfs *v, const struct vibefs_cred *cr,
     struct vibefs_ic *odir, const char *oname, size_t onamelen,
-    struct vibefs_ic *ndir, const char *nname, size_t nnamelen)
+    struct vibefs_ic *ndir, const char *nname, size_t nnamelen,
+    unsigned flags)
 {
 	struct rm_arg x;
 	struct vibefs_iattr da;
 	int error;
 
+	if ((flags & ~(unsigned)VIBEFS_RENAME_NOREPLACE) != 0)
+		return EINVAL;
 	error = check_writable(v);
 	if (error != 0)
 		return error;
@@ -972,8 +993,18 @@ vibefs_vfs_rename(struct vibefs_vfs *v, const struct vibefs_cred *cr,
 	if (error != 0)
 		return error;
 	x.cr = cr;
-	return done(v, vibefs_dir_rename_g(odir, oname, onamelen, ndir, nname,
-	    nnamelen, mv_guard, &x), 1);
+	return done(v, vibefs_dir_rename_gf(odir, oname, onamelen, ndir, nname,
+	    nnamelen, (flags & VIBEFS_RENAME_NOREPLACE) ?
+	    VIBEFS_DIR_RENAME_NOREPLACE : 0, mv_guard, &x), 1);
+}
+
+int
+vibefs_vfs_rename(struct vibefs_vfs *v, const struct vibefs_cred *cr,
+    struct vibefs_ic *odir, const char *oname, size_t onamelen,
+    struct vibefs_ic *ndir, const char *nname, size_t nnamelen)
+{
+	return vibefs_vfs_rename2(v, cr, odir, oname, onamelen, ndir, nname,
+	    nnamelen, 0);
 }
 
 int
@@ -1008,7 +1039,7 @@ vibefs_vfs_open(struct vibefs_vfs *v, const struct vibefs_cred *cr,
 
 	*fp = NULL;
 	if ((oflags & ~(unsigned)(VIBEFS_OPEN_READ | VIBEFS_OPEN_WRITE |
-	    VIBEFS_OPEN_APPEND)) != 0 ||
+	    VIBEFS_OPEN_APPEND | VIBEFS_OPEN_CREATED)) != 0 ||
 	    !(oflags & (VIBEFS_OPEN_READ | VIBEFS_OPEN_WRITE)) ||
 	    ((oflags & VIBEFS_OPEN_APPEND) && !(oflags & VIBEFS_OPEN_WRITE)))
 		return EINVAL;
@@ -1024,7 +1055,11 @@ vibefs_vfs_open(struct vibefs_vfs *v, const struct vibefs_cred *cr,
 		want |= VIBEFS_ACC_R;
 	if (oflags & VIBEFS_OPEN_WRITE)
 		want |= VIBEFS_ACC_W;
-	error = access_check(v, cr, &a, want);
+	if (oflags & VIBEFS_OPEN_CREATED)
+		error = ((want & VIBEFS_ACC_W) && vibefs_vfs_rdonly(v)) ?
+		    EROFS : 0;
+	else
+		error = access_check(v, cr, &a, want);
 	if (error != 0)
 		return error;
 	if ((oflags & VIBEFS_OPEN_WRITE) && (a.ia_flags & APPENDONLY) &&
@@ -1035,7 +1070,7 @@ vibefs_vfs_open(struct vibefs_vfs *v, const struct vibefs_cred *cr,
 		return ENOMEM;
 	f->vf_vfs = v;
 	f->vf_ic = node;
-	f->vf_flags = oflags;
+	f->vf_flags = oflags & ~(unsigned)VIBEFS_OPEN_CREATED;
 	vibefs_ic_ref(node);
 	vibefs_mutex_lock(&v->vv_lock);
 	v->vv_nopen++;
@@ -1152,6 +1187,26 @@ vibefs_vfs_fallocate(struct vibefs_vfs *v, struct vibefs_vfile *f, int64_t off,
 		return EPERM;
 	return done(v, vibefs_ic_fallocate(f->vf_ic, (uint64_t)off,
 	    (uint64_t)len, flags), 1);
+}
+
+int
+vibefs_vfs_seek(struct vibefs_vfs *v, struct vibefs_vfile *f, int64_t off,
+    int whence, int64_t *resp)
+{
+	uint64_t r;
+	int error;
+
+	*resp = 0;
+	if (off < 0)
+		return EINVAL;
+	error = vibefs_ic_seek(f->vf_ic, (uint64_t)off, whence, &r);
+	if (error != 0)
+		return done(v, error, 0);
+	/* No data or no hole there is an answer, not a failed disk. */
+	if (r == VIBEFS_SEEK_NONE || r > (uint64_t)INT64_MAX)
+		return ENXIO;
+	*resp = (int64_t)r;
+	return 0;
 }
 
 int

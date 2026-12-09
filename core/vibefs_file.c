@@ -1089,6 +1089,90 @@ out:
 }
 
 /*
+ * SEEK_DATA and SEEK_HOLE.
+ */
+
+int
+vibefs_ic_seek(struct vibefs_ic *ic, uint64_t off, int whence,
+    uint64_t *resp)
+{
+	struct fop fo;
+	struct ext e, nx;
+	uint64_t size, fb;
+	int error, rc;
+
+	*resp = VIBEFS_SEEK_NONE;
+	if (whence != VIBEFS_SEEK_DATA && whence != VIBEFS_SEEK_HOLE)
+		return EINVAL;
+	error = file_check(ic, 0);
+	if (error != 0)
+		return error;
+	vibefs_rwlock_rdlock(&ic->ic_io);
+	error = fo_open(&fo, ic);
+	if (error != 0) {
+		vibefs_rwlock_unlock(&ic->ic_io);
+		return error;
+	}
+	vibefs_mutex_lock(&ic->ic_lock);
+	size = isize(ic);
+	if (off >= size)
+		goto out;
+	if (ic->ic_di.i_format == VIBEFS_IFMT_INLINE) {
+		*resp = whence == VIBEFS_SEEK_DATA ? off : size;
+		goto out;
+	}
+	fb = off >> BSHIFT;
+	rc = em_find(&fo, fb, &e);
+	if (rc != 0 && rc != ENOENT) {
+		error = rc;
+		goto out;
+	}
+	if (whence == VIBEFS_SEEK_DATA) {
+		if (rc == 0) {
+			*resp = off;
+			goto out;
+		}
+		rc = em_next(&fo, fb, &nx);
+		if (rc == 0) {
+			/* An extent that starts past the end is not data. */
+			if (nx.off < (size + BSIZE - 1) >> BSHIFT)
+				*resp = nx.off << BSHIFT;
+		} else if (rc != ENOENT)
+			error = rc;
+		goto out;
+	}
+	if (rc == ENOENT) {
+		*resp = off;
+		goto out;
+	}
+	/*
+	 * e covers fb: follow the extents that touch each other. Every
+	 * step moves forward, and the end of the file is a hole.
+	 */
+	for (;;) {
+		fb = e.off + e.len;
+		if ((fb << BSHIFT) >= size) {
+			*resp = size;
+			break;
+		}
+		rc = em_find(&fo, fb, &e);
+		if (rc == ENOENT) {
+			*resp = fb << BSHIFT;
+			break;
+		}
+		if (rc != 0) {
+			error = rc;
+			break;
+		}
+	}
+out:
+	vibefs_mutex_unlock(&ic->ic_lock);
+	fo_close(&fo);
+	vibefs_rwlock_unlock(&ic->ic_io);
+	return error;
+}
+
+/*
  * Writing.
  */
 

@@ -295,6 +295,18 @@ int	vibefs_vfs_setattr(struct vibefs_vfs *v, const struct vibefs_cred *cr,
 	    struct vibefs_ic *node, const struct vibefs_vsetattr *sa);
 
 /*
+ * setattr through an open file (ftruncate, fchmod, futimens): the same
+ * rules, except that a size change through a file opened for writing
+ * needs no write permission on the file now (the permission was checked
+ * when it was opened, and POSIX lets ftruncate work after a chmod 0).
+ * Everything else, the flags and the read-only state included, as for
+ * vibefs_vfs_setattr. Declared after the types of open files below.
+ */
+struct vibefs_vfile;
+int	vibefs_vfs_fsetattr(struct vibefs_vfs *v, const struct vibefs_cred *cr,
+	    struct vibefs_vfile *f, const struct vibefs_vsetattr *sa);
+
+/*
  * Whether the caller may do mode (VIBEFS_ACC_*, or 0 for existence):
  * EACCES; EROFS asking to write a file, directory or link on a read-only
  * mount; EPERM asking to write an immutable file.
@@ -365,6 +377,21 @@ int	vibefs_vfs_rmdir(struct vibefs_vfs *v, const struct vibefs_cred *cr,
 int	vibefs_vfs_rename(struct vibefs_vfs *v, const struct vibefs_cred *cr,
 	    struct vibefs_ic *odir, const char *oname, size_t onamelen,
 	    struct vibefs_ic *ndir, const char *nname, size_t nnamelen);
+/*
+ * rename with flags (renameat2). VIBEFS_RENAME_NOREPLACE: EEXIST if the
+ * new name is there (vibefs_dir_rename_gf: decided under the lock of names, so it cannot
+ * be overtaken; the same file under both names is EEXIST too, as in
+ * Linux), before the permission checks on the files.
+ * Any other bit, VIBEFS_RENAME_EXCHANGE included, is EINVAL: the
+ * directory layer cannot swap two names in one step. Flags 0 is
+ * vibefs_vfs_rename.
+ */
+#define VIBEFS_RENAME_NOREPLACE	0x1
+#define VIBEFS_RENAME_EXCHANGE	0x2	/* not supported */
+int	vibefs_vfs_rename2(struct vibefs_vfs *v, const struct vibefs_cred *cr,
+	    struct vibefs_ic *odir, const char *oname, size_t onamelen,
+	    struct vibefs_ic *ndir, const char *nname, size_t nnamelen,
+	    unsigned flags);
 /* Needs read permission on the directory. */
 int	vibefs_vfs_readdir(struct vibefs_vfs *v, const struct vibefs_cred *cr,
 	    struct vibefs_ic *dir, uint64_t cookie, vibefs_dir_fn fn,
@@ -374,6 +401,13 @@ int	vibefs_vfs_readdir(struct vibefs_vfs *v, const struct vibefs_cred *cr,
 #define VIBEFS_OPEN_READ	0x1
 #define VIBEFS_OPEN_WRITE	0x2
 #define VIBEFS_OPEN_APPEND	0x4	/* needs WRITE */
+/*
+ * The OS layer has just created this file and opens it for the caller
+ * that created it (open(O_CREAT) of a file with mode 0444 must give a
+ * writable descriptor): the permission bits are not checked. The
+ * read-only state still is. Never to be set for a file that was found.
+ */
+#define VIBEFS_OPEN_CREATED	0x8
 /* The I/O flag of a write that is an append whatever the open said. */
 #define VIBEFS_IO_APPEND	0x1
 
@@ -409,6 +443,15 @@ int	vibefs_vfs_write(struct vibefs_vfs *v, const struct vibefs_cred *cr,
 /* As the core: VIBEFS_FALLOC_KEEP_SIZE; the file must be open for write. */
 int	vibefs_vfs_fallocate(struct vibefs_vfs *v, struct vibefs_vfile *f,
 	    int64_t off, int64_t len, int flags);
+/*
+ * SEEK_DATA and SEEK_HOLE (lseek): vibefs_ic_seek, with off >= 0 and
+ * the file as the open file has it. *resp is the offset found. ENXIO if
+ * there is none (off at or past the end of the file, or no data after
+ * off), which says nothing about the disks and never makes the file
+ * system read-only. EINVAL for a negative offset or another whence.
+ */
+int	vibefs_vfs_seek(struct vibefs_vfs *v, struct vibefs_vfile *f,
+	    int64_t off, int whence, int64_t *resp);
 /*
  * Everything the mount has in memory goes to the disks (phase 1 has no
  * journal and no per-file sync): the same as vibefs_vfs_sync.

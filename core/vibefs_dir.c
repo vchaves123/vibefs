@@ -1353,9 +1353,9 @@ dir_is_above(struct vibefs_ictx *ix, vibefs_ino_t anc, struct vibefs_ic *start,
 }
 
 int
-vibefs_dir_rename_g(struct vibefs_ic *odir, const char *oname, size_t onamelen,
-    struct vibefs_ic *ndir, const char *nname, size_t nnamelen,
-    vibefs_dir_guard_fn guard, void *garg)
+vibefs_dir_rename_gf(struct vibefs_ic *odir, const char *oname,
+    size_t onamelen, struct vibefs_ic *ndir, const char *nname,
+    size_t nnamelen, unsigned flags, vibefs_dir_guard_fn guard, void *garg)
 {
 	struct vibefs_ictx *ix = odir->ic_ix;
 	struct vibefs_ic *src = NULL, *tgt = NULL;
@@ -1398,6 +1398,11 @@ vibefs_dir_rename_g(struct vibefs_ic *odir, const char *oname, size_t onamelen,
 		goto out;
 	hastgt = error == 0;
 	error = 0;
+	/* NOREPLACE: any file there, even the same one, is in the way. */
+	if (hastgt && (flags & VIBEFS_DIR_RENAME_NOREPLACE)) {
+		error = EEXIST;
+		goto out;
+	}
 	if (hastgt && td.ino == sd.ino)
 		goto out;		/* the same file: nothing to do */
 	error = dir_child(ix, &sd, &src);
@@ -1491,6 +1496,15 @@ out:
 		error = first_error(p1, p2);
 	vibefs_rwlock_unlock(&ix->ix_nslock);
 	return error;
+}
+
+int
+vibefs_dir_rename_g(struct vibefs_ic *odir, const char *oname, size_t onamelen,
+    struct vibefs_ic *ndir, const char *nname, size_t nnamelen,
+    vibefs_dir_guard_fn guard, void *garg)
+{
+	return vibefs_dir_rename_gf(odir, oname, onamelen, ndir, nname,
+	    nnamelen, 0, guard, garg);
 }
 
 int

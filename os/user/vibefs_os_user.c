@@ -43,6 +43,7 @@
 #include "vibefs_user.h"
 
 int vibefs_user_log_level = VIBEFS_LOG_INFO;
+void (*vibefs_user_log_hook)(int level, const char *msg);
 
 /* A failing lock call is a bug in the caller: stop right there. */
 static void
@@ -301,9 +302,19 @@ vibefs_os_log(int level, const char *fmt, ...)
 {
 	static const char *const names[] = { "error", "warning", "", "" };
 	va_list ap;
+	char line[512];
+	void (*hook)(int, const char *);
 
 	if (level > vibefs_user_log_level)
 		return;
+	hook = vibefs_user_log_hook;
+	if (hook != NULL) {
+		va_start(ap, fmt);
+		vsnprintf(line, sizeof(line), fmt, ap);
+		va_end(ap);
+		hook(level, line);
+		return;
+	}
 	fputs("vibefs: ", stderr);
 	if (level >= 0 && level <= VIBEFS_LOG_WARN)
 		fprintf(stderr, "%s: ", names[level]);

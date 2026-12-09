@@ -236,6 +236,23 @@ int	vibefs_ic_write(struct vibefs_ic *ic, uint64_t off, const void *buf,
 int	vibefs_ic_append(struct vibefs_ic *ic, const void *buf, size_t len,
 	    size_t *done, uint64_t *offp);
 /*
+ * SEEK_DATA and SEEK_HOLE: the start of the first range of data (whence
+ * VIBEFS_SEEK_DATA) or of the first hole (VIBEFS_SEEK_HOLE) at or after
+ * off. The end of the file counts as a hole, so a file without holes
+ * answers its size. When there is no such place (off at or past the
+ * size, or no data after off) it returns 0 with *resp set to
+ * VIBEFS_SEEK_NONE; the callers say ENXIO. Extents that are allocated
+ * but "unwritten" are data (they read as zeros, as a range written with
+ * zeros does); an extent that starts past the end of the file (fallocate
+ * with KEEP_SIZE) is not. Inline files are all data. EINVAL for another
+ * whence; EISDIR and EINVAL for the types as in vibefs_ic_read.
+ */
+#define VIBEFS_SEEK_DATA	1
+#define VIBEFS_SEEK_HOLE	2
+#define VIBEFS_SEEK_NONE	UINT64_MAX
+int	vibefs_ic_seek(struct vibefs_ic *ic, uint64_t off, int whence,
+	    uint64_t *resp);
+/*
  * Sets the size. Shrinking frees the blocks past it (after the next
  * sync, as everything the allocator frees); growing makes a hole.
  * A shrink of a file with an extent tree is recorded in the orphan list

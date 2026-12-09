@@ -2407,6 +2407,427 @@ test_put_fail(void)
 	put_fail_case(1);
 }
 
+/*
+ * SEEK_DATA and SEEK_HOLE (vibefs_vfs_seek): the answers for files in
+ * every format (inline, extents in the inode, extent tree), against a
+ * map of which data blocks exist, at the start, the middle and the end
+ * of every block, with data blocks of 4, 8 and 64 KiB; unwritten
+ * extents (data), extents past the end (not data), shrinking, and the
+ * errors, which must never put the file system in the failed state.
+ */
+#define SK_MAXB		100
+
+static struct {
+	uint64_t	unit;		/* data block, bytes */
+	uint64_t	size;
+	int		data[SK_MAXB];
+} sk;
+
+/* The oracle: -1 stands for ENXIO. */
+static int64_t
+sk_expect(int64_t off, int whence)
+{
+	uint64_t nb = (sk.size + sk.unit - 1) / sk.unit, b;
+
+	if ((uint64_t)off >= sk.size)
+		return -1;
+	b = (uint64_t)off / sk.unit;
+	if (whence == VIBEFS_SEEK_DATA) {
+		if (sk.data[b])
+			return off;
+		for (b++; b < nb; b++)
+			if (sk.data[b])
+				return (int64_t)(b * sk.unit);
+		return -1;
+	}
+	if (!sk.data[b])
+		return off;
+	while (b < nb && sk.data[b])
+		b++;
+	return b * sk.unit >= sk.size ? (int64_t)sk.size :
+	    (int64_t)(b * sk.unit);
+}
+
+static void
+sk_one(struct vibefs_vfile *f, int64_t off, int whence)
+{
+	int64_t want = sk_expect(off, whence), got = -2;
+	int e = vibefs_vfs_seek(V, f, off, whence, &got);
+
+	if (want < 0) {
+		CHECK(e == ENXIO);
+		if (e != ENXIO)
+			fprintf(stderr, "seek %lld whence %d: errno %d, want "
+			    "ENXIO\n", (long long)off, whence, e);
+		return;
+	}
+	CHECK(e == 0 && got == want);
+	if (e != 0 || got != want)
+		fprintf(stderr, "seek %lld whence %d: errno %d got %lld want "
+		    "%lld\n", (long long)off, whence, e, (long long)got,
+		    (long long)want);
+}
+
+/* Every interesting offset of the map, both ways. */
+static void
+sk_all(struct vibefs_vfile *f)
+{
+	uint64_t nb = sk.size / sk.unit + 2, b;
+	int64_t off;
+
+	for (b = 0; b < nb; b++) {
+		off = (int64_t)(b * sk.unit);
+		sk_one(f, off, VIBEFS_SEEK_DATA);
+		sk_one(f, off, VIBEFS_SEEK_HOLE);
+		sk_one(f, off + 1, VIBEFS_SEEK_DATA);
+		sk_one(f, off + 1, VIBEFS_SEEK_HOLE);
+		sk_one(f, off + (int64_t)sk.unit - 1, VIBEFS_SEEK_DATA);
+		sk_one(f, off + (int64_t)sk.unit - 1, VIBEFS_SEEK_HOLE);
+	}
+	for (off = (int64_t)sk.size - 2; off <= (int64_t)sk.size + 1; off++) {
+		if (off < 0)
+			continue;
+		sk_one(f, off, VIBEFS_SEEK_DATA);
+		sk_one(f, off, VIBEFS_SEEK_HOLE);
+	}
+	CHECK(vibefs_vfs_failed(V) == 0);
+}
+
+/* The file empty, then one byte at the start of each of the blocks. */
+static void
+sk_layout(struct vibefs_ic *n, const unsigned *blocks, unsigned nblocks,
+    uint64_t size)
+{
+	unsigned i;
+
+	CHECK(Trunc(&ROOT, n, 0) == 0);
+	memset(&sk.data, 0, sizeof(sk.data));
+	for (i = 0; i < nblocks; i++) {
+		CHECK(put_data(&ROOT, n, (int64_t)(blocks[i] * sk.unit), "x",
+		    1) == 0);
+		sk.data[blocks[i]] = 1;
+	}
+	sk.size = size;
+	CHECK(Trunc(&ROOT, n, size) == 0);
+}
+
+static void
+seek_case(unsigned dshift)
+{
+	static const unsigned few[] = { 2, 5, 6, 9 };
+	static const unsigned run[] = { 1, 2, 3, 4, 7, 8, 20, 21, 22, 23, 24,
+	    25, 26, 27, 28, 29, 30, 31, 32, 33 };
+	unsigned many[40], i;
+	struct vibefs_ic *root, *f;
+	struct vibefs_vfile *of;
+	struct vibefs_iattr ia;
+	int64_t r;
+
+	timg_make_ex(&ti, "vfs-seek", 1, 300 * MIB, 0, dshift);
+	CHECK(vmount(0, 0) == 0);
+	if (V == NULL)
+		exit(1);
+	root = root_node();
+	f = mkfile(&ROOT, root, "f", 0644, NULL);
+	sk.unit = At(f).va_blksize;
+	CHECK(sk.unit == 1ull << dshift);
+	CHECK(Open(&ROOT, f, VIBEFS_OPEN_READ, &of) == 0);
+
+	/* Empty: nothing at 0, whichever way. */
+	CHECK(vibefs_vfs_seek(V, of, 0, VIBEFS_SEEK_DATA, &r) == ENXIO);
+	CHECK(vibefs_vfs_seek(V, of, 0, VIBEFS_SEEK_HOLE, &r) == ENXIO);
+	CHECK(vibefs_vfs_failed(V) == 0);
+
+	/* Inline: all data, the hole is the end. */
+	CHECK(put_data(&ROOT, f, 0, "0123456789", 10) == 0);
+	sk.size = 10;
+	memset(sk.data, 0, sizeof(sk.data));
+	sk.data[0] = 1;
+	sk_all(of);
+	CHECK(vibefs_vfs_seek(V, of, 3, VIBEFS_SEEK_DATA, &r) == 0 && r == 3);
+	CHECK(vibefs_vfs_seek(V, of, 3, VIBEFS_SEEK_HOLE, &r) == 0 && r == 10);
+
+	/* Extents in the inode: holes between the data blocks. */
+	sk_layout(f, few, 4, 12 * sk.unit);
+	sk_all(of);
+	/* A last block that is not full is data up to the size. */
+	sk_layout(f, few, 4, 10 * sk.unit - 100);
+	sk_all(of);
+	CHECK(vibefs_vfs_seek(V, of, 9 * (int64_t)sk.unit, VIBEFS_SEEK_HOLE,
+	    &r) == 0 && r == (int64_t)sk.size);
+	/* The data ends at the size: nothing after the last data block. */
+	sk_layout(f, few, 4, 8 * sk.unit);
+	sk_all(of);
+
+	/* An extent tree: every other block, more than 13 extents. */
+	for (i = 0; i < 40; i++)
+		many[i] = 2 * i;
+	sk_layout(f, many, 40, 80 * sk.unit - 100);
+	sk_all(of);
+	vibefs_ic_getattr(f, &ia);
+	CHECK(ia.ia_format == VIBEFS_IFMT_EXTTREE);
+	/* Shrinking a tree: the map is cut at the new size. */
+	CHECK(Trunc(&ROOT, f, 33 * sk.unit + 7) == 0);
+	sk.size = 33 * sk.unit + 7;
+	sk_all(of);
+	/* Adjacent blocks are one run: the hole is where it ends. */
+	sk_layout(f, run, 20, 40 * sk.unit);
+	sk_all(of);
+	CHECK(Trunc(&ROOT, f, 0) == 0);
+	Close(of);
+
+	/* Unwritten extents are data; past the end they are nothing. */
+	memset(sk.data, 0, sizeof(sk.data));
+	CHECK(put_data(&ROOT, f, 0, "x", 1) == 0);
+	CHECK(Trunc(&ROOT, f, (int64_t)sk.unit) == 0);
+	sk.data[0] = 1;
+	sk.size = sk.unit;
+	CHECK(Open(&ROOT, f, VIBEFS_OPEN_READ | VIBEFS_OPEN_WRITE, &of) == 0);
+	CHECK(vibefs_vfs_fallocate(V, of, 3 * (int64_t)sk.unit,
+	    2 * (int64_t)sk.unit, VIBEFS_FALLOC_KEEP_SIZE) == 0);
+	CHECK(At(f).va_size == sk.unit);
+	sk_all(of);
+	/* The file grows over them: they are data now, holes around them. */
+	CHECK(Trunc(&ROOT, f, 10 * sk.unit) == 0);
+	sk.size = 10 * sk.unit;
+	sk.data[3] = sk.data[4] = 1;
+	sk_all(of);
+	CHECK(vibefs_vfs_seek(V, of, (int64_t)sk.unit, VIBEFS_SEEK_DATA, &r) ==
+	    0 && r == 3 * (int64_t)sk.unit);
+	CHECK(vibefs_vfs_seek(V, of, 3 * (int64_t)sk.unit, VIBEFS_SEEK_HOLE,
+	    &r) == 0 && r == 5 * (int64_t)sk.unit);
+	/* Allocated all over: no hole but the end. */
+	CHECK(vibefs_vfs_fallocate(V, of, 0, 6 * (int64_t)sk.unit, 0) == 0);
+	for (i = 0; i < 6; i++)
+		sk.data[i] = 1;
+	sk_all(of);
+	CHECK(vibefs_vfs_seek(V, of, 0, VIBEFS_SEEK_HOLE, &r) == 0 &&
+	    r == 6 * (int64_t)sk.unit);
+
+	/* Errors: they say nothing about the disks. */
+	CHECK(vibefs_vfs_seek(V, of, -1, VIBEFS_SEEK_DATA, &r) == EINVAL);
+	CHECK(vibefs_vfs_seek(V, of, 0, 0, &r) == EINVAL);
+	CHECK(vibefs_vfs_seek(V, of, 0, 3, &r) == EINVAL);
+	CHECK(vibefs_vfs_seek(V, of, INT64_MAX, VIBEFS_SEEK_DATA, &r) == ENXIO);
+	CHECK(vibefs_vfs_seek(V, of, INT64_MAX, VIBEFS_SEEK_HOLE, &r) == ENXIO);
+	CHECK(vibefs_vfs_failed(V) == 0);
+	Close(of);
+	CHECK(Open(&ROOT, root, VIBEFS_OPEN_READ, &of) == 0);
+	CHECK(vibefs_vfs_seek(V, of, 0, VIBEFS_SEEK_DATA, &r) == EISDIR);
+	Close(of);
+	CHECK(vibefs_vfs_failed(V) == 0);
+	P(f);
+	end(root);
+}
+
+static void
+test_seek(void)
+{
+	seek_case(12);
+	seek_case(13);
+	seek_case(16);
+}
+
+/*
+ * rename with flags: NOREPLACE, and what is refused.
+ */
+static void
+test_rename2(void)
+{
+	struct vibefs_ic *root = begin("vfs-ren2", 0), *a, *b, *d, *x;
+	struct vibefs_vattr va, vb;
+
+	a = mkfile(&ALICE, root, "a", 0644, "AAA");
+	b = mkfile(&ALICE, root, "b", 0644, "BBB");
+	d = mkdir_for(root, "d", 1000, 1000, 0755);
+	/* The new name is there: EEXIST, and nothing moves. */
+	CHECK(vibefs_vfs_rename2(V, &ALICE, root, "a", 1, root, "b", 1,
+	    VIBEFS_RENAME_NOREPLACE) == EEXIST);
+	CHECK(Lk(&ALICE, root, "a", &x) == 0 && x != NULL);
+	CHECK(vibefs_vfs_ino(x) == vibefs_vfs_ino(a));
+	P(x);
+	CHECK(Lk(&ALICE, root, "b", &x) == 0 && vibefs_vfs_ino(x) ==
+	    vibefs_vfs_ino(b));
+	P(x);
+	CHECK(reads_as(b, "BBB"));
+	/* Also to another directory, and onto a directory. */
+	CHECK(Mv(&ALICE, root, "a", d, "b") == 0);
+	CHECK(Lk(&ALICE, d, "b", NULL) == 0);
+	CHECK(vibefs_vfs_rename2(V, &ALICE, root, "b", 1, d, "b", 1,
+	    VIBEFS_RENAME_NOREPLACE) == EEXIST);
+	CHECK(vibefs_vfs_rename2(V, &ALICE, d, "b", 1, root, "d", 1,
+	    VIBEFS_RENAME_NOREPLACE) == EEXIST);
+	/* Nothing there: it is a rename. */
+	CHECK(vibefs_vfs_rename2(V, &ALICE, d, "b", 1, root, "moved", 5,
+	    VIBEFS_RENAME_NOREPLACE) == 0);
+	CHECK(Lk(&ALICE, d, "b", NULL) == ENOENT);
+	x = Look(&ALICE, root, "moved");
+	CHECK(x != NULL && reads_as(x, "AAA"));
+	P(x);
+	/* The same file under both names, and the same name: EEXIST. */
+	CHECK(Ln(&ALICE, root, "moved2", b) == 0);
+	CHECK(vibefs_vfs_rename2(V, &ALICE, root, "b", 1, root, "moved2", 6,
+	    VIBEFS_RENAME_NOREPLACE) == EEXIST);
+	CHECK(vibefs_vfs_rename2(V, &ALICE, root, "b", 1, root, "b", 1,
+	    VIBEFS_RENAME_NOREPLACE) == EEXIST);
+	/* The source is not there. */
+	CHECK(vibefs_vfs_rename2(V, &ALICE, root, "nope", 4, root, "z", 1,
+	    VIBEFS_RENAME_NOREPLACE) == ENOENT);
+	/* Flags that are not supported or not known: EINVAL, first of all. */
+	CHECK(vibefs_vfs_rename2(V, &ALICE, root, "b", 1, root, "z", 1,
+	    VIBEFS_RENAME_EXCHANGE) == EINVAL);
+	CHECK(vibefs_vfs_rename2(V, &ALICE, root, "b", 1, root, "z", 1,
+	    VIBEFS_RENAME_EXCHANGE | VIBEFS_RENAME_NOREPLACE) == EINVAL);
+	CHECK(vibefs_vfs_rename2(V, &ALICE, root, "b", 1, root, "z", 1, 4) ==
+	    EINVAL);
+	CHECK(vibefs_vfs_rename2(V, &ALICE, root, "b", 1, root, "z", 1,
+	    0x80000000u) == EINVAL);
+	CHECK(vibefs_vfs_rename2(V, &ALICE, root, "nope", 4, root, "z", 1,
+	    VIBEFS_RENAME_EXCHANGE) == EINVAL);
+	CHECK(Lk(&ALICE, root, "z", NULL) == ENOENT);
+	/* Flags 0 replace, as rename does. */
+	vibefs_vfs_getattr(V, b, &vb);
+	CHECK(vibefs_vfs_rename2(V, &ALICE, root, "b", 1, root, "moved", 5,
+	    0) == 0);
+	x = Look(&ALICE, root, "moved");
+	vibefs_vfs_getattr(V, x, &va);
+	CHECK(va.va_ino == vb.va_ino);
+	P(x);
+	/* The permission checks still come: bob may not take alice's name. */
+	CHECK(Chmod(&ROOT, root, 01777) == 0);
+	CHECK(vibefs_vfs_rename2(V, &BOB, root, "moved", 5, root, "bobs", 4,
+	    VIBEFS_RENAME_NOREPLACE) == EPERM);
+	/* EEXIST comes before the sticky check of the target. */
+	{
+		struct vibefs_ic *c = mkfile(&BOB, root, "c", 0644, "C");
+
+		CHECK(vibefs_vfs_rename2(V, &BOB, root, "c", 1, root, "moved",
+		    5, VIBEFS_RENAME_NOREPLACE) == EEXIST);
+		CHECK(vibefs_vfs_rename2(V, &BOB, root, "c", 1, root, "moved",
+		    5, 0) == EPERM);
+		P(c);
+	}
+	P(a);
+	P(b);
+	P(d);
+	end(root);
+
+	/* A read-only mount: EINVAL for a bad flag, EROFS otherwise. */
+	timg_make(&ti, "vfs-ren2ro", 1, 300 * MIB, 0);
+	CHECK(vmount(0, 0) == 0);
+	root = root_node();
+	CHECK(Chmod(&ROOT, root, 0777) == 0);
+	a = mkfile(&ALICE, root, "a", 0644, "A");
+	P(a);
+	P(root);
+	vunmount();
+	CHECK(vmount(VIBEFS_MNT_RDONLY, 0) == 0);
+	root = root_node();
+	CHECK(vibefs_vfs_rename2(V, &ALICE, root, "a", 1, root, "b", 1,
+	    VIBEFS_RENAME_NOREPLACE) == EROFS);
+	CHECK(vibefs_vfs_rename2(V, &ALICE, root, "a", 1, root, "b", 1,
+	    VIBEFS_RENAME_EXCHANGE) == EINVAL);
+	P(root);
+	CHECK(vibefs_vfs_unmount(V, 0) == 0);
+	V = NULL;
+	timg_close(&ti);
+}
+
+/*
+ * Opening a file just created (VIBEFS_OPEN_CREATED) and setattr through
+ * an open file (vibefs_vfs_fsetattr): what open(O_CREAT, 0444) and
+ * ftruncate after chmod 0 need.
+ */
+static void
+test_created_open(void)
+{
+	struct vibefs_ic *root = begin("vfs-created", 0), *f;
+	struct vibefs_vfile *w, *r;
+	struct vibefs_vsetattr sa;
+	size_t n;
+	char buf[8];
+
+	f = mkfile(&ALICE, root, "ro", 0444, NULL);
+	/* An ordinary open for writing is refused: the mode says so. */
+	CHECK(Open(&ALICE, f, VIBEFS_OPEN_WRITE, NULL) == EACCES);
+	CHECK(Open(&ALICE, f, VIBEFS_OPEN_READ | VIBEFS_OPEN_WRITE, NULL) ==
+	    EACCES);
+	/* The creator's open is not. */
+	CHECK(Open(&ALICE, f, VIBEFS_OPEN_READ | VIBEFS_OPEN_WRITE |
+	    VIBEFS_OPEN_CREATED, &w) == 0);
+	CHECK(vibefs_vfs_write(V, &ALICE, w, 0, "data", 4, 0, &n) == 0 &&
+	    n == 4);
+	CHECK(vibefs_vfs_read(V, w, 0, buf, 4, &n) == 0 && n == 4 &&
+	    memcmp(buf, "data", 4) == 0);
+	/* Without write permission on the file, the descriptor can truncate. */
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_mask = VIBEFS_VA_SIZE;
+	sa.sa_size = 2;
+	CHECK(vibefs_vfs_setattr(V, &ALICE, f, &sa) == EACCES);
+	CHECK(At(f).va_size == 4);
+	CHECK(vibefs_vfs_fsetattr(V, &ALICE, w, &sa) == 0);
+	CHECK(At(f).va_size == 2);
+	/* A descriptor opened for reading only has no such right. */
+	CHECK(Open(&ALICE, f, VIBEFS_OPEN_READ, &r) == 0);
+	CHECK(vibefs_vfs_fsetattr(V, &ALICE, r, &sa) == EACCES);
+	Close(r);
+	/* The permission survives a chmod 0, as POSIX says. */
+	CHECK(Chmod(&ALICE, f, 0) == 0);
+	sa.sa_size = 1;
+	CHECK(vibefs_vfs_fsetattr(V, &ALICE, w, &sa) == 0);
+	CHECK(At(f).va_size == 1);
+	CHECK(vibefs_vfs_write(V, &ALICE, w, 0, "z", 1, 0, &n) == 0);
+	Close(w);
+	/* The other rules of setattr are the same through a file. */
+	CHECK(Open(&ROOT, f, VIBEFS_OPEN_READ | VIBEFS_OPEN_WRITE, &w) == 0);
+	CHECK(Flags(&ROOT, f, VIBEFS_UF_IMMUTABLE) == 0);
+	CHECK(vibefs_vfs_fsetattr(V, &ROOT, w, &sa) == EPERM);
+	CHECK(vibefs_vfs_write(V, &ROOT, w, 0, "z", 1, 0, &n) == EPERM);
+	CHECK(Flags(&ROOT, f, 0) == 0);
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_mask = VIBEFS_VA_MODE;
+	sa.sa_mode = 0600;
+	CHECK(vibefs_vfs_fsetattr(V, &BOB, w, &sa) == EPERM);
+	CHECK(vibefs_vfs_fsetattr(V, &ALICE, w, &sa) == 0 &&
+	    (At(f).va_mode & 07777) == 0600);
+	/* Not the owner: the file open for writing is no help for a chown. */
+	sa.sa_mask = VIBEFS_VA_UID;
+	sa.sa_uid = 1001;
+	CHECK(vibefs_vfs_fsetattr(V, &BOB, w, &sa) == EPERM);
+	Close(w);
+	/* The flag is only for open: it is not kept. */
+	CHECK(Open(&ALICE, f, VIBEFS_OPEN_READ, &r) == 0);
+	CHECK(vibefs_vfs_write(V, &ALICE, r, 0, "z", 1, 0, &n) == EBADF);
+	Close(r);
+	/* Other bad flags are still EINVAL. */
+	CHECK(Open(&ALICE, f, VIBEFS_OPEN_CREATED, NULL) == EINVAL);
+	CHECK(Open(&ALICE, f, 0x10, NULL) == EINVAL);
+	P(f);
+	end(root);
+
+	/* Read-only wins over created. */
+	timg_make(&ti, "vfs-created-ro", 1, 300 * MIB, 0);
+	CHECK(vmount(0, 0) == 0);
+	root = root_node();
+	CHECK(Chmod(&ROOT, root, 0777) == 0);
+	f = mkfile(&ALICE, root, "f", 0644, "x");
+	P(f);
+	P(root);
+	vunmount();
+	CHECK(vmount(VIBEFS_MNT_RDONLY, 0) == 0);
+	root = root_node();
+	f = Look(&ALICE, root, "f");
+	CHECK(Open(&ALICE, f, VIBEFS_OPEN_WRITE | VIBEFS_OPEN_CREATED, NULL) ==
+	    EROFS);
+	CHECK(Open(&ALICE, f, VIBEFS_OPEN_READ | VIBEFS_OPEN_CREATED, &r) == 0);
+	Close(r);
+	P(f);
+	P(root);
+	CHECK(vibefs_vfs_unmount(V, 0) == 0);
+	V = NULL;
+	timg_close(&ti);
+}
+
 int
 main(void)
 {
@@ -2438,5 +2859,8 @@ main(void)
 	test_fail_zero();
 	test_cio_inherit();
 	test_put_fail();
+	test_seek();
+	test_rename2();
+	test_created_open();
 	return TEST_DONE("test_vfs");
 }

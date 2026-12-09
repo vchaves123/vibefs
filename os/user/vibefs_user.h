@@ -40,6 +40,13 @@
 
 /* Messages above this level are not printed. Default: VIBEFS_LOG_INFO. */
 extern int vibefs_user_log_level;
+/*
+ * If set, messages (those the level lets through) go to this function,
+ * one formatted line without the newline, instead of stderr: a daemon
+ * that has no terminal sends them to syslog. It may be called from any
+ * thread.
+ */
+extern void (*vibefs_user_log_hook)(int level, const char *msg);
 
 /* vibefs_user_dev_open flags */
 #define VIBEFS_USER_RDONLY	0x1
