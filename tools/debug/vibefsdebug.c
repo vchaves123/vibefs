@@ -28,7 +28,9 @@
 
 /*
  * vibefsdebug: shows the structures of a Vibe FS file system, read
- * only. One command per run; the output is "field: value" lines, and
+ * only except for "critical -r", which repairs the copies of the critical
+ * metadata of region 0 and must not run on a mounted file system. One
+ * command per run; the output is "field: value" lines, and
  * lists have one line per entry with key=value pairs.
  *
  * Exit status: 0 success, 1 check found problems, 2 usage error, I/O
@@ -65,7 +67,7 @@
 
 static const char *const commands[] = {
 	"summary", "gpt", "label", "regions", "region", "inode", "block",
-	"igroups", "subvols", "devices", "heartbeat", "dir", "check", NULL
+	"igroups", "subvols", "devices", "heartbeat", "dir", "check", "critical", NULL
 };
 
 static void
@@ -88,6 +90,10 @@ usage(void)
 	    "  heartbeat        heartbeat slots\n"
 	    "  dir INO          entries of a directory\n"
 	    "  check            check the whole file system\n"
+	    "  critical [-r]    the two copies of the critical metadata of\n"
+	    "                   region 0 (-r: rewrite the one that lost from\n"
+	    "                   the good one; the file system must not be\n"
+	    "                   mounted)\n"
 	    "  -S sector        logical sector of the images, 512 or 4096\n"
 	    "                   (default 512)\n"
 	    "gpt and label take any of the images; the other commands need\n"
@@ -423,6 +429,10 @@ pr_sb(const struct vibefs_sb *sb)
 	printf("region0_dev: %u\n", vibefs_le32_get(&sb->sb_region0_dev));
 	printf("region0_pos: %llu\n",
 	    (unsigned long long)vibefs_le64_get(&sb->sb_region0_pos));
+	printf("crit_dev: %u\n", vibefs_le32_get(&sb->sb_crit_dev));
+	printf("crit_pos: %llu\n",
+	    (unsigned long long)vibefs_le64_get(&sb->sb_crit_pos));
+	printf("crit_blocks: %u\n", vibefs_le32_get(&sb->sb_crit_blocks));
 	pr_uuid("last_host", &sb->sb_last_host);
 	pr_text("last_hostname", sb->sb_last_hostname,
 	    sizeof(sb->sb_last_hostname));
@@ -1289,6 +1299,91 @@ cmd_check(struct vibefs_fs *fs)
 	return n == 0 ? EX_OK : EX_PROBLEMS;
 }
 
+/*
+ * The critical blocks of region 0 and the state of their two copies.
+ */
+static int
+crit_list(struct vibefs_fs *fs, unsigned *nbad, unsigned *nlost)
+{
+	struct vibefs_crit_look *l;
+	struct vibefs_crit_blk cb;
+	uint32_t i, n = vibefs_crit_count(fs);
+	char why[2][96];
+	unsigned u;
+	int state;
+
+	*nbad = *nlost = 0;
+	l = malloc(sizeof(*l));
+	if (l == NULL) {
+		fprintf(stderr, PROG ": out of memory\n");
+		return EX_FAIL;
+	}
+	for (i = 0; i < n; i++) {
+		if (vibefs_crit_get(fs, i, &cb) != 0)
+			continue;
+		vibefs_crit_look(fs, &cb, l);
+		state = vibefs_crit_state(l);
+		printf("block=%u kind=\"%s\" addr=" BA_FMT " state=%s\n", i,
+		    vibefs_crit_kind_str(cb.cb_kind), BA(cb.cb_addr),
+		    vibefs_crit_state_str(state));
+		if (state != VIBEFS_CRIT_OK)
+			(*nbad)++;
+		if (state == VIBEFS_CRIT_LOST)
+			(*nlost)++;
+		for (u = 0; state != VIBEFS_CRIT_OK && u < l->cl_nunits; u++) {
+			if (l->cl_state[u] == VIBEFS_CRIT_OK)
+				continue;
+			vibefs_crit_why(l, 0, u, why[0], sizeof(why[0]));
+			vibefs_crit_why(l, 1, u, why[1], sizeof(why[1]));
+			printf("  unit=%u state=%s original=\"%s\" "
+			    "second=\"%s\"\n", u,
+			    vibefs_crit_state_str(l->cl_state[u]), why[0],
+			    why[1]);
+		}
+	}
+	free(l);
+	return EX_OK;
+}
+
+/*
+ * With repair, the copy that lost is rewritten first, and the list is
+ * shown again. Exit status: EX_PROBLEMS if a block is still not ok.
+ */
+static int
+cmd_critical(struct vibefs_fs *fs, int repair)
+{
+	struct vibefs_crit_repair rp;
+	unsigned nbad, nlost;
+	int rc, error;
+
+	printf("second_copy: disk=%u block=%llu blocks=%u\n",
+	    fs->fs_crit.cr_dev, (unsigned long long)fs->fs_crit.cr_pos,
+	    fs->fs_crit.cr_blocks);
+	rc = crit_list(fs, &nbad, &nlost);
+	if (rc != EX_OK)
+		return rc;
+	if (repair && nbad != 0) {
+		error = vibefs_crit_repair(fs, &rp);
+		if (error != 0) {
+			fprintf(stderr, PROG ": repair: %s\n", strerror(error));
+			return EX_FAIL;
+		}
+		printf("repaired: %u of %u blocks\n", rp.rp_fixed,
+		    rp.rp_blocks);
+		if (rp.rp_failed != 0) {
+			printf("failed: %u (errno %d)\n", rp.rp_failed,
+			    rp.rp_error);
+			return EX_FAIL;
+		}
+		printf("after:\n");
+		rc = crit_list(fs, &nbad, &nlost);
+		if (rc != EX_OK)
+			return rc;
+	}
+	printf("problems: %u\n", nbad);
+	return nbad == 0 ? EX_OK : EX_PROBLEMS;
+}
+
 static int
 is_command(const char *s)
 {
@@ -1346,6 +1441,10 @@ main(int argc, char **argv)
 		if (nargs > 1 || (nargs == 1 && strcmp(args[0], "-b") != 0))
 			usage();
 		flag = nargs == 1;
+	} else if (strcmp(cmd, "critical") == 0) {
+		if (nargs > 1 || (nargs == 1 && strcmp(args[0], "-r") != 0))
+			usage();
+		flag = nargs == 1;
 	} else if (strcmp(cmd, "block") == 0) {
 		if (nargs < 1 || nargs > 2 || (nargs == 2 &&
 		    strcmp(args[1], "-x") != 0))
@@ -1382,8 +1481,9 @@ main(int argc, char **argv)
 		return EX_FAIL;
 	}
 	for (nopen = 0; nopen < nimg; nopen++) {
-		error = vibefs_user_dev_open(argv[i + nopen], VIBEFS_USER_RDONLY,
-		    sector, &devs[nopen]);
+		error = vibefs_user_dev_open(argv[i + nopen],
+		    strcmp(cmd, "critical") == 0 && flag ? 0 :
+		    VIBEFS_USER_RDONLY, sector, &devs[nopen]);
 		if (error != 0) {
 			fprintf(stderr, PROG ": %s: %s\n", argv[i + nopen],
 			    strerror(error));
@@ -1439,6 +1539,8 @@ main(int argc, char **argv)
 		rc = cmd_heartbeat(fs);
 	else if (strcmp(cmd, "dir") == 0)
 		rc = cmd_dir(fs, addr);
+	else if (strcmp(cmd, "critical") == 0)
+		rc = cmd_critical(fs, flag);
 	else
 		rc = cmd_check(fs);
 out:

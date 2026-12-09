@@ -311,7 +311,12 @@ struct vibefs_sb {
 	vibefs_uuid_t	sb_pending_fs_uuid;
 	uint8_t		sb_pending_name[VIBEFS_FS_NAME_FIELD];
 
-	uint8_t		sb_reserved5[488];
+	/* Second copy of the critical metadata of region 0 (R31, A.4). */
+	vibefs_le32_t	sb_crit_dev;		/* disk index of the copy */
+	vibefs_le32_t	sb_crit_blocks;		/* length of the area, 4 KiB blocks */
+	vibefs_le64_t	sb_crit_pos;		/* physical position on that disk */
+
+	uint8_t		sb_reserved5[472];
 
 	/* Part of the disk that holds this label. */
 	vibefs_uuid_t	sb_dev_uuid;
@@ -878,7 +883,10 @@ VIBEFS_OFF(vibefs_sb, sb_origin_freeze_id, 464);
 VIBEFS_OFF(vibefs_sb, sb_origin_time, 472);
 VIBEFS_OFF(vibefs_sb, sb_pending_fs_uuid, 488);
 VIBEFS_OFF(vibefs_sb, sb_pending_name, 504);
-VIBEFS_OFF(vibefs_sb, sb_reserved5, 536);
+VIBEFS_OFF(vibefs_sb, sb_crit_dev, 536);
+VIBEFS_OFF(vibefs_sb, sb_crit_blocks, 540);
+VIBEFS_OFF(vibefs_sb, sb_crit_pos, 544);
+VIBEFS_OFF(vibefs_sb, sb_reserved5, 552);
 VIBEFS_OFF(vibefs_sb, sb_dev_uuid, 1024);
 VIBEFS_OFF(vibefs_sb, sb_dev_index, 1040);
 VIBEFS_OFF(vibefs_sb, sb_dev_sector, 1044);

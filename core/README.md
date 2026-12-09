@@ -17,3 +17,10 @@ Operações para os clientes do núcleo (NetBSD, `rump_vibefs`, FUSE), com
 credenciais e permissões POSIX, arquivos abertos, identificadores NFS,
 `statvfs` e o estado só leitura de um disco que sai (R30): `vibefs_vfs.h`
 (interface e regras) e `vibefs_vfs.c`.
+
+Segunda cópia dos metadados críticos da região 0 (R31: bloco de inodes de
+sistema, mapa de regiões e tabela de dispositivos): onde fica, como se grava
+(original, flush, cópia, flush), como se lê (a cópia válida de versão maior,
+inode por inode) e o reparo: `vibefs_crit.h` (regras) e `vibefs_crit.c`. Todo
+`vibefs_fs_read` e `vibefs_fs_write` de um bloco crítico passa por ele; o
+`newfs` grava a cópia, a montagem de gravação repara e o `vibefs_check` confere.

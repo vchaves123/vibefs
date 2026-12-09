@@ -556,14 +556,23 @@ test_disks(void)
 	}
 	CHECK(labels_are(gen + 2, VIBEFS_SB_CLEAN));
 
-	/* Without the disk of region 0 nothing can be found. */
+	/*
+	 * Without the disk of region 0 the file system is still described by
+	 * the second copy of its critical metadata (R31): it mounts, read
+	 * only, but what lives in region 0 is out of reach.
+	 */
 	for (i = 0, j = 0; i < 3; i++)
 		if ((uint32_t)i != r0)
 			some[j++] = ti.dev[i];
 	m = NULL;
-	CHECK(mnt(some, 2, VIBEFS_MNT_DEGRADED, 0, HOLD_NS, &m) == ENXIO &&
-	    m == NULL);
-	CHECK(strstr(msg, "region 0") != NULL);
+	CHECK(mnt(some, 2, 0, 0, HOLD_NS, &m) == ENXIO && m == NULL);
+	CHECK(strstr(msg, "missing disk") != NULL);
+	m = NULL;
+	CHECK(mnt(some, 2, VIBEFS_MNT_DEGRADED, 0, HOLD_NS, &m) == 0);
+	if (m != NULL) {
+		CHECK(m->mnt_rdonly && m->mnt_fs->fs_missing == 1);
+		CHECK(vibefs_unmount(m) == 0);
+	}
 	timg_close(&ti);
 }
 

@@ -41,6 +41,7 @@
 #include <stdint.h>
 
 #include "vibefs_btree.h"
+#include "vibefs_crit.h"
 #include "vibefs_format.h"
 #include "vibefs_os.h"
 
@@ -81,6 +82,7 @@ struct vibefs_fs {
 	uint64_t	fs_r0_pos;
 	uint32_t	fs_nregions;
 	struct vibefs_rmap_entry *fs_rmap;	/* fs_nregions entries */
+	struct vibefs_crit fs_crit;		/* second copy of region 0 (R31) */
 	/* Tests only: replaces the SipHash of directory names (NULL: SipHash). */
 	uint64_t	(*fs_dirhash_test)(const uint8_t *name, size_t len);
 	/* Tests only: the highest collision sequence of an entry (0: 65535). */
@@ -110,11 +112,33 @@ void	vibefs_fs_close(struct vibefs_fs *fs);	/* devices stay open */
  * Reads or writes the 4 KiB block at a logical address. EINVAL: no such
  * region or block; ENXIO: its disk is missing. Writes go straight to
  * the device; vibefs_fs_flush empties the write caches of all disks.
+ *
+ * A critical block of region 0 (vibefs_crit.h) is read from both of its
+ * copies, the better one returned, and written to both, in order, and
+ * the write is on stable storage when it returns. The "_plain" forms
+ * touch only the original, for vibefs_crit itself.
  */
 int	vibefs_fs_read(struct vibefs_fs *fs, vibefs_baddr_t addr, void *buf);
 int	vibefs_fs_write(struct vibefs_fs *fs, vibefs_baddr_t addr,
 	    const void *buf);
 int	vibefs_fs_flush(struct vibefs_fs *fs);
+/* Empties the write cache of the disk that holds addr (region 0 included). */
+int	vibefs_fs_flush_block(struct vibefs_fs *fs, vibefs_baddr_t addr);
+int	vibefs_fs_read_plain(struct vibefs_fs *fs, vibefs_baddr_t addr, void *buf);
+int	vibefs_fs_write_plain(struct vibefs_fs *fs, vibefs_baddr_t addr,
+	    const void *buf);
+
+/*
+ * Where block pos of disk d is, for the second copy (physical positions
+ * count from the start of the partition). EINVAL out of the partition,
+ * ENXIO if the disk is missing.
+ */
+int	vibefs_fs_disk_read(struct vibefs_fs *fs, uint32_t d, uint64_t pos,
+	    void *buf);
+int	vibefs_fs_disk_write(struct vibefs_fs *fs, uint32_t d, uint64_t pos,
+	    const void *buf);
+/* Empties the write cache of disk d. ENXIO if it is missing. */
+int	vibefs_fs_disk_flush(struct vibefs_fs *fs, uint32_t d);
 
 /* Callback form of vibefs_fs_read, for vibefs_bt_ctx. */
 int	vibefs_fs_bt_read(void *fs, vibefs_baddr_t addr, void *buf);

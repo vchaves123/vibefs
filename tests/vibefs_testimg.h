@@ -53,6 +53,19 @@
 #define TI_MIB		(1ull << 20)
 
 #define WDEV_TRACE_MAX	512
+#define WDEV_EVENTS_MAX	256
+
+/*
+ * Writes and flushes of all the disks in the order they happened, while
+ * tracing (see wdev_events): the sequence number is shared by every disk.
+ */
+static unsigned long ti_seq;
+
+struct wdev_event {
+	unsigned long	we_seq;
+	int		we_flush;	/* a flush, else a write */
+	uint64_t	we_off;		/* the write */
+};
 
 struct wdev {
 	struct vibefs_dev w_dev;
@@ -70,6 +83,9 @@ struct wdev {
 	/* Reads that touch [w_rlo, w_rhi) fail with EIO. */
 	int		w_rfail;
 	uint64_t	w_rlo, w_rhi;
+	/* More ranges of failing reads (wdev_add_read_fail). */
+	unsigned	w_nrx;
+	uint64_t	w_rxlo[4], w_rxhi[4];
 	/* Offsets of the reads and writes that were tried, while tracing. */
 	int		w_tracing;
 	unsigned	w_nrtrace, w_nwtrace;
@@ -78,6 +94,8 @@ struct wdev {
 	/* The same for reads. */
 	unsigned	w_rdelay_ms, w_rslow;
 	uint64_t	w_rtrace[WDEV_TRACE_MAX], w_wtrace[WDEV_TRACE_MAX];
+	struct wdev_event w_ev[WDEV_EVENTS_MAX];
+	unsigned	w_nev;
 };
 
 static inline int
@@ -97,6 +115,9 @@ w_read(struct vibefs_dev *dev, uint64_t off, void *buf, size_t len)
 		usleep(delay * 1000u);
 	vibefs_mutex_lock(&w->w_lock);
 	fail = w->w_rfail && off < w->w_rhi && off + len > w->w_rlo;
+	for (unsigned x = 0; x < w->w_nrx; x++)
+		if (off < w->w_rxhi[x] && off + len > w->w_rxlo[x])
+			fail = 1;
 	if (w->w_tracing && w->w_nrtrace < WDEV_TRACE_MAX)
 		w->w_rtrace[w->w_nrtrace++] = off;
 	if (!fail)
@@ -124,6 +145,12 @@ w_write(struct vibefs_dev *dev, uint64_t off, const void *buf, size_t len)
 	fail = w->w_fail && off >= w->w_flo && off < w->w_fhi;
 	if (w->w_tracing && w->w_nwtrace < WDEV_TRACE_MAX)
 		w->w_wtrace[w->w_nwtrace++] = off;
+	if (w->w_tracing && w->w_nev < WDEV_EVENTS_MAX) {
+		w->w_ev[w->w_nev].we_seq = __atomic_add_fetch(&ti_seq, 1,
+		    __ATOMIC_SEQ_CST);
+		w->w_ev[w->w_nev].we_flush = 0;
+		w->w_ev[w->w_nev++].we_off = off;
+	}
 	if (!fail)
 		w->w_writes++;
 	vibefs_mutex_unlock(&w->w_lock);
@@ -139,6 +166,12 @@ w_flush(struct vibefs_dev *dev)
 
 	vibefs_mutex_lock(&w->w_lock);
 	fail = w->w_fail && w->w_flo == 0 && w->w_fhi == UINT64_MAX;
+	if (w->w_tracing && w->w_nev < WDEV_EVENTS_MAX) {
+		w->w_ev[w->w_nev].we_seq = __atomic_add_fetch(&ti_seq, 1,
+		    __ATOMIC_SEQ_CST);
+		w->w_ev[w->w_nev].we_flush = 1;
+		w->w_ev[w->w_nev++].we_off = 0;
+	}
 	if (!fail)
 		w->w_flushes++;
 	vibefs_mutex_unlock(&w->w_lock);
@@ -208,6 +241,20 @@ wdev_set_read_fail(struct wdev *w, int fail, uint64_t lo, uint64_t hi)
 	w->w_rfail = fail;
 	w->w_rlo = lo;
 	w->w_rhi = hi;
+	if (!fail)
+		w->w_nrx = 0;
+	vibefs_mutex_unlock(&w->w_lock);
+}
+
+/* One more range of failing reads, up to four; cleared with the first. */
+static inline void
+wdev_add_read_fail(struct wdev *w, uint64_t lo, uint64_t hi)
+{
+	vibefs_mutex_lock(&w->w_lock);
+	if (w->w_nrx < 4) {
+		w->w_rxlo[w->w_nrx] = lo;
+		w->w_rxhi[w->w_nrx++] = hi;
+	}
 	vibefs_mutex_unlock(&w->w_lock);
 }
 
@@ -218,7 +265,7 @@ wdev_trace(struct wdev *w, int on)
 	vibefs_mutex_lock(&w->w_lock);
 	w->w_tracing = on;
 	if (on)
-		w->w_nrtrace = w->w_nwtrace = 0;
+		w->w_nrtrace = w->w_nwtrace = w->w_nev = 0;
 	vibefs_mutex_unlock(&w->w_lock);
 }
 
@@ -385,9 +432,13 @@ timg_label(struct vibefs_dev *dev, int l, struct vibefs_sb *sb,
 	return chk;
 }
 
-/* Rewrites both labels of every disk through a function. */
+/*
+ * Rewrites both labels of every disk through functions: fn changes the
+ * superblock, mfn the member table (either may be NULL).
+ */
 static inline void
-timg_edit_labels(struct timg *t, void (*fn)(struct vibefs_sb *))
+timg_edit_labels_ex(struct timg *t, void (*fn)(struct vibefs_sb *),
+    void (*mfn)(struct vibefs_member *, uint32_t))
 {
 	struct vibefs_fs_disk fd;
 	struct vibefs_sb *sb = malloc(sizeof(*sb));
@@ -403,13 +454,23 @@ timg_edit_labels(struct timg *t, void (*fn)(struct vibefs_sb *))
 
 			CHECK(vibefs_label_read(t->dev[i], fd.fd_part_off, pos,
 			    sb, mem, &n, &chk) == 0 && chk == VIBEFS_CHK_OK);
-			fn(sb);
+			if (fn != NULL)
+				fn(sb);
+			if (mfn != NULL)
+				mfn(mem, n);
 			CHECK(vibefs_label_write(t->dev[i], fd.fd_part_off, pos,
 			    sb, mem, n) == 0);
 		}
 	}
 	free(mem);
 	free(sb);
+}
+
+/* Rewrites both labels of every disk through a function. */
+static inline void
+timg_edit_labels(struct timg *t, void (*fn)(struct vibefs_sb *))
+{
+	timg_edit_labels_ex(t, fn, NULL);
 }
 
 static inline void

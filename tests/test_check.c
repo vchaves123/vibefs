@@ -590,7 +590,9 @@ damaged_fs(void)
 	CHECK(run_check() == 0);
 	CHECK(nproblems == 2);
 	CHECK(found("free summary: block 0 (0:14): wrong own address"));
-	CHECK(found("device table: block 0 (0:15): wrong own address"));
+	/* The device table is read from its second copy (R31). */
+	CHECK(found("critical device table 0:15 (block): the original is bad "
+	    "(wrong own address); the second copy is good"));
 	img_close();
 
 	/* A bitmap bit cleared under a used block. */
@@ -647,11 +649,13 @@ damaged_fs(void)
 	CHECK(found("disk 0: primary label: bad checksum"));
 	img_close();
 
-	/* The region map: the file system does not open. */
+	/* The region map: the file system opens from the second copy (R31). */
 	img_small();
 	flip(R0 + B_RMAP * VIBEFS_META_SIZE + 100, 0x01);
-	CHECK(run_check() == EBADMSG);
-	CHECK(found("region map: block 0: bad checksum"));
+	CHECK(run_check() == 0);
+	CHECK(nproblems == 1);
+	CHECK(found("critical region map 0:13 (block): the original is bad "
+	    "(bad checksum); the second copy is good"));
 	img_close();
 
 	/* Both labels: nothing to open. */

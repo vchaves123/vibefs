@@ -29,7 +29,8 @@
 #
 # vibefsdebug from the command line: every command, the exit status
 # (0 ok, 1 check found problems, 2 usage, I/O or no label), images in
-# any order, and that nothing is ever written to the images.
+# any order, and that nothing is ever written to the images except by
+# "critical -r".
 #
 # usage: sh tests/test_vibefsdebug.sh BUILD_DIR
 #
@@ -96,6 +97,8 @@ rc 2 $DBG "$T.a" region x
 rc 2 $DBG "$T.a" block 0:1 -y
 rc 2 $DBG "$T.a" label -x
 rc 2 $DBG "$T.a" regions extra
+rc 2 $DBG "$T.a" critical -x
+rc 2 $DBG "$T.a" critical -r -r
 rc 2 $DBG "$T.none" summary
 
 # Every command on the one-disk file system.
@@ -160,6 +163,18 @@ rc 2 $DBG "$T.a" block 7:0
 rc 0 $DBG "$T.a" check
 has 'problems: 0'
 
+# The second copy of the critical metadata of region 0 (R31): at the end
+# of the one region of this disk, and of the last disk with two.
+rc 0 $DBG "$T.a" label
+has 'crit_dev: 0'
+has 'crit_blocks: 3'
+rc 0 $DBG "$T.a" critical
+has 'second_copy: disk=0 '
+has 'block=0 kind="system inodes" addr=0:4 state=ok'
+has 'block=1 kind="region map" addr=0:13 state=ok'
+has 'block=2 kind="device table" '
+has 'problems: 0'
+
 # Two disks, given in either order; one alone is not enough.
 rc 0 $DBG "$T.b" "$T.c" check
 has 'problems: 0'
@@ -168,6 +183,12 @@ rc 0 $DBG "$T.c" "$T.b" summary
 has 'disks: 2'
 rc 0 $DBG "$T.c" "$T.b" devices
 has 'device: index=1 '
+rc 0 $DBG "$T.c" label
+has 'crit_dev: 1'
+rc 0 $DBG "$T.c" "$T.b" critical
+has 'second_copy: disk=1 '
+has 'state=ok'
+has 'problems: 0'
 rc 2 $DBG "$T.c" check
 has 'missing disk(s): 0 ('
 rc 2 $DBG "$T.b" "$T.b" check
@@ -178,6 +199,8 @@ has 'members: 2'
 
 # 4096-byte sectors: right only with -S 4096.
 rc 0 $DBG -S 4096 "$T.d" check
+has 'problems: 0'
+rc 0 $DBG -S 4096 "$T.d" critical
 has 'problems: 0'
 rc 0 $DBG -S 4096 "$T.d" gpt
 has 'sector: 4096'
@@ -200,10 +223,45 @@ has 'problems: 1'
 rc 0 $DBG "$T.a" summary
 rc 2 $DBG "$T.a" label -b
 has 'check: bad checksum'
+# One copy of the region map block bad: the file system still opens, the
+# check and "critical" say which copy, and "critical -r" rewrites it.
+CP=$($DBG "$T.a" label | sed -n 's/^crit_pos: //p')
+RMAP2=$((MIB + (CP + 1) * 4096 + 100))		# its second copy
 poke "$T.a" $RMAP
+rc 1 $DBG "$T.a" check
+has 'problem: critical region map 0:13 (block): the original is bad'
+has 'the second copy is good'
+has 'problems: 2'
+rc 0 $DBG "$T.a" summary
+rc 0 $DBG "$T.a" regions
+rc 1 $DBG "$T.a" critical
+has 'block=1 kind="region map" addr=0:13 state=primary_bad'
+has 'unit=0 state=primary_bad original="bad checksum" second="ok"'
+has 'problems: 1'
+rc 0 $DBG "$T.a" critical -r
+has 'repaired: 1 of 3 blocks'
+has 'after:'
+has 'block=1 kind="region map" addr=0:13 state=ok'
+has 'problems: 0'
+rc 1 $DBG "$T.a" check
+has 'problems: 1'
+rc 0 $DBG "$T.a" critical
+# The second copy bad, then repaired too.
+poke "$T.a" $RMAP2
+rc 1 $DBG "$T.a" critical
+has 'block=1 kind="region map" addr=0:13 state=second_bad'
+rc 0 $DBG "$T.a" critical -r
+has 'repaired: 1 of 3 blocks'
+rc 0 $DBG "$T.a" critical -r
+has 'problems: 0'
+# Both bad: the region map cannot be read.
+poke "$T.a" $RMAP
+poke "$T.a" $RMAP2
 rc 1 $DBG "$T.a" check
 has 'problem: region map: block 0: bad checksum'
 rc 2 $DBG "$T.a" summary
+rc 2 $DBG "$T.a" critical
+rc 2 $DBG "$T.a" critical -r
 poke "$T.a" $LP
 rc 2 $DBG "$T.a" check
 has 'no valid Vibe FS label'
