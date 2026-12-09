@@ -650,12 +650,12 @@ time_get(const struct vibefs_time *t, struct vibefs_timespec *ts)
 	ts->ts_nsec = vibefs_le32_get(&t->t_nsec);
 }
 
+/* ic_lock held. */
 void
-vibefs_ic_getattr(struct vibefs_ic *ic, struct vibefs_iattr *a)
+vibefs_ic_getattr_locked(struct vibefs_ic *ic, struct vibefs_iattr *a)
 {
 	const struct vibefs_inode *di = &ic->ic_di;
 
-	vibefs_mutex_lock(&ic->ic_lock);
 	memset(a, 0, sizeof(*a));
 	a->ia_ino = ic->ic_num;
 	a->ia_gen = vibefs_le64_get(&di->i_gen);
@@ -677,20 +677,25 @@ vibefs_ic_getattr(struct vibefs_ic *ic, struct vibefs_iattr *a)
 	a->ia_rdev_minor = vibefs_le32_get(&di->i_rdev_minor);
 	a->ia_parent = vibefs_le64_get(&di->i_parent);
 	a->ia_subvol = vibefs_le32_get(&di->i_subvol);
+}
+
+void
+vibefs_ic_getattr(struct vibefs_ic *ic, struct vibefs_iattr *a)
+{
+	vibefs_mutex_lock(&ic->ic_lock);
+	vibefs_ic_getattr_locked(ic, a);
 	vibefs_mutex_unlock(&ic->ic_lock);
 }
 
+/* ic_lock held, mount writable. */
 int
-vibefs_ic_setattr(struct vibefs_ic *ic, unsigned mask,
+vibefs_ic_setattr_locked(struct vibefs_ic *ic, unsigned mask,
     const struct vibefs_iattr *a)
 {
 	struct vibefs_inode *di = &ic->ic_di;
 	uint16_t type;
 	uint32_t iflags;
-	int error = 0;
 
-	if (ic->ic_ix->ix_alloc == NULL)
-		return EROFS;
 	if ((mask & VIBEFS_IA_FLAGS) && (a->ia_flags & ~UF_ALL) != 0)
 		return EINVAL;
 	if ((mask & VIBEFS_IA_IFLAGS) && (a->ia_iflags & ~VIBEFS_IF_CIO) != 0)
@@ -699,13 +704,10 @@ vibefs_ic_setattr(struct vibefs_ic *ic, unsigned mask,
 	    ((mask & VIBEFS_IA_MTIME) && a->ia_mtime.ts_nsec >= NSEC_MAX) ||
 	    ((mask & VIBEFS_IA_BTIME) && a->ia_btime.ts_nsec >= NSEC_MAX))
 		return EINVAL;
-	vibefs_mutex_lock(&ic->ic_lock);
 	type = vibefs_le16_get(&di->i_mode) & VIBEFS_S_IFMT;
 	if ((mask & VIBEFS_IA_RDEV) && type != VIBEFS_S_IFCHR &&
-	    type != VIBEFS_S_IFBLK) {
-		error = EINVAL;
-		goto out;
-	}
+	    type != VIBEFS_S_IFBLK)
+		return EINVAL;
 	if (mask & VIBEFS_IA_MODE)
 		vibefs_le16_set(&di->i_mode, (uint16_t)(type |
 		    (a->ia_mode & VIBEFS_S_PERMS)));
@@ -737,8 +739,38 @@ vibefs_ic_setattr(struct vibefs_ic *ic, unsigned mask,
 		vibefs_le32_set(&di->i_rdev_minor, a->ia_rdev_minor);
 	}
 	vibefs_ic_time_now(&di->i_ctime);
-	error = vibefs_ic_store(ic);
-out:
+	return vibefs_ic_store(ic);
+}
+
+int
+vibefs_ic_setattr(struct vibefs_ic *ic, unsigned mask,
+    const struct vibefs_iattr *a)
+{
+	int error;
+
+	if (ic->ic_ix->ix_alloc == NULL)
+		return EROFS;
+	vibefs_mutex_lock(&ic->ic_lock);
+	error = vibefs_ic_setattr_locked(ic, mask, a);
+	vibefs_mutex_unlock(&ic->ic_lock);
+	return error;
+}
+
+int
+vibefs_ic_modify(struct vibefs_ic *ic, vibefs_ic_modify_fn fn, void *arg)
+{
+	struct vibefs_iattr cur, next;
+	unsigned mask = 0;
+	int error;
+
+	if (ic->ic_ix->ix_alloc == NULL)
+		return EROFS;
+	vibefs_mutex_lock(&ic->ic_lock);
+	vibefs_ic_getattr_locked(ic, &cur);
+	next = cur;
+	error = fn(arg, &cur, &mask, &next);
+	if (error == 0 && mask != 0)
+		error = vibefs_ic_setattr_locked(ic, mask, &next);
 	vibefs_mutex_unlock(&ic->ic_lock);
 	return error;
 }

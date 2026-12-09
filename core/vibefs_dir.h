@@ -169,6 +169,31 @@ int	vibefs_dir_rename(struct vibefs_ic *odir, const char *oname,
 	    size_t nnamelen);
 
 /*
+ * The same three operations with a guard: a check made under the lock
+ * of names, once the files are found and before anything changes, so
+ * that what it decides (permissions, the sticky bit) is about the files
+ * the operation really changes and not about names that were swapped
+ * meanwhile. It gets the directory, the file named (a directory for
+ * rmdir) and, for rename, the new directory and the file the new name
+ * replaces (NULL if none); ndir and tgt are NULL for unlink and rmdir.
+ * A nonzero result stops the operation and is returned. unlink and
+ * rmdir call it after the type of the file is known (EISDIR, ENOTDIR
+ * come first) and before the directory is looked at for emptiness;
+ * rename calls it before the rules on types and on moving a directory
+ * into itself. The guard runs with no inode lock held; it may read
+ * attributes (vibefs_ic_getattr) but must not change the file system.
+ */
+typedef int (*vibefs_dir_guard_fn)(void *arg, struct vibefs_ic *dir,
+    struct vibefs_ic *file, struct vibefs_ic *ndir, struct vibefs_ic *tgt);
+int	vibefs_dir_unlink_g(struct vibefs_ic *dir, const char *name,
+	    size_t namelen, vibefs_dir_guard_fn guard, void *garg);
+int	vibefs_dir_rmdir_g(struct vibefs_ic *dir, const char *name,
+	    size_t namelen, vibefs_dir_guard_fn guard, void *garg);
+int	vibefs_dir_rename_g(struct vibefs_ic *odir, const char *oname,
+	    size_t onamelen, struct vibefs_ic *ndir, const char *nname,
+	    size_t nnamelen, vibefs_dir_guard_fn guard, void *garg);
+
+/*
  * Calls fn for each entry with a cookie above the one given, "." and
  * ".." first, until it returns nonzero (that entry is not taken: resume
  * with the cookie of the last one that was) or the entries end, when

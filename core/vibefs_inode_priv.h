@@ -91,6 +91,10 @@ struct vibefs_ictx {
 
 /* Writes ic_di to the cache; ic_lock held. */
 int	vibefs_ic_store(struct vibefs_ic *ic);
+/* The attributes and their change, with ic_lock held (see vibefs_ic_modify). */
+void	vibefs_ic_getattr_locked(struct vibefs_ic *ic, struct vibefs_iattr *a);
+int	vibefs_ic_setattr_locked(struct vibefs_ic *ic, unsigned mask,
+	    const struct vibefs_iattr *a);
 /* Sets a time of the inode to now; ic_lock held. */
 void	vibefs_ic_time_now(struct vibefs_time *t);
 
