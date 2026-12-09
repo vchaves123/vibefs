@@ -1176,9 +1176,9 @@ fo_write_chunk(struct fop *fo, uint64_t pos, uint64_t end, const uint8_t *src,
 	return 0;
 }
 
-int
-vibefs_ic_write(struct vibefs_ic *ic, uint64_t off, const void *buf,
-    size_t len, size_t *done)
+static int
+ic_write(struct vibefs_ic *ic, uint64_t off, int append, const void *buf,
+    size_t len, size_t *done, uint64_t *offp)
 {
 	struct fop fo;
 	const uint8_t *src = buf;
@@ -1189,9 +1189,9 @@ vibefs_ic_write(struct vibefs_ic *ic, uint64_t off, const void *buf,
 	error = file_check(ic, 1);
 	if (error != 0 || len == 0)
 		return error;
-	if (off > (uint64_t)INT64_MAX || len > (uint64_t)INT64_MAX - off)
+	if (!append && (off > (uint64_t)INT64_MAX ||
+	    len > (uint64_t)INT64_MAX - off))
 		return EFBIG;
-	end = off + len;
 	vibefs_rwlock_wrlock(&ic->ic_io);
 	error = fo_open(&fo, ic);
 	if (error != 0) {
@@ -1199,6 +1199,18 @@ vibefs_ic_write(struct vibefs_ic *ic, uint64_t off, const void *buf,
 		return error;
 	}
 	vibefs_mutex_lock(&ic->ic_lock);
+	if (append) {
+		/* The end of the file, with the lock that keeps it still. */
+		off = isize(ic);
+		if (offp != NULL)
+			*offp = off;
+		if (len > (uint64_t)INT64_MAX - off) {
+			pos = off;
+			error = EFBIG;
+			goto done;
+		}
+	}
+	end = off + len;
 	pos = off;
 	if (ic->ic_di.i_format == VIBEFS_IFMT_INLINE) {
 		if (end <= INLINE_MAX) {
@@ -1238,6 +1250,20 @@ done:
 	if (*done == len)
 		return 0;
 	return error;
+}
+
+int
+vibefs_ic_write(struct vibefs_ic *ic, uint64_t off, const void *buf,
+    size_t len, size_t *done)
+{
+	return ic_write(ic, off, 0, buf, len, done, NULL);
+}
+
+int
+vibefs_ic_append(struct vibefs_ic *ic, const void *buf, size_t len,
+    size_t *done, uint64_t *offp)
+{
+	return ic_write(ic, 0, 1, buf, len, done, offp);
 }
 
 /*
@@ -1441,11 +1467,33 @@ fo_shrink(struct fop *fo, uint64_t newsize)
 	return error;
 }
 
+/* ic_io held exclusively, ic_lock held. */
+static int
+ic_truncate_locked(struct fop *fo, uint64_t size)
+{
+	struct vibefs_ic *ic = fo->fo_ic;
+	uint64_t cur;
+	int error = 0;
+
+	cur = isize(ic);
+	if (size == cur)
+		return 0;
+	if (size < cur)
+		return fo_shrink(fo, size);
+	if (ic->ic_di.i_format == VIBEFS_IFMT_INLINE && size > INLINE_MAX)
+		error = fo_inline_to_extents(fo);
+	if (error == 0) {
+		set_isize(ic, size);
+		touch_mc(ic);
+		error = fo_commit(fo);
+	}
+	return error;
+}
+
 int
 vibefs_ic_truncate(struct vibefs_ic *ic, uint64_t size)
 {
 	struct fop fo;
-	uint64_t cur;
 	int error;
 
 	error = file_check(ic, 1);
@@ -1460,21 +1508,53 @@ vibefs_ic_truncate(struct vibefs_ic *ic, uint64_t size)
 		return error;
 	}
 	vibefs_mutex_lock(&ic->ic_lock);
-	cur = isize(ic);
-	if (size == cur)
-		error = 0;
-	else if (size < cur)
-		error = fo_shrink(&fo, size);
-	else {
-		if (ic->ic_di.i_format == VIBEFS_IFMT_INLINE &&
-		    size > INLINE_MAX)
-			error = fo_inline_to_extents(&fo);
-		if (error == 0) {
-			set_isize(ic, size);
-			touch_mc(ic);
-			error = fo_commit(&fo);
-		}
+	error = ic_truncate_locked(&fo, size);
+	vibefs_mutex_unlock(&ic->ic_lock);
+	fo_close(&fo);
+	vibefs_rwlock_unlock(&ic->ic_io);
+	return error;
+}
+
+int
+vibefs_ic_truncate_modify(struct vibefs_ic *ic, uint64_t size,
+    vibefs_ic_modify_fn fn, void *arg)
+{
+	struct fop fo;
+	struct vibefs_iattr cur, next;
+	unsigned mask = 0, first, times;
+	int error;
+
+	if (ic->ic_ix->ix_alloc == NULL)
+		return EROFS;
+	vibefs_rwlock_wrlock(&ic->ic_io);
+	error = fo_open(&fo, ic);
+	if (error != 0) {
+		vibefs_rwlock_unlock(&ic->ic_io);
+		return error;
 	}
+	vibefs_mutex_lock(&ic->ic_lock);
+	vibefs_ic_getattr_locked(ic, &cur);
+	next = cur;
+	error = fn(arg, &cur, &mask, &next);
+	if (error == 0)
+		error = file_check(ic, 1);
+	if (error == 0 && size > (uint64_t)INT64_MAX)
+		error = EFBIG;
+	times = mask & (VIBEFS_IA_ATIME | VIBEFS_IA_MTIME);
+	first = mask & ~times;
+	/*
+	 * What the decision allows goes in before the size, so that the
+	 * state that made it (flags, owner, setuid) is the one the size is
+	 * changed under, and an error storing it leaves the data alone.
+	 * Times given by the caller go in last: the truncation sets
+	 * mtime itself, and what the caller asked for must win.
+	 */
+	if (error == 0 && first != 0)
+		error = vibefs_ic_setattr_locked(ic, first, &next);
+	if (error == 0)
+		error = ic_truncate_locked(&fo, size);
+	if (error == 0 && times != 0)
+		error = vibefs_ic_setattr_locked(ic, times, &next);
 	vibefs_mutex_unlock(&ic->ic_lock);
 	fo_close(&fo);
 	vibefs_rwlock_unlock(&ic->ic_io);

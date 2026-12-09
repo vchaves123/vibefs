@@ -191,6 +191,23 @@ vibefs_ino_t vibefs_ic_ino(const struct vibefs_ic *ic);
 int	vibefs_ic_setattr(struct vibefs_ic *ic, unsigned mask,
 	    const struct vibefs_iattr *a);
 
+/*
+ * Reads the attributes, lets fn decide the change and applies it, all
+ * under the lock of the inode, so that a decision that depends on what
+ * the inode is now (a permission, clearing setuid when the owner
+ * changes) cannot be overtaken by another change. fn gets the current
+ * attributes, sets in *mask what to change (0: nothing, the inode is
+ * left alone, ctime included) and the new values in *next, which starts
+ * as a copy of *cur. A nonzero result of fn is returned and nothing
+ * changes. fn runs with the lock of this inode held and must not call
+ * anything that takes a lock of the layer. EROFS on a read-only mount;
+ * otherwise as vibefs_ic_setattr.
+ */
+typedef int (*vibefs_ic_modify_fn)(void *arg, const struct vibefs_iattr *cur,
+    unsigned *mask, struct vibefs_iattr *next);
+int	vibefs_ic_modify(struct vibefs_ic *ic, vibefs_ic_modify_fn fn,
+	    void *arg);
+
 #define VIBEFS_IC_ATIME		0x1
 #define VIBEFS_IC_MTIME		0x2
 #define VIBEFS_IC_CTIME		0x4
@@ -211,12 +228,34 @@ int	vibefs_ic_read(struct vibefs_ic *ic, uint64_t off, void *buf,
 int	vibefs_ic_write(struct vibefs_ic *ic, uint64_t off, const void *buf,
 	    size_t len, size_t *done);
 /*
+ * Writes at the end of the file, whatever the size is when the write
+ * starts (O_APPEND): the size is read with the lock that keeps other
+ * writes from changing it, so concurrent appends never overlap. *offp,
+ * if not NULL, gets the offset written to (set when len > 0).
+ */
+int	vibefs_ic_append(struct vibefs_ic *ic, const void *buf, size_t len,
+	    size_t *done, uint64_t *offp);
+/*
  * Sets the size. Shrinking frees the blocks past it (after the next
  * sync, as everything the allocator frees); growing makes a hole.
  * A shrink of a file with an extent tree is recorded in the orphan list
  * until it is done, so that a crash does not leave it half way.
  */
 int	vibefs_ic_truncate(struct vibefs_ic *ic, uint64_t size);
+/*
+ * Truncation together with a change of attributes, decided and done
+ * under the same locks (ic_io exclusive, then ic_lock), so that what
+ * fn checked (flags, permissions) cannot change before the size does.
+ * fn is as in vibefs_ic_modify and also runs first: if it fails, or
+ * the inode is not a file the size can be set on, nothing changes. The
+ * attributes in *mask are stored before the size, except atime and
+ * mtime, which are stored after it, so that the times given win over
+ * the mtime the truncation sets. A failure of the truncation leaves the
+ * other attributes stored; a failure of the store of the times leaves
+ * the size changed. EFBIG: size above 2^63 - 1.
+ */
+int	vibefs_ic_truncate_modify(struct vibefs_ic *ic, uint64_t size,
+	    vibefs_ic_modify_fn fn, void *arg);
 /*
  * Allocates blocks for the holes of [off, off + len), marked
  * "unwritten" (they read as zeros). The size grows to cover the range

@@ -1196,7 +1196,8 @@ out:
 }
 
 int
-vibefs_dir_unlink(struct vibefs_ic *dir, const char *name, size_t namelen)
+vibefs_dir_unlink_g(struct vibefs_ic *dir, const char *name, size_t namelen,
+    vibefs_dir_guard_fn guard, void *garg)
 {
 	struct vibefs_ictx *ix = dir->ic_ix;
 	struct vibefs_ic *child = NULL;
@@ -1222,6 +1223,11 @@ vibefs_dir_unlink(struct vibefs_ic *dir, const char *name, size_t namelen)
 		error = EISDIR;
 		goto put;
 	}
+	if (guard != NULL) {
+		error = guard(garg, dir, child, NULL, NULL);
+		if (error != 0)
+			goto put;
+	}
 	/* The name first: a crash in between leaves the count too high. */
 	error = dir_change(dir, DC_DEL, name, namelen, 0, 0, 0, &old, &serr);
 	if (error != 0)
@@ -1237,7 +1243,14 @@ out:
 }
 
 int
-vibefs_dir_rmdir(struct vibefs_ic *dir, const char *name, size_t namelen)
+vibefs_dir_unlink(struct vibefs_ic *dir, const char *name, size_t namelen)
+{
+	return vibefs_dir_unlink_g(dir, name, namelen, NULL, NULL);
+}
+
+int
+vibefs_dir_rmdir_g(struct vibefs_ic *dir, const char *name, size_t namelen,
+    vibefs_dir_guard_fn guard, void *garg)
 {
 	struct vibefs_ictx *ix = dir->ic_ix;
 	struct vibefs_ic *child = NULL;
@@ -1266,6 +1279,11 @@ vibefs_dir_rmdir(struct vibefs_ic *dir, const char *name, size_t namelen)
 		error = ENOTDIR;
 		goto put;
 	}
+	if (guard != NULL) {
+		error = guard(garg, dir, child, NULL, NULL);
+		if (error != 0)
+			goto put;
+	}
 	vibefs_mutex_lock(&child->ic_lock);
 	empty = d_empty(child);
 	vibefs_mutex_unlock(&child->ic_lock);
@@ -1284,6 +1302,12 @@ put:
 out:
 	vibefs_rwlock_unlock(&ix->ix_nslock);
 	return error;
+}
+
+int
+vibefs_dir_rmdir(struct vibefs_ic *dir, const char *name, size_t namelen)
+{
+	return vibefs_dir_rmdir_g(dir, name, namelen, NULL, NULL);
 }
 
 /*
@@ -1329,8 +1353,9 @@ dir_is_above(struct vibefs_ictx *ix, vibefs_ino_t anc, struct vibefs_ic *start,
 }
 
 int
-vibefs_dir_rename(struct vibefs_ic *odir, const char *oname, size_t onamelen,
-    struct vibefs_ic *ndir, const char *nname, size_t nnamelen)
+vibefs_dir_rename_g(struct vibefs_ic *odir, const char *oname, size_t onamelen,
+    struct vibefs_ic *ndir, const char *nname, size_t nnamelen,
+    vibefs_dir_guard_fn guard, void *garg)
 {
 	struct vibefs_ictx *ix = odir->ic_ix;
 	struct vibefs_ic *src = NULL, *tgt = NULL;
@@ -1379,6 +1404,16 @@ vibefs_dir_rename(struct vibefs_ic *odir, const char *oname, size_t onamelen,
 	if (error != 0)
 		goto out;
 	srcdir = ic_isdir(src);
+	if (hastgt) {
+		error = dir_child(ix, &td, &tgt);
+		if (error != 0)
+			goto out;
+	}
+	if (guard != NULL) {
+		error = guard(garg, odir, src, ndir, tgt);
+		if (error != 0)
+			goto out;
+	}
 	if (srcdir) {
 		/* Not into itself or below. */
 		error = dir_is_above(ix, src->ic_num, ndir, &above);
@@ -1388,9 +1423,6 @@ vibefs_dir_rename(struct vibefs_ic *odir, const char *oname, size_t onamelen,
 			goto out;
 	}
 	if (hastgt) {
-		error = dir_child(ix, &td, &tgt);
-		if (error != 0)
-			goto out;
 		tgtdir = ic_isdir(tgt);
 		if (srcdir && !tgtdir)
 			error = ENOTDIR;
@@ -1459,6 +1491,14 @@ out:
 		error = first_error(p1, p2);
 	vibefs_rwlock_unlock(&ix->ix_nslock);
 	return error;
+}
+
+int
+vibefs_dir_rename(struct vibefs_ic *odir, const char *oname, size_t onamelen,
+    struct vibefs_ic *ndir, const char *nname, size_t nnamelen)
+{
+	return vibefs_dir_rename_g(odir, oname, onamelen, ndir, nname, nnamelen,
+	    NULL, NULL);
 }
 
 /*
