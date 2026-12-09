@@ -156,12 +156,17 @@ if [ -n "$SFDISK" ]; then
 	yes $SFDISK --verify "$T.a"
 
 	yes $NEWFS -n teste4k -S 4096 -r 256m -c 300m "$T.g"
-	yes $SFDISK --sector-size 4096 --json "$T.g"
-	has "\"type\": *\"$TYPE\""
-	has '"name": *"vibefs:teste4k"'
-	has '"start": *256,'
-	has '"sectorsize": *4096'
-	yes $SFDISK --sector-size 4096 --verify "$T.g"
+	# --sector-size needs util-linux 2.38 or newer.
+	if $SFDISK --help 2>&1 | grep -q -e --sector-size; then
+		yes $SFDISK --sector-size 4096 --json "$T.g"
+		has "\"type\": *\"$TYPE\""
+		has '"name": *"vibefs:teste4k"'
+		has '"start": *256,'
+		has '"sectorsize": *4096'
+		yes $SFDISK --sector-size 4096 --verify "$T.g"
+	else
+		echo "test_newfs: this sfdisk has no --sector-size; 4 KiB GPT checked by test_mkfs only"
+	fi
 else
 	echo "test_newfs: sfdisk not found; GPT checked by test_mkfs only"
 fi

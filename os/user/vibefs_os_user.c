@@ -32,12 +32,16 @@
  * are in vibefs_user_dev.c.
  */
 
+#include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/random.h>
+#endif
 
 #include "vibefs_os.h"
 #include "vibefs_user.h"
@@ -230,7 +234,22 @@ vibefs_os_monotime_ns(void)
 void
 vibefs_os_random(void *buf, size_t len)
 {
+#ifdef __linux__
+	/* arc4random_buf needs glibc 2.36; getrandom needs 2.25. */
+	uint8_t *p = buf;
+	ssize_t n;
+
+	while (len > 0) {
+		n = getrandom(p, len, 0);
+		if (n < 0 && errno == EINTR)
+			continue;
+		check(n > 0 ? 0 : (errno != 0 ? errno : EIO), "getrandom");
+		p += n;
+		len -= (size_t)n;
+	}
+#else
 	arc4random_buf(buf, len);
+#endif
 }
 
 static int
