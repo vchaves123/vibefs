@@ -90,7 +90,12 @@ struct opts {
 	unsigned	o_nkopts;
 };
 
-/* The state the threads share. */
+/*
+ * The state the threads share. s_vfs is written by the main thread before
+ * the thread of signals exists and after it is gone, so that the signal
+ * thread reads it without a lock; the log hook (vibefs_user_log_hook) is
+ * set before the threads that call it are made, for the same reason.
+ */
 static struct {
 	struct fuse_session *s_se;
 	struct vibefs_vfs *s_vfs;
@@ -176,6 +181,22 @@ die(const char *fmt, ...)
 	else
 		fprintf(stderr, PROG ": %s\n", msg);
 	_exit(1);
+}
+
+/*
+ * The failure of a step after the file system was mounted: the layers are
+ * closed (the labels are marked clean, as nothing was written) before the
+ * process ends, as in every other path of the start.
+ */
+static void die_mounted(struct vibefs_fuse *, const char *)
+    __attribute__((__noreturn__));
+
+static void
+die_mounted(struct vibefs_fuse *vx, const char *msg)
+{
+	(void)vibefs_fuse_shutdown(vx);
+	(void)vibefs_vfs_unmount(G.s_vfs, 1);
+	die("%s", msg);
 }
 
 static void
@@ -531,6 +552,8 @@ main(int argc, char **argv)
 	if (pthread_sigmask(SIG_BLOCK, &sigs, NULL) != 0)
 		die("pthread_sigmask failed");
 	(void)signal(SIGPIPE, SIG_IGN);
+	/* A file size limit is an error of the write to the disk, not a kill. */
+	(void)signal(SIGXFSZ, SIG_IGN);
 
 	/* Devices first, so that a bad name is an error of the command. */
 	dev_flags = o.o_ro ? VIBEFS_USER_RDONLY : 0;
@@ -544,9 +567,6 @@ main(int argc, char **argv)
 		detach();
 	if (pipe2(G.s_wake, O_CLOEXEC | O_NONBLOCK) != 0)
 		die("pipe: %s", strerror(errno));
-	error = pthread_create(&sigt, NULL, signal_thread, NULL);
-	if (error != 0)
-		die("pthread_create: %s", strerror(error));
 
 	vibefs_mount_defaults(&ma);
 	ma.ma_flags = o.o_mflags;
@@ -570,7 +590,7 @@ main(int argc, char **argv)
 	snprintf(fsname, sizeof(fsname), "%s", nodots ? argv[0] : "vibefs");
 	mopts = malloc(strlen(fsname) + 256);
 	if (mopts == NULL)
-		die("out of memory");
+		die_mounted(&vx, "out of memory");
 	snprintf(mopts, strlen(fsname) + 256, "fsname=%s,subtype=vibefs%s%s%s",
 	    fsname, o.o_ro ? ",ro" : "", o.o_allow_other ? ",allow_other" : "",
 	    o.o_allow_root ? ",allow_root" : "");
@@ -578,8 +598,10 @@ main(int argc, char **argv)
 		char *n = realloc(mopts, strlen(mopts) +
 		    strlen(o.o_kopts[i]) + 2);
 
-		if (n == NULL)
-			die("out of memory");
+		if (n == NULL) {
+			free(mopts);
+			die_mounted(&vx, "out of memory");
+		}
 		mopts = n;
 		strcat(mopts, ",");
 		strcat(mopts, o.o_kopts[i]);
@@ -587,8 +609,11 @@ main(int argc, char **argv)
 	if (fuse_opt_add_arg(&fargs, PROG) != 0 ||
 	    fuse_opt_add_arg(&fargs, "-o") != 0 ||
 	    fuse_opt_add_arg(&fargs, mopts) != 0 ||
-	    (o.o_debug && fuse_opt_add_arg(&fargs, "-d") != 0))
-		die("out of memory");
+	    (o.o_debug && fuse_opt_add_arg(&fargs, "-d") != 0)) {
+		fuse_opt_free_args(&fargs);
+		free(mopts);
+		die_mounted(&vx, "out of memory");
+	}
 	se = fuse_session_new(&fargs, vibefs_fuse_ops(),
 	    sizeof(struct fuse_lowlevel_ops), &vx);
 	fuse_opt_free_args(&fargs);
@@ -605,6 +630,21 @@ main(int argc, char **argv)
 		(void)vibefs_vfs_unmount(G.s_vfs, 1);
 		die("cannot mount on %s (is /dev/fuse usable, and the mount "
 		    "point yours?)", mntpath);
+	}
+	/*
+	 * The log hook of a daemon is set, and the thread of signals made,
+	 * before the workers: every thread that reads them is made after
+	 * the writes (SIGUSR1 sent earlier waits, blocked, until then).
+	 */
+	if (!o.o_foreground) {
+		openlog(PROG, LOG_PID, LOG_DAEMON);
+		vibefs_user_log_hook = syslog_hook;
+	}
+	error = pthread_create(&sigt, NULL, signal_thread, NULL);
+	if (error != 0) {
+		fuse_session_unmount(se);
+		fuse_session_destroy(se);
+		die_mounted(&vx, "cannot start the thread of signals");
 	}
 	if (fcntl(fuse_session_fd(se), F_SETFL, O_NONBLOCK) != 0) {
 		fail_msg = "cannot make the FUSE device non-blocking";
@@ -637,8 +677,6 @@ main(int argc, char **argv)
 		if (chdir("/") != 0)
 			vibefs_os_log(VIBEFS_LOG_WARN, "chdir /: %s",
 			    strerror(errno));
-		openlog(PROG, LOG_PID, LOG_DAEMON);
-		vibefs_user_log_hook = syslog_hook;
 	}
 	if (fail_msg != NULL)
 		vibefs_os_log(VIBEFS_LOG_ERR, "%s", fail_msg);

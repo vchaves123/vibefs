@@ -53,6 +53,10 @@
  *     mknod, symlink, link and the entries of readdirplus count a lookup,
  *     forget gives it back, and a file unlinked while the kernel knows it
  *     lives until the last forget.
+ *   - An operation that changes the file system (mknod, mkdir, symlink,
+ *     link, create) gets the memory of its answer first (the node, and for
+ *     create the handle and the open file) and never answers ENOMEM for
+ *     a change that was made.
  *   - Open files and directories are vibefs_vfile handles, kept in a list
  *     so that the shutdown can close what the kernel did not release (a
  *     lazy unmount does not wait for the files in use).

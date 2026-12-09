@@ -48,6 +48,7 @@ struct vibefs_ftab {
 	struct vibefs_vfs *ft_vfs;
 	vibefs_ino_t	ft_root_ino;
 	int		ft_export;
+	vibefs_ftab_vget_fn ft_vget;	/* vibefs_vfs_vget; tests change it */
 	vibefs_mutex_t	ft_lock;	/* a leaf; protects what follows */
 	struct fnode	*ft_tab[FT_BUCKETS];
 	unsigned	ft_count;
@@ -130,6 +131,7 @@ vibefs_ftab_create(struct vibefs_vfs *v, int export_mode,
 	t->ft_vfs = v;
 	t->ft_root_ino = vibefs_vfs_ino(root);
 	t->ft_export = export_mode;
+	t->ft_vget = vibefs_vfs_vget;
 	vibefs_mutex_init(&t->ft_lock);
 	n->fn_id = VIBEFS_FUSE_ROOT_ID;
 	n->fn_nlookup = 1;
@@ -173,16 +175,30 @@ put_extra(struct vibefs_ftab *t, struct vibefs_ic *ic)
 		    "failed (errno %d)", e);
 }
 
+struct fnode *
+vibefs_fnode_reserve(void)
+{
+	return vibefs_os_alloc(sizeof(struct fnode));
+}
+
+void
+vibefs_fnode_release(struct fnode *spare)
+{
+	if (spare != NULL)
+		vibefs_os_free(spare, sizeof(*spare));
+}
+
 int
 vibefs_ftab_adopt(struct vibefs_ftab *t, struct vibefs_ic *ic,
-    uint64_t *idp)
+    struct fnode *spare, uint64_t *idp)
 {
-	struct fnode *n, *nn;
+	struct fnode *n, *nn = spare;
 	uint64_t id;
 	int error = 0;
 
 	id = vibefs_ftab_nodeid(t, vibefs_vfs_ino(ic));
-	nn = vibefs_os_alloc(sizeof(*nn));
+	if (nn == NULL)
+		nn = vibefs_os_alloc(sizeof(*nn));
 	vibefs_mutex_lock(&t->ft_lock);
 	n = find(t, id);
 	if (n != NULL) {
@@ -191,8 +207,7 @@ vibefs_ftab_adopt(struct vibefs_ftab *t, struct vibefs_ic *ic,
 		else
 			n->fn_nlookup++;
 		vibefs_mutex_unlock(&t->ft_lock);
-		if (nn != NULL)
-			vibefs_os_free(nn, sizeof(*nn));
+		vibefs_fnode_release(nn);
 		put_extra(t, ic);
 		if (error == 0)
 			*idp = id;
@@ -215,7 +230,7 @@ vibefs_ftab_adopt(struct vibefs_ftab *t, struct vibefs_ic *ic,
 int
 vibefs_ftab_get(struct vibefs_ftab *t, uint64_t id, struct vibefs_ic **icp)
 {
-	struct fnode *n, *nn;
+	struct fnode *n;
 	struct vibefs_ic *ic;
 	int error;
 
@@ -232,33 +247,20 @@ vibefs_ftab_get(struct vibefs_ftab *t, uint64_t id, struct vibefs_ic **icp)
 	if (!t->ft_export || id == 0 || id == VIBEFS_FUSE_ROOT_ID ||
 	    id == t->ft_root_ino)
 		return ESTALE;
-	/* A node from a file handle: made with count 0 (see the header). */
-	error = vibefs_vfs_vget(t->ft_vfs, id, &ic);
+	/*
+	 * An inode from a file handle. It is not put in the table: the
+	 * kernel sends no forget for a node it has not counted, so a node
+	 * made here would stay until the unmount. The caller holds vget's
+	 * reference for the request; the lookup of "." that follows (if the
+	 * handle is good) adopts the inode and counts it.
+	 */
+	error = t->ft_vget(t->ft_vfs, id, &ic);
 	if (error != 0)
 		return error;
 	if (vibefs_vfs_ino(ic) != id) {
 		put_extra(t, ic);
 		return ESTALE;
 	}
-	nn = vibefs_os_alloc(sizeof(*nn));
-	if (nn == NULL) {
-		put_extra(t, ic);
-		return ENOMEM;
-	}
-	vibefs_mutex_lock(&t->ft_lock);
-	n = find(t, id);
-	if (n == NULL) {
-		nn->fn_id = id;
-		nn->fn_nlookup = 0;
-		nn->fn_ic = ic;
-		vibefs_ic_ref(ic);	/* the table's; the caller keeps vget's */
-		insert(t, nn);
-		nn = NULL;
-	}
-	vibefs_mutex_unlock(&t->ft_lock);
-	/* Another thread made the node meanwhile: it is the same inode. */
-	if (nn != NULL)
-		vibefs_os_free(nn, sizeof(*nn));
 	*icp = ic;
 	return 0;
 }
@@ -324,4 +326,22 @@ vibefs_ftab_lookups(struct vibefs_ftab *t, uint64_t id)
 		c = n->fn_nlookup;
 	vibefs_mutex_unlock(&t->ft_lock);
 	return c;
+}
+
+void
+vibefs_ftab_set_vget(struct vibefs_ftab *t, vibefs_ftab_vget_fn fn)
+{
+	t->ft_vget = fn;
+}
+
+void
+vibefs_ftab_set_lookups(struct vibefs_ftab *t, uint64_t id, uint64_t count)
+{
+	struct fnode *n;
+
+	vibefs_mutex_lock(&t->ft_lock);
+	n = find(t, id);
+	if (n != NULL)
+		n->fn_nlookup = count;
+	vibefs_mutex_unlock(&t->ft_lock);
 }

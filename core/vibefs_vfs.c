@@ -1028,9 +1028,14 @@ vibefs_vfs_readdir(struct vibefs_vfs *v, const struct vibefs_cred *cr,
  * Open files and data.
  */
 
-int
-vibefs_vfs_open(struct vibefs_vfs *v, const struct vibefs_cred *cr,
-    struct vibefs_ic *node, unsigned oflags, struct vibefs_vfile **fp)
+/*
+ * The open file is the one in *sparep if there is one (taken: *sparep
+ * becomes NULL), else it is allocated.
+ */
+static int
+open_with(struct vibefs_vfs *v, const struct vibefs_cred *cr,
+    struct vibefs_ic *node, unsigned oflags, struct vibefs_vfile **sparep,
+    struct vibefs_vfile **fp)
 {
 	struct vibefs_vfile *f;
 	struct vibefs_iattr a;
@@ -1065,7 +1070,10 @@ vibefs_vfs_open(struct vibefs_vfs *v, const struct vibefs_cred *cr,
 	if ((oflags & VIBEFS_OPEN_WRITE) && (a.ia_flags & APPENDONLY) &&
 	    !(oflags & VIBEFS_OPEN_APPEND))
 		return EPERM;
-	f = vibefs_os_alloc(sizeof(*f));
+	f = *sparep;
+	*sparep = NULL;
+	if (f == NULL)
+		f = vibefs_os_alloc(sizeof(*f));
 	if (f == NULL)
 		return ENOMEM;
 	f->vf_vfs = v;
@@ -1077,6 +1085,39 @@ vibefs_vfs_open(struct vibefs_vfs *v, const struct vibefs_cred *cr,
 	vibefs_mutex_unlock(&v->vv_lock);
 	*fp = f;
 	return 0;
+}
+
+int
+vibefs_vfs_open(struct vibefs_vfs *v, const struct vibefs_cred *cr,
+    struct vibefs_ic *node, unsigned oflags, struct vibefs_vfile **fp)
+{
+	struct vibefs_vfile *none = NULL;
+
+	return open_with(v, cr, node, oflags, &none, fp);
+}
+
+struct vibefs_vfile *
+vibefs_vfs_vfile_reserve(void)
+{
+	return vibefs_os_alloc(sizeof(struct vibefs_vfile));
+}
+
+void
+vibefs_vfs_vfile_release(struct vibefs_vfile *spare)
+{
+	if (spare != NULL)
+		vibefs_os_free(spare, sizeof(*spare));
+}
+
+int
+vibefs_vfs_open_reserved(struct vibefs_vfs *v, const struct vibefs_cred *cr,
+    struct vibefs_ic *node, unsigned oflags, struct vibefs_vfile *spare,
+    struct vibefs_vfile **fp)
+{
+	int error = open_with(v, cr, node, oflags, &spare, fp);
+
+	vibefs_vfs_vfile_release(spare);	/* not used on a failure */
+	return error;
 }
 
 int

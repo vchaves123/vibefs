@@ -189,10 +189,14 @@ fill_entry(struct vibefs_fuse *vx, uint64_t id, const struct vibefs_vattr *va,
 
 /*
  * Answers with a file: takes the reference in ic, which becomes a node
- * with one more lookup, given back if the answer cannot be sent.
+ * with one more lookup, given back if the answer cannot be sent. The
+ * memory of the node is spare (see vibefs_fnode_reserve) for an operation
+ * that has changed the file system, so that the answer cannot be an error
+ * for a change that was made; NULL for a lookup.
  */
 static void
-reply_node(fuse_req_t req, struct vibefs_fuse *vx, struct vibefs_ic *ic)
+reply_node(fuse_req_t req, struct vibefs_fuse *vx, struct vibefs_ic *ic,
+    struct fnode *spare)
 {
 	struct fuse_entry_param e;
 	struct vibefs_vattr va;
@@ -200,7 +204,7 @@ reply_node(fuse_req_t req, struct vibefs_fuse *vx, struct vibefs_ic *ic)
 	int error;
 
 	vibefs_vfs_getattr(vx->vx_vfs, ic, &va);
-	error = vibefs_ftab_adopt(vx->vx_ftab, ic, &id);
+	error = vibefs_ftab_adopt(vx->vx_ftab, ic, spare, &id);
 	if (error != 0) {
 		fuse_reply_err(req, error);
 		return;
@@ -253,17 +257,25 @@ handle_of(const struct fuse_file_info *fi)
 	return (struct vibefs_fuse_handle *)(uintptr_t)fi->fh;
 }
 
+/*
+ * Opens ic into h, which was allocated by the caller (so that create can
+ * have the memory before it makes the file) and is freed here if the open
+ * fails; so is spare, the memory of the open file if the caller reserved
+ * it (NULL: the layer allocates it).
+ */
 static int
-handle_open(struct vibefs_fuse *vx, const struct vibefs_cred *cr,
-    struct vibefs_ic *ic, unsigned oflags, struct fuse_file_info *fi)
+handle_attach(struct vibefs_fuse *vx, const struct vibefs_cred *cr,
+    struct vibefs_ic *ic, unsigned oflags, struct vibefs_fuse_handle *h,
+    struct vibefs_vfile *spare, struct fuse_file_info *fi)
 {
-	struct vibefs_fuse_handle *h;
 	int error;
 
-	h = vibefs_os_alloc(sizeof(*h));
-	if (h == NULL)
-		return ENOMEM;
-	error = vibefs_vfs_open(vx->vx_vfs, cr, ic, oflags, &h->hd_file);
+	if (spare != NULL)
+		error = vibefs_vfs_open_reserved(vx->vx_vfs, cr, ic, oflags,
+		    spare, &h->hd_file);
+	else
+		error = vibefs_vfs_open(vx->vx_vfs, cr, ic, oflags,
+		    &h->hd_file);
 	if (error != 0) {
 		vibefs_os_free(h, sizeof(*h));
 		return error;
@@ -277,6 +289,18 @@ handle_open(struct vibefs_fuse *vx, const struct vibefs_cred *cr,
 	vibefs_mutex_unlock(&vx->vx_hd_lock);
 	fi->fh = (uint64_t)(uintptr_t)h;
 	return 0;
+}
+
+static int
+handle_open(struct vibefs_fuse *vx, const struct vibefs_cred *cr,
+    struct vibefs_ic *ic, unsigned oflags, struct fuse_file_info *fi)
+{
+	struct vibefs_fuse_handle *h;
+
+	h = vibefs_os_alloc(sizeof(*h));
+	if (h == NULL)
+		return ENOMEM;
+	return handle_attach(vx, cr, ic, oflags, h, NULL, fi);
 }
 
 static int
@@ -370,7 +394,7 @@ op_lookup(fuse_req_t req, fuse_ino_t parent, const char *name)
 	}
 	unref(vx, dir);
 	if (error == 0)
-		reply_node(req, vx, ic);
+		reply_node(req, vx, ic, NULL);
 	else if (error == ENOENT) {
 		/* A miss is an answer the kernel may keep for a while. */
 		memset(&e, 0, sizeof(e));
@@ -530,11 +554,19 @@ op_mknod(fuse_req_t req, fuse_ino_t parent, const char *name, mode_t mode,
 {
 	struct vibefs_fuse *vx = vx_of(req);
 	struct vibefs_ic *dir, *ic = NULL;
+	struct fnode *spare;
 	struct rq q;
 	int error;
 
-	if (get_dir(req, vx, parent, &dir) != 0)
+	spare = vibefs_fnode_reserve();
+	if (spare == NULL) {
+		fuse_reply_err(req, ENOMEM);
 		return;
+	}
+	if (get_dir(req, vx, parent, &dir) != 0) {
+		vibefs_fnode_release(spare);
+		return;
+	}
 	error = rq_init(req, &q, 1);
 	if (error == 0) {
 		error = vibefs_vfs_mknod(vx->vx_vfs, &q.rq_cred, dir, name,
@@ -543,10 +575,11 @@ op_mknod(fuse_req_t req, fuse_ino_t parent, const char *name, mode_t mode,
 		rq_done(&q);
 	}
 	unref(vx, dir);
-	if (error != 0)
+	if (error != 0) {
+		vibefs_fnode_release(spare);
 		fuse_reply_err(req, error);
-	else
-		reply_node(req, vx, ic);
+	} else
+		reply_node(req, vx, ic, spare);
 }
 
 static void
@@ -554,11 +587,19 @@ op_mkdir(fuse_req_t req, fuse_ino_t parent, const char *name, mode_t mode)
 {
 	struct vibefs_fuse *vx = vx_of(req);
 	struct vibefs_ic *dir, *ic = NULL;
+	struct fnode *spare;
 	struct rq q;
 	int error;
 
-	if (get_dir(req, vx, parent, &dir) != 0)
+	spare = vibefs_fnode_reserve();
+	if (spare == NULL) {
+		fuse_reply_err(req, ENOMEM);
 		return;
+	}
+	if (get_dir(req, vx, parent, &dir) != 0) {
+		vibefs_fnode_release(spare);
+		return;
+	}
 	error = rq_init(req, &q, 1);
 	if (error == 0) {
 		error = vibefs_vfs_mkdir(vx->vx_vfs, &q.rq_cred, dir, name,
@@ -566,10 +607,11 @@ op_mkdir(fuse_req_t req, fuse_ino_t parent, const char *name, mode_t mode)
 		rq_done(&q);
 	}
 	unref(vx, dir);
-	if (error != 0)
+	if (error != 0) {
+		vibefs_fnode_release(spare);
 		fuse_reply_err(req, error);
-	else
-		reply_node(req, vx, ic);
+	} else
+		reply_node(req, vx, ic, spare);
 }
 
 static void
@@ -618,11 +660,19 @@ op_symlink(fuse_req_t req, const char *link, fuse_ino_t parent,
 {
 	struct vibefs_fuse *vx = vx_of(req);
 	struct vibefs_ic *dir, *ic = NULL;
+	struct fnode *spare;
 	struct rq q;
 	int error;
 
-	if (get_dir(req, vx, parent, &dir) != 0)
+	spare = vibefs_fnode_reserve();
+	if (spare == NULL) {
+		fuse_reply_err(req, ENOMEM);
 		return;
+	}
+	if (get_dir(req, vx, parent, &dir) != 0) {
+		vibefs_fnode_release(spare);
+		return;
+	}
 	error = rq_init(req, &q, 1);
 	if (error == 0) {
 		error = vibefs_vfs_symlink(vx->vx_vfs, &q.rq_cred, dir, name,
@@ -630,10 +680,11 @@ op_symlink(fuse_req_t req, const char *link, fuse_ino_t parent,
 		rq_done(&q);
 	}
 	unref(vx, dir);
-	if (error != 0)
+	if (error != 0) {
+		vibefs_fnode_release(spare);
 		fuse_reply_err(req, error);
-	else
-		reply_node(req, vx, ic);
+	} else
+		reply_node(req, vx, ic, spare);
 }
 
 static void
@@ -682,16 +733,24 @@ op_link(fuse_req_t req, fuse_ino_t ino, fuse_ino_t newparent,
 {
 	struct vibefs_fuse *vx = vx_of(req);
 	struct vibefs_ic *target, *dir;
+	struct fnode *spare;
 	struct rq q;
 	int error;
 
+	spare = vibefs_fnode_reserve();
+	if (spare == NULL) {
+		fuse_reply_err(req, ENOMEM);
+		return;
+	}
 	error = vibefs_ftab_get(vx->vx_ftab, ino, &target);
 	if (error != 0) {
+		vibefs_fnode_release(spare);
 		fuse_reply_err(req, error);
 		return;
 	}
 	if (get_dir(req, vx, newparent, &dir) != 0) {
 		unref(vx, target);
+		vibefs_fnode_release(spare);
 		return;
 	}
 	error = rq_init(req, &q, 1);
@@ -703,9 +762,10 @@ op_link(fuse_req_t req, fuse_ino_t ino, fuse_ino_t newparent,
 	unref(vx, dir);
 	if (error != 0) {
 		unref(vx, target);
+		vibefs_fnode_release(spare);
 		fuse_reply_err(req, error);
 	} else
-		reply_node(req, vx, target);
+		reply_node(req, vx, target, spare);
 }
 
 static void
@@ -765,16 +825,41 @@ op_create(fuse_req_t req, fuse_ino_t parent, const char *name, mode_t mode,
 	struct vibefs_ic *dir, *ic = NULL;
 	struct vibefs_vattr va;
 	struct fuse_entry_param e;
+	struct fnode *spare;
+	struct vibefs_fuse_handle *h;
+	struct vibefs_vfile *vf;
 	struct rq q;
 	unsigned of = open_flags(fi->flags);
 	uint64_t id;
 	int error, existing = 0;
 
-	if (get_dir(req, vx, parent, &dir) != 0)
+	/*
+	 * The memory the answer needs comes first: once the file is made,
+	 * running out of it would be an error for a file that exists.
+	 */
+	spare = vibefs_fnode_reserve();
+	h = vibefs_os_alloc(sizeof(*h));
+	vf = vibefs_vfs_vfile_reserve();
+	if (spare == NULL || h == NULL || vf == NULL) {
+		vibefs_fnode_release(spare);
+		if (h != NULL)
+			vibefs_os_free(h, sizeof(*h));
+		vibefs_vfs_vfile_release(vf);
+		fuse_reply_err(req, ENOMEM);
 		return;
+	}
+	if (get_dir(req, vx, parent, &dir) != 0) {
+		vibefs_fnode_release(spare);
+		vibefs_os_free(h, sizeof(*h));
+		vibefs_vfs_vfile_release(vf);
+		return;
+	}
 	error = rq_init(req, &q, 1);
 	if (error != 0) {
 		unref(vx, dir);
+		vibefs_fnode_release(spare);
+		vibefs_os_free(h, sizeof(*h));
+		vibefs_vfs_vfile_release(vf);
 		fuse_reply_err(req, error);
 		return;
 	}
@@ -795,10 +880,16 @@ op_create(fuse_req_t req, fuse_ino_t parent, const char *name, mode_t mode,
 		if (existing && (va.va_mode & VIBEFS_S_IFMT) ==
 		    VIBEFS_S_IFDIR)
 			error = EISDIR;
-		else
-			error = handle_open(vx, &q.rq_cred, ic,
-			    existing ? of : of | VIBEFS_OPEN_CREATED, fi);
+		else {
+			error = handle_attach(vx, &q.rq_cred, ic,
+			    existing ? of : of | VIBEFS_OPEN_CREATED, h, vf, fi);
+			h = NULL;	/* taken over, freed on a failure */
+			vf = NULL;
+		}
 	}
+	if (h != NULL)
+		vibefs_os_free(h, sizeof(*h));
+	vibefs_vfs_vfile_release(vf);
 	if (error == 0 && existing && (fi->flags & O_TRUNC)) {
 		struct vibefs_vsetattr sa;
 
@@ -813,10 +904,11 @@ op_create(fuse_req_t req, fuse_ino_t parent, const char *name, mode_t mode,
 	rq_done(&q);
 	if (error != 0) {
 		unref(vx, ic);
+		vibefs_fnode_release(spare);
 		fuse_reply_err(req, error);
 		return;
 	}
-	error = vibefs_ftab_adopt(vx->vx_ftab, ic, &id);
+	error = vibefs_ftab_adopt(vx->vx_ftab, ic, spare, &id);
 	if (error != 0) {
 		(void)handle_close(vx, handle_of(fi));
 		fuse_reply_err(req, error);
@@ -1030,7 +1122,7 @@ rd_fn(void *arg, const struct vibefs_dirent_info *di)
 	if (!special && vibefs_vfs_lookup(vx->vx_vfs, r->rd_cred, r->rd_dir,
 	    name, di->de_namelen, &ic) == 0) {
 		vibefs_vfs_getattr(vx->vx_vfs, ic, &va);
-		if (vibefs_ftab_adopt(vx->vx_ftab, ic, &id) == 0) {
+		if (vibefs_ftab_adopt(vx->vx_ftab, ic, NULL, &id) == 0) {
 			if (rd_note(r, id) != 0)
 				vibefs_ftab_forget(vx->vx_ftab, id, 1);
 			else
