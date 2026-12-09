@@ -346,6 +346,8 @@ Fica em `core/vibefs_inode.[ch]` e `core/vibefs_file.c`, sem depender do sistema
 
 **Liberação e ordem no disco.** Blocos de dados e nós de árvore removidos só voltam ao alocador depois que o inode (e a árvore) que deixaram de apontá-los foi entregue ao cache; se essa gravação no cache falha, os blocos ficam sem dono até a próxima conferência (aviso no registro) em vez de serem reutilizados.
 
+**Alteração atômica e acréscimo.** `vibefs_ic_modify` chama uma função com o inode travado (`ic_lock`), que vê os atributos atuais e devolve o que mudar (máscara, e máscara 0 para nada, nem ctime); assim a camada de operações decide permissões e grava o resultado sem que outra thread mude o inode no meio. `vibefs_ic_append` escreve no fim do arquivo: lê o tamanho sob `ic_io` e `ic_lock`, de modo que acréscimos concorrentes nunca se sobrepõem, e dá `EFBIG` se passaria de 2^63-1. Os dois dão `EROFS` em montagem só leitura.
+
 ## Árvore B+ genérica
 
 Uma só implementação serve a todas as estruturas indexadas.
@@ -441,6 +443,8 @@ Independente do sistema operacional, em cima da camada de inodes. As operações
 
 **Travas.** Uma trava de leitura e escrita por montagem, `ix_nslock`, a mais externa da camada: `lookup` e `readdir` a pegam compartilhada, toda operação que muda diretório a pega exclusiva e por isso nunca encontra outra. Ordem total: `ix_nslock` → `ic_io` → `ic_lock` → lista de órfãos → alocador (soma → região → pendências) → cache; `ix_lock` é pega depois de `ic_lock` e nunca com outra. Uma operação pega `ic_lock` de um inode de cada vez e nunca segura os de dois. Operações de dados em arquivos (ler, gravar, truncar) não pegam a trava de nomes. Uma trava por diretório fica para a fase 3.
 
+**Guardas das remoções e da troca de nome.** `vibefs_dir_unlink_g`, `vibefs_dir_rmdir_g` e `vibefs_dir_rename_g` recebem uma função de guarda que roda sob `ix_nslock`, depois de achar o nome e conferir os tipos (`EISDIR`, `ENOTDIR`) e antes da conferência de diretório vazio, de ciclo e de tipos do `rename`. A camada de operações usa a guarda para as permissões, as flags e o bit sticky do arquivo que de fato sai ou é substituído; uma guarda que devolve erro cancela a operação sem mudar nada. `vibefs_dir_unlink`, `vibefs_dir_rmdir` e `vibefs_dir_rename` são as mesmas funções com guarda nula.
+
 ### Contrapartidas e fase 3
 
 - O `readdir` devolve as entradas na ordem do hash. Num diretório enorme, `ls -l` lê inodes em ordem aleatória; a mitigação é alocar os inodes de um diretório nos mesmos grupos.
@@ -510,7 +514,7 @@ Cada passo é uma sequência de transações pequenas, com o progresso gravado n
 
 - Sem opção, a montagem é recusada.
 - Com `-o degraded`, monta só leitura, para resgate; leituras de regiões ausentes devolvem erro de E/S.
-- Disco que some com o sistema montado (R30): o erro persistente deixa o sistema só leitura, sem perder o que já está no disco. Quando o disco volta, o sistema é remontado: na fase 1, depois do `vibefsdebug check`; na fase 2, com o replay do journal.
+- Disco que some com o sistema montado (R30): o erro persistente deixa o sistema só leitura, sem perder o que já está no disco. O estado, o disparo, a consulta e a volta ao normal estão em "Camada de operações". Quando o disco volta, o sistema é remontado: na fase 1, depois do `vibefsdebug check`; na fase 2, com o replay do journal.
 - O disco da região 0 não é indispensável: os metadados críticos dela têm cópia em outro disco (R31).
 
 ### Proteção multihost
@@ -688,6 +692,52 @@ DIO sem a trava exclusiva de escrita do inode: várias threads gravam em trechos
 - Ativação: opção de montagem `-o cio`, para o sistema de arquivos inteiro, ou flag `CIO` no inode, ligada com `vibefsctl` em arquivos ou diretórios; arquivos novos herdam a flag do diretório.
 - Formato: só um bit nas flags internas do inode.
 
+### Camada de operações (`core/vibefs_vfs.[ch]`)
+
+É a interface que os clientes do núcleo (módulo do NetBSD, `rump_vibefs`, driver FUSE) chamam; não depende do sistema operacional. Cada operação do VFS tem uma função aqui, com os erros que o POSIX manda e na ordem em que as verificações são feitas. As camadas de baixo (`vibefs_dir`, `vibefs_inode`) não sabem de credenciais.
+
+**Divisão entre o núcleo e a camada de SO.**
+
+- O núcleo faz todas as verificações de permissão POSIX, para que o NetBSD e o FUSE se comportem igual. A camada de SO só monta a credencial de quem chama (`struct vibefs_cred`: uid, gid, grupos suplementares e `vc_super`) e passa. Quem decide `vc_super` é o SO (`root` no NetBSD, uid 0 no FUSE; sem `allow_other` o FUSE já limita quem chega).
+- Os "hooks" do SO ficam no que o núcleo não sabe: andar o caminho um nome por vez com `vibefs_vfs_lookup`, aplicar o `umask` ao modo antes de criar, o cache de dados e de nomes, `O_TRUNC`/`O_CREAT`, e abrir FIFO, socket e dispositivo (a camada recusa abri-los com `ENXIO`).
+- O superusuário passa por leitura, escrita e execução, e pelo teste de dono. Em arquivo que não é diretório, execução ainda exige algum bit `x`. Ele nunca passa pelas flags imutável e só-acréscimo, pelo estado só leitura nem pelos limites do formato.
+- O SO não segura chamada em andamento quando desmonta: ele espera as operações terminarem antes de chamar `vibefs_vfs_unmount` (o NetBSD faz isso com `vflush`; o FUSE, ao sair do laço de requisições). A camada confere só o que pode conferir: arquivos abertos e referências de inode (`EBUSY`, a não ser com `force`).
+
+**Nós e arquivos abertos.** Um nó é um `vibefs_ic` com uma referência (`vibefs_vfs_root`, `lookup`, `vget` e as operações de criar devolvem uma; `vibefs_vfs_put` solta). Um arquivo aberto (`struct vibefs_vfile`) segura o nó e as flags de abertura (`VIBEFS_OPEN_READ`, `WRITE`, `APPEND`). Arquivo apagado com o nome ainda aberto continua legível e gravável; o inode some quando a última referência é solta (`vibefs_vfs_close` ou `put`). `vibefs_vfs_open` recusa diretório para escrita (`EISDIR`), link (`ELOOP`) e os outros tipos (`ENXIO`); arquivo só-acréscimo exige `VIBEFS_OPEN_APPEND`. `vibefs_vfs_unmount(v, 0)` devolve `EBUSY` se há arquivos abertos ou inodes com referência. O `put` ou `close` que solta a última referência ainda usa a montagem para registrar uma falha de E/S; um contador de liberações em andamento (sob `vv_lock`) faz o desmontar sem força devolver `EBUSY` até elas terminarem.
+
+**Ordem das verificações.** Nas operações de nome: montagem só leitura ou com disco falho (`EROFS`) → tipo do diretório (`ENOTDIR`) → escrita e busca no diretório (`EACCES`) → flags do diretório e do arquivo (`EPERM`) → bit sticky (`EPERM`) → o que a camada de diretórios diz (`EINVAL`, `ENAMETOOLONG`, `EEXIST`, `ENOENT`, `EISDIR`, `ENOTDIR`, `ENOTEMPTY`, `EMLINK`, `EXDEV`). Para que o teste do sticky e das flags valha para o arquivo que de fato é removido ou substituído, `unlink`, `rmdir` e `rename` o fazem dentro da camada de diretórios, sob `ix_nslock`, por uma função de guarda (`vibefs_dir_unlink_g`, `vibefs_dir_rmdir_g`, `vibefs_dir_rename_g`): a guarda roda depois de achar o nome e o tipo e antes do resto, e as versões sem `_g` passam guarda nula. Sem isso, outra thread poderia trocar o arquivo entre o teste e a remoção.
+
+- `rename`: escrita e busca nos dois diretórios; `EPERM` se o diretório de origem, o arquivo movido ou o destino é imutável ou só-acréscimo, ou se o diretório de destino é imutável (só-acréscimo no destino aceita novos nomes, mas não substituição); sticky na origem e no destino substituído; diretório que muda de pai precisa de escrita nele mesmo (o `..` é reescrito). Depois vêm `EINVAL` (para dentro de si mesmo), `ENOTDIR`, `EISDIR` e `ENOTEMPTY`. Renomear para outro nome do mesmo arquivo não faz nada e dá sucesso.
+- `link`: `EPERM` para diretório, arquivo imutável ou só-acréscimo, e diretório imutável.
+- Criação: dono é o do chamador; o grupo é o do chamador, ou o do diretório se ele tem setgid (ou com a opção `VIBEFS_VFS_BSDGROUPS`); diretório novo em diretório setgid herda o setgid; o setgid sai do modo se o criador não é superusuário nem está no grupo do arquivo; a flag `CIO` do diretório é herdada. Nada se cria em diretório imutável; em só-acréscimo se acrescenta. `mknod` aceita arquivo comum, FIFO e socket; dispositivo só para o superusuário (`EPERM`); outros tipos `EINVAL`.
+
+**Atributos (`vibefs_vfs_setattr`).** `chmod`, `chown`, tempos, `truncate` e flags numa chamada só; tudo é verificado antes de mudar algo, sob a trava do inode (`vibefs_ic_modify`, abaixo), então a leitura do dono e a escrita do modo nunca se separam. Com tamanho, a decisão é tomada sob as travas do arquivo (`vibefs_ic_truncate_modify`: `ic_io` exclusivo, depois `ic_lock`), de modo que um `chflags` concorrente não passa entre a verificação e o corte; os demais atributos são gravados antes de os dados serem cortados (os tempos explícitos, depois, para vencerem o mtime do corte). Um erro antes do corte deixa o tamanho como estava; só a gravação final dos tempos pode falhar com o tamanho já mudado.
+
+- `chmod`, `chown` e flags: dono ou superusuário (`EPERM`). Trocar o uid: só o superusuário. Trocar o gid: o dono, para um grupo a que pertence. Quem não é do grupo do arquivo perde o setgid ao fazer `chmod`; `chown` e `truncate` de quem não é superusuário limpam setuid e setgid (não em diretórios). Se `chmod` e `truncate` vêm juntos, vale o modo pedido.
+- Tempos: explícitos só do dono (`EPERM`); "agora" também com permissão de escrita (`EACCES`).
+- `truncate`: arquivo comum (`EISDIR` para diretório, `EINVAL` para os outros), permissão de escrita, tamanho até 2^63-1 (`EFBIG`).
+- Arquivo imutável ou só-acréscimo (flag de usuário ou de sistema) não aceita nada além de mudar as flags. As flags `SF_*` só o superusuário muda, e com `SF_IMMUTABLE` ou `SF_APPEND` ligada só o superusuário muda qualquer flag. Bit desconhecido é `EINVAL`. O bit sticky em arquivo que não é diretório fica como foi dado.
+
+**Dados.** `vibefs_vfs_read` e `vibefs_vfs_write` aceitam leitura e escrita curtas (se alguns bytes foram feitos antes de um erro, volta 0 e `*done` diz quantos). Deslocamento negativo é `EINVAL`; escrever além de 2^63-1, `EFBIG`; ler depois do fim, 0 bytes. Escrita limpa setuid e setgid de quem não é superusuário (só se escreveu algo). O modo acréscimo (`O_APPEND` na abertura, ou `VIBEFS_IO_APPEND` na chamada) ignora o deslocamento e escreve no fim; o tamanho é lido sob `ic_io` e `ic_lock` por `vibefs_ic_append`, então acréscimos concorrentes nunca se sobrepõem. Escrever com deslocamento num arquivo só-acréscimo é `EPERM`. Não há `fsync` por arquivo na fase 1 (sem journal): `vibefs_vfs_fsync` faz o mesmo que `vibefs_vfs_sync`, que grava tudo o que a montagem tem em memória.
+
+**Tempos de acesso.** Por padrão `relatime`: a leitura (de dados, de diretório e de link) atualiza o atime se ele é menor ou igual ao mtime ou ao ctime, ou se tem 24 horas ou mais. As opções `VIBEFS_VFS_NOATIME` (nunca) e `VIBEFS_VFS_STRICTATIME` (sempre) mudam isso. Montagem só leitura, ou que ficou só leitura, não atualiza. Um erro ao gravar o atime não é erro da leitura.
+
+**Limites.** Nome de 1 a 255 bytes (`EINVAL` para vazio, `ENAMETOOLONG` para mais), caminho de link até 4096 bytes, tamanho de arquivo até 2^63-1 (`EFBIG`), links por inode (`EMLINK`), `EXDEV` entre subvolumes. O tamanho de um diretório que o `stat` mostra é 4096 por nó da árvore, no mínimo 4096; `va_blocks` é em unidades de 512 bytes.
+
+**Identificador NFS.** `vibefs_vfs_fh_make` produz 20 bytes, little-endian: inode (8), geração (8) e subvolume (4). `vibefs_vfs_fh_get` devolve `ESTALE` para tamanho errado, outro subvolume, geração diferente, inode livre ou arquivo sem links; inode danificado dá `EIO`. `vibefs_vfs_vget` (pelo número, sem geração) dá `ENOENT` para inode livre ou de outro subvolume.
+
+**Erros.** Tudo o que sai da camada passa por `vibefs_vfs_errno`: `ENXIO` (disco que não está lá), `ENODEV` e `EBADMSG` (metadado danificado) viram `EIO`, para o SO nunca ver um errno que as chamadas do POSIX não têm; os demais seguem como são (`ENOSPC`, `ESTALE` etc.).
+
+**Espaço (`vibefs_vfs_statvfs`).** Unidade de 4 KiB (`frsize`); `bsize` é o bloco de dados. `blocks` é a soma das regiões ativas; `bfree` e `bavail` são os livres do alocador mais os que esperam o próximo `sync` (que o alocador devolve quando precisa), limitados a `blocks`. Não há número fixo de inodes (nascem sob demanda, R05): `files`, `ffree` e `favail` são os inodes livres dos grupos que existem mais o que os blocos livres ainda comportariam, e nada é contado como usado. `fsid` são os 8 primeiros bytes do UUID dos metadados. Montagem só leitura lê os cabeçalhos das regiões pelo cache. O estado só leitura aparece como `VIBEFS_VS_RDONLY`.
+
+**Disco que sai (R30).**
+
+- Estado: um campo da montagem guarda o errno da primeira causa (`vibefs_vfs_failed`, 0 se tudo vai bem; `vibefs_vfs_rdonly` diz se a montagem está só leitura por opção ou por falha). Depois da falha, toda operação que muda algo devolve `EROFS` antes de qualquer E/S, mesmo as que não mudariam nada (`chmod`, `truncate`, abrir para escrita, `access` com escrita). Leituras, buscas e listagens continuam, com o que está no disco e no cache.
+- Disparo: a camada de SO chama `vibefs_vfs_fail(v, errno)` quando o dispositivo diz que sumiu (por exemplo, `ENXIO` ou `ENODEV` vindos do driver, ou o evento de remoção do disco). A própria camada dispara quando uma operação que muda algo, ou `vibefs_vfs_sync`, falha com `EIO`, `ENXIO` ou `ENODEV`, e quando qualquer operação, até uma leitura, falha com `ENXIO` ou `ENODEV`. `EIO` numa leitura não dispara (pode ser só um setor ruim), nem `EBADMSG` (dano de conteúdo, não de disco).
+- O que já foi confirmado não se perde: a falha não congela o cache. A thread de gravação, o `sync` e a desmontagem continuam tentando gravar o que está nele; o que não for gravado fica sujo, como já era (ver "Cache de metadados"). Se o disco voltar, o próximo `sync` termina o trabalho.
+- Volta ao normal: nada é gravado no disco sobre o estado, e a remontagem começa limpa. Se a desmontagem não conseguiu gravar (devolve o erro, e a camada é liberada de qualquer forma), os rótulos ficam sujos: a montagem de gravação exige o `vibefsdebug check` e `-f` (ver "Montagem e desmontagem"), e a só leitura funciona. O que um `sync` confirmou antes da falha está no disco depois da remontagem.
+- A camada de SO deve, ao receber `EROFS` de operação sobre montagem de gravação, devolver o erro ao chamador sem tentar de novo, e não tentar remontar sozinha.
+
 ### Pontos do VFS do NetBSD
 
 - vfsops: `mount`, `unmount`, `statvfs`, `sync`, `vget`, e `fhtovp`/`vptofh` para NFS. O identificador tem 20 bytes: inode (8), geração (8), subvolume (4).
@@ -729,6 +779,7 @@ Cada problema sai numa linha `problem:`, com endereços no formato `região:bloc
 ### Testes
 
 - Testes unitários do núcleo contra arquivos de imagem, em qualquer máquina.
+- Testes de modelo da camada de operações (`tests/test_model.c`): um oráculo POSIX em memória (nomes, tipos, donos, modos, flags, contagens de links, dados, arquivos apagados e ainda abertos) recebe as mesmas operações aleatórias que a camada, com quatro credenciais, e resultado e erro têm de ser iguais a cada passo; várias sementes, com desmontagem e montagem no meio e `vibefs_check` depois de cada montagem e no fim; injeção de falha de escrita (estado só leitura, `EROFS`, e o que foi confirmado está no disco depois da remontagem), disco cheio (`ENOSPC` sem estrago, e o espaço volta) e threads sobre nomes e dados. Os testes rodam com ASan e UBSan no alvo de sanitizers.
 - No NetBSD, `src/tests/fs/vfs/` roda via rump uma bateria de testes genéricos contra todos os sistemas de arquivos cadastrados; basta cadastrar o vibefs.
 
 ## Paralelismo (fase 3)

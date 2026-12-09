@@ -64,6 +64,8 @@ struct wdev {
 	 * whole device in the range, flushes fail too.
 	 */
 	int		w_fail;
+	/* The errno of failed reads and writes (0: EIO). */
+	int		w_errno;
 	uint64_t	w_flo, w_fhi;
 	/* Reads that touch [w_rlo, w_rhi) fail with EIO. */
 	int		w_rfail;
@@ -100,7 +102,8 @@ w_read(struct vibefs_dev *dev, uint64_t off, void *buf, size_t len)
 	if (!fail)
 		w->w_reads++;
 	vibefs_mutex_unlock(&w->w_lock);
-	return fail ? EIO : vibefs_dev_read(w->w_inner, off, buf, len);
+	return fail ? (w->w_errno != 0 ? w->w_errno : EIO) :
+	    vibefs_dev_read(w->w_inner, off, buf, len);
 }
 
 static inline int
@@ -124,7 +127,8 @@ w_write(struct vibefs_dev *dev, uint64_t off, const void *buf, size_t len)
 	if (!fail)
 		w->w_writes++;
 	vibefs_mutex_unlock(&w->w_lock);
-	return fail ? EIO : vibefs_dev_write(w->w_inner, off, buf, len);
+	return fail ? (w->w_errno != 0 ? w->w_errno : EIO) :
+	    vibefs_dev_write(w->w_inner, off, buf, len);
 }
 
 static inline int
@@ -174,6 +178,15 @@ wdev_open(const char *path, uint32_t sector)
 	w->w_dev.dv_priv = w;
 	vibefs_mutex_init(&w->w_lock);
 	return w;
+}
+
+/* Failed reads and writes give this errno (0: EIO). */
+static inline void
+wdev_set_errno(struct wdev *w, int e)
+{
+	vibefs_mutex_lock(&w->w_lock);
+	w->w_errno = e;
+	vibefs_mutex_unlock(&w->w_lock);
 }
 
 /* Writes starting in [lo, hi) fail while fail is set. */
