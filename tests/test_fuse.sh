@@ -44,6 +44,7 @@ STRESS=$B/stress_vibefs
 T=${TMPDIR:-/tmp}/vibefs-fuse.$$
 FAILS=0
 CHECKS=0
+SKIPS=0
 DAEMON_PIDS=
 
 skip()
@@ -65,6 +66,14 @@ fail()
 {
 	FAILS=$((FAILS + 1))
 	echo "FAIL: $*"
+}
+
+# skipped WHY: a check that cannot run here; it is said and counted, so that
+# a green run says how much of the test did not run.
+skipped()
+{
+	SKIPS=$((SKIPS + 1))
+	echo "test_fuse: SKIPPED check: $*"
 }
 
 # ok DESCRIPTION COMMAND...: the command must succeed.
@@ -152,13 +161,43 @@ make_images()
 
 IMG=$T/d0.img
 M=$T/mnt
+# As the superuser the checks of other users need allow_other; the
+# superuser may use it without a line in fuse.conf, and opening a device
+# node on the mount needs dev.
+MO=defaults
+[ "$(id -u)" -eq 0 ] && MO=defaults,allow_other,dev
 make_images 1 "$IMG"
-do_mount "$M" defaults "$IMG" || { echo "mount failed: $(cat "$T/mount.out")"; exit 1; }
+do_mount "$M" "$MO" "$IMG" || { echo "mount failed: $(cat "$T/mount.out")"; exit 1; }
 ok "mount is a fuse file system" is_mounted "$M"
 eq "empty root" "" "$(ls -A "$M")"
 ok "statfs" stat -f "$M"
 bsize=$(stat -f -c %S "$M")
 [ "$bsize" -gt 0 ] || fail "statfs block size $bsize"
+# The values: what df and the programs that look for room read.
+set -- $(stat -f -c "%b %f %a %l %c %d" "$M")
+sf_blocks=$1; sf_free=$2; sf_avail=$3; sf_namemax=$4; sf_files=$5; sf_ffree=$6
+[ "$sf_blocks" -gt 0 ] && [ "$sf_free" -gt 0 ] && [ "$sf_avail" -gt 0 ] ||
+    fail "statfs blocks $sf_blocks free $sf_free avail $sf_avail"
+[ "$sf_free" -le "$sf_blocks" ] && [ "$sf_avail" -le "$sf_free" ] ||
+    fail "statfs: free $sf_free, avail $sf_avail above blocks $sf_blocks"
+[ "$sf_files" -gt 0 ] && [ "$sf_ffree" -gt 0 ] ||
+    fail "statfs files $sf_files free files $sf_ffree"
+eq "statfs name length" 255 "$sf_namemax"
+free_before=$((sf_free * bsize))
+ok "20 MiB file" dd if=/dev/zero of="$M/space" bs=1M count=20 2>/dev/null
+set -- $(stat -f -c "%f %a" "$M")
+[ $(($1 * bsize + 19 * 1048576)) -le $free_before ] ||
+    fail "statfs: 20 MiB written, free went from $free_before to $(($1 * bsize))"
+[ $(($2 * bsize + 19 * 1048576)) -le $free_before ] ||
+    fail "statfs: 20 MiB written, avail is $(($2 * bsize))"
+rm -f "$M/space"
+# The space of a removed file is back once the kernel has let it go.
+i=0
+while [ $i -lt 50 ]; do
+	[ $(($(stat -f -c %f "$M") * bsize + 1048576)) -ge $free_before ] && break
+	sleep 0.1; i=$((i + 1))
+done
+[ $i -lt 50 ] || fail "statfs: space of a removed file is not back ($free_before, now $(($(stat -f -c %f "$M") * bsize)))"
 
 # cp, cat, diff, stat, ls
 dd if=/dev/urandom of="$T/rand1" bs=1k count=3000 2>/dev/null
@@ -302,6 +341,19 @@ if [ "$(id -u)" -eq 0 ]; then
 	mkdir "$M/grp"; chown 0:777 "$M/grp"; chmod 770 "$M/grp"
 	ok "member by a supplementary group" setpriv --reuid=4321 --regid=4321 --groups=777 touch "$M/grp/x"
 	bad "not a member" setpriv --reuid=4321 --regid=4321 --clear-groups touch "$M/grp/y"
+	# The group is the one asked for, not the number of the user.
+	ok "chown with another group" chown 1234:777 "$M/perm/s"
+	eq "owner after chown" 1234 "$(stat -c %u "$M/perm/s")"
+	eq "group after chown" 777 "$(stat -c %g "$M/perm/s")"
+	ok "chgrp" chgrp 888 "$M/perm/s"
+	eq "group after chgrp" 888 "$(stat -c %g "$M/perm/s")"
+	# Lists of groups around and above the 64 the driver keeps on the stack.
+	g63=$(seq -s, 1000 1062); g100=$(seq -s, 1000 1099)
+	ok "member by the last of 64 groups" setpriv --reuid=4321 --regid=4321 --groups="$g63,777" touch "$M/grp/g64"
+	ok "member by the last of 65 groups" setpriv --reuid=4321 --regid=4321 --groups="$g63,5,777" touch "$M/grp/g65"
+	ok "member by the last of 101 groups" setpriv --reuid=4321 --regid=4321 --groups="$g100,777" touch "$M/grp/g101"
+	bad "not a member with 101 groups" setpriv --reuid=4321 --regid=4321 --groups="$g100,778" touch "$M/grp/g101b"
+	bad "not a member with 64 groups" setpriv --reuid=4321 --regid=4321 --groups="$g63,778" touch "$M/grp/g64b"
 else
 	# As a plain user: what this user can and cannot do.
 	chmod 000 "$M/f2"
@@ -318,6 +370,51 @@ else
 	eq "umask mode" 600 "$(stat -c %a "$M/um")"
 	mkdir "$M/sg"; chmod 2755 "$M/sg"
 	eq "setgid directory" 2755 "$(stat -c %a "$M/sg")"
+	# access(2): test -r, -w and -x ask the file system itself.
+	: >"$M/acc000"; chmod 000 "$M/acc000"
+	: >"$M/acc444"; chmod 444 "$M/acc444"
+	: >"$M/acc200"; chmod 200 "$M/acc200"
+	: >"$M/acc755"; chmod 755 "$M/acc755"
+	mkdir "$M/acc500"; chmod 500 "$M/acc500"
+	bad "access r on 000" test -r "$M/acc000"
+	bad "access w on 000" test -w "$M/acc000"
+	bad "access x on 000" test -x "$M/acc000"
+	ok "access f on 000" test -e "$M/acc000"
+	ok "access r on 444" test -r "$M/acc444"
+	bad "access w on 444" test -w "$M/acc444"
+	bad "access x on 444" test -x "$M/acc444"
+	ok "access w on 200" test -w "$M/acc200"
+	bad "access r on 200" test -r "$M/acc200"
+	ok "access rwx on 755" sh -c "test -r \"$M/acc755\" && test -w \"$M/acc755\" && test -x \"$M/acc755\""
+	ok "access rx on 500" sh -c "test -r \"$M/acc500\" && test -x \"$M/acc500\""
+	bad "access w on 500" test -w "$M/acc500"
+	bad "access f on a missing name" test -e "$M/acc-missing"
+	chmod 700 "$M/acc500"
+	# Open for write only a file that cannot be read, read only a file
+	# that cannot be written.
+	ok "open for write a 200 file" sh -c "echo x >\"$M/acc200\""
+	bad "open for read a 200 file" sh -c "cat \"$M/acc200\""
+	bad "write to a 444 file" sh -c "echo x >>\"$M/acc444\""
+	ok "open for read a 444 file" cat "$M/acc444"
+	# chgrp: to a group the caller has, not to one she does not; the
+	# group is the one asked for, not the user number.
+	mygid=$(id -g)
+	othergid=
+	for g in $(id -G); do
+		[ "$g" != "$mygid" ] && [ "$g" != "$(id -u)" ] && { othergid=$g; break; }
+	done
+	if [ -n "$othergid" ]; then
+		ok "chgrp to a supplementary group" chgrp "$othergid" "$M/f2"
+		eq "group after chgrp" "$othergid" "$(stat -c %g "$M/f2")"
+		eq "owner after chgrp" "$(id -u)" "$(stat -c %u "$M/f2")"
+		ok "directory of a supplementary group" sh -c "mkdir \"$M/gdir\" && chgrp $othergid \"$M/gdir\" && chmod 770 \"$M/gdir\" && touch \"$M/gdir/x\""
+	else
+		skipped "this user has no supplementary group (chgrp to one)"
+	fi
+	nogid=60001
+	while id -G | tr " " "\n" | grep -qx "$nogid"; do nogid=$((nogid + 1)); done
+	bad "chgrp to a group the caller is not in" chgrp "$nogid" "$M/f2"
+	skipped "as the superuser only: devices, owners, sticky bit, groups of other users, more than 64 groups (run as root, for example with: wsl -u root, or sudo)"
 fi
 
 # fsx and the stress program, on the mounted file system.
@@ -488,6 +585,56 @@ ok "writes work again on a new mount" touch "$M/again"
 do_umount "$M"
 check_image "$IMG"
 
-echo "test_fuse: $CHECKS checks, $FAILS failed"
+# --- 5. No reference and no space is left behind by the operations. A
+# reference that an operation keeps makes the unmount say "still in use",
+# and a node that is never forgotten keeps the space of a removed file.
+
+make_images 1 "$IMG"
+"$MOUNT" -o foreground "$IMG" "$M" >"$T/leak.out" 2>&1 &
+PID=$!
+DAEMON_PIDS="$DAEMON_PIDS $PID"
+i=0; while ! is_mounted "$M" && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+ok "mount for the leak test" is_mounted "$M"
+bsize=$(stat -f -c %S "$M")
+free_before=$(($(stat -f -c %f "$M") * bsize))
+mkdir "$M/p" "$M/r"
+i=0
+while [ $i -lt 40 ]; do
+	head -c 300000 /dev/zero >"$M/p/f$i"
+	ln "$M/p/f$i" "$M/r/h$i"
+	ln "$M/p/f$i" "$M/r/h$i" 2>/dev/null && fail "ln over a name that is there"
+	ln "$M/p/f$i" "$M/missing/h$i" 2>/dev/null && fail "ln into a missing directory"
+	ln "$M/p" "$M/r/dirlink$i" 2>/dev/null && fail "ln of a directory"
+	mv "$M/p/f$i" "$M/r/m$i"
+	rm "$M/r/h$i" "$M/r/m$i"
+	mkdir "$M/p/d$i"
+	mv "$M/p/d$i" "$M/r/d$i"
+	mv "$M/r/d$i" "$M/p/e$i"
+	rmdir "$M/p/e$i"
+	ln -s x "$M/p/s$i"
+	mv "$M/p/s$i" "$M/r/s$i"
+	rm "$M/r/s$i"
+	i=$((i + 1))
+done
+eq "nothing left in the directories" "" "$(ls -A "$M/p"; ls -A "$M/r")"
+dd if=/dev/zero of="$M/big" bs=1M count=30 conv=fsync 2>/dev/null
+rm "$M/big"
+i=0
+while [ $i -lt 80 ]; do
+	[ $(($(stat -f -c %f "$M") * bsize + 2097152)) -ge $free_before ] && break
+	sleep 0.1; i=$((i + 1))
+done
+[ $i -lt 80 ] || fail "space not back after the removals: $free_before before, $(($(stat -f -c %f "$M") * bsize)) now"
+kill -TERM $PID
+i=0; while kill -0 $PID 2>/dev/null && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+kill -0 $PID 2>/dev/null && { fail "daemon did not exit after the leak test"; kill -9 $PID; }
+wait $PID
+CHECKS=$((CHECKS + 1))
+if grep -q "still in use\|forcing" "$T/leak.out"; then
+	fail "the unmount found references left by the operations: $(cat "$T/leak.out")"
+fi
+check_image "$IMG"
+
+echo "test_fuse: $CHECKS checks, $FAILS failed, $SKIPS skipped"
 [ $FAILS -eq 0 ] && { echo "test_fuse: ok"; exit 0; }
 exit 1

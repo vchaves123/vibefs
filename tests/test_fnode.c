@@ -54,6 +54,7 @@
 
 #include "vibefs_test.h"
 #include "vibefs_testimg.h"
+#include "vibefs_user.h"
 
 #define MS		1000000ull
 #define MIB		(1ull << 20)
@@ -135,7 +136,7 @@ mk(const char *name, struct vibefs_ic **keep)
 		vibefs_ic_ref(ic);
 		*keep = ic;
 	}
-	CHECK(vibefs_ftab_adopt(T, ic, &id) == 0);
+	CHECK(vibefs_ftab_adopt(T, ic, NULL, &id) == 0);
 	return id;
 }
 
@@ -151,7 +152,7 @@ look(const char *name, int *errp)
 	e = vibefs_vfs_lookup(V, &ROOT, root, name, strlen(name), &ic);
 	CHECK(vibefs_vfs_put(V, root) == 0);
 	if (e == 0)
-		e = vibefs_ftab_adopt(T, ic, &id);
+		e = vibefs_ftab_adopt(T, ic, NULL, &id);
 	if (errp != NULL)
 		*errp = e;
 	return id;
@@ -199,7 +200,7 @@ test_basic(void)
 		CHECK(vibefs_ftab_get(T, VIBEFS_FUSE_ROOT_ID, &root) == 0);
 		CHECK(vibefs_ftab_get(T, a, &t) == 0);
 		CHECK(vibefs_vfs_link(V, &ROOT, root, "a-link", 6, t) == 0);
-		CHECK(vibefs_ftab_adopt(T, t, &a2) == 0 && a2 == a);
+		CHECK(vibefs_ftab_adopt(T, t, NULL, &a2) == 0 && a2 == a);
 		CHECK(vibefs_vfs_put(V, root) == 0);
 	}
 	CHECK(vibefs_ftab_lookups(T, a) == 4 && vibefs_ftab_count(T) == 3);
@@ -211,7 +212,7 @@ test_basic(void)
 
 		CHECK(vibefs_ftab_get(T, VIBEFS_FUSE_ROOT_ID, &root) == 0);
 		CHECK(vibefs_vfs_lookup(V, &ROOT, root, "..", 2, &up) == 0);
-		CHECK(vibefs_ftab_adopt(T, up, &id) == 0 &&
+		CHECK(vibefs_ftab_adopt(T, up, NULL, &id) == 0 &&
 		    id == VIBEFS_FUSE_ROOT_ID);
 		CHECK(vibefs_ftab_lookups(T, VIBEFS_FUSE_ROOT_ID) == 2);
 		CHECK(vibefs_vfs_put(V, root) == 0);
@@ -331,12 +332,20 @@ test_destroy(void)
 	(void)a;
 }
 
+/* A vget that answers with another inode than the one asked for. */
+static int
+vget_wrong(struct vibefs_vfs *v, vibefs_ino_t ino, struct vibefs_ic **np)
+{
+	(void)ino;
+	return vibefs_vfs_root(v, np);
+}
+
 /* The hook for NFS: node ids from file handles. */
 static void
 test_export(void)
 {
 	struct vibefs_ic *root, *ic, *got;
-	uint64_t id, ino, gone;
+	uint64_t id, ino, ino_y, gone;
 	int e;
 
 	/* Without it, an id the kernel was not given is stale. */
@@ -353,13 +362,22 @@ test_export(void)
 	CHECK(vibefs_vfs_put(V, ic) == 0);
 	vibefs_ftab_forget(T, id, 1);
 	CHECK(vibefs_ftab_count(T) == 1);
-	/* Not in the table, but a real inode: made, with count 0. */
+	/*
+	 * Not in the table, but a real inode: the request gets it, and the
+	 * table does not (no forget would ever come for a count of 0).
+	 */
 	CHECK(vibefs_ftab_get(T, ino, &got) == 0 && got != NULL);
 	CHECK(vibefs_vfs_ino(got) == ino);
-	CHECK(vibefs_ftab_count(T) == 2 && vibefs_ftab_lookups(T, ino) == 0);
-	/* The lookup of "." that follows counts it. */
-	CHECK(vibefs_ftab_adopt(T, got, &id) == 0 && id == ino);
+	CHECK(vibefs_ftab_count(T) == 1 && vibefs_ftab_lookups(T, ino) == 0);
+	/* The lookup of "." that follows counts it, and the node is made. */
+	CHECK(vibefs_ftab_adopt(T, got, NULL, &id) == 0 && id == ino);
 	CHECK(vibefs_ftab_lookups(T, ino) == 1 && vibefs_ftab_count(T) == 2);
+	/* Another handle request is the node that is there, no new count. */
+	CHECK(vibefs_ftab_get(T, ino, &got) == 0 && vibefs_vfs_ino(got) == ino);
+	CHECK(vibefs_vfs_put(V, got) == 0);
+	CHECK(vibefs_ftab_lookups(T, ino) == 1 && vibefs_ftab_count(T) == 2);
+	vibefs_ftab_forget(T, ino, 1);
+	CHECK(vibefs_ftab_count(T) == 1);
 	/* An inode that does not exist, ids that are not inodes. */
 	ic = NULL;
 	CHECK(vibefs_ftab_get(T, vibefs_ino(1, 500, 3), &ic) != 0 && ic == NULL);
@@ -377,7 +395,127 @@ test_export(void)
 	CHECK(vibefs_vfs_put(V, root) == 0);
 	vibefs_ftab_forget(T, gone, 1);
 	CHECK(vibefs_ftab_get(T, gone, &ic) == ENOENT);
+
+	/*
+	 * A handle that is asked for and never followed by a lookup, of a
+	 * file that is then removed: nothing holds the inode, it is deleted
+	 * when the request is done (a node of count 0 in the table would
+	 * have kept it until the unmount).
+	 */
+	ino_y = mk("z", &got);
+	ino = vibefs_vfs_ino(got);
+	CHECK(vibefs_vfs_put(V, got) == 0);
+	vibefs_ftab_forget(T, ino_y, 1);
+	CHECK(vibefs_ftab_get(T, ino, &got) == 0);
+	CHECK(vibefs_ftab_count(T) == 1);
+	CHECK(vibefs_ftab_get(T, VIBEFS_FUSE_ROOT_ID, &root) == 0);
+	CHECK(vibefs_vfs_unlink(V, &ROOT, root, "z", 1) == 0);
+	CHECK(vibefs_vfs_put(V, root) == 0);
+	CHECK(vibefs_vfs_vget(V, ino, &ic) == 0 && vibefs_vfs_put(V, ic) == 0);
+	CHECK(vibefs_vfs_put(V, got) == 0);
+	CHECK(vibefs_vfs_vget(V, ino, &ic) == ENOENT);
+
+	/* A vget that answers with another inode: stale, nothing kept. */
+	vibefs_ftab_set_vget(T, vget_wrong);
+	ino_y = mk("w", &got);
+	ino = vibefs_vfs_ino(got);
+	CHECK(vibefs_vfs_put(V, got) == 0);
+	vibefs_ftab_forget(T, ino_y, 1);
+	ic = NULL;
+	CHECK(vibefs_ftab_get(T, ino, &ic) == ESTALE && ic == NULL);
+	CHECK(vibefs_ftab_count(T) == 1);
+	vibefs_ftab_set_vget(T, vibefs_vfs_vget);
+	CHECK(vibefs_ftab_get(T, ino, &ic) == 0 && vibefs_vfs_put(V, ic) == 0);
 	(void)look("x", &e);
+	finish();
+}
+
+/* The count of a node does not wrap around. */
+static void
+test_overflow(void)
+{
+	struct vibefs_ic *root, *ic = NULL;
+	uint64_t id;
+
+	start("fnode-overflow", 0);
+	id = mk("o", NULL);
+	vibefs_ftab_set_lookups(T, id, UINT64_MAX);
+	CHECK(vibefs_ftab_get(T, VIBEFS_FUSE_ROOT_ID, &root) == 0);
+	CHECK(vibefs_vfs_lookup(V, &ROOT, root, "o", 1, &ic) == 0);
+	CHECK(vibefs_vfs_put(V, root) == 0);
+	/* Refused, the count stays, and the reference is put (finish checks). */
+	CHECK(vibefs_ftab_adopt(T, ic, NULL, &id) == EOVERFLOW);
+	CHECK(vibefs_ftab_lookups(T, id) == UINT64_MAX);
+	CHECK(vibefs_ftab_count(T) == 2);
+	finish();
+}
+
+/* Memory for a node is taken before the change, and cannot run out after. */
+static void
+test_spare(void)
+{
+	struct vibefs_ic *root, *ic = NULL, *ic2 = NULL;
+	struct vibefs_ftab *t2 = NULL;
+	struct fnode *sp;
+	uint64_t id = 0, id2 = 0;
+	long i;
+	int e;
+
+	start("fnode-spare", 0);
+	vibefs_fnode_release(NULL);
+	sp = vibefs_fnode_reserve();
+	CHECK(sp != NULL);
+	vibefs_fnode_release(sp);
+	vibefs_user_alloc_fail_after = 0;
+	CHECK(vibefs_fnode_reserve() == NULL);
+	CHECK(vibefs_user_alloc_fail_after == -1);
+
+	CHECK(vibefs_ftab_get(T, VIBEFS_FUSE_ROOT_ID, &root) == 0);
+	CHECK(vibefs_vfs_create(V, &ROOT, root, "s1", 2, 0644, &ic) == 0);
+	CHECK(vibefs_vfs_create(V, &ROOT, root, "s2", 2, 0644, &ic2) == 0);
+	CHECK(vibefs_vfs_put(V, root) == 0);
+
+	/* Without a spare memory can be missing: ENOMEM, the reference is put. */
+	vibefs_user_alloc_fail_after = 0;
+	CHECK(vibefs_ftab_adopt(T, ic, NULL, &id) == ENOMEM);
+	CHECK(vibefs_user_alloc_fail_after == -1);
+	CHECK(vibefs_ftab_count(T) == 1);
+
+	/* With a spare the adoption allocates nothing, so it cannot fail. */
+	sp = vibefs_fnode_reserve();
+	CHECK(sp != NULL);
+	vibefs_user_alloc_fail_after = 0;
+	CHECK(vibefs_ftab_adopt(T, ic2, sp, &id2) == 0);
+	CHECK(vibefs_user_alloc_fail_after == 0);
+	vibefs_user_alloc_fail_after = -1;
+	CHECK(vibefs_ftab_count(T) == 2 && vibefs_ftab_lookups(T, id2) == 1);
+
+	/* A spare is used up when the node is there already (ASan: no leak). */
+	CHECK(vibefs_ftab_get(T, id2, &ic2) == 0);
+	sp = vibefs_fnode_reserve();
+	CHECK(sp != NULL);
+	CHECK(vibefs_ftab_adopt(T, ic2, sp, &id) == 0 && id == id2);
+	CHECK(vibefs_ftab_lookups(T, id2) == 2 && vibefs_ftab_count(T) == 2);
+
+	/* The overflow with a spare: refused, spare and reference given back. */
+	vibefs_ftab_set_lookups(T, id2, UINT64_MAX);
+	CHECK(vibefs_ftab_get(T, id2, &ic2) == 0);
+	sp = vibefs_fnode_reserve();
+	CHECK(sp != NULL);
+	CHECK(vibefs_ftab_adopt(T, ic2, sp, &id) == EOVERFLOW);
+	CHECK(vibefs_ftab_lookups(T, id2) == UINT64_MAX);
+	vibefs_ftab_set_lookups(T, id2, 1);
+
+	/* A table that cannot be made leaves nothing behind. */
+	for (i = 0; i < 6; i++) {
+		vibefs_user_alloc_fail_after = i;
+		e = vibefs_ftab_create(V, 0, &t2);
+		vibefs_user_alloc_fail_after = -1;
+		if (e == 0) {
+			CHECK(t2 != NULL && vibefs_ftab_destroy(t2) == 0);
+		} else
+			CHECK(e == ENOMEM && t2 == NULL);
+	}
 	finish();
 }
 
@@ -417,7 +555,7 @@ hammer(void *arg)
 			    strlen(name), &ic);
 			if (vibefs_vfs_put(V, root) != 0)
 				abort();
-			if (e != 0 || vibefs_ftab_adopt(T, ic, &id) != 0)
+			if (e != 0 || vibefs_ftab_adopt(T, ic, NULL, &id) != 0)
 				abort();
 			if (id != ids[f])
 				abort();
@@ -490,6 +628,8 @@ main(void)
 	test_unlinked();
 	test_destroy();
 	test_export();
+	test_overflow();
+	test_spare();
 	test_threads();
 	return TEST_DONE("test_fnode");
 }
