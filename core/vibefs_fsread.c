@@ -153,7 +153,7 @@ locate(struct vibefs_fs *fs, vibefs_baddr_t addr, struct vibefs_dev **devp,
 }
 
 int
-vibefs_fs_read(struct vibefs_fs *fs, vibefs_baddr_t addr, void *buf)
+vibefs_fs_read_plain(struct vibefs_fs *fs, vibefs_baddr_t addr, void *buf)
 {
 	struct vibefs_dev *dev;
 	uint64_t off;
@@ -166,7 +166,8 @@ vibefs_fs_read(struct vibefs_fs *fs, vibefs_baddr_t addr, void *buf)
 }
 
 int
-vibefs_fs_write(struct vibefs_fs *fs, vibefs_baddr_t addr, const void *buf)
+vibefs_fs_write_plain(struct vibefs_fs *fs, vibefs_baddr_t addr,
+    const void *buf)
 {
 	struct vibefs_dev *dev;
 	uint64_t off;
@@ -176,6 +177,97 @@ vibefs_fs_write(struct vibefs_fs *fs, vibefs_baddr_t addr, const void *buf)
 	if (error != 0)
 		return error;
 	return vibefs_dev_write(dev, off, buf, VIBEFS_META_SIZE);
+}
+
+int
+vibefs_fs_read(struct vibefs_fs *fs, vibefs_baddr_t addr, void *buf)
+{
+	int error, handled;
+
+	error = vibefs_crit_read(fs, addr, buf, &handled);
+	if (handled)
+		return error;
+	return vibefs_fs_read_plain(fs, addr, buf);
+}
+
+int
+vibefs_fs_write(struct vibefs_fs *fs, vibefs_baddr_t addr, const void *buf)
+{
+	int error, handled;
+
+	error = vibefs_crit_write(fs, addr, buf, &handled);
+	if (handled)
+		return error;
+	return vibefs_fs_write_plain(fs, addr, buf);
+}
+
+/* The disk and byte offset of a physical block of disk d. */
+static int
+disk_locate(struct vibefs_fs *fs, uint32_t d, uint64_t pos,
+    struct vibefs_dev **devp, uint64_t *offp)
+{
+	const struct vibefs_fs_disk *fd;
+
+	if (d >= fs->fs_ndisks)
+		return EINVAL;
+	fd = &fs->fs_disks[d];
+	if (fd->fd_dev == NULL)
+		return ENXIO;
+	if (pos >= fd->fd_part_blocks)
+		return EINVAL;
+	*devp = fd->fd_dev;
+	*offp = fd->fd_part_off + pos * VIBEFS_META_SIZE;
+	return 0;
+}
+
+int
+vibefs_fs_disk_read(struct vibefs_fs *fs, uint32_t d, uint64_t pos, void *buf)
+{
+	struct vibefs_dev *dev;
+	uint64_t off;
+	int error;
+
+	error = disk_locate(fs, d, pos, &dev, &off);
+	if (error != 0)
+		return error;
+	return vibefs_dev_read(dev, off, buf, VIBEFS_META_SIZE);
+}
+
+int
+vibefs_fs_disk_write(struct vibefs_fs *fs, uint32_t d, uint64_t pos,
+    const void *buf)
+{
+	struct vibefs_dev *dev;
+	uint64_t off;
+	int error;
+
+	error = disk_locate(fs, d, pos, &dev, &off);
+	if (error != 0)
+		return error;
+	return vibefs_dev_write(dev, off, buf, VIBEFS_META_SIZE);
+}
+
+int
+vibefs_fs_disk_flush(struct vibefs_fs *fs, uint32_t d)
+{
+	if (d >= fs->fs_ndisks)
+		return EINVAL;
+	if (fs->fs_disks[d].fd_dev == NULL)
+		return ENXIO;
+	return vibefs_dev_flush(fs->fs_disks[d].fd_dev);
+}
+
+int
+vibefs_fs_flush_block(struct vibefs_fs *fs, vibefs_baddr_t addr)
+{
+	struct vibefs_dev *dev;
+	uint64_t off;
+	int error;
+
+	error = locate(fs, addr, &dev, &off);
+	if (error != 0)
+		return error;
+	return vibefs_dev_flush(dev);
 }
 
 int
@@ -529,7 +621,17 @@ vibefs_fs_open_flags(struct vibefs_dev *const *devs, unsigned ndevs,
 		    "count");
 		goto out;
 	}
-	if (fs->fs_disks[fs->fs_r0_dev].fd_dev == NULL) {
+	/*
+	 * The second copy of the critical metadata (R31) is what lets a
+	 * degraded open do without the disk of region 0, as long as the
+	 * disk that holds the copy is there.
+	 */
+	error = vibefs_crit_init(fs, msg, msglen);
+	if (error != 0)
+		goto out;
+	if (fs->fs_disks[fs->fs_r0_dev].fd_dev == NULL &&
+	    !((flags & VIBEFS_FS_DEGRADED) &&
+	    fs->fs_disks[fs->fs_crit.cr_dev].fd_dev != NULL)) {
 		error = ENXIO;
 		snprintf(msg, msglen, "missing disk %u holds region 0",
 		    fs->fs_r0_dev);

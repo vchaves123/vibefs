@@ -297,6 +297,7 @@ vibefs_mount(struct vibefs_dev *const *devs, unsigned ndevs,
 {
 	struct vibefs_cache_params cp;
 	struct vibefs_alloc_params ap;
+	struct vibefs_crit_repair rp;
 	struct vibefs_mount *m;
 	unsigned nreaped;
 	const struct vibefs_sb *sb;
@@ -398,6 +399,34 @@ vibefs_mount(struct vibefs_dev *const *devs, unsigned ndevs,
 				goto fail;
 			}
 			m->mnt_hb_running = 1;
+		}
+
+		/*
+		 * A copy of the critical metadata of region 0 that is bad or
+		 * older (a stop between the two writes of a block, a bad
+		 * sector) is rewritten from the good one before the cache
+		 * can write those blocks.
+		 */
+		error = vibefs_crit_repair(m->mnt_fs, &rp);
+		if (error != 0) {
+			snprintf(msg, msglen, "critical metadata: out of "
+			    "memory");
+			goto fail;
+		}
+		if (rp.rp_fixed != 0)
+			vibefs_os_log(VIBEFS_LOG_WARN, "mount: %u critical "
+			    "block(s) of region 0 had a bad or older copy, "
+			    "rewritten", rp.rp_fixed);
+		if (rp.rp_failed != 0)
+			vibefs_os_log(VIBEFS_LOG_ERR, "mount: %u critical "
+			    "block(s) of region 0 could not be rewritten "
+			    "(errno %d)", rp.rp_failed, rp.rp_error);
+		if (rp.rp_lost != 0 && !(flags & VIBEFS_MNT_FORCE)) {
+			error = EIO;
+			snprintf(msg, msglen, "%u critical block(s) of region "
+			    "0 are bad in both copies: mount read-only and "
+			    "run vibefsdebug critical, or force", rp.rp_lost);
+			goto fail;
 		}
 	}
 

@@ -34,9 +34,11 @@
  *  3. inode groups of every region: which inodes are in use;
  *  4. system files from the superblock roots;
  *  5. subvolume table and orphan list;
- *  6. directories, from the root of each subvolume, and the files in
+ *  6. the second copy of the critical metadata of region 0 (R31): where
+ *     it is, and each critical block in both copies;
+ *  7. directories, from the root of each subvolume, and the files in
  *     them;
- *  7. totals: link counts, unreferenced inodes, and the bitmap of every
+ *  8. totals: link counts, unreferenced inodes, and the bitmap of every
  *     region against the blocks the structures above use.
  *
  * Addresses in messages are region:block; inode numbers are
@@ -48,6 +50,7 @@
 #include "vibefs_btree.h"
 #include "vibefs_check.h"
 #include "vibefs_crc.h"
+#include "vibefs_crit.h"
 #include "vibefs_gpt.h"
 #include "vibefs_label.h"
 #include "vibefs_meta.h"
@@ -1490,7 +1493,126 @@ pass_sysfiles(struct ck *k)
 }
 
 /*
- * Pass 6: directories.
+ * Pass 6: the second copy of the critical metadata of region 0 (R31).
+ */
+
+/* The units of a block that differ, or whose copies are bad, one line each. */
+static void
+crit_block(struct ck *k, const struct vibefs_crit_blk *cb,
+    struct vibefs_crit_look *l)
+{
+	char why0[96], why1[96];
+	unsigned u;
+	int state;
+
+	vibefs_crit_look(k->fs, cb, l);
+	state = vibefs_crit_state(l);
+	if (state == VIBEFS_CRIT_OK)
+		return;
+	for (u = 0; u < l->cl_nunits; u++) {
+		char what[48];
+
+		if (l->cl_state[u] == VIBEFS_CRIT_OK)
+			continue;
+		if (cb->cb_kind == VIBEFS_CRIT_K_INODES)
+			snprintf(what, sizeof(what), "inode slot %u", u);
+		else
+			snprintf(what, sizeof(what), "block");
+		vibefs_crit_why(l, 0, u, why0, sizeof(why0));
+		vibefs_crit_why(l, 1, u, why1, sizeof(why1));
+		switch (l->cl_state[u]) {
+		case VIBEFS_CRIT_DIFF:
+			problem(k, "critical %s " BA_FMT " (%s): the two "
+			    "copies are both valid but differ (version %llu "
+			    "in the original, %llu in the second copy)",
+			    vibefs_crit_kind_str(cb->cb_kind), BA(cb->cb_addr),
+			    what, (unsigned long long)l->cl_ver[0][u],
+			    (unsigned long long)l->cl_ver[1][u]);
+			break;
+		case VIBEFS_CRIT_BAD0:
+			problem(k, "critical %s " BA_FMT " (%s): the original "
+			    "is bad (%s); the second copy is good",
+			    vibefs_crit_kind_str(cb->cb_kind), BA(cb->cb_addr),
+			    what, why0);
+			break;
+		case VIBEFS_CRIT_BAD1:
+			problem(k, "critical %s " BA_FMT " (%s): the second "
+			    "copy is bad (%s); the original is good",
+			    vibefs_crit_kind_str(cb->cb_kind), BA(cb->cb_addr),
+			    what, why1);
+			break;
+		default:
+			problem(k, "critical %s " BA_FMT " (%s): bad in both "
+			    "copies (original: %s; second copy: %s)",
+			    vibefs_crit_kind_str(cb->cb_kind), BA(cb->cb_addr),
+			    what, why0, why1);
+			break;
+		}
+	}
+}
+
+static void
+pass_crit(struct ck *k)
+{
+	struct vibefs_fs *fs = k->fs;
+	const struct vibefs_crit *c = &fs->fs_crit;
+	struct vibefs_crit_look *l;
+	struct vibefs_crit_blk cb;
+	uint32_t r, i, n = vibefs_crit_count(fs), home = UINT32_MAX;
+
+	if (n == 0)
+		return;
+	/* The region whose blocks the area takes. */
+	for (r = 0; r < k->nreg; r++) {
+		const struct vibefs_rmap_entry *e = &fs->fs_rmap[r];
+		uint64_t pos = vibefs_le64_get(&e->rm_pos);
+
+		if ((e->rm_state != VIBEFS_REGION_ACTIVE &&
+		    e->rm_state != VIBEFS_REGION_DRAINING) ||
+		    vibefs_le32_get(&e->rm_dev) != c->cr_dev ||
+		    c->cr_pos < pos ||
+		    c->cr_pos - pos >= vibefs_le32_get(&e->rm_size))
+			continue;
+		home = r;
+		break;
+	}
+	if (home == UINT32_MAX) {
+		problem(k, "critical metadata: the second copy (disk %u, "
+		    "block %llu, %u blocks) is not in any region", c->cr_dev,
+		    (unsigned long long)c->cr_pos, n);
+	} else {
+		uint64_t pos = vibefs_le64_get(&fs->fs_rmap[home].rm_pos);
+
+		claim(k, vibefs_baddr(home, (uint32_t)(c->cr_pos - pos)), n,
+		    "second copy of the critical metadata", 0);
+		/* R31: far from the original. */
+		if (fs->fs_ndisks > 1 && c->cr_dev == fs->fs_r0_dev)
+			problem(k, "critical metadata: the second copy is on "
+			    "disk %u, the disk of region 0", c->cr_dev);
+		else if (fs->fs_ndisks == 1 && fs->fs_nregions > 1 &&
+		    home == 0)
+			problem(k, "critical metadata: the second copy is in "
+			    "region 0 although the disk has other regions");
+	}
+
+	l = vibefs_os_alloc(sizeof(*l));
+	if (l == NULL) {
+		k->error = ENOMEM;
+		return;
+	}
+	for (i = 0; i < n; i++) {
+		if (vibefs_crit_get(fs, i, &cb) != 0) {
+			problem(k, "critical metadata: block %u of the second "
+			    "copy has no original", i);
+			continue;
+		}
+		crit_block(k, &cb, l);
+	}
+	vibefs_os_free(l, sizeof(*l));
+}
+
+/*
+ * Pass 7: directories.
  */
 
 #define GROUP_BUF	4096
@@ -1799,7 +1921,7 @@ pass_dirs(struct ck *k)
 }
 
 /*
- * Pass 7: totals.
+ * Pass 8: totals.
  */
 
 static void
@@ -1932,6 +2054,8 @@ vibefs_check(struct vibefs_fs *fs, vibefs_check_report_t report, void *arg,
 		pass_igroups(&k);
 	if (k.error == 0)
 		pass_sysfiles(&k);
+	if (k.error == 0)
+		pass_crit(&k);
 	if (k.error == 0)
 		pass_dirs(&k);
 	if (k.error == 0)

@@ -323,6 +323,10 @@ check_fs(struct img *im, const struct vibefs_mkfs_params *p,
 	read_inode(d0, &dk[0], r0pos, sys[2], seed, &ino);
 	check_sys_vector(&ino, &dvblk, &ndv);
 	CHECK(ndv == ((uint32_t)im->n + 62) / 63);
+	/* The second copy of the critical metadata: last disk. */
+	CHECK(vibefs_le32_get(&sb0.sb_crit_dev) == (uint32_t)im->n - 1);
+	CHECK(vibefs_le32_get(&sb0.sb_crit_blocks) ==
+	    1 + (res->mr_nregions + 125) / 126 + ndv);
 	CHECK(read_block(d0, &dk[0], r0pos + dvblk, blk) == 0);
 	check_sysfile_block(sf, seed, &meta, dvblk, 0, sys[2],
 	    VIBEFS_T_DEVICES, 64, 63);
@@ -380,8 +384,14 @@ check_fs(struct img *im, const struct vibefs_mkfs_params *p,
 		vibefs_region_img_count(&ri, &nf, &largest);
 		CHECK(vibefs_le32_get(&ri.ri_hdr->rh_largest_free) == largest);
 		if (r != 0) {
-			/* Only header and bitmap in use. */
-			CHECK(nf == size - 1 - ri.ri_nbm);
+			/*
+			 * Only header and bitmap in use, and the second copy of
+			 * the critical metadata (R31) at the end of the last
+			 * region.
+			 */
+			CHECK(nf == size - 1 - ri.ri_nbm -
+			    (r == res->mr_nregions - 1 ?
+			    1 + n + ndv : 0));
 			CHECK(vibefs_le32_get(&ri.ri_hdr->rh_free_inodes) == 0);
 			CHECK(vibefs_le64_get(&ri.ri_hdr->rh_igroup_root) == 0);
 		}

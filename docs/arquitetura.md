@@ -215,6 +215,28 @@ Ele fica fora do mapa de regiões porque um bloco gravado no lugar, sem journal,
 
 Para cada disco: `dev_uuid`, índice, tamanho e estado. O caminho (`/dev/wd1`) não é gravado; o disco é reconhecido só pelo UUID.
 
+### Cópia dupla dos metadados críticos da região 0 (R31)
+
+A região 0 guarda o que descreve todo o resto. Três estruturas dela são **críticas**, porque sem elas os discos restantes não se deixam nem descrever:
+
+1. o **bloco de inodes de sistema**: o bloco do primeiro grupo de inodes da região 0 que guarda os oito inodes de sistema (slots 0 a 7: mapa de regiões, resumo de espaço livre, tabela de dispositivos, tabela de subvolumes, lista de órfãos, tabela de logs, tabela de nós e área de batimento). Ele carrega as raízes das árvores de subvolumes e de órfãos e os extents dos arquivos vetoriais;
+2. todos os blocos do **mapa de regiões**;
+3. todos os blocos da **tabela de dispositivos**.
+
+Não são críticos, e portanto não têm cópia: o resumo de espaço livre (é só uma dica, recalculada); os nós das árvores de subvolumes, de órfãos e de grupos de inodes e os grupos de inodes em si (as árvores são copy-on-write e os nós mudam de lugar a cada gravação, o que pediria uma segunda árvore); o cabeçalho e o mapa de bits da região 0 e a área de batimento. Por isso o R31 garante que, **perdido o disco da região 0 ou um setor dessas três estruturas, o sistema de arquivos continua descrito por inteiro** (regiões, discos, onde está cada arquivo de sistema): abre com `-o degraded`, só leitura, e o `vibefsdebug` mostra e confere o que sobrou. O que mora fisicamente na região 0 (o diretório raiz, a tabela de subvolumes, os grupos de inodes dela) continua no disco que se perdeu e dá erro de E/S; recuperar isso depende do `fsck_vibefs` e de um journal, e fica fora desta etapa.
+
+**Onde fica a segunda cópia.** Numa faixa de blocos consecutivos nos últimos blocos da **última região do último disco**. Com dois ou mais discos, é outro disco que o da região 0, que nasce no primeiro. Com um disco e mais de uma região, é outra região que a 0, no fim do disco. Com uma região só, é o fim da região 0, o fim do disco, longe do começo dela, onde ficam as originais. O superbloco aponta para a faixa por **disco e posição física** (`crit_dev`, `crit_pos`, `crit_blocks`), e não por endereço lógico, porque para resolver um endereço lógico seria preciso o mapa de regiões, justamente o que a cópia protege; o rótulo de qualquer disco basta para achá-la, como acontece com a região 0. Os blocos da faixa ficam marcados como em uso no mapa de bits da região em que estão, e o `vibefsdebug check` os conta como pertencentes à cópia. Com bloco de dados maior que 4 KiB, a faixa ocupa os últimos blocos de 4 KiB da região e o resto do último bloco de dados fica para metadados, como já acontece no começo da região 0.
+
+**O que a faixa tem.** O bloco *i* da faixa é a cópia do bloco crítico *i*, na ordem: o bloco de inodes de sistema, os blocos do mapa de regiões na ordem do arquivo e os blocos da tabela de dispositivos na ordem do arquivo. A cópia tem **os mesmos bytes** do original, então cada bloco se confere sozinho onde estiver (magic, checksum, endereço próprio, `fs_id`, dono, tipo e posição no arquivo) e a faixa não precisa de diretório próprio: os inodes de sistema, que são o primeiro bloco dela, dizem de onde vieram os outros. Por isso o mapa de regiões e a tabela de dispositivos têm de ter todos os extents dentro do inode (até 14) e na região 0; o tamanho da faixa tem de ser exatamente 1 mais os blocos dos dois arquivos, e quem um dia aumentar esses arquivos (`vibefsctl grow` além do que os blocos atuais comportam) tem de montar uma faixa nova, gravá-la, dar flush e só então trocar o superbloco nos rótulos, na ordem de sempre, antes de liberar a antiga.
+
+**Regra de gravação.** Gravar um bloco crítico é: original, flush do disco dele, segunda cópia, flush do disco dela. A gravação só volta com as duas em armazenamento estável. A cada instante antes disso, no máximo uma das cópias está sendo alterada e a outra guarda um bloco completo, então uma queda, ou uma gravação cortada no meio de um bloco, nunca deixa as duas inválidas. Se qualquer das duas gravações falha, o erro volta e o cache mantém o bloco sujo para tentar de novo; se o disco da cópia falta, a gravação é recusada (`ENXIO`), porque um bloco crítico gravado uma vez só não sobreviveria. Os demais blocos não pagam nada: uma escrita, sem flush.
+
+**Regra de leitura.** Leem-se as duas cópias. Vale a que passa nas verificações; se as duas passam, a de **versão maior** (a versão do cabeçalho do bloco, ou a do inode), e no empate o original. O bloco de inodes é julgado **inode por inode**, porque cada inode tem checksum e versão próprios: o resultado pode juntar inodes de uma cópia e de outra. Uma cópia que não passa, ou que não se lê, é ignorada enquanto a outra passar. Se nenhuma passa, devolve-se o que se pôde ler (o chamador recusa o bloco, como qualquer bloco danificado) ou o erro de E/S.
+
+**Reparo.** Na montagem de gravação, depois de os rótulos ficarem sujos e antes de o cache existir, e no `vibefsdebug critical -r`, a cópia que perdeu (inválida, ilegível ou de versão menor) é regravada a partir da que venceu, **original primeiro**, cada gravação com flush, de modo que a cópia que está mudando nunca é a única boa; depois de uma falha numa cópia não se mexe na outra. Falha ao regravar não impede a montagem (vai para o log, e o sistema segue com uma cópia boa); um bloco ruim nas duas cópias recusa a montagem de gravação (`EIO`), que `-f` força. A montagem só leitura não grava nada e não repara. O `vibefsdebug check` aponta cada cópia ruim, a divergência entre cópias válidas, o bloco ruim nas duas, a faixa fora de qualquer região ou em cima de outra estrutura, e a faixa no disco da região 0 quando há outro disco.
+
+**Travas.** Nenhuma trava nova: a descrição da faixa é lida na abertura e depois só se consulta, e os únicos que gravam um bloco crítico são o escritor do cache, que grava um bloco de cada vez, e o reparo da montagem, que roda antes de o cache existir; os dois nunca gravam o mesmo bloco ao mesmo tempo. Uma leitura que cruza com uma gravação em andamento vê o bloco velho, o novo ou uma cópia que não passa nas verificações, e em todos os casos a outra cópia está inteira. A ordem das travas (resumo, região, pendências, travas do cache) não muda, e o código crítico não pega nenhuma delas. O alocador não muda: a faixa está marcada em uso no mapa de bits e ele nunca a oferece.
+
 ### Espaço livre
 
 - Mapa de bits por região, 1 bit por 4 KiB. Tamanho fixo, fácil de verificar e de casar com o journal de blocos.
@@ -507,6 +529,7 @@ Cada passo é uma sequência de transações pequenas, com o progresso gravado n
 - Cada disco se apresenta sozinho: `fs_uuid`, nome, `dev_uuid`, índice e a lista de todos os membros.
 - Nada depende de caminho ou de ordem: os discos podem voltar como `sd` em vez de `wd`, em outra controladora, como iSCSI ou como arquivo de imagem.
 - Journal, subvolumes, propriedades e configuração do cluster ficam dentro do sistema de arquivos.
+- A segunda cópia dos metadados críticos da região 0 (R31) é achada pelo superbloco de qualquer disco, por disco e posição física, sem depender do mapa de regiões nem de caminhos.
 - `vibefsctl scan` lê todos os discos da máquina e lista os sistemas de arquivos encontrados, com discos presentes e faltando.
 - `mount -t vibefs NOME /mnt` funciona direto: o `mount_vibefs` faz a varredura em espaço de usuário e entrega a lista de discos ao kernel. Também aceita a lista explícita, por exemplo `-o dev=/dev/wd2,/dev/wd3`.
 
@@ -515,7 +538,7 @@ Cada passo é uma sequência de transações pequenas, com o progresso gravado n
 - Sem opção, a montagem é recusada.
 - Com `-o degraded`, monta só leitura, para resgate; leituras de regiões ausentes devolvem erro de E/S.
 - Disco que some com o sistema montado (R30): o erro persistente deixa o sistema só leitura, sem perder o que já está no disco. O estado, o disparo, a consulta e a volta ao normal estão em "Camada de operações". Quando o disco volta, o sistema é remontado: na fase 1, depois do `vibefsdebug check`; na fase 2, com o replay do journal.
-- O disco da região 0 não é indispensável: os metadados críticos dela têm cópia em outro disco (R31).
+- O disco da região 0 não é indispensável para abrir: os metadados críticos dela (mapa de regiões, tabela de dispositivos e inodes de sistema) têm cópia em outro disco (R31), e com `-o degraded` o sistema de arquivos abre e é descrito, só leitura. O que mora na própria região 0 (diretório raiz, tabela de subvolumes) dá erro de E/S enquanto o disco faltar. Faltando o disco da cópia, o da região 0 basta; faltando os dois, não há como abrir.
 
 ### Proteção multihost
 
@@ -630,7 +653,7 @@ Na montagem:
 2. Versão do formato desconhecida: recusa. Bit `incompat` não suportado: recusa. Bit `ro_compat` não suportado: só leitura.
 3. A montagem só leitura não grava nada: nem rótulos, nem batimento, nem metadados.
 4. Sistema sujo, montagem de gravação: com `MULTIHOST`, primeiro a conferência do batimento (ver "Proteção multihost"); depois, recusa com mensagem que sugere montar só leitura ou rodar `vibefsdebug check`. `-f` força.
-5. Grava os rótulos como sujos, com geração +1, data e contagem de montagens e a máquina que montou. Só então começam o batimento e o cache.
+5. Grava os rótulos como sujos, com geração +1, data e contagem de montagens e a máquina que montou. Só então começam o batimento e o cache. Na montagem de gravação, entre o batimento e o cache, regrava a cópia que perdeu de cada metadado crítico da região 0 (R31, "Cópia dupla dos metadados críticos da região 0").
 6. Se algo falha depois do passo 5, os rótulos voltam ao estado anterior, porque nenhum metadado foi gravado: limpo, ou sujo se a montagem foi forçada depois de uma queda.
 
 Na desmontagem: para a thread de gravação, grava o resumo de espaço livre e todos os blocos sujos (ordem de endereço, flush), libera os blocos pendentes do alocador e grava de novo (repetindo enquanto algum `sync` ainda soltar blocos), grava os rótulos limpos (geração +1, com o próximo valor do contador de gerações de inodes) e só então para o batimento. Se alguma escrita falha, ou se o alocador perdeu blocos ou deixou uma região pela metade durante a montagem, os rótulos ficam sujos e a desmontagem devolve o erro.
@@ -638,7 +661,7 @@ Na desmontagem: para a thread de gravação, grava o resumo de espaço livre e t
 Ordem de escrita:
 
 - Rótulos sujos, com flush, antes de qualquer metadado.
-- Blocos sujos em ordem de endereço, com flush ao fim de cada lote.
+- Blocos sujos em ordem de endereço, com flush ao fim de cada lote. Os blocos críticos da região 0 (R31) têm a sua própria ordem, dentro do lote: original, flush, segunda cópia, flush.
 - Rótulos limpos só depois de todos os blocos sujos e do flush.
 - Rótulos: primários de todos os discos, flush, reservas, flush. Cada disco mantém a sua parte própria do rótulo; a parte compartilhada é igual em todos.
 
@@ -752,14 +775,14 @@ DIO sem a trava exclusiva de escrita do inode: várias threads gravam em trechos
 | `newfs_vibefs` | Criar o sistema de arquivos |
 | `mount_vibefs` | Montar, com a varredura do R25 |
 | `vibefsctl` | `scan`, adicionar e remover disco, redimensionar, subvolumes, cluster e nós, freeze e thaw, recreate |
-| `vibefsdebug` | Inspecionar o formato e conferir o sistema de arquivos inteiro, sem gravar nada |
+| `vibefsdebug` | Inspecionar o formato e conferir o sistema de arquivos inteiro, sem gravar nada (só `critical -r` grava, e só as cópias dos metadados críticos) |
 | `fsck_vibefs` | Verificar e reparar (adiado) |
 | vibefsd | Daemon de gerência do cluster (fase 3): membros, quórum, eleição do mestre, cercamento |
 
 O `vibefsdebug` segue estas regras:
 
-- **Um comando por execução**, sem modo interativo: `vibefsdebug [-S setor] imagem... [comando [args]]`. Comandos: `summary` (padrão), `gpt`, `label [-b]`, `regions`, `region N`, `inode INO`, `block END [-x]`, `igroups N`, `subvols`, `devices`, `heartbeat`, `dir INO` e `check`.
-- **Sempre só leitura**: abre as imagens sem permissão de escrita.
+- **Um comando por execução**, sem modo interativo: `vibefsdebug [-S setor] imagem... [comando [args]]`. Comandos: `summary` (padrão), `gpt`, `label [-b]`, `regions`, `region N`, `inode INO`, `block END [-x]`, `igroups N`, `subvols`, `devices`, `heartbeat`, `dir INO`, `check` e `critical [-r]` (as duas cópias de cada metadado crítico da região 0 e o estado de cada uma; com `-r`, regrava a que perdeu, com o sistema de arquivos desmontado).
+- **Só leitura**: abre as imagens sem permissão de escrita, exceto em `critical -r`, o único comando que grava, e só as cópias dos metadados críticos.
 - **A lógica fica no núcleo**: leitura do sistema de arquivos montado a partir dos discos (`vibefs_fsread`), percurso e conferência de árvores B+ (`vibefs_btree`) e conferência completa (`vibefs_check`). A ferramenta só formata a saída. Assim o `fsck_vibefs` e o driver reaproveitam o mesmo código.
 - **Discos em qualquer ordem**, reconhecidos pelo `dev_uuid` do rótulo. `gpt` e `label` aceitam qualquer disco sozinho. Os demais comandos exigem todos os discos e, se faltar algum, dizem o índice e o UUID de cada um que falta.
 - **Saída em texto estável**, uma linha `campo: valor` por informação. Listas têm uma linha por item, com pares `chave=valor`. Não há saída JSON por enquanto.
@@ -771,8 +794,9 @@ O `check` confere, nesta ordem:
 2. Regiões: mapa, cabeçalhos e mapas de bits.
 3. Grupos de inodes: quais inodes estão em uso.
 4. Arquivos de sistema e as árvores de subvolumes e de órfãos.
-5. Diretórios, a partir da raiz de cada subvolume: formato do inode e das entradas, chaves em ordem crescente e dentro de cada nó, nomes sem `/` nem NUL, o hash de cada nome contra a chave, dois nomes iguais no mesmo hash, tipo da entrada contra o modo do inode, `i_parent` e `nlink` de cada diretório (2 mais o número de subdiretórios), subvolume do inode igual ao do diretório, `i_size` 0 e `i_blocks` igual ao número de nós da árvore.
-6. Totais: contagens de links, inodes sem nome e o mapa de bits de cada região contra os blocos que as estruturas usam.
+5. Cópia dos metadados críticos da região 0: onde está, se cabe numa região e não pisa em outra estrutura, as regras de posição do R31 e cada bloco crítico nas duas cópias (cópia ruim, cópias válidas que divergem, bloco ruim nas duas).
+6. Diretórios, a partir da raiz de cada subvolume: formato do inode e das entradas, chaves em ordem crescente e dentro de cada nó, nomes sem `/` nem NUL, o hash de cada nome contra a chave, dois nomes iguais no mesmo hash, tipo da entrada contra o modo do inode, `i_parent` e `nlink` de cada diretório (2 mais o número de subdiretórios), subvolume do inode igual ao do diretório, `i_size` 0 e `i_blocks` igual ao número de nós da árvore.
+7. Totais: contagens de links, inodes sem nome e o mapa de bits de cada região contra os blocos que as estruturas usam (a faixa da cópia conta como usada).
 
 Cada problema sai numa linha `problem:`, com endereços no formato `região:bloco` e inodes no formato `região:bloco.slot`. Os campos reservados são conferidos como zero.
 
@@ -951,6 +975,7 @@ O `make test` roda tudo, no build normal e no build com AddressSanitizer e Undef
 - testes unitários do núcleo contra arquivos de imagem;
 - `newfs_vibefs` e `vibefsdebug` pela linha de comando, com todos os comandos e códigos de saída;
 - matriz de formatos: bloco de dados de 4 KiB, 64 KiB, 1 MiB e 16 MiB contra regiões de 256 MiB, 1 GiB e 64 GiB, com um disco de setor 512 e com três discos de tamanhos diferentes e setor 4096 (última região parcial, disco com uma só região, disco pequeno). Cada sistema de arquivos passa pelo `check` do `vibefsdebug` sem nenhum problema, com os discos em qualquer ordem, e o resumo, o mapa de regiões, os GPTs e os rótulos têm de bater entre si. Combinações com menos de 64 blocos de dados por região têm de ser recusadas;
+- cópia dos metadados críticos da região 0 (R31): em imagens de uma região, de várias regiões num disco só e de dois e três discos, com bloco de dados de 4 e de 64 KiB, onde o `newfs` põe a cópia; cada bloco crítico e cada cópia danificados (byte trocado, zerado, ilegível), com leitura, `check`, montagem só leitura que não grava e montagem de gravação que repara; as duas cópias ruins; o bloco de inodes julgado inode por inode; versão maior vence e o original no empate; queda entre as duas gravações, gravação cortada e cópia rasgada em cada ponto, com o reparo que não toca na única cópia boa; a ordem de escritas e flushes entre discos; as cópias iguais depois de uma carga de verdade, com e sem queda; disco faltando (o da região 0, o da cópia, os dois); superbloco que aponta a cópia para lugar errado;
 - danos dirigidos, cada um com o problema esperado, e dano aleatório com semente fixa: sempre achado quando o checksum fica errado e, com o checksum refeito, nunca trava.
 
 O fuzzing com AFL++ ou libFuzzer fica para depois, fora do `make test`, que precisa ser determinístico e rodar em qualquer compilador.
@@ -1108,7 +1133,10 @@ O rótulo primário começa na posição física 16 (64 KiB); o de reserva, nos 
 | 472 | origem da cópia: data do `recreate` | data (16) |
 | 488 | `recreate` em andamento: `fs_uuid` pretendido | 16 |
 | 504 | `recreate` em andamento: nome pretendido | 32 |
-| 536 | reservado | 488 |
+| 536 | cópia dos metadados críticos da região 0 (R31): disco | u32 |
+| 540 | cópia: número de blocos de 4 KiB da faixa | u32 |
+| 544 | cópia: posição física do primeiro bloco da faixa nesse disco | u64 |
+| 552 | reservado | 472 |
 | 1024 | **parte própria do disco:** `dev_uuid` | 16 |
 | 1040 | índice do disco | u32 |
 | 1044 | setor lógico, em bytes | u32 |
@@ -1171,7 +1199,7 @@ Específico do cabeçalho: número do bloco da região coberto pelo primeiro bit
 
 Mapa de regiões, resumo de espaço livre, tabela de dispositivos, tabela de logs e tabela de nós são inodes de sistema cujos blocos de dados são vetores de entradas de tamanho fixo. Específico do cabeçalho: índice da primeira entrada do bloco (u32, offset 52), tamanho da entrada (u16, offset 56) e entradas por bloco (u16, offset 58). Entradas a partir do offset 64; uma entrada nunca atravessa blocos.
 
-Os blocos do mapa de regiões, e os nós de árvore de extents do seu inode, ficam sempre na região 0: é o que permite ler o mapa sem já ter o mapa.
+Os blocos do mapa de regiões, e os nós de árvore de extents do seu inode, ficam sempre na região 0: é o que permite ler o mapa sem já ter o mapa. O mapa de regiões e a tabela de dispositivos têm todos os extents dentro do próprio inode (até 14) e na região 0, o que permite descrevê-los a partir do bloco de inodes de sistema e copiá-los (R31).
 
 **Mapa de regiões** (32 bytes, 126 por bloco)
 
@@ -1331,4 +1359,4 @@ Segue o UEFI: MBR protetor com uma partição do tipo `0xEE`; cabeçalho primár
 
 ### A.16 Região 0 depois do `newfs` (informativo)
 
-Bloco 0, cabeçalho; blocos 1 em diante, mapa de bits; em seguida, um grupo de 64 inodes com os inodes de sistema e o diretório raiz do subvolume 0; depois, os dados dos arquivos de sistema. As posições não são fixas: tudo é encontrado pelas raízes do superbloco e pela tabela de subvolumes.
+Bloco 0, cabeçalho; blocos 1 em diante, mapa de bits; em seguida, um grupo de 64 inodes com os inodes de sistema e o diretório raiz do subvolume 0; depois, os dados dos arquivos de sistema. Nos últimos blocos da última região do último disco, a segunda cópia dos metadados críticos (bloco de inodes de sistema, mapa de regiões, tabela de dispositivos), marcada em uso no mapa de bits dessa região. As posições não são fixas: tudo é encontrado pelas raízes do superbloco e pela tabela de subvolumes.

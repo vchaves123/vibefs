@@ -484,7 +484,8 @@ static void
 sb_build(struct vibefs_sb *sb, const struct vibefs_mkfs_params *p,
     const vibefs_uuid_t *fs_uuid, const vibefs_uuid_t *meta_uuid,
     const struct r0_layout *l, unsigned ndevs, uint32_t nregions,
-    const struct vibefs_timespec *now)
+    const struct vibefs_timespec *now, unsigned crit_dev, uint64_t crit_pos,
+    uint32_t crit_blocks)
 {
 	memset(sb, 0, sizeof(*sb));
 	/* Own address: set by vibefs_label_write. Generation 1. */
@@ -514,6 +515,11 @@ sb_build(struct vibefs_sb *sb, const struct vibefs_mkfs_params *p,
 	vibefs_le64_set(&sb->sb_nodes, slot_ino(l, SLOT_NODES));
 	vibefs_le64_set(&sb->sb_heartbeat, slot_ino(l, SLOT_HB));
 
+	/* Second copy of the critical metadata of region 0 (R31). */
+	vibefs_le32_set(&sb->sb_crit_dev, crit_dev);
+	vibefs_le32_set(&sb->sb_crit_blocks, crit_blocks);
+	vibefs_le64_set(&sb->sb_crit_pos, crit_pos);
+
 	vibefs_le32_set(&sb->sb_state, VIBEFS_SB_CLEAN);
 	vibefs_le32_set(&sb->sb_ndisks, ndevs);
 	vibefs_le32_set(&sb->sb_nregions, nregions);
@@ -521,6 +527,31 @@ sb_build(struct vibefs_sb *sb, const struct vibefs_mkfs_params *p,
 	vibefs_le64_set(&sb->sb_inode_gen, 2);
 	vibefs_os_random(sb->sb_hash_seed, sizeof(sb->sb_hash_seed));
 	vibefs_time16_set(&sb->sb_write_time, now);
+}
+
+/*
+ * The second copy of the critical metadata: the block of system inodes,
+ * the blocks of the region map and those of the device table, in this
+ * order, as they are in meta (already sealed).
+ */
+static int
+write_crit(const struct r0_layout *l, const uint8_t *meta,
+    struct vibefs_dev *dev, uint64_t off)
+{
+#define BLK(b)	(meta + (size_t)((b) - l->start) * VIBEFS_META_SIZE)
+	int error;
+
+	error = vibefs_dev_write(dev, off, BLK(l->ig), VIBEFS_META_SIZE);
+	if (error == 0)
+		error = vibefs_dev_write(dev, off + VIBEFS_META_SIZE,
+		    BLK(l->rmap),
+		    (size_t)l->nrmap * VIBEFS_META_SIZE);
+	if (error == 0)
+		error = vibefs_dev_write(dev, off + (1 + (uint64_t)l->nrmap) *
+		    VIBEFS_META_SIZE, BLK(l->devs),
+		    (size_t)l->ndevs * VIBEFS_META_SIZE);
+#undef BLK
+	return error;
 }
 
 static int
@@ -548,6 +579,9 @@ vibefs_mkfs(const struct vibefs_mkfs_params *p,
 	size_t metabytes = 0;
 	uint64_t nregions = 0, k, pos, total = 0, nfree_all = 0, dpb;
 	uint32_t full, size, r, seed, nfree, largest;
+	uint32_t crit_n, crit_region, crit_start = 0, crit_size;
+	uint64_t crit_pos = 0;
+	unsigned crit_dev;
 	unsigned d;
 	int error;
 
@@ -593,6 +627,31 @@ vibefs_mkfs(const struct vibefs_mkfs_params *p,
 		    "system files", devs[0]->dv_name);
 		goto out;
 	}
+
+	/*
+	 * Second copy of the critical metadata (R31): the last blocks of
+	 * the last region of the last disk, so that it is on another disk
+	 * when there are two or more, and far from region 0 when there are
+	 * two or more regions. With a single region, it ends region 0.
+	 */
+	crit_n = 1 + l.nrmap + l.ndevs;
+	crit_dev = ndevs - 1;
+	crit_region = md[crit_dev].md_first_region +
+	    (uint32_t)md[crit_dev].md_nregions - 1;
+	crit_size = region_size(&md[crit_dev], md[crit_dev].md_nregions - 1,
+	    full);
+	if (crit_size < crit_n ||
+	    (crit_region == 0 ? DIV_UP((uint64_t)l.end, dpb) * dpb + dpb :
+	    1 + vibefs_bitmap_blocks(full)) > crit_size - crit_n) {
+		error = ENOSPC;
+		snprintf(msg, msglen, "%s: last region too small for the "
+		    "second copy of the critical metadata",
+		    devs[crit_dev]->dv_name);
+		goto out;
+	}
+	crit_start = crit_size - crit_n;
+	crit_pos = md[crit_dev].md_first_pos +
+	    (uint64_t)(md[crit_dev].md_nregions - 1) * full + crit_start;
 	metabytes = (size_t)(l.end - l.start) * VIBEFS_META_SIZE;
 	meta = vibefs_os_alloc(metabytes);
 	if (meta == NULL) {
@@ -644,13 +703,17 @@ vibefs_mkfs(const struct vibefs_mkfs_params *p,
 				snprintf(msg, msglen, "out of memory");
 				goto out;
 			}
-			if (r == 0) {
+			if (r == 0)
 				vibefs_region_img_mark(&ri, l.start,
 				    l.end - l.start);
+			if (r == crit_region)
+				vibefs_region_img_mark(&ri, crit_start,
+				    crit_n);
+			if (r == 0)
 				vibefs_region_img_finish(&ri, &meta_uuid,
 				    VIBEFS_INODE_GROUP - SLOT_USED,
 				    vibefs_baddr(0, l.igleaf));
-			} else
+			else
 				vibefs_region_img_finish(&ri, &meta_uuid, 0, 0);
 			vibefs_region_img_count(&ri, &nfree, &largest);
 			r0_account(meta, &l, r, d, size, pos, nfree,
@@ -674,6 +737,12 @@ vibefs_mkfs(const struct vibefs_mkfs_params *p,
 		io_fail(error, "write", devs[0], msg, msglen);
 		goto out;
 	}
+	error = write_crit(&l, meta, devs[crit_dev], md[crit_dev].md_part_off +
+	    crit_pos * VIBEFS_META_SIZE);
+	if (error != 0) {
+		io_fail(error, "write", devs[crit_dev], msg, msglen);
+		goto out;
+	}
 	for (d = 0; d < ndevs; d++) {
 		error = vibefs_dev_flush(devs[d]);
 		if (error != 0) {
@@ -684,7 +753,7 @@ vibefs_mkfs(const struct vibefs_mkfs_params *p,
 
 	/* Labels and GPT: with them, the devices hold a file system. */
 	sb_build(sb, p, &fs_uuid, &meta_uuid, &l, ndevs, (uint32_t)nregions,
-	    &now);
+	    &now, crit_dev, crit_pos, crit_n);
 	for (d = 0; d < ndevs; d++) {
 		sb->sb_dev_uuid = members[d].m_dev_uuid;
 		vibefs_le32_set(&sb->sb_dev_index, d);

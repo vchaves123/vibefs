@@ -33,7 +33,9 @@
  * Each device is treated as a whole disk: it gets a GPT with a single
  * Vibe FS partition, labels and regions. Regions are numbered in order
  * across the devices; region 0 is the first region of the first device
- * and holds the system inodes and the root directory (A.16).
+ * and holds the system inodes and the root directory (A.16). The second
+ * copy of its critical metadata (vibefs_crit.h, R31) is written at the
+ * end of the last region of the last device.
  */
 
 #ifndef VIBEFS_MKFS_H
