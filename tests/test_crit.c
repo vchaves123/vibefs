@@ -45,7 +45,15 @@
  *  - the order of writes and flushes across disks;
  *  - the copies kept equal by a real workload, also across a crash;
  *  - a disk missing: the one of region 0, the one of the copy;
- *  - a superblock that places the copy wrongly.
+ *  - a superblock that places the copy wrongly, or points to system
+ *    inodes that cannot be right; system inodes malformed with a right
+ *    checksum (every condition of the decoding on its own);
+ *  - a block with one copy unreadable and the other bad, and the errno
+ *    when neither can be read;
+ *  - the bounds of the disk-level access;
+ *  - system files in several extents (a description made by hand);
+ *  - the size at which mkfs refuses for lack of room for the copy, to
+ *    the block.
  */
 
 #include <errno.h>
@@ -1205,6 +1213,10 @@ t_degraded(const struct cfg *c)
 
 			CHECK(vibefs_crit_get(fs, 1, &cb) == 0);
 			CHECK(vibefs_fs_write(fs, cb.cb_addr, a) == ENXIO);
+			/* Original on the disk that is gone, the copy fails. */
+			damage(fs, 1, 1, DM_IOERR, -1);
+			CHECK(vibefs_fs_read(fs, cb.cb_addr, a) == EIO);
+			clear_ioerr();
 		}
 		vibefs_fs_close(fs);
 	}
@@ -1236,6 +1248,10 @@ t_degraded(const struct cfg *c)
 			loc(fs, 1, 0, &d0, &o0);
 			raw_read(d0, o0, r0);
 			CHECK(memcmp(r0, a, BS) == 0);
+			/* Copy on the disk that is gone, the original fails. */
+			damage(fs, 1, 0, DM_IOERR, -1);
+			CHECK(vibefs_fs_read(fs, cb.cb_addr, a) == EIO);
+			clear_ioerr();
 		}
 		vibefs_fs_close(fs);
 	}
@@ -1249,6 +1265,31 @@ t_degraded(const struct cfg *c)
 		    msg, sizeof(msg));
 		CHECK(error == ENXIO);
 		CHECK(strstr(msg, "second copy") != NULL);
+	}
+
+	/*
+	 * One disk gone and the block of inodes of the other unreadable:
+	 * the error is the one of the read, not "disk missing".
+	 */
+	for (k = 0; k < 2; k++) {
+		uint32_t d, gone = k == 0 ? full->fs_r0_dev : full->fs_crit.cr_dev;
+		uint64_t off;
+
+		for (j = 0, d = 0; d < (uint32_t)c->n; d++)
+			if (d != gone)
+				sub[j++] = ti.dev[d];
+		/* The other copy: the copy when the original's disk is gone. */
+		loc(full, 0, k == 0 ? 1 : 0, &d, &off);
+		wdev_set_read_fail(ti.w[d], 1, off, off + BS);
+		fs = NULL;
+		msg[0] = '\0';
+		error = vibefs_fs_open_flags(sub, j, VIBEFS_FS_DEGRADED, &fs,
+		    msg, sizeof(msg));
+		clear_ioerr();
+		CHECK(error == EIO);
+		CHECK(strstr(msg, "read failed") != NULL);
+		if (error == 0)
+			vibefs_fs_close(fs);
 	}
 	vibefs_fs_close(full);
 }
@@ -1421,6 +1462,594 @@ t_sb(const struct cfg *c)
 	}
 }
 
+/*
+ * A system inode that is malformed but whose checksum is right (both
+ * copies of the block of inodes rewritten): refused, and for the reason
+ * that is the right one.
+ */
+static void
+put_inodes(struct vibefs_fs *fs, const uint8_t *blk)
+{
+	uint32_t d;
+	uint64_t off;
+	int cp;
+
+	for (cp = 0; cp < 2; cp++) {
+		loc(fs, 0, cp, &d, &off);
+		raw_write(d, off, blk);
+	}
+}
+
+static void
+t_sysino(const struct cfg *c)
+{
+	static const char *const names[] = { "region map", "device table" };
+	struct vibefs_fs *fs, *f2;
+	uint8_t orig[BS], blk[BS];
+	uint64_t inos[2];
+	uint32_t full;
+	int k, v, cp, error;
+
+	(void)c;
+	CHECK(open_fs(&fs) == 0);
+	full = fs->fs_full;
+	inos[0] = vibefs_le64_get(&fs->fs_sb.sb_region_map);
+	inos[1] = vibefs_le64_get(&fs->fs_sb.sb_devices);
+	CHECK(vibefs_fs_read(fs, fs->fs_crit.cr_ino_addr, orig) == 0);
+
+	for (k = 0; k < 2; k++) {
+		for (v = 0; v < 14; v++) {
+			struct vibefs_inode *ino;
+			struct vibefs_extent *e;
+			const char *want = "is not in region 0";
+			uint64_t nb, a;
+
+			memcpy(blk, orig, BS);
+			ino = (struct vibefs_inode *)(void *)blk +
+			    vibefs_ino_slot(inos[k]);
+			e = &ino->i_u.ext.ie_ext[0];
+			nb = vibefs_le64_get(&ino->i_size) / BS;
+			a = vibefs_le64_get(&e->e_addr);
+			CHECK(ino->i_format == VIBEFS_IFMT_EXTENTS);
+			CHECK(vibefs_le16_get(&ino->i_u.ext.ie_count) == 1);
+			CHECK(vibefs_le64_get(&e->e_off) == 0);
+			CHECK(vibefs_le32_get(&e->e_len) == nb);
+			switch (v) {
+			case 0:		/* not a file with extents */
+				ino->i_format = VIBEFS_IFMT_EXTTREE;
+				want = "inode is not";
+				break;
+			case 1:		/* no extent */
+				vibefs_le16_set(&ino->i_u.ext.ie_count, 0);
+				want = "inode is not";
+				break;
+			case 2:		/* more than fit in the inode */
+				vibefs_le16_set(&ino->i_u.ext.ie_count,
+				    VIBEFS_CRIT_EXT_MAX + 1);
+				want = "inode is not";
+				break;
+			case 3:		/* empty */
+				vibefs_le64_set(&ino->i_size, 0);
+				want = "inode is not";
+				break;
+			case 4:		/* not a whole number of blocks */
+				vibefs_le64_set(&ino->i_size, nb * BS + 1);
+				want = "inode is not";
+				break;
+			case 5:		/* more blocks than a 32-bit count */
+				vibefs_le64_set(&ino->i_size,
+				    ((uint64_t)UINT32_MAX + 1) * BS);
+				want = "inode is not";
+				break;
+			case 6:		/* does not start at the start */
+				vibefs_le64_set(&e->e_off, 1);
+				break;
+			case 7:		/* empty extent */
+				vibefs_le32_set(&e->e_len, 0);
+				break;
+			case 8:		/* flags */
+				vibefs_le32_set(&e->e_flags, 1);
+				break;
+			case 9:		/* not in region 0 */
+				vibefs_le64_set(&e->e_addr, vibefs_baddr(1,
+				    vibefs_baddr_block(a)));
+				break;
+			case 10:	/* starts past the end of region 0 */
+				vibefs_le64_set(&e->e_addr, vibefs_baddr(0,
+				    full + 5));
+				break;
+			case 11:	/* starts inside, ends past the end */
+				vibefs_le64_set(&ino->i_size, 2 * BS);
+				vibefs_le64_set(&e->e_addr, vibefs_baddr(0,
+				    full - 1));
+				vibefs_le32_set(&e->e_len, 2);
+				break;
+			case 12:	/* longer than the file */
+				vibefs_le32_set(&e->e_len, (uint32_t)nb + 1);
+				break;
+			default:	/* shorter than the file */
+				vibefs_le64_set(&ino->i_size, (nb + 1) * BS);
+				want = "do not cover";
+				break;
+			}
+			vibefs_inode_seal(ino, fs->fs_seed);
+			put_inodes(fs, blk);
+
+			f2 = NULL;
+			msg[0] = '\0';
+			error = open_fs(&f2);
+			if (error != EBADMSG || strstr(msg, want) == NULL ||
+			    strstr(msg, names[k]) == NULL) {
+				fprintf(stderr, "sysino: %s variant %d: error %d, "
+				    "message \"%s\"\n", names[k], v, error, msg);
+				CHECK(0);
+			}
+			if (error == 0)
+				vibefs_fs_close(f2);
+		}
+		/* Damaged in both copies. */
+		for (cp = 0; cp < 2; cp++)
+			damage(fs, 0, cp, DM_ZERO, (int)vibefs_ino_slot(inos[k]));
+		f2 = NULL;
+		msg[0] = '\0';
+		error = open_fs(&f2);
+		CHECK(error == EBADMSG);
+		CHECK(strstr(msg, "damaged in both") != NULL);
+		CHECK(strstr(msg, names[k]) != NULL);
+		if (error == 0)
+			vibefs_fs_close(f2);
+		put_inodes(fs, orig);
+	}
+	vibefs_fs_close(fs);
+	CHECK(fs_problems() == 0);
+}
+
+/* A superblock that points to system inodes that cannot be right. */
+static void
+t_sbino(const struct cfg *c)
+{
+	struct vibefs_fs *fs;
+	uint64_t rino, dino;
+	uint32_t blk, full;
+	unsigned rs, ds;
+	int error;
+
+	CHECK(open_fs(&fs) == 0);
+	rino = vibefs_le64_get(&fs->fs_sb.sb_region_map);
+	dino = vibefs_le64_get(&fs->fs_sb.sb_devices);
+	full = fs->fs_full;
+	vibefs_fs_close(fs);
+	blk = vibefs_ino_block(rino);
+	rs = vibefs_ino_slot(rino);
+	ds = vibefs_ino_slot(dino);
+
+	tamper_reset();
+	tamper.rino = 0;
+	error = tamper_run(c, &fs);
+	CHECK(error == EBADMSG);
+	CHECK(strstr(msg, "region map: inode not in region 0") != NULL);
+
+	tamper_reset();
+	tamper.rino = vibefs_ino(1, blk, rs);
+	error = tamper_run(c, &fs);
+	CHECK(error == EBADMSG);
+	CHECK(strstr(msg, "region map: inode not in region 0") != NULL);
+
+	tamper_reset();
+	tamper.rino = vibefs_ino(0, full + 5, rs);
+	error = tamper_run(c, &fs);
+	CHECK(error == EBADMSG);
+	CHECK(strstr(msg, "region map: inode outside region 0") != NULL);
+
+	tamper_reset();
+	tamper.dino = 0;
+	error = tamper_run(c, &fs);
+	CHECK(error == EBADMSG);
+	CHECK(strstr(msg, "device table: inode not in region 0") != NULL);
+
+	tamper_reset();
+	tamper.dino = vibefs_ino(1, blk, ds);
+	error = tamper_run(c, &fs);
+	CHECK(error == EBADMSG);
+	CHECK(strstr(msg, "device table: inode not in region 0") != NULL);
+
+	/* In region 0 but not in the block of the other system inodes. */
+	tamper_reset();
+	tamper.dino = vibefs_ino(0, blk + 1, ds);
+	error = tamper_run(c, &fs);
+	CHECK(error == EBADMSG);
+	CHECK(strstr(msg, "not in the block of the system inodes") != NULL);
+	tamper_reset();
+	tamper.dino = vibefs_ino(0, full + 5, ds);
+	error = tamper_run(c, &fs);
+	CHECK(error == EBADMSG);
+	CHECK(strstr(msg, "not in the block of the system inodes") != NULL);
+}
+
+/*
+ * The copy on a disk that is gone is described by its member size: one
+ * that cannot even hold the labels is refused, not trusted.
+ */
+static void
+t_sbmember(const struct cfg *c)
+{
+	struct vibefs_dev *sub[TI_MAXDISKS];
+	struct vibefs_fs *fs;
+	uint32_t k, j, cd;
+	int error;
+
+	if (c->n < 2)
+		return;
+	cd = (uint32_t)c->n - 1;
+	for (k = 0, j = 0; k < (uint32_t)c->n; k++)
+		if (k != cd)
+			sub[j++] = ti.dev[k];
+	tamper_reset();
+	tamper.mdisk = cd;
+	tamper.msize = VIBEFS_LABEL_BLOCKS - 1;
+	timg_edit_labels_ex(&ti, tamper_fn, tamper_mfn);
+	fs = NULL;
+	msg[0] = '\0';
+	error = vibefs_fs_open_flags(sub, j, VIBEFS_FS_DEGRADED, &fs, msg,
+	    sizeof(msg));
+	CHECK(error == EBADMSG);
+	CHECK(strstr(msg, "does not fit") != NULL);
+	if (error == 0)
+		vibefs_fs_close(fs);
+}
+
+/*
+ * A block with one copy that cannot be read and the other bad is handed
+ * out as read (what could be), not as zeros and not as an error; the
+ * original wins when both can be read and neither is good.
+ */
+static void
+t_lost(const struct cfg *c)
+{
+	struct vibefs_fs *fs;
+	struct vibefs_crit_blk cb;
+	uint8_t got[BS], o[2][BS], fl[BS];
+	uint32_t i, d, idx[2];
+	uint64_t off;
+	int k, cp;
+
+	(void)c;
+	CHECK(open_fs(&fs) == 0);
+	idx[0] = 1;
+	idx[1] = vibefs_crit_count(fs) - 1;
+	for (k = 0; k < 2; k++) {
+		i = idx[k];
+		CHECK(vibefs_crit_get(fs, i, &cb) == 0);
+		raw_both(fs, i, o[0], o[1]);
+		for (cp = 0; cp < 2; cp++) {
+			/* Copy cp cannot be read, the other is flipped. */
+			damage(fs, i, cp, DM_IOERR, -1);
+			damage(fs, i, 1 - cp, DM_FLIP, -1);
+			loc(fs, i, 1 - cp, &d, &off);
+			raw_read(d, off, fl);
+			CHECK(memcmp(fl, o[1 - cp], BS) != 0);
+			CHECK(state_of(fs, i) == VIBEFS_CRIT_LOST);
+			memset(got, 0, BS);
+			CHECK(vibefs_fs_read(fs, cb.cb_addr, got) == 0);
+			if (memcmp(got, fl, BS) != 0) {
+				fprintf(stderr, "lost: block %u copy %d "
+				    "unreadable: wrong bytes\n", i, cp);
+				CHECK(0);
+			}
+			clear_ioerr();
+			raw_write(d, off, o[1 - cp]);
+			CHECK(state_of(fs, i) == VIBEFS_CRIT_OK);
+		}
+		/* Both can be read, neither is good: the original. */
+		damage(fs, i, 0, DM_FLIP, -1);
+		damage(fs, i, 1, DM_ZERO, -1);
+		loc(fs, i, 0, &d, &off);
+		raw_read(d, off, fl);
+		CHECK(memcmp(fl, o[0], BS) != 0);
+		CHECK(state_of(fs, i) == VIBEFS_CRIT_LOST);
+		CHECK(vibefs_fs_read(fs, cb.cb_addr, got) == 0);
+		CHECK(memcmp(got, fl, BS) == 0);
+		raw_write(d, off, o[0]);
+		loc(fs, i, 1, &d, &off);
+		raw_write(d, off, o[1]);
+	}
+	all_ok(fs, "lost");
+	vibefs_fs_close(fs);
+	CHECK(fs_problems() == 0);
+}
+
+/* The bounds of the disk-level access and the count of a description. */
+static void
+t_limits(const struct cfg *c)
+{
+	struct vibefs_fs *fs;
+	struct vibefs_crit_blk cb;
+	uint8_t b[BS];
+	uint64_t pb;
+	int on;
+
+	(void)c;
+	CHECK(open_fs(&fs) == 0);
+	memset(b, 0, BS);
+	CHECK(vibefs_fs_disk_read(fs, fs->fs_ndisks, 0, b) == EINVAL);
+	CHECK(vibefs_fs_disk_write(fs, fs->fs_ndisks, 0, b) == EINVAL);
+	CHECK(vibefs_fs_disk_flush(fs, fs->fs_ndisks) == EINVAL);
+	CHECK(vibefs_fs_disk_flush(fs, UINT32_MAX) == EINVAL);
+	pb = fs->fs_disks[0].fd_part_blocks;
+	CHECK(vibefs_fs_disk_read(fs, 0, pb, b) == EINVAL);
+	CHECK(vibefs_fs_disk_write(fs, 0, pb, b) == EINVAL);
+	CHECK(vibefs_fs_disk_read(fs, 0, UINT64_MAX, b) == EINVAL);
+	CHECK(vibefs_fs_disk_write(fs, 0, UINT64_MAX, b) == EINVAL);
+	CHECK(vibefs_fs_disk_read(fs, 0, pb - 1, b) == 0);
+	CHECK(vibefs_fs_disk_flush(fs, 0) == 0);
+
+	/* A description that is not valid counts nothing, gives nothing. */
+	CHECK(vibefs_crit_count(fs) > 0);
+	on = fs->fs_crit.cr_on;
+	fs->fs_crit.cr_on = 0;
+	CHECK(fs->fs_crit.cr_blocks > 0);
+	CHECK(vibefs_crit_count(fs) == 0);
+	CHECK(vibefs_crit_get(fs, 0, &cb) == EINVAL);
+	fs->fs_crit.cr_on = on;
+	CHECK(vibefs_crit_count(fs) == fs->fs_crit.cr_blocks);
+	vibefs_fs_close(fs);
+}
+
+static int
+is_crit(struct vibefs_fs *fs, vibefs_baddr_t addr)
+{
+	struct vibefs_crit_blk cb;
+	uint32_t i;
+
+	for (i = 0; i < vibefs_crit_count(fs); i++)
+		if (vibefs_crit_get(fs, i, &cb) == 0 && cb.cb_addr == addr)
+			return 1;
+	return 0;
+}
+
+/* The block next to a critical one, before and after, is not critical. */
+static void
+t_neighbours(const struct cfg *c)
+{
+	struct vibefs_fs *fs;
+	struct vibefs_crit_blk cb;
+	uint8_t b[BS];
+	uint32_t i;
+	int handled;
+
+	(void)c;
+	CHECK(open_fs(&fs) == 0);
+	for (i = 0; i < vibefs_crit_count(fs); i++) {
+		vibefs_baddr_t a[3];
+		int j;
+
+		CHECK(vibefs_crit_get(fs, i, &cb) == 0);
+		a[0] = cb.cb_addr - 1;
+		a[1] = cb.cb_addr;
+		a[2] = cb.cb_addr + 1;
+		for (j = 0; j < 3; j++) {
+			handled = -1;
+			(void)vibefs_crit_read(fs, a[j], b, &handled);
+			CHECK(handled == is_crit(fs, a[j]));
+		}
+	}
+	vibefs_fs_close(fs);
+}
+
+/*
+ * System files in more than one extent, which mkfs does not make yet:
+ * a description made by hand in an open file system. The region map is
+ * taken as 3 blocks, in two extents, the second at the block of the
+ * device table and starting at block 1 of the file; block 2 of the file
+ * is mapped by nothing.
+ */
+static void
+t_multiext(const struct cfg *c)
+{
+	struct vibefs_fs *fs;
+	struct vibefs_crit save, *cr;
+	struct vibefs_crit_blk cb;
+	vibefs_baddr_t arm, adev;
+	uint8_t pat[BS], sdev[BS], sarea[BS], got[BS], b[BS];
+	uint32_t d, i, n, cd, adev_idx;
+	uint64_t off, aoff;
+	int handled;
+
+	(void)c;
+	CHECK(open_fs(&fs) == 0);
+	cr = &fs->fs_crit;
+	save = *cr;
+	n = vibefs_crit_count(fs);
+	CHECK(n == 3);
+	CHECK(vibefs_crit_get(fs, 1, &cb) == 0);
+	arm = cb.cb_addr;
+	adev_idx = n - 1;
+	CHECK(vibefs_crit_get(fs, adev_idx, &cb) == 0);
+	adev = cb.cb_addr;
+	loc(fs, adev_idx, 0, &d, &off);
+	raw_read(d, off, sdev);
+	cd = cr->cr_dev;
+	aoff = fs->fs_disks[cd].fd_part_off + (cr->cr_pos + 2) * BS;
+	raw_read(cd, aoff, sarea);
+
+	cr->cr_blocks = 5;
+	cr->cr_file[VIBEFS_CRIT_RMAP].cf_nblocks = 3;
+	cr->cr_file[VIBEFS_CRIT_RMAP].cf_next = 2;
+	cr->cr_file[VIBEFS_CRIT_RMAP].cf_ext[0] = (struct vibefs_crit_ext)
+	    { 0, arm, 1 };
+	cr->cr_file[VIBEFS_CRIT_RMAP].cf_ext[1] = (struct vibefs_crit_ext)
+	    { 1, adev, 1 };
+	cr->cr_file[VIBEFS_CRIT_DEVS].cf_nblocks = 1;
+	cr->cr_file[VIBEFS_CRIT_DEVS].cf_next = 1;
+	cr->cr_file[VIBEFS_CRIT_DEVS].cf_ext[0] = (struct vibefs_crit_ext)
+	    { 0, adev, 1 };
+
+	CHECK(vibefs_crit_get(fs, 1, &cb) == 0);
+	CHECK(cb.cb_kind == VIBEFS_CRIT_K_RMAP && cb.cb_index == 0 &&
+	    cb.cb_mirror == 1 && cb.cb_addr == arm);
+	CHECK(vibefs_crit_get(fs, 2, &cb) == 0);
+	CHECK(cb.cb_kind == VIBEFS_CRIT_K_RMAP && cb.cb_index == 1 &&
+	    cb.cb_mirror == 2 && cb.cb_addr == adev);
+	/* Block 2 of the file is past the extents. */
+	CHECK(vibefs_crit_get(fs, 3, &cb) == EINVAL);
+	CHECK(vibefs_crit_get(fs, 4, &cb) == 0);
+	CHECK(cb.cb_kind == VIBEFS_CRIT_K_DEVS && cb.cb_index == 0 &&
+	    cb.cb_mirror == 4 && cb.cb_addr == adev);
+	CHECK(vibefs_crit_get(fs, 5, &cb) == EINVAL);
+
+	/* Neighbours of the extents are not critical. */
+	handled = -1;
+	(void)vibefs_crit_read(fs, arm - 1, b, &handled);
+	CHECK(handled == 0);
+	(void)vibefs_crit_read(fs, arm + 1, b, &handled);
+	CHECK(handled == 0);
+	(void)vibefs_crit_read(fs, adev - 1, b, &handled);
+	CHECK(handled == 0);
+	(void)vibefs_crit_read(fs, adev + 1, b, &handled);
+	CHECK(handled == 0);
+
+	/*
+	 * Writing the block of the second extent puts the copy where block
+	 * 1 of the region map goes: block 2 of the area.
+	 */
+	memset(pat, 0xc3, BS);
+	CHECK(vibefs_crit_write(fs, adev, pat, &handled) == 0);
+	CHECK(handled == 1);
+	raw_read(cd, aoff, got);
+	CHECK(memcmp(got, pat, BS) == 0);
+	raw_read(d, off, got);
+	CHECK(memcmp(got, pat, BS) == 0);
+	for (i = 0; i < n; i++) {
+		if (i == 2)
+			continue;
+		raw_read(cd, fs->fs_disks[cd].fd_part_off +
+		    (cr->cr_pos + i) * BS, got);
+		CHECK(memcmp(got, pat, BS) != 0);
+	}
+
+	/* Put everything back. */
+	*cr = save;
+	raw_write(cd, aoff, sarea);
+	raw_write(d, off, sdev);
+	all_ok(fs, "multiext");
+	vibefs_fs_close(fs);
+	CHECK(fs_problems() == 0);
+}
+
+/*
+ * The last region has to hold the second copy as well as what it holds
+ * anyway. With one region (region 0 is the last), the size is exactly
+ * what the system files, a data block and the copy need: the number of
+ * heartbeat slots moves the line one block at a time.
+ */
+#define DIV_UP(a, b)	(((a) + (b) - 1) / (b))
+
+static int
+edge_fits(uint64_t region, uint32_t full, uint64_t dpb, uint32_t hb,
+    int with_copy)
+{
+	/* The same plan as mkfs: header and bitmap, inode group, ... */
+	uint64_t end = 1 + vibefs_bitmap_blocks(full) +
+	    VIBEFS_INODE_GROUP_BLOCKS + 1 + 1 + 1 + 1 + 3 + hb;
+
+	return DIV_UP(end, dpb) * dpb + dpb + (with_copy ? 3 : 0) <= region;
+}
+
+static void
+edge_image(uint64_t size)
+{
+	const char *dir = getenv("TMPDIR");
+
+	timg_close(&ti);
+	if (dir == NULL || strlen(dir) > 100)
+		dir = "/tmp";
+	memset(&ti, 0, sizeof(ti));
+	ti.n = 1;
+	snprintf(ti.path[0], sizeof(ti.path[0]), "%s/vibefs-edge-%ld-0", dir,
+	    (long)getpid());
+	unlink(ti.path[0]);
+	CHECK(vibefs_user_image_create(ti.path[0], size) == 0);
+	ti.w[0] = wdev_open(ti.path[0], 512);
+	CHECK(ti.w[0] != NULL);
+	if (ti.w[0] == NULL)
+		exit(1);
+	ti.dev[0] = &ti.w[0]->w_dev;
+}
+
+static void
+t_mkfs_edge(unsigned dshift)
+{
+	struct vibefs_mkfs_params p;
+	struct vibefs_mkfs_result res;
+	struct vibefs_mkfs_disk md;
+	uint64_t mib, dpb = 1ull << (dshift - 12);
+	uint32_t full, hb, lo;
+	int sizes = 0, edges = 0;
+
+	memset(&ti, 0, sizeof(ti));
+	vibefs_mkfs_defaults(&p);
+	p.mp_name = "test";
+	p.mp_region_shift = 28;
+	p.mp_data_shift = dshift;
+	full = 1u << (p.mp_region_shift - VIBEFS_META_SHIFT);
+	for (mib = 2; mib <= 12; mib++) {
+		uint64_t region;
+
+		edge_image(mib * MIB);
+		if (vibefs_mkfs_layout(&p, ti.dev[0], &md, msg, sizeof(msg)) !=
+		    0 || md.md_nregions != 1)
+			continue;
+		region = md.md_last_blocks;
+		sizes++;
+		/* The largest number of slots that fits, by the formula. */
+		for (hb = 1; hb + 1 < VIBEFS_MKFS_HB_SLOTS_MAX &&
+		    edge_fits(region, full, dpb, hb + 1, 1); hb++)
+			;
+		if (!edge_fits(region, full, dpb, hb, 1) ||
+		    hb + 1 >= VIBEFS_MKFS_HB_SLOTS_MAX)
+			continue;	/* no line to test on this size */
+		edges++;
+		/* Every side of the line. */
+		for (lo = hb > 4 ? hb - 4 : 1; lo <= hb + 6; lo++) {
+			int fits = edge_fits(region, full, dpb, lo, 1), error;
+
+			edge_image(mib * MIB);
+			p.mp_hb_slots = lo;
+			memset(&res, 0, sizeof(res));
+			msg[0] = '\0';
+			error = vibefs_mkfs(&p, ti.dev, 1, &res, msg,
+			    sizeof(msg));
+			if (fits) {
+				if (error != 0)
+					fprintf(stderr, "edge: %u MiB, %u slots, "
+					    "should fit: %s\n", (unsigned)mib, lo,
+					    msg);
+				CHECK(error == 0);
+				if (error == 0) {
+					CHECK(res.mr_nregions == 1);
+					if (fs_problems() != 0)
+						fprintf(stderr, "edge: %u MiB, %u "
+						    "slots:\n%s", (unsigned)mib, lo,
+						    probs);
+					CHECK(fs_problems() == 0);
+				}
+			} else {
+				if (error != ENOSPC)
+					fprintf(stderr, "edge: %u MiB, %u slots, "
+					    "should not fit (error %d)\n",
+					    (unsigned)mib, lo, error);
+				CHECK(error == ENOSPC);
+				/* Fits without the copy: it is the copy. */
+				if (edge_fits(region, full, dpb, lo, 0))
+					CHECK(strstr(msg, "second copy") != NULL);
+			}
+		}
+	}
+	CHECK(sizes > 0);
+	CHECK(edges > 0);
+	timg_close(&ti);
+}
+
 static void
 run_cfg(const struct cfg *c)
 {
@@ -1464,6 +2093,34 @@ run_cfg(const struct cfg *c)
 	timg_make_ex(&ti, "crit", c->n, c->size, 0, c->dshift);
 	t_sb(c);
 	timg_close(&ti);
+
+	timg_make_ex(&ti, "crit", c->n, c->size, 0, c->dshift);
+	t_sbino(c);
+	timg_close(&ti);
+
+	timg_make_ex(&ti, "crit", c->n, c->size, 0, c->dshift);
+	t_sbmember(c);
+	timg_close(&ti);
+
+	timg_make_ex(&ti, "crit", c->n, c->size, 0, c->dshift);
+	t_sysino(c);
+	timg_close(&ti);
+
+	timg_make_ex(&ti, "crit", c->n, c->size, 0, c->dshift);
+	t_lost(c);
+	timg_close(&ti);
+
+	timg_make_ex(&ti, "crit", c->n, c->size, 0, c->dshift);
+	t_limits(c);
+	timg_close(&ti);
+
+	timg_make_ex(&ti, "crit", c->n, c->size, 0, c->dshift);
+	t_neighbours(c);
+	timg_close(&ti);
+
+	timg_make_ex(&ti, "crit", c->n, c->size, 0, c->dshift);
+	t_multiext(c);
+	timg_close(&ti);
 }
 
 int
@@ -1474,5 +2131,7 @@ main(void)
 	vibefs_user_log_level = -1;
 	for (i = 0; i < NCFG; i++)
 		run_cfg(&cfgs[i]);
+	t_mkfs_edge(12);
+	t_mkfs_edge(16);
 	return TEST_DONE("test_crit");
 }
