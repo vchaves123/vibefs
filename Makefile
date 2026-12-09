@@ -262,6 +262,14 @@ $(BUILD)/fsx_vibefs: tests/fuse/fsx.c
 	    $(VFS_LDFLAGS) $(LDFLAGS) $(LIBS)
 	$(SANMARK) $@
 
+$(BUILD)/test_fusedrv: tests/test_fusedrv.c $(FUSE_HDRS) $(FUSE_SRCS) $(TEST_DEPS)
+	@mkdir -p $(BUILD)
+	$(CC) $(VFS_CFLAGS) -D_GNU_SOURCE -Ios/fuse $(CFLAGS) \
+	    `pkg-config --cflags fuse3` \
+	    -o $@ tests/test_fusedrv.c $(FUSE_SRCS) $(LIB_SRCS) \
+	    $(VFS_LDFLAGS) $(LDFLAGS) $(LIBS)
+	$(SANMARK) $@
+
 $(BUILD)/stress_vibefs: tests/fuse/stress.c
 	@mkdir -p $(BUILD)
 	$(CC) $(VFS_CFLAGS) $(CFLAGS) -o $@ tests/fuse/stress.c \
@@ -270,8 +278,10 @@ $(BUILD)/stress_vibefs: tests/fuse/stress.c
 
 fuse: $(FUSE_PROGS)
 
-# One build directory's FUSE test: needs newfs_vibefs and vibefsdebug too.
-fuse-check: $(TOOL_PROGS) $(FUSE_PROGS)
+# One build directory's FUSE tests: the operations called directly (no
+# kernel), then the mounted file system (needs newfs_vibefs and vibefsdebug).
+fuse-check: $(TOOL_PROGS) $(FUSE_PROGS) $(BUILD)/test_fusedrv
+	@./$(BUILD)/test_fusedrv || { echo "FAIL: $(BUILD)/test_fusedrv"; exit 1; }
 	@sh tests/test_fuse.sh $(BUILD) || { echo "FAIL: test_fuse.sh $(BUILD)"; exit 1; }
 
 test-fuse:

@@ -54,9 +54,20 @@
  * Export mode (the hook for NFS). A kernel that exports the file system
  * may ask for a node id it has never been given, found in a file handle
  * (and then does a lookup of "." in it to get the count). In export mode
- * vibefs_ftab_get makes the node from the inode number
- * (vibefs_vfs_vget), with count 0, and the lookup that follows counts it.
- * Without export mode an unknown id is ESTALE.
+ * vibefs_ftab_get makes the inode from the inode number (vibefs_vfs_vget)
+ * and gives it to the request, without putting it in the table: the
+ * kernel sends no forget for a node it has not counted, so a node made
+ * here would hold the inode (and the space of a file removed meanwhile)
+ * until the unmount. The lookup of "." that follows, when the handle is
+ * good, adopts the inode and counts it. Without export mode an unknown id
+ * is ESTALE.
+ *
+ * Memory for a node. A request that changes the file system (mkdir,
+ * create, link and the like) must not fail with ENOMEM after the change
+ * is made: the caller would see an error for an operation that happened.
+ * It reserves the memory of the node first (vibefs_fnode_reserve) and
+ * hands it to vibefs_ftab_adopt, which can then only fail with EOVERFLOW,
+ * which needs 2^64 lookups of one node.
  */
 
 #ifndef VIBEFS_FNODE_H
@@ -69,6 +80,7 @@
 #define VIBEFS_FUSE_ROOT_ID	1
 
 struct vibefs_ftab;
+struct fnode;
 
 /*
  * Makes the table of a mounted file system, with the root node (count
@@ -86,20 +98,32 @@ int	vibefs_ftab_create(struct vibefs_vfs *v, int export_mode,
 int	vibefs_ftab_destroy(struct vibefs_ftab *t);
 
 /*
+ * Memory for one node, taken before the operation that makes the file
+ * (NULL if there is none). vibefs_fnode_release gives it back if the
+ * operation failed and the node is not needed.
+ */
+struct fnode *vibefs_fnode_reserve(void);
+void	vibefs_fnode_release(struct fnode *spare);
+
+/*
  * The node id of a file the kernel is told about: counts one more lookup
  * of it. The reference in ic is taken over in every case: it becomes the
- * one of the table, or is put at once when the node is there already.
- * ENOMEM (the reference is put) or EOVERFLOW (the count of a node would
- * pass 2^64 - 1; the reference is put).
+ * one of the table, or is put at once when the node is there already. The
+ * memory of the node is spare, from vibefs_fnode_reserve, which is taken
+ * over in every case too (used, or freed); with spare NULL the memory is
+ * allocated here and the call can fail with ENOMEM (the reference is
+ * put). With a spare the only error is EOVERFLOW (the count of a node
+ * would pass 2^64 - 1; the reference is put).
  */
 int	vibefs_ftab_adopt(struct vibefs_ftab *t, struct vibefs_ic *ic,
-	    uint64_t *nodeidp);
+	    struct fnode *spare, uint64_t *nodeidp);
 
 /*
  * The inode of a node id, with a reference that the caller gives back
  * with vibefs_vfs_put. ESTALE for an id that is not in the table (a
  * node the kernel forgot, or an invented one), or in export mode what
- * vibefs_vfs_vget says (ENOENT: no such inode).
+ * vibefs_vfs_vget says (ENOENT: no such inode), or ESTALE when it gives
+ * another inode than the one asked for.
  */
 int	vibefs_ftab_get(struct vibefs_ftab *t, uint64_t nodeid,
 	    struct vibefs_ic **icp);
@@ -118,5 +142,15 @@ uint64_t vibefs_ftab_nodeid(const struct vibefs_ftab *t, vibefs_ino_t ino);
 unsigned vibefs_ftab_count(struct vibefs_ftab *t);
 /* The count of a node, 0 if it is not there. */
 uint64_t vibefs_ftab_lookups(struct vibefs_ftab *t, uint64_t nodeid);
+
+/*
+ * For the tests: sets the count of a node (to reach the overflow check),
+ * and the function that gives the inode of a number in export mode.
+ */
+void	vibefs_ftab_set_lookups(struct vibefs_ftab *t, uint64_t nodeid,
+	    uint64_t count);
+typedef int (*vibefs_ftab_vget_fn)(struct vibefs_vfs *v, vibefs_ino_t ino,
+	    struct vibefs_ic **np);
+void	vibefs_ftab_set_vget(struct vibefs_ftab *t, vibefs_ftab_vget_fn fn);
 
 #endif /* !VIBEFS_FNODE_H */

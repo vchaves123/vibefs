@@ -44,6 +44,7 @@
 
 int vibefs_user_log_level = VIBEFS_LOG_INFO;
 void (*vibefs_user_log_hook)(int level, const char *msg);
+long vibefs_user_alloc_fail_after = -1;
 
 /* A failing lock call is a bug in the caller: stop right there. */
 static void
@@ -58,6 +59,9 @@ check(int error, const char *what)
 void *
 vibefs_os_alloc(size_t size)
 {
+	if (vibefs_user_alloc_fail_after >= 0 &&
+	    vibefs_user_alloc_fail_after-- == 0)
+		return NULL;
 	return calloc(1, size);
 }
 

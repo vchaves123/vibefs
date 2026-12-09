@@ -47,6 +47,13 @@ extern int vibefs_user_log_level;
  * thread.
  */
 extern void (*vibefs_user_log_hook)(int level, const char *msg);
+/*
+ * For the tests of out-of-memory paths: when >= 0, the call of
+ * vibefs_os_alloc after that many successful ones returns NULL once, and
+ * the counter goes back to -1. Set it only while one thread is running;
+ * with -1 (the default) vibefs_os_alloc only reads it.
+ */
+extern long vibefs_user_alloc_fail_after;
 
 /* vibefs_user_dev_open flags */
 #define VIBEFS_USER_RDONLY	0x1

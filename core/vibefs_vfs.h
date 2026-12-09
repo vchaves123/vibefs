@@ -420,6 +420,19 @@ int	vibefs_vfs_readdir(struct vibefs_vfs *v, const struct vibefs_cred *cr,
  */
 int	vibefs_vfs_open(struct vibefs_vfs *v, const struct vibefs_cred *cr,
 	    struct vibefs_ic *node, unsigned oflags, struct vibefs_vfile **fp);
+/*
+ * Memory for an open file taken ahead, so that opening the file that was
+ * just made cannot fail for lack of memory once the file exists. Reserve
+ * gives NULL when there is none; vibefs_vfs_open_reserved is
+ * vibefs_vfs_open with that memory, which it takes over in every case
+ * (used, or freed when the open fails); release gives it back unused.
+ */
+struct vibefs_vfile *vibefs_vfs_vfile_reserve(void);
+void	vibefs_vfs_vfile_release(struct vibefs_vfile *spare);
+int	vibefs_vfs_open_reserved(struct vibefs_vfs *v,
+	    const struct vibefs_cred *cr, struct vibefs_ic *node,
+	    unsigned oflags, struct vibefs_vfile *spare,
+	    struct vibefs_vfile **fp);
 /* Closes; the file is deleted now if it was deleted and this was the last use. */
 int	vibefs_vfs_close(struct vibefs_vfs *v, struct vibefs_vfile *f);
 struct vibefs_ic *vibefs_vfs_file_node(struct vibefs_vfile *f);
