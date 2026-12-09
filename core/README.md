@@ -12,3 +12,8 @@ Diretórios (`lookup`, criar arquivo, diretório, link simbólico e dispositivo,
 `link`, `unlink`, `rmdir`, `rename`, `readdir` com cookies estáveis) sobre os
 inodes: `vibefs_dir.h` e `vibefs_dir.c`. Uma trava de nomes por montagem
 (`ix_nslock`) serializa as alterações.
+
+Operações para os clientes do núcleo (NetBSD, `rump_vibefs`, FUSE), com
+credenciais e permissões POSIX, arquivos abertos, identificadores NFS,
+`statvfs` e o estado só leitura de um disco que sai (R30): `vibefs_vfs.h`
+(interface e regras) e `vibefs_vfs.c`.

@@ -897,6 +897,156 @@ test_get_impossible(void)
 	timg_close(&ti);
 }
 
+/*
+ * vibefs_ic_modify and vibefs_ic_truncate_modify: what the decision gets
+ * to see, what it can refuse, and in what order things are stored.
+ */
+struct mod_arg {
+	int		err;		/* fn returns this */
+	unsigned	mask;
+	uint32_t	uid;
+	struct vibefs_timespec at, mt;
+	int		calls;
+	uint64_t	seen_size;
+};
+
+static int
+mod_fn(void *arg, const struct vibefs_iattr *cur, unsigned *mask,
+    struct vibefs_iattr *next)
+{
+	struct mod_arg *x = arg;
+
+	x->calls++;
+	x->seen_size = cur->ia_size;
+	if (x->err != 0)
+		return x->err;
+	*mask = x->mask;
+	next->ia_uid = x->uid;
+	next->ia_atime = x->at;
+	next->ia_mtime = x->mt;
+	return 0;
+}
+
+static int
+ts_equal(const struct vibefs_timespec *a, const struct vibefs_timespec *b)
+{
+	return a->ts_sec == b->ts_sec && a->ts_nsec == b->ts_nsec;
+}
+
+static void
+test_modify(void)
+{
+	struct vibefs_mount *m;
+	struct vibefs_ic *ic, *dir;
+	struct vibefs_iattr a, b;
+	struct mod_arg x;
+	uint8_t buf[300], rb[300];
+	uint64_t off = 99;
+	size_t done;
+	unsigned i;
+
+	timg_make(&ti, "ino-modify", 1, 600 * MIB, 0);
+	CHECK(mnt(0, &m) == 0);
+	if (m == NULL) {
+		timg_close(&ti);
+		return;
+	}
+	ic = mkf(m);
+	for (i = 0; i < sizeof(buf); i++)
+		buf[i] = (uint8_t)(i * 7 + 1);
+	/* Appends go where the end is, one after the other. */
+	CHECK(vibefs_ic_append(ic, buf, 100, &done, &off) == 0 && done == 100 &&
+	    off == 0);
+	CHECK(vibefs_ic_append(ic, buf + 100, 200, &done, &off) == 0 &&
+	    done == 200 && off == 100);
+	CHECK(vibefs_ic_append(ic, buf, 0, &done, NULL) == 0 && done == 0);
+	CHECK(vibefs_ic_append(ic, buf, 1, &done, NULL) == 0 && done == 1);
+	vibefs_ic_getattr(ic, &a);
+	CHECK(a.ia_size == 301);
+	CHECK(vibefs_ic_read(ic, 0, rb, sizeof(rb), &done) == 0 &&
+	    done == sizeof(rb) && memcmp(rb, buf, sizeof(rb)) == 0);
+	CHECK(vibefs_ic_read(ic, 300, rb, 10, &done) == 0 && done == 1 &&
+	    rb[0] == buf[0]);
+
+	/* A decision that changes nothing leaves the inode, ctime too. */
+	memset(&x, 0, sizeof(x));
+	vibefs_ic_getattr(ic, &a);
+	CHECK(vibefs_ic_modify(ic, mod_fn, &x) == 0 && x.calls == 1);
+	vibefs_ic_getattr(ic, &b);
+	CHECK(memcmp(&a, &b, sizeof(a)) == 0);
+	CHECK(x.seen_size == 301);
+	/* A refusal is returned and nothing changes. */
+	x.err = EPERM;
+	x.mask = VIBEFS_IA_UID;
+	x.uid = 77;
+	CHECK(vibefs_ic_modify(ic, mod_fn, &x) == EPERM && x.calls == 2);
+	vibefs_ic_getattr(ic, &b);
+	CHECK(memcmp(&a, &b, sizeof(a)) == 0);
+	/* A change: the field and the ctime. */
+	x.err = 0;
+	CHECK(vibefs_ic_modify(ic, mod_fn, &x) == 0);
+	vibefs_ic_getattr(ic, &b);
+	CHECK(b.ia_uid == 77 && b.ia_gid == a.ia_gid && b.ia_size == 301);
+	CHECK(b.ia_ctime.ts_sec > a.ia_ctime.ts_sec ||
+	    b.ia_ctime.ts_nsec > a.ia_ctime.ts_nsec);
+
+	/* Truncation with a decision: it runs first, and can refuse. */
+	memset(&x, 0, sizeof(x));
+	x.err = EACCES;
+	x.mask = VIBEFS_IA_UID;
+	x.uid = 5;
+	CHECK(vibefs_ic_truncate_modify(ic, 10, mod_fn, &x) == EACCES &&
+	    x.calls == 1 && x.seen_size == 301);
+	vibefs_ic_getattr(ic, &b);
+	CHECK(b.ia_size == 301 && b.ia_uid == 77);
+	/* A size that cannot be set: the decision is not applied either. */
+	x.err = 0;
+	CHECK(vibefs_ic_truncate_modify(ic, (uint64_t)INT64_MAX + 1, mod_fn,
+	    &x) == EFBIG);
+	vibefs_ic_getattr(ic, &b);
+	CHECK(b.ia_size == 301 && b.ia_uid == 77);
+	/* The ordinary case: attributes and size, times as given. */
+	x.mask = VIBEFS_IA_UID | VIBEFS_IA_ATIME | VIBEFS_IA_MTIME;
+	x.at.ts_sec = 1234;
+	x.at.ts_nsec = 5;
+	x.mt.ts_sec = 5678;
+	x.mt.ts_nsec = 999999999;
+	CHECK(vibefs_ic_truncate_modify(ic, 10, mod_fn, &x) == 0);
+	CHECK(x.seen_size == 301);
+	vibefs_ic_getattr(ic, &b);
+	CHECK(b.ia_size == 10 && b.ia_uid == 5);
+	CHECK(ts_equal(&b.ia_atime, &x.at) && ts_equal(&b.ia_mtime, &x.mt));
+	CHECK(b.ia_ctime.ts_sec > 1600000000);
+	CHECK(vibefs_ic_read(ic, 0, rb, sizeof(rb), &done) == 0 && done == 10 &&
+	    memcmp(rb, buf, 10) == 0);
+	/* Without times of its own the truncation sets mtime and ctime. */
+	x.mask = VIBEFS_IA_UID;
+	x.uid = 6;
+	CHECK(vibefs_ic_truncate_modify(ic, 4096 * 3, mod_fn, &x) == 0);
+	vibefs_ic_getattr(ic, &b);
+	CHECK(b.ia_size == 4096 * 3 && b.ia_uid == 6);
+	CHECK(b.ia_mtime.ts_sec > 1600000000);
+	/* No change at all: the size alone. */
+	x.mask = 0;
+	CHECK(vibefs_ic_truncate_modify(ic, 20, mod_fn, &x) == 0);
+	vibefs_ic_getattr(ic, &b);
+	CHECK(b.ia_size == 20 && b.ia_uid == 6);
+	/* Same size: nothing is cut. */
+	CHECK(vibefs_ic_truncate_modify(ic, 20, mod_fn, &x) == 0);
+	/* Only files take a size: nothing of the decision is applied. */
+	dir = mkf_ex(m, VIBEFS_S_IFDIR | 0755, 2);
+	x.mask = VIBEFS_IA_UID;
+	x.uid = 9;
+	vibefs_ic_getattr(dir, &a);
+	CHECK(vibefs_ic_truncate_modify(dir, 0, mod_fn, &x) == EISDIR);
+	vibefs_ic_getattr(dir, &b);
+	CHECK(memcmp(&a, &b, sizeof(a)) == 0);
+	CHECK(vibefs_ic_put(dir) == 0);
+	CHECK(vibefs_ic_put(ic) == 0);
+	CHECK(vibefs_unmount(m) == 0);
+	timg_close(&ti);
+}
+
 /* A read-only mount: reads work, every change is refused. */
 static void
 test_readonly(void)
@@ -936,6 +1086,15 @@ test_readonly(void)
 		CHECK(vibefs_ic_fallocate(ic, 0, 10, 0) == EROFS);
 		CHECK(vibefs_ic_setattr(ic, VIBEFS_IA_UID, &a) == EROFS);
 		CHECK(vibefs_ic_touch(ic, VIBEFS_IC_ATIME) == EROFS);
+		{
+			struct mod_arg x;
+
+			memset(&x, 0, sizeof(x));
+			CHECK(vibefs_ic_modify(ic, mod_fn, &x) == EROFS);
+			CHECK(vibefs_ic_truncate_modify(ic, 0, mod_fn, &x) ==
+			    EROFS);
+			CHECK(x.calls == 0);
+		}
 		CHECK(vibefs_ic_orphan(ic) == EROFS);
 		CHECK(vibefs_orphans_reap(m->mnt_ictx, &n) == EROFS);
 		memset(&cr, 0, sizeof(cr));
@@ -3480,6 +3639,7 @@ main(void)
 	test_basic();
 	test_get_errors();
 	test_get_impossible();
+	test_modify();
 	test_readonly();
 	test_readonly_orphan();
 	test_inline();
