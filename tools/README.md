@@ -1,7 +1,7 @@
 # tools/
 
 Ferramentas de usuário: `newfs_vibefs` (criar), `vibefsdebug` (inspecionar
-e conferir) e, mais tarde, `mount_vibefs`, `vibefsctl` e `fsck_vibefs`.
+e conferir) `mount_vibefs` (Linux, FUSE) e, mais tarde, `vibefsctl` e `fsck_vibefs`.
 
 Todas são geradas em `build/` por `make`.
 
@@ -36,3 +36,9 @@ com o sistema de arquivos desmontado) regrava a que perdeu.
 `build/vibefsdebug` sem argumentos lista os comandos. Código de saída: 0
 sucesso, 1 o `check` achou problemas, 2 erro de uso, de E/S ou nenhum
 rótulo legível.
+
+## mount_vibefs (Linux)
+
+    build/mount_vibefs [-dfhr] [-o opções] disco... ponto
+
+Gerado por `make fuse` (precisa de libfuse 3 e `pkg-config`), não por `make`. Monta uma ou várias imagens (em qualquer ordem) por FUSE, como daemon; `-f` fica em primeiro plano. Opções: `ro`, `degraded`, `force`, `noatime`, `relatime`, `allow_other`, `foreground`, `debug` e outras (ver `-h` e `docs/arquitetura.md`, "Driver FUSE"). Desmonta com `fusermount3 -u ponto` ou com `SIGTERM`/`SIGINT`/`SIGHUP` no daemon. Código de saída: 0 sucesso, 1 erro de montagem, 2 uso.

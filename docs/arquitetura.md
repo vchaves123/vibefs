@@ -730,7 +730,7 @@ DIO sem a trava exclusiva de escrita do inode: várias threads gravam em trechos
 
 **Ordem das verificações.** Nas operações de nome: montagem só leitura ou com disco falho (`EROFS`) → tipo do diretório (`ENOTDIR`) → escrita e busca no diretório (`EACCES`) → flags do diretório e do arquivo (`EPERM`) → bit sticky (`EPERM`) → o que a camada de diretórios diz (`EINVAL`, `ENAMETOOLONG`, `EEXIST`, `ENOENT`, `EISDIR`, `ENOTDIR`, `ENOTEMPTY`, `EMLINK`, `EXDEV`). Para que o teste do sticky e das flags valha para o arquivo que de fato é removido ou substituído, `unlink`, `rmdir` e `rename` o fazem dentro da camada de diretórios, sob `ix_nslock`, por uma função de guarda (`vibefs_dir_unlink_g`, `vibefs_dir_rmdir_g`, `vibefs_dir_rename_g`): a guarda roda depois de achar o nome e o tipo e antes do resto, e as versões sem `_g` passam guarda nula. Sem isso, outra thread poderia trocar o arquivo entre o teste e a remoção.
 
-- `rename`: escrita e busca nos dois diretórios; `EPERM` se o diretório de origem, o arquivo movido ou o destino é imutável ou só-acréscimo, ou se o diretório de destino é imutável (só-acréscimo no destino aceita novos nomes, mas não substituição); sticky na origem e no destino substituído; diretório que muda de pai precisa de escrita nele mesmo (o `..` é reescrito). Depois vêm `EINVAL` (para dentro de si mesmo), `ENOTDIR`, `EISDIR` e `ENOTEMPTY`. Renomear para outro nome do mesmo arquivo não faz nada e dá sucesso.
+- `rename`: escrita e busca nos dois diretórios; `EPERM` se o diretório de origem, o arquivo movido ou o destino é imutável ou só-acréscimo, ou se o diretório de destino é imutável (só-acréscimo no destino aceita novos nomes, mas não substituição); sticky na origem e no destino substituído; diretório que muda de pai precisa de escrita nele mesmo (o `..` é reescrito). Depois vêm `EINVAL` (para dentro de si mesmo), `ENOTDIR`, `EISDIR` e `ENOTEMPTY`. Renomear para outro nome do mesmo arquivo não faz nada e dá sucesso (menos com `NOREPLACE`, abaixo).
 - `link`: `EPERM` para diretório, arquivo imutável ou só-acréscimo, e diretório imutável.
 - Criação: dono é o do chamador; o grupo é o do chamador, ou o do diretório se ele tem setgid (ou com a opção `VIBEFS_VFS_BSDGROUPS`); diretório novo em diretório setgid herda o setgid; o setgid sai do modo se o criador não é superusuário nem está no grupo do arquivo; a flag `CIO` do diretório é herdada. Nada se cria em diretório imutável; em só-acréscimo se acrescenta. `mknod` aceita arquivo comum, FIFO e socket; dispositivo só para o superusuário (`EPERM`); outros tipos `EINVAL`.
 
@@ -761,6 +761,49 @@ DIO sem a trava exclusiva de escrita do inode: várias threads gravam em trechos
 - Volta ao normal: nada é gravado no disco sobre o estado, e a remontagem começa limpa. Se a desmontagem não conseguiu gravar (devolve o erro, e a camada é liberada de qualquer forma), os rótulos ficam sujos: a montagem de gravação exige o `vibefsdebug check` e `-f` (ver "Montagem e desmontagem"), e a só leitura funciona. O que um `sync` confirmou antes da falha está no disco depois da remontagem.
 - A camada de SO deve, ao receber `EROFS` de operação sobre montagem de gravação, devolver o erro ao chamador sem tentar de novo, e não tentar remontar sozinha.
 
+**Acréscimos feitos para o driver FUSE.**
+
+- `vibefs_vfs_seek` (`SEEK_DATA` e `SEEK_HOLE`, sobre `vibefs_ic_seek` em `vibefs_file.c`): extent não escrito conta como dado (foi alocado), extent além do fim do arquivo não é dado, arquivo inline é todo dado, e o fim do arquivo é um buraco. Sem resposta (deslocamento no fim ou além, ou sem mais dados), a camada devolve `ENXIO` sem tratá-lo como falha de disco (o `ENXIO` de `done()` dispara o R30; este é o `ENXIO` do POSIX para `lseek`).
+- `vibefs_vfs_rename2` com `VIBEFS_RENAME_NOREPLACE`: `EEXIST` se o destino existe, mesmo sendo o mesmo arquivo ou o mesmo nome (como o Linux). A flag é testada na camada de diretórios (`vibefs_dir_rename_gf`), depois de achar o destino e antes do atalho "mesmo arquivo" e da guarda; `vibefs_dir_rename_g` passa flags 0. `VIBEFS_RENAME_EXCHANGE` e qualquer outra flag dão `EINVAL`, antes de qualquer outra verificação.
+- `vibefs_vfs_fsetattr`: `setattr` por um arquivo aberto, como o `ftruncate`. Um corte feito por um arquivo aberto para escrita não pede permissão de escrita de novo (o `open` já a conferiu); é o que permite `open(O_CREAT|O_TRUNC, 0444)` e o `ftruncate` depois de um `chmod 0`.
+- `VIBEFS_OPEN_CREATED`: ao abrir o arquivo que acabou de ser criado pelo mesmo `open(2)`, os bits de permissão não valem (modo 0444 abre para escrita). O teste de montagem só leitura continua valendo, e a flag não fica nas flags do arquivo aberto.
+
+### Driver FUSE (`os/fuse/`, `tools/mount/`)
+
+Usa o libfuse 3 de baixo nível (`FUSE_USE_VERSION 35`), ligado dinamicamente (a licença do libfuse é LGPL, e o código do Vibe FS não copia nada dele nem do Linux). O driver traduz cada operação do kernel para uma chamada de `vibefs_vfs`; não decide nada de POSIX por conta própria. O `default_permissions` fica desligado: quem confere as permissões é o núcleo. Os arquivos são `vibefs_fnode.[ch]` (tabela de nós), `vibefs_fuse.[ch]` (as operações) e `tools/mount/mount_vibefs.c` (a ferramenta). A tabela de nós não usa o libfuse e compila e é testada em qualquer sistema (`tests/test_fnode.c`, em `make test`); o resto só em `make fuse`.
+
+**Nós.** O nó da raiz é `FUSE_ROOT_ID` (1); os demais usam o número do inode como id (nunca 1, porque o bloco 0 de uma região é o cabeçalho). Uma tabela mantém uma referência `vibefs_ic` por nó com contagem de `lookup` maior que zero. `forget` diminui a contagem e, em zero, solta a referência (e um arquivo apagado é liberado). A raiz nunca sai. A trava da tabela é folha: nunca é segura numa chamada ao `vibefs_vfs`; fica abaixo de todas as outras na ordem (soma → região → pendências → travas do cache → tabela). Cada `lookup`, `create`, `mkdir`, `symlink`, `mknod`, `link` e cada entrada de `readdirplus` (menos `.` e `..`) conta um; se a resposta falha, o driver devolve a contagem. `forget` de nó desconhecido ou com contagem maior que a existente só registra um aviso.
+
+**Gancho de exportação (NFS).** Com a opção `export`, um id que a tabela não conhece vira um nó pelo `vibefs_vfs_vget` (contagem 0, o `lookup` que vem em seguida conta). Sem a opção, o id desconhecido dá `ESTALE`. O número do inode da raiz como id também dá `ESTALE`. A verificação da geração do identificador NFS (`vibefs_vfs_fh_get`) é do cliente do `export`, não do driver.
+
+**Credenciais.** Vêm de `fuse_req_ctx` (uid, gid) e dos grupos suplementares de `fuse_req_getgroups` (lê o `/proc` do processo que chamou). Se os grupos não podem ser lidos, a requisição dá `EIO`, em vez de seguir com menos grupos que os do chamador. `read`, `write` e as outras operações por arquivo aberto não consultam os grupos (a permissão foi dada no `open`). uid 0 é `vc_super`. O `umask` já vem aplicado pelo kernel.
+
+**Operações.** `init`, `lookup`, `forget`, `forget_multi`, `getattr`, `setattr`, `readlink`, `mknod`, `mkdir`, `unlink`, `rmdir`, `symlink`, `rename`, `link`, `open`, `create`, `read`, `write`, `flush`, `release`, `fsync`, `opendir`, `readdir`, `readdirplus`, `releasedir`, `fsyncdir`, `statfs`, `access`, `fallocate` e `lseek`.
+
+- `open`/`create`: `O_DIRECT` liga o `direct_io`; sem ele, `keep_cache` (o daemon é o único que escreve). `O_APPEND` vira `VIBEFS_OPEN_APPEND`. `O_TRUNC` é feito pelo `open` (o libfuse pede `FUSE_CAP_ATOMIC_O_TRUNC`) com `vibefs_vfs_fsetattr` e o arquivo recém-aberto; sem isso, o corte se perderia, porque o kernel espera que o daemon o faça. `create` sobre um nome que alguém criou entre o `lookup` e o `create` abre o que existe, se não há `O_EXCL`.
+- `setattr` aceita modo, uid, gid, tamanho, atime e mtime (com "agora"); usa o arquivo aberto quando o kernel passa `fh`.
+- `rename`: `RENAME_NOREPLACE` passa; `RENAME_EXCHANGE` e outras flags dão `EINVAL`.
+- `fallocate`: modo 0 e `FALLOC_FL_KEEP_SIZE`; os outros (furar buraco, zerar, colapsar) dão `EOPNOTSUPP`.
+- `lseek`: `SEEK_DATA` e `SEEK_HOLE` por `vibefs_vfs_seek`; os outros `whence` o kernel resolve sozinho.
+- `readdir`: o deslocamento de cada entrada é o cookie dela na camada de diretórios, que cabe num `off_t` positivo (bit 63 sempre 0) e é estável quando entradas entram e saem; o kernel retoma de onde parou, sem estado no handle (que é um `vibefs_vfile` aberto para leitura).
+- `flush` não faz nada (o kernel o chama por outro processo e a cada `close`); `fsync` e `fsyncdir` chamam `vibefs_vfs_fsync`, que grava tudo (sem journal, não há `fsync` por arquivo).
+- `statfs` vem de `vibefs_vfs_statvfs`. Tempos de validade de atributos e nomes: 1 segundo (`attr_timeout`, `entry_timeout`); nome que não existe também vai para o cache do kernel (entrada com inode 0). `max_write` de 1 MiB.
+
+**Cache de escrita do kernel desligado (`writeback_cache`).** Com ele, o kernel passa a ser dono de tamanho e tempos, grava depois e por outro processo (o `flush` não teria as credenciais de quem escreveu), abre `O_WRONLY` como `O_RDWR` e entrega erros e deslocamentos atrasados. Ficou desligado; o `O_APPEND` e os erros chegam a quem chamou. O page cache de leitura continua ligado.
+
+**Falha de disco (R30).** A camada dispara `vibefs_vfs_fail` sozinha quando uma operação falha com `EIO`, `ENXIO` ou `ENODEV` (regras acima); depois disso toda mudança dá `EROFS`, e o driver só repassa o erro, sem tentar remontar. O sinal `SIGUSR1` chama `vibefs_vfs_fail(EIO)`, para os testes provocarem a falha sem um disco que falhe de verdade.
+
+**Fora desta versão.** `copy_file_range` (o kernel cai em ler e escrever), atributos estendidos e ACLs (`ENOSYS`/`EOPNOTSUPP`), `ioctl` e `chattr` (flags `FS_IOC_*`), travas feitas pelo daemon (as travas `flock` e `fcntl` funcionam, locais ao kernel), `RENAME_EXCHANGE`, furar buraco no `fallocate` e o cache de escrita do kernel.
+
+**`mount_vibefs`.** `mount_vibefs [-dfhr] [-o opções] disco... ponto`: monta imagens (um ou vários discos, em qualquer ordem). Opções: `ro`, `rw`, `degraded`, `force`, `noatime`, `relatime`, `strictatime`, `bsdgroups`, `allow_other`, `allow_root`, `foreground`, `debug`, `export`, `cache=MiB`, `subvol=N`, `sector=N`, `attr_timeout=S`, `entry_timeout=S` e `threads=N`; `nosuid`, `nodev`, `noexec`, `suid`, `dev` e `exec` vão para o kernel, e `defaults`, `auto`, `nofail`, `user` e `_netdev` são aceitas e ignoradas. `allow_other` exige `user_allow_other` no `/etc/fuse.conf` para quem não é root.
+
+- Por padrão, vira daemon (`fork` antes de montar o sistema de arquivos): o processo pai espera, por um pipe, um byte de resultado seguido da mensagem de erro, então o código de saída é o da montagem (0 sucesso, 1 erro de montagem, 2 uso). O filho redireciona a entrada e saída para `/dev/null` e registra mensagens no syslog (`vibefs_user_log_hook` da camada de SO).
+- Ordem: abre os discos, vira daemon, `vibefs_vfs_mount`, inicia o driver, monta no kernel, sobe as threads. Ao sair, junta as threads, desmonta no kernel, fecha os arquivos abertos e a tabela de nós e chama `vibefs_vfs_unmount` (com `EBUSY`, tenta de novo com força).
+- Os sinais são bloqueados antes de criar qualquer thread, e uma thread própria espera por eles com `sigwait`: `SIGINT`, `SIGTERM` e `SIGHUP` terminam de forma limpa (desmontam); `SIGUSR1` é o gancho de falha acima. O laço de requisições é próprio (`poll` no descritor do FUSE e num pipe de despertar, depois `fuse_session_receive_buf` e `fuse_session_process_buf`) e não o `fuse_session_loop_mt`, que cancela threads. `fusermount3 -u` termina o daemon da mesma forma.
+- Vários threads de requisição; as travas são as do núcleo, e o driver não guarda estado entre requisições além da tabela de nós e da lista de handles abertos (cada uma com uma trava folha).
+
+**Ambiente conferido (WSL2).** `/dev/fuse` existe e é gravável por todos, o `fusermount3` é setuid, o libfuse 3.18.2 e seus cabeçalhos estão instalados (com `pkg-config` e gcc), e `fuse` aparece em `/proc/filesystems`. Nada foi instalado. Faltam `pjdfstest`, `fsx` e `fsstress` (o repositório traz um `fsx` e um programa de stress próprios, abaixo); `user_allow_other` está comentado no `/etc/fuse.conf`, então os testes não usam `allow_other`. Imagens e pontos de montagem ficam em `/tmp` (sistema de arquivos nativo do WSL), não em `/mnt/c`. O gcc do WSL às vezes dá erro interno do compilador (`cc1`) em arquivos aleatórios; repetir o `make` resolve.
+
 ### Pontos do VFS do NetBSD
 
 - vfsops: `mount`, `unmount`, `statvfs`, `sync`, `vget`, e `fhtovp`/`vptofh` para NFS. O identificador tem 20 bytes: inode (8), geração (8), subvolume (4).
@@ -773,7 +816,7 @@ DIO sem a trava exclusiva de escrita do inode: várias threads gravam em trechos
 | Ferramenta | Função |
 | --- | --- |
 | `newfs_vibefs` | Criar o sistema de arquivos |
-| `mount_vibefs` | Montar, com a varredura do R25 |
+| `mount_vibefs` | Montar, com a varredura do R25 (Linux: daemon FUSE, `make fuse`; NetBSD: ainda não) |
 | `vibefsctl` | `scan`, adicionar e remover disco, redimensionar, subvolumes, cluster e nós, freeze e thaw, recreate |
 | `vibefsdebug` | Inspecionar o formato e conferir o sistema de arquivos inteiro, sem gravar nada (só `critical -r` grava, e só as cópias dos metadados críticos) |
 | `fsck_vibefs` | Verificar e reparar (adiado) |
@@ -804,6 +847,8 @@ Cada problema sai numa linha `problem:`, com endereços no formato `região:bloc
 
 - Testes unitários do núcleo contra arquivos de imagem, em qualquer máquina.
 - Testes de modelo da camada de operações (`tests/test_model.c`): um oráculo POSIX em memória (nomes, tipos, donos, modos, flags, contagens de links, dados, arquivos apagados e ainda abertos) recebe as mesmas operações aleatórias que a camada, com quatro credenciais, e resultado e erro têm de ser iguais a cada passo; várias sementes, com desmontagem e montagem no meio e `vibefs_check` depois de cada montagem e no fim; injeção de falha de escrita (estado só leitura, `EROFS`, e o que foi confirmado está no disco depois da remontagem), disco cheio (`ENOSPC` sem estrago, e o espaço volta) e threads sobre nomes e dados. Os testes rodam com ASan e UBSan no alvo de sanitizers.
+- Tabela de nós do FUSE (`tests/test_fnode.c`, em `make test`, sem libfuse): ids e contagens, links, adoção do `..` da raiz, `forget`, arquivo apagado que vive até o último `forget` (espaço liberado conferido), destruir com nós retidos (`EBUSY`), gancho de exportação e várias threads sobre `adopt`, `get` e `forget`.
+- Integração do FUSE, separada de `make test` (a VM do NetBSD roda só `make test`): `make test-fuse` roda `tests/test_fuse.sh` nos builds normal e com sanitizers. O script monta imagens de verdade, de um disco e de três, e usa `cp`, `ls`, `mkdir`, `rm`, `mv`, `ln`, `truncate`, `dd`, `find`, `stat`, `diff`/`cmp`, `fallocate` e `sha256sum`; arquivos esparsos com o mapa de `SEEK_DATA` e `SEEK_HOLE`, renomeações em lote, árvore de 3000 níveis, diretório de 2000 entradas, `readdir` com remoção no meio, arquivo grande com `fsync`, `O_APPEND` de quatro threads, `O_DIRECT`, arquivo usado depois do `unlink`, FIFO, socket, dispositivos e links simbólicos de todos os tamanhos, tempos, `RENAME_NOREPLACE` e `EXCHANGE`, permissões como outros usuários (quando o script roda como root), `fsx_vibefs` (aleatório contra um modelo, com `mmap`, `fallocate`, `truncate` e `O_DIRECT`) e `stress_vibefs stress` (threads sobre nomes, dados e diretórios, cada uma com um modelo). Depois desmonta (`fusermount3 -u` e os sinais `SIGTERM`, `SIGINT` e `SIGHUP`, inclusive com o ponto ocupado), roda `vibefsdebug check` (nenhum problema), remonta e confere que os dados continuam. Também testa as opções, a montagem só leitura, a montagem degradada, as recusas e códigos de saída, e a falha de disco (R30) com `SIGUSR1`: escritas dão `EROFS`, leituras seguem, e o que foi gravado antes está inteiro. Se o `/dev/fuse` ou o `fusermount3` não servem, o script diz o que falta e sai sem rodar.
 - No NetBSD, `src/tests/fs/vfs/` roda via rump uma bateria de testes genéricos contra todos os sistemas de arquivos cadastrados; basta cadastrar o vibefs.
 
 ## Paralelismo (fase 3)
@@ -984,7 +1029,7 @@ O fuzzing com AFL++ ou libFuzzer fica para depois, fora do `make test`, que prec
 
 | Fase | Validação |
 | --- | --- |
-| 1 | pjdfstest, fsx, fsstress, `generic/` do xfstests via FUSE, `tests/fs/vfs` via rump, fuzzing do formato |
+| 1 | pjdfstest, fsx, fsstress (o `fsx_vibefs` e o `stress_vibefs` próprios já rodam em `make test-fuse`; o pjdfstest e o xfstests ainda não estão instalados), `generic/` do xfstests via FUSE, `tests/fs/vfs` via rump, fuzzing do formato |
 | 2 | Tudo da fase 1, mais o simulador de queda próprio, dm-log-writes e fio com CIO |
 | 3 | fsstress e fsx em vários nós ao mesmo tempo, mdtest e IOR, queda do mestre e de clientes durante a carga, testes de cercamento |
 
@@ -1025,7 +1070,7 @@ Na fase 1, uma queda sem journal pode deixar o sistema de arquivos inconsistente
 - **Autocercamento sem SCSI-3 PR** depende de tempo e é mais fraco; para cluster em produção, preferir storage com reservas.
 - **Complexidade da fase 3b** muito maior que a das outras fases; por isso ela só entra se for necessária.
 - **Crescer partição em uso no NetBSD 11:** conferir se um wedge GPT pode ser redimensionado com o sistema montado; se não puder, o crescimento de LUN no NetBSD pede uma remontagem rápida.
-- **Montagem FUSE dentro do WSL2:** o desenvolvimento no Linux roda no WSL2. O `/dev/fuse` e o `fusermount3` existem, mas ainda não se montou um sistema de arquivos FUSE de verdade lá; conferir ao chegar no driver FUSE. Se não funcionar, os testes do driver vão para uma VM Linux.
+- **Montagem FUSE dentro do WSL2:** conferido, funciona (ver "Driver FUSE"). O teste de integração roda lá, em `make test-fuse`; se `/dev/fuse` ou `fusermount3` faltarem, o script avisa que não rodou e sai com 0.
 - **Estado do `buildrump.sh`:** se formos rodar componentes rump no Linux, conferir se a ferramenta ainda compila com o NetBSD 11 e com os compiladores atuais. A alternativa é rodar o `rump_vibefs` e a bateria `tests/fs/vfs` só na VM NetBSD.
 
 ## Apêndice A: formato detalhado

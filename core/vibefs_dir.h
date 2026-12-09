@@ -192,6 +192,19 @@ int	vibefs_dir_rmdir_g(struct vibefs_ic *dir, const char *name,
 int	vibefs_dir_rename_g(struct vibefs_ic *odir, const char *oname,
 	    size_t onamelen, struct vibefs_ic *ndir, const char *nname,
 	    size_t nnamelen, vibefs_dir_guard_fn guard, void *garg);
+/*
+ * rename with flags (renameat2). VIBEFS_DIR_RENAME_NOREPLACE: EEXIST if
+ * the new name is there, whatever it names (the same file as the old
+ * name too, which a plain rename leaves alone), decided under the lock
+ * of names once the old name is found (ENOENT first) and before the guard
+ * and the rules on types. Other bits are the caller's mistake (the layer
+ * above checks them).
+ */
+#define VIBEFS_DIR_RENAME_NOREPLACE	0x1
+int	vibefs_dir_rename_gf(struct vibefs_ic *odir, const char *oname,
+	    size_t onamelen, struct vibefs_ic *ndir, const char *nname,
+	    size_t nnamelen, unsigned flags, vibefs_dir_guard_fn guard,
+	    void *garg);
 
 /*
  * Calls fn for each entry with a cookie above the one given, "." and

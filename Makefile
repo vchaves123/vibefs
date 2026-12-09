@@ -36,6 +36,11 @@
 #   make test             run the tests in build/ and in build-san/
 #                         (AddressSanitizer + UndefinedBehaviorSanitizer)
 #   make test-all         make test with every compiler and every make
+#   make fuse             Linux only: mount_vibefs (FUSE, libfuse 3) and the
+#                         programs of the FUSE tests, in build/
+#   make test-fuse        Linux only: mounts a real file system through FUSE and
+#                         runs POSIX operations on it (separate from make test,
+#                         which needs no FUSE); build/ and build-san/
 #   make CC=clang test    pick the compiler
 #   make clean
 #
@@ -89,18 +94,25 @@ LIBS=		-pthread
 # all of LIB_SRCS.
 TESTS=		test_platform test_format test_crc test_siphash test_os_user \
 		test_uuid test_mkfs test_check test_btree test_cache test_mount \
-		test_alloc test_inode test_dir test_vfs test_model test_crit
+		test_alloc test_inode test_dir test_vfs test_model test_crit \
+		test_fnode
 TEST_PROGS=	$(BUILD)/test_platform $(BUILD)/test_format \
 		$(BUILD)/test_crc $(BUILD)/test_siphash $(BUILD)/test_os_user \
 		$(BUILD)/test_uuid $(BUILD)/test_mkfs $(BUILD)/test_check \
 		$(BUILD)/test_btree $(BUILD)/test_cache $(BUILD)/test_mount \
 		$(BUILD)/test_alloc $(BUILD)/test_inode $(BUILD)/test_dir \
-		$(BUILD)/test_vfs $(BUILD)/test_model $(BUILD)/test_crit
+		$(BUILD)/test_vfs $(BUILD)/test_model $(BUILD)/test_crit \
+		$(BUILD)/test_fnode
 TEST_HDRS=	tests/vibefs_test.h tests/vibefs_testimg.h
 TEST_DEPS=	$(LIB_HDRS) $(LIB_SRCS) $(TEST_HDRS)
 # Shell tests, run with the build directory as argument.
 TEST_SCRIPTS=	tests/test_newfs.sh tests/test_vibefsdebug.sh \
 		tests/test_matrix.sh
+
+# The table of nodes of the FUSE driver. It needs no FUSE, so it is tested
+# with everything else, on every system.
+FNODE_HDRS=	os/fuse/vibefs_fnode.h
+FNODE_SRCS=	os/fuse/vibefs_fnode.c
 
 # Tools, one directory each in tools/.
 TOOL_PROGS=	$(BUILD)/newfs_vibefs $(BUILD)/vibefsdebug
@@ -221,6 +233,52 @@ $(BUILD)/test_crit: tests/test_crit.c $(TEST_DEPS)
 	    $(VFS_LDFLAGS) $(LDFLAGS) $(LIBS)
 	$(SANMARK) $@
 
+$(BUILD)/test_fnode: tests/test_fnode.c $(FNODE_HDRS) $(FNODE_SRCS) $(TEST_DEPS)
+	@mkdir -p $(BUILD)
+	$(CC) $(VFS_CFLAGS) -Ios/fuse $(CFLAGS) -o $@ tests/test_fnode.c \
+	    $(FNODE_SRCS) $(LIB_SRCS) $(VFS_LDFLAGS) $(LDFLAGS) $(LIBS)
+	$(SANMARK) $@
+
+# The FUSE driver (Linux, libfuse 3 with its headers and pkg-config). Not
+# part of all or test: they must work where there is no FUSE.
+FUSE_PROGS=	$(BUILD)/mount_vibefs $(BUILD)/fsx_vibefs \
+		$(BUILD)/stress_vibefs
+FUSE_HDRS=	os/fuse/vibefs_fuse.h $(FNODE_HDRS)
+FUSE_SRCS=	os/fuse/vibefs_fuse.c $(FNODE_SRCS)
+
+$(BUILD)/mount_vibefs: tools/mount/mount_vibefs.c $(FUSE_HDRS) $(FUSE_SRCS) \
+    $(LIB_HDRS) $(LIB_SRCS)
+	@mkdir -p $(BUILD)
+	$(CC) $(VFS_CFLAGS) -D_GNU_SOURCE -Ios/fuse $(CFLAGS) \
+	    `pkg-config --cflags fuse3` \
+	    -o $@ tools/mount/mount_vibefs.c $(FUSE_SRCS) $(LIB_SRCS) \
+	    $(VFS_LDFLAGS) $(LDFLAGS) $(LIBS) `pkg-config --libs fuse3`
+	$(SANMARK) $@
+
+# Programs of the FUSE tests: plain POSIX, no library of the file system.
+$(BUILD)/fsx_vibefs: tests/fuse/fsx.c
+	@mkdir -p $(BUILD)
+	$(CC) $(VFS_CFLAGS) $(CFLAGS) -o $@ tests/fuse/fsx.c \
+	    $(VFS_LDFLAGS) $(LDFLAGS) $(LIBS)
+	$(SANMARK) $@
+
+$(BUILD)/stress_vibefs: tests/fuse/stress.c
+	@mkdir -p $(BUILD)
+	$(CC) $(VFS_CFLAGS) $(CFLAGS) -o $@ tests/fuse/stress.c \
+	    $(VFS_LDFLAGS) $(LDFLAGS) $(LIBS)
+	$(SANMARK) $@
+
+fuse: $(FUSE_PROGS)
+
+# One build directory's FUSE test: needs newfs_vibefs and vibefsdebug too.
+fuse-check: $(TOOL_PROGS) $(FUSE_PROGS)
+	@sh tests/test_fuse.sh $(BUILD) || { echo "FAIL: test_fuse.sh $(BUILD)"; exit 1; }
+
+test-fuse:
+	$(MAKE) BUILD=build fuse-check
+	$(MAKE) BUILD=build-san SAN="$(SANFLAGS)" SANMARK="sh tests/sanmark.sh" \
+	    fuse-check
+
 # Build and run the tests of one build directory.
 check: $(TOOL_PROGS) $(TEST_PROGS)
 	@for t in $(TESTS); do \
@@ -250,4 +308,4 @@ test-all:
 clean:
 	rm -rf build build-san
 
-.PHONY: all check test test-all clean
+.PHONY: all check test test-all clean fuse fuse-check test-fuse
