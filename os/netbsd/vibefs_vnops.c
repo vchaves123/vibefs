@@ -68,12 +68,14 @@
 #include <sys/uio.h>
 #include <sys/unistd.h>
 #include <sys/vnode.h>
+#include <sys/atomic.h>
 
 #include <miscfs/fifofs/fifo.h>
 #include <miscfs/genfs/genfs.h>
 #include <miscfs/genfs/genfs_node.h>
 #include <miscfs/specfs/specdev.h>
 
+#include <uvm/uvm.h>
 #include <uvm/uvm_extern.h>
 #include <uvm/uvm_object.h>
 #include <uvm/uvm_page.h>
@@ -405,6 +407,35 @@ vibefs_made(struct vnode *dvp, struct vnode *vp, struct componentname *cnp)
 	cache_enter(dvp, vp, cnp->cn_nameptr, cnp->cn_namelen, cnp->cn_flags);
 }
 
+/*
+ * The name just made, taken out again: the core made it, but the vnode
+ * could not be made (no memory, or the node is unreadable), and the
+ * operation must not be left half done (the caller is told it failed, so
+ * the name must not exist). It runs under the lock of names, with the
+ * directory locked by the VFS, as the operation that made the name, and as
+ * the superuser, as nothing but the owner of the new file is asked: the
+ * name is the one just made and no other can be there. A failure here (an
+ * append-only directory refuses removal) leaves the name; that is said.
+ */
+static void
+vibefs_unmake(struct vnode *dvp, struct componentname *cnp, int isdir)
+{
+	struct vibefs_nbcred nc;
+	int error;
+
+	vibefs_nb_cred(NOCRED, &nc);
+	if (isdir)
+		error = vibefs_vfs_rmdir(NVFS(dvp), &nc.nc_cred,
+		    VTOVN(dvp)->vn_ic, cnp->cn_nameptr, cnp->cn_namelen);
+	else
+		error = vibefs_vfs_unlink(NVFS(dvp), &nc.nc_cred,
+		    VTOVN(dvp)->vn_ic, cnp->cn_nameptr, cnp->cn_namelen);
+	if (error != 0)
+		printf("vibefs: %s: could not take out the name made when its "
+		    "vnode failed (error %d)\n", dvp->v_mount->mnt_stat.f_mntonname,
+		    error);
+}
+
 static int
 vibefs_create(void *v)
 {
@@ -433,6 +464,8 @@ vibefs_create(void *v)
 	error = vibefs_nb_fromic(dvp->v_mount, ic, ap->a_vpp);
 	if (error == 0)
 		vibefs_made(dvp, *ap->a_vpp, cnp);
+	else
+		vibefs_unmake(dvp, cnp, 0);
 	vibefs_names_exit(dvp);
 	return error;
 }
@@ -465,6 +498,8 @@ vibefs_mkdir(void *v)
 	error = vibefs_nb_fromic(dvp->v_mount, ic, ap->a_vpp);
 	if (error == 0)
 		vibefs_made(dvp, *ap->a_vpp, cnp);
+	else
+		vibefs_unmake(dvp, cnp, 1);
 	vibefs_names_exit(dvp);
 	return error;
 }
@@ -523,6 +558,8 @@ vibefs_mknod(void *v)
 	error = vibefs_nb_fromic(dvp->v_mount, ic, ap->a_vpp);
 	if (error == 0)
 		vibefs_made(dvp, *ap->a_vpp, cnp);
+	else
+		vibefs_unmake(dvp, cnp, 0);
 	vibefs_names_exit(dvp);
 	return error;
 }
@@ -559,6 +596,8 @@ vibefs_symlink(void *v)
 	error = vibefs_nb_fromic(dvp->v_mount, ic, ap->a_vpp);
 	if (error == 0)
 		vibefs_made(dvp, *ap->a_vpp, cnp);
+	else
+		vibefs_unmake(dvp, cnp, 0);
 	vibefs_names_exit(dvp);
 	return error;
 }
@@ -1215,10 +1254,31 @@ vibefs_getpages(void *v)
 	size_t done;
 	int i, error = 0, npages;
 
+	/*
+	 * PGO_LOCKED (a fault looking at the neighbours of the page): whatever
+	 * is in memory, with the object lock held, and the pages NOT busy
+	 * (UFP_NOBUSY: the caller never unbusies these, and a page left busy
+	 * would block every later user of it, the page writer included).
+	 */
 	if (ap->a_flags & PGO_LOCKED) {
-		uvn_findpages(uobj, origoffset, ap->a_count, ap->a_m, NULL,
-		    UFP_NOWAIT | UFP_NOALLOC | (memwrite ? UFP_NORDONLY : 0));
-		return ap->a_m[ap->a_centeridx] == NULL ? EBUSY : 0;
+		npages = *ap->a_count;
+		if (uvn_findpages(uobj, origoffset, &npages, ap->a_m, NULL,
+		    UFP_NOWAIT | UFP_NOALLOC | UFP_NOBUSY |
+		    (memwrite ? UFP_NORDONLY : 0)) == 0)
+			return EBUSY;
+		if (ap->a_m[ap->a_centeridx] == NULL)
+			return EBUSY;
+		/* A write through a mapping starts to track dirty pages. */
+		if (memwrite) {
+			for (i = 0; i < npages; i++) {
+				pg = ap->a_m[i];
+				if (pg != NULL && pg != PGO_DONTCARE &&
+				    uvm_pagegetdirty(pg) == UVM_PAGE_STATUS_CLEAN)
+					uvm_pagemarkdirty(pg,
+					    UVM_PAGE_STATUS_UNKNOWN);
+			}
+		}
+		return 0;
 	}
 	if (origoffset + (ap->a_centeridx << PAGE_SHIFT) >= vp->v_size) {
 		rw_exit(uobj->vmobjlock);
@@ -1254,7 +1314,16 @@ vibefs_getpages(void *v)
 		if (error != 0 && (pg->flags & PG_FAKE) != 0) {
 			pg->flags |= PG_RELEASED;
 		} else {
-			uvm_pagemarkdirty(pg, UVM_PAGE_STATUS_UNKNOWN);
+			/*
+			 * What was read is in the page now: not fake, and clean
+			 * (a page that a read fault brought in must not be
+			 * written back: that would change the file's times).
+			 * Only a write fault starts to track dirtiness.
+			 */
+			pg->flags &= ~PG_FAKE;
+			if (memwrite && uvm_pagegetdirty(pg) ==
+			    UVM_PAGE_STATUS_CLEAN)
+				uvm_pagemarkdirty(pg, UVM_PAGE_STATUS_UNKNOWN);
 			uvm_pagelock(pg);
 			uvm_pageactivate(pg);
 			uvm_pageunlock(pg);
@@ -1279,6 +1348,19 @@ vibefs_gop_write(struct vnode *vp, struct vm_page **pgs, int npages,
 	int error = 0;
 
 	(void)flags;
+	/*
+	 * The page daemon may not wait for memory or for a lock that someone
+	 * who waits for memory holds, and the write of the core does both. It
+	 * does not write: ENOMEM says "try again later" (the pages stay dirty and
+	 * are written by the syncer, fsync or the unmount; the page daemon goes
+	 * on to pages that are clean).
+	 */
+#ifndef _RUMPKERNEL	/* a rump kernel has no page daemon of its own */
+	if (curlwp == uvm.pagedaemon_lwp) {
+		uvm_aio_aiodone_pages(pgs, npages, true, ENOMEM);
+		return ENOMEM;
+	}
+#endif
 	/*
 	 * Never past the end of the file in the core either: a cut that is
 	 * being made has set the size of the core before the one of the
@@ -1588,6 +1670,7 @@ vibefs_reclaim(void *v)
 	(void)vibefs_vfs_put(vfs, vn->vn_ic);
 	mutex_destroy(&vn->vn_iolock);
 	kmem_free(vn, sizeof(*vn));
+	atomic_dec_uint(&vibefs_nb_nnodes);
 	return 0;
 }
 

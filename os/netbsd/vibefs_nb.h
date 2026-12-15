@@ -134,6 +134,7 @@ extern int (**vibefs_vnodeop_p)(void *);
 extern int (**vibefs_specop_p)(void *);
 extern int (**vibefs_fifoop_p)(void *);
 extern const struct genfs_ops vibefs_genfsops;
+extern volatile unsigned vibefs_nb_nnodes;
 
 /* vibefs_vnops.c */
 int	vibefs_nb_getvnode(struct mount *, vibefs_ino_t, int, struct vnode **);
@@ -149,7 +150,12 @@ int	vibefs_nb_fromic(struct mount *, struct vibefs_ic *, struct vnode **);
 int	vibefs_nbdev_open(struct mount *, const char *path, int rdonly,
 	    uint32_t sector_hint, struct vibefs_dev **devp);
 void	vibefs_nbdev_close(struct vibefs_dev *dev);
-/* Says that mp now owns the device (spec_node_setmountedfs). */
-void	vibefs_nbdev_setmount(struct vibefs_dev *dev, struct mount *mp);
+/*
+ * vibefs_nbdev_open marks a block device as taken by mp, atomically with
+ * the test that it is free; vibefs_nbdev_close clears the mark. init and
+ * fini make and destroy the lock of that pair (module load and unload).
+ */
+void	vibefs_nbdev_init(void);
+void	vibefs_nbdev_fini(void);
 
 #endif /* !VIBEFS_NB_H */

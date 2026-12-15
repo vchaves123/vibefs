@@ -61,6 +61,7 @@
 #include <sys/stdarg.h>
 #include <sys/time.h>
 #include <sys/vnode.h>
+#include <sys/atomic.h>
 
 #include <miscfs/specfs/specdev.h>
 
@@ -74,14 +75,22 @@
  */
 #define VIBEFS_NB_BIGALLOC	(256 * 1024)
 
+/* What the core holds, for vfs.vibefs.kmem (vibefs_vfsops.c). */
+extern volatile uint64_t vibefs_nb_kmem;
+
 void *
 vibefs_os_alloc(size_t size)
 {
+	void *p;
+
 	/* kmem_zalloc(0) is a bug; the core never asks, and gets 1 byte. */
 	if (size == 0)
 		size = 1;
-	return kmem_zalloc(size, size >= VIBEFS_NB_BIGALLOC ?
+	p = kmem_zalloc(size, size >= VIBEFS_NB_BIGALLOC ?
 	    KM_NOSLEEP : KM_SLEEP);
+	if (p != NULL)
+		atomic_add_64(&vibefs_nb_kmem, (int64_t)size);
+	return p;
 }
 
 void
@@ -91,6 +100,7 @@ vibefs_os_free(void *p, size_t size)
 		return;
 	if (size == 0)
 		size = 1;
+	atomic_add_64(&vibefs_nb_kmem, -(int64_t)size);
 	kmem_free(p, size);
 }
 
@@ -333,9 +343,31 @@ struct nb_dev {
 	struct vibefs_dev nd_dev;	/* first: the core sees this */
 	struct vnode	*nd_vp;		/* open, referenced, not locked */
 	int		nd_mode;	/* FREAD, FREAD | FWRITE */
+	int		nd_marked;	/* spec_node_setmountedfs was done */
 };
 
 #define NBDEV(d)	((struct nb_dev *)(d))
+
+/*
+ * Serializes the test of "one file system per disk" with the mark that
+ * says the disk is taken (spec_node_getmountedfs / setmountedfs), so two
+ * mounts of one disk cannot both pass the test. It is a leaf lock: it is
+ * held only around those calls and never while waiting for anything else,
+ * so it goes after every other lock of the file system.
+ */
+static kmutex_t nbdev_lock;
+
+void
+vibefs_nbdev_init(void)
+{
+	mutex_init(&nbdev_lock, MUTEX_DEFAULT, IPL_NONE);
+}
+
+void
+vibefs_nbdev_fini(void)
+{
+	mutex_destroy(&nbdev_lock);
+}
 
 static int
 nbdev_rw(struct nb_dev *nd, enum uio_rw rw, uint64_t off, void *buf,
@@ -517,6 +549,24 @@ vibefs_nbdev_open(struct mount *mp, const char *path, int rdonly,
 	nd = kmem_zalloc(sizeof(*nd), KM_SLEEP);
 	nd->nd_vp = vp;
 	nd->nd_mode = mode;
+	/*
+	 * The test above only spares work; this one, with the mark, is the
+	 * one that counts. The disk is taken from here until
+	 * vibefs_nbdev_close, for this mount: the same disk twice in one
+	 * mount, or in two mounts at once, finds the mark of the first.
+	 */
+	if (vp->v_type == VBLK) {
+		mutex_enter(&nbdev_lock);
+		if (spec_node_getmountedfs(vp) != NULL) {
+			mutex_exit(&nbdev_lock);
+			kmem_free(nd, sizeof(*nd));
+			error = EBUSY;
+			goto fail;
+		}
+		spec_node_setmountedfs(vp, mp);
+		nd->nd_marked = 1;
+		mutex_exit(&nbdev_lock);
+	}
 	nd->nd_dev.dv_ops = &nbdev_ops;
 	nd->nd_dev.dv_size = size;
 	nd->nd_dev.dv_sector = sector;
@@ -542,6 +592,11 @@ vibefs_nbdev_close(struct vibefs_dev *dev)
 	struct nb_dev *nd = NBDEV(dev);
 	struct vnode *vp = nd->nd_vp;
 
+	if (nd->nd_marked) {
+		mutex_enter(&nbdev_lock);
+		spec_node_setmountedfs(vp, NULL);
+		mutex_exit(&nbdev_lock);
+	}
 	vn_lock(vp, LK_EXCLUSIVE | LK_RETRY);
 	/* Nothing is dirty (writes are synchronous); this drops the cache. */
 	(void)vinvalbuf(vp, V_SAVE, NOCRED, curlwp, 0, 0);
@@ -549,13 +604,4 @@ vibefs_nbdev_close(struct vibefs_dev *dev)
 	VOP_UNLOCK(vp);
 	vrele(vp);
 	kmem_free(nd, sizeof(*nd));
-}
-
-void
-vibefs_nbdev_setmount(struct vibefs_dev *dev, struct mount *mp)
-{
-	struct nb_dev *nd = NBDEV(dev);
-
-	if (nd->nd_vp->v_type == VBLK)
-		spec_node_setmountedfs(nd->nd_vp, mp);
 }

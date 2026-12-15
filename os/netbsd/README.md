@@ -2,8 +2,8 @@
 
 O Vibe FS no NetBSD: a camada de SO do núcleo para o kernel e o rump, os ganchos
 do VFS (vfsops e vnodeops), o `mount_vibefs` e o `rump_vibefs`. O mesmo código
-vira componente rump (`librumpfs_vibefs`, etapa 4a, pronta) e módulo do kernel
-(etapa 4b, ainda não).
+vira componente rump (`librumpfs_vibefs`, etapa 4a) e módulo do kernel
+(`vibefs.kmod`, etapa 4b, em `vibefs_kmod/`).
 
 ## Arquivos
 
@@ -13,6 +13,7 @@ vira componente rump (`librumpfs_vibefs`, etapa 4a, pronta) e módulo do kernel
 | `vibefs_os_types.h` | tipos da camada de SO (mutex, rwlock, cond, thread) para o kernel |
 | `include/` | `stdint.h`, `stddef.h` e `stdarg.h` que mandam para `<sys/...>`: o núcleo é escrito contra os cabeçalhos padrão e o kernel não os tem |
 | `vibefs_nb.h` | estruturas da montagem e do nó do vnode; ordem das travas |
+| `vibefs_kmod/` | Makefile (`bsd.kmodule.mk`) do módulo `vibefs.kmod`, com os mesmos fontes |
 | `vibefs_vfsops.c` | `mount`, `unmount`, `root`, `statvfs`, `sync`, `vget`, `loadvnode`, `fhtovp`, `vptofh`, módulo |
 | `vibefs_vnops.c` | operações de vnode e as tabelas (normal, dispositivo, fifo) |
 | `uapi/vibefs_args.h` | o argumento de `mount(2)` (`struct vibefs_args`) |
@@ -56,7 +57,12 @@ newfs_vibefs -n dados -c 1g /var/tmp/vibefs.img       # do Makefile portátil
 rump_vibefs /var/tmp/vibefs.img /mnt                  # em user space
 umount /mnt
 
-mount_vibefs /dev/wd1a /mnt                           # no kernel (etapa 4b)
+modload /caminho/vibefs.kmod                        # o módulo do kernel
+mount_vibefs /dev/wd1a /mnt                           # no kernel
+vnconfig vnd0 /var/tmp/vibefs.img                     # imagem: pelo vnd(4)
+mount_vibefs /dev/vnd0d /mnt                          # o disco inteiro, não o wedge
+sysctl vfs.vibefs                                     # mounts, vnodes, kmem
+umount /mnt && modunload vibefs
 mount_vibefs -o ro,degraded /dev/wd1a /mnt            # com discos faltando
 ```
 
@@ -86,18 +92,44 @@ do primeiro; 66 dos 74 casos `vibefs_*` do segundo (os 8 que falham são os
 `t_rwtoro`, falha esperada: `run_atf_vfs.sh` os conta à parte, ver abaixo).
 `make test-rump` roda os dois, nessa ordem.
 
+### Módulo do kernel
+
+```sh
+# build (fora da árvore; precisa de /usr/src)
+(cd os/netbsd/vibefs_kmod && MAKEOBJDIR=/tmp/o/kmod make USETOOLS=no MKMAN=no)
+(cd os/netbsd/mount_vibefs && MAKEOBJDIR=/tmp/o/mount make USETOOLS=no MKMAN=no)
+
+# como root; um defeito no módulo pode parar a máquina (use uma VM)
+sh tests/netbsd/test_kmod_vibefs.sh build /tmp/o/kmod/vibefs.kmod /tmp/o/mount/mount_vibefs
+VIBEFS_NATIVE=/tmp/o/mount/mount_vibefs sh tests/netbsd/test_rump_vibefs.sh build -
+sh tests/netbsd/check_kmod_stack.sh
+```
+
+`make test-kmod` roda o primeiro e o último. O primeiro faz `modload` e
+`modunload` quatro vezes, monta imagens pelo `vnd`, estressa (`fsx_vibefs`,
+`cp -R`, `tar`, `mv`, `mmap`), desmonta, remonta, confere com
+`vibefsdebug check` e exige que `vfs.vibefs.mounts`, `vnodes` e `kmem` voltem a
+zero.
+
 ## Limites desta etapa
 
-- O módulo do kernel (4b) não existe; o código é o mesmo, falta o Makefile e
-  o teste em kernel de verdade. Uso de pilha do núcleo em kernel ainda não foi
-  medido.
+- Pilha: o quadro de cada função do módulo é limitado a 2048 bytes (o build
+  recusa mais) e a cadeia estática mais funda do grafo de chamadas a 4608
+  (`check_kmod_stack.sh`). Chamadas por ponteiro (E/S do disco) e o uso em
+  execução não foram medidos: o `GENERIC` não tem `KSTACK_CHECK`, `DIAGNOSTIC`
+  nem `LOCKDEBUG`, e os testes do módulo rodaram sem eles.
+- O canal do `vibefsctl` (ioctl) não existe no NetBSD, só o socket do Linux.
+- Uma imagem com GPT ganha um wedge no `vnd`; montar o disco inteiro e o
+  wedge ao mesmo tempo não é impedido. Monte só o `vnd0d`.
+- A bateria ATF `tests/fs/vfs` é do rump; no kernel vale o
+  `test_rump_vibefs.sh` com `VIBEFS_NATIVE`.
 - Leitura e escrita são diretas pelo núcleo; as páginas só existem para mmap e
-  exec. UBC completo (bmap, extents) fica para o módulo.
+  exec, também no módulo do kernel. UBC completo (bmap, extents) fica fora da
+  fase 1.
 - `mount -u` de leitura e escrita para só leitura (e o contrário) retorna
   `EOPNOTSUPP`: o núcleo fixa o modo na montagem (por isso os `t_rwtoro` falham).
-- O `mount_vibefs` só foi rodado até o `mount(2)`, que sem o módulo do kernel
-  responde "Operation not supported by device"; a varredura de discos reais
-  não foi exercitada.
+- A varredura de discos reais do `mount_vibefs` (vários discos) só foi
+  exercitada por imagens em `vnd`.
 - O tempo de um nó de dispositivo ou fifo não muda com o uso.
 - As permissões vêm só do núcleo (`vibefs_vfs_*`), sem passar por `kauth`
   de vnode (secmodel, securelevel).
