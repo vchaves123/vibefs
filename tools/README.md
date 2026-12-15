@@ -1,7 +1,7 @@
 # tools/
 
 Ferramentas de usuário: `newfs_vibefs` (criar), `vibefsdebug` (inspecionar
-e conferir) `mount_vibefs` (Linux, FUSE) e, mais tarde, `vibefsctl` e `fsck_vibefs`.
+e conferir), `vibefsctl` (varrer, crescer e recriar), `mount_vibefs` (Linux, FUSE) e, mais tarde, `fsck_vibefs`.
 
 Todas são geradas em `build/` por `make`.
 
@@ -36,6 +36,25 @@ com o sistema de arquivos desmontado) regrava a que perdeu.
 `build/vibefsdebug` sem argumentos lista os comandos. Código de saída: 0
 sucesso, 1 o `check` achou problemas, 2 erro de uso, de E/S ou nenhum
 rótulo legível.
+
+## vibefsctl
+
+    build/vibefsctl scan [-pv] [-S setor] [disco...]
+    build/vibefsctl grow [-NUfp] [-S setor] [-s socket] [-a disco]... alvo...
+    build/vibefsctl recreate [-Nfp] [-n nome] [-S setor] disco...
+    build/vibefsctl help
+
+- **scan** lista os sistemas de arquivos que os discos formam, sem gravar: discos presentes e faltando, duplicatas (cópia do storage), cópia de snapshot, recreate que não terminou, gerações diferentes, sujo. Sem discos nomeados, no Linux olha os discos da máquina. `-p`: uma linha por fato, campos separados por tab; `-v`: também o que não é Vibe FS.
+- **grow** dá mais espaço: `-a disco` acrescenta um disco em branco (`-f` toma um que tem outra coisa); disco membro que cresceu (LUN, ou `truncate` numa imagem) é relido e o espaço novo usado. Montado: `grow /mnt -a disco` (o daemon do `mount_vibefs` faz, por um socket Unix; `-s` nomeia o socket). Desmontado: `grow disco... -a novo` (todos os discos do sistema de arquivos). `-N` só mostra o plano; `-U` termina um grow interrompido.
+- **recreate** dá identidade nova (`fs_uuid`, `dev_uuid`, nome) a uma cópia feita pelo storage, para o original e a cópia montarem na mesma máquina; todos os discos da cópia, desmontados. `-n` dá o nome; pode ser repetido se cair no meio.
+
+Exemplo, imagens `a.img` e `b.img` (um sistema de arquivos de dois discos) e um disco novo `n.img`:
+
+    build/vibefsctl scan a.img b.img n.img
+    build/vibefsctl grow -N -a n.img a.img b.img
+    build/vibefsctl grow -a n.img a.img b.img
+
+Código de saída: 0 sucesso, 1 falhou ou foi recusado (nada gravado, exceto o que o texto de erro disser), 2 uso. As regras e a ordem das escritas estão em `docs/arquitetura.md`, "Aumentar" e "Canal de controle".
 
 ## mount_vibefs (Linux)
 

@@ -1,0 +1,830 @@
+/*-
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * Copyright (c) 2026 Vicente Melo
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+ * A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+ * HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+ * LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
+/* struct ucred (SO_PEERCRED) is declared by glibc only with this. */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+
+#include <errno.h>
+#include <limits.h>
+#include <poll.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "vibefs_ctlsock.h"
+#include "vibefs_os.h"
+#include "vibefs_uuid.h"
+#include "vibefs_user.h"
+
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL	0
+#endif
+
+#define FRAME_MAX	65536
+#define MAX_FIELDS	(VIBEFS_CTL_MAXDEVS + 4)
+#define REQ_TIMEOUT_MS	10000
+
+static void
+setmsg(char *msg, size_t msglen, const char *fmt, ...)
+{
+	va_list ap;
+
+	if (msg == NULL || msglen == 0)
+		return;
+	va_start(ap, fmt);
+	vsnprintf(msg, msglen, fmt, ap);
+	va_end(ap);
+}
+
+/* ------------------------------------------------------------------ */
+/* Where the socket is */
+
+static int
+ctl_dir(int create, char *out, size_t outlen)
+{
+	struct stat st;
+	const char *x;
+	uid_t u = geteuid();
+	int n;
+
+	if (u == 0)
+		n = snprintf(out, outlen, "%s", access("/run", W_OK) == 0 ?
+		    "/run/vibefs" : "/var/run/vibefs");
+	else if ((x = getenv("XDG_RUNTIME_DIR")) != NULL && x[0] == '/')
+		n = snprintf(out, outlen, "%s/vibefs", x);
+	else
+		n = snprintf(out, outlen, "/tmp/vibefs-%lu", (unsigned long)u);
+	if (n < 0 || (size_t)n >= outlen)
+		return ENAMETOOLONG;
+	if (create && mkdir(out, 0700) != 0 && errno != EEXIST)
+		return errno;
+	if (lstat(out, &st) != 0)
+		return errno;
+	/* Private and ours, or somebody else could have made it for us. */
+	if (!S_ISDIR(st.st_mode) || st.st_uid != u || (st.st_mode & 077) != 0)
+		return EACCES;
+	return 0;
+}
+
+static uint64_t
+fnv1a(const char *s)
+{
+	uint64_t h = 14695981039346656037ull;
+
+	for (; *s != '\0'; s++) {
+		h ^= (unsigned char)*s;
+		h *= 1099511628211ull;
+	}
+	return h;
+}
+
+int
+vibefs_ctlsock_path(const char *mountpoint, int create, char *out,
+    size_t outlen)
+{
+	char real[PATH_MAX], dir[PATH_MAX];
+	int error, n;
+
+	if (realpath(mountpoint, real) == NULL)
+		return errno;
+	error = ctl_dir(create, dir, sizeof(dir));
+	if (error != 0)
+		return error;
+	n = snprintf(out, outlen, "%s/%016llx.sock", dir,
+	    (unsigned long long)fnv1a(real));
+	if (n < 0 || (size_t)n >= outlen ||
+	    (size_t)n >= sizeof(((struct sockaddr_un *)0)->sun_path))
+		return ENAMETOOLONG;
+	return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Frames */
+
+static int
+fd_wait(int fd, short ev, int timeout_ms)
+{
+	struct pollfd p;
+	int r;
+
+	p.fd = fd;
+	p.events = ev;
+	for (;;) {
+		p.revents = 0;
+		r = poll(&p, 1, timeout_ms);
+		if (r > 0)
+			return 0;
+		if (r == 0)
+			return ETIMEDOUT;
+		if (errno != EINTR)
+			return errno;
+	}
+}
+
+static int
+read_full(int fd, uint8_t *buf, size_t len, int timeout_ms)
+{
+	ssize_t n;
+	int error;
+
+	while (len > 0) {
+		error = fd_wait(fd, POLLIN, timeout_ms);
+		if (error != 0)
+			return error;
+		n = recv(fd, buf, len, 0);
+		if (n < 0) {
+			if (errno == EINTR || errno == EAGAIN)
+				continue;
+			return errno;
+		}
+		if (n == 0)
+			return ECONNRESET;
+		buf += n;
+		len -= (size_t)n;
+	}
+	return 0;
+}
+
+static int
+write_full(int fd, const uint8_t *buf, size_t len)
+{
+	ssize_t n;
+
+	while (len > 0) {
+		n = send(fd, buf, len, MSG_NOSIGNAL);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			if (errno == EAGAIN) {
+				if (fd_wait(fd, POLLOUT, REQ_TIMEOUT_MS) != 0)
+					return ETIMEDOUT;
+				continue;
+			}
+			return errno;
+		}
+		buf += n;
+		len -= (size_t)n;
+	}
+	return 0;
+}
+
+static int
+frame_write(int fd, const uint8_t *payload, size_t len)
+{
+	uint8_t hdr[4];
+	int error;
+
+	if (len > FRAME_MAX)
+		return EMSGSIZE;
+	hdr[0] = (uint8_t)(len >> 24);
+	hdr[1] = (uint8_t)(len >> 16);
+	hdr[2] = (uint8_t)(len >> 8);
+	hdr[3] = (uint8_t)len;
+	error = write_full(fd, hdr, sizeof(hdr));
+	if (error == 0 && len > 0)
+		error = write_full(fd, payload, len);
+	return error;
+}
+
+/* Reads a frame into buf (cap bytes); the payload gets a NUL after it. */
+static int
+frame_read(int fd, uint8_t *buf, size_t cap, size_t *lenp, int timeout_ms)
+{
+	uint8_t hdr[4];
+	size_t len;
+	int error;
+
+	error = read_full(fd, hdr, sizeof(hdr), timeout_ms);
+	if (error != 0)
+		return error;
+	len = ((size_t)hdr[0] << 24) | ((size_t)hdr[1] << 16) |
+	    ((size_t)hdr[2] << 8) | hdr[3];
+	if (len > FRAME_MAX || len + 1 > cap)
+		return EMSGSIZE;
+	error = read_full(fd, buf, len, timeout_ms);
+	if (error != 0)
+		return error;
+	buf[len] = '\0';
+	*lenp = len;
+	return 0;
+}
+
+/*
+ * The fields of a payload: NUL-terminated strings, which must fill it
+ * exactly. Returns their number, or -1.
+ */
+static int
+frame_fields(uint8_t *buf, size_t len, char **f, unsigned maxf)
+{
+	size_t i = 0;
+	unsigned n = 0;
+
+	if (len == 0 || buf[len - 1] != '\0')
+		return -1;
+	while (i < len) {
+		if (n == maxf)
+			return -1;
+		f[n++] = (char *)buf + i;
+		i += strlen((char *)buf + i) + 1;
+	}
+	return (int)n;
+}
+
+/* Appends a string and its NUL to a payload. */
+static int
+app(uint8_t *buf, size_t cap, size_t *len, const char *s)
+{
+	size_t n = strlen(s) + 1;
+
+	if (*len + n > cap)
+		return EMSGSIZE;
+	memcpy(buf + *len, s, n);
+	*len += n;
+	return 0;
+}
+
+static int
+appf(uint8_t *buf, size_t cap, size_t *len, const char *fmt, ...)
+{
+	char tmp[256];
+	va_list ap;
+
+	va_start(ap, fmt);
+	vsnprintf(tmp, sizeof(tmp), fmt, ap);
+	va_end(ap);
+	return app(buf, cap, len, tmp);
+}
+
+/* ------------------------------------------------------------------ */
+/* The daemon side */
+
+struct vibefs_ctlsrv {
+	struct vibefs_mount *cs_mount;
+	char		cs_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
+	int		cs_lfd;
+	int		cs_wake[2];
+	int		cs_running;
+	uint32_t	cs_sector;
+	vibefs_thread_t	cs_thread;
+	struct vibefs_dev *cs_devs[VIBEFS_CTL_MAXDEVS];
+	unsigned	cs_ndevs;
+};
+
+/* Is the peer the user of this daemon, or the superuser? */
+static int
+peer_ok(int fd)
+{
+	uid_t uid;
+
+#if defined(SO_PEERCRED)
+	struct ucred uc;
+	socklen_t l = sizeof(uc);
+
+	if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &uc, &l) != 0)
+		return 0;
+	uid = uc.uid;
+#else
+	gid_t gid;
+
+	if (getpeereid(fd, &uid, &gid) != 0)
+		return 0;
+#endif
+	return uid == geteuid() || uid == 0;
+}
+
+static int
+send_err(int fd, int error, const char *msg)
+{
+	uint8_t buf[1024];
+	size_t len = 0;
+
+	if (app(buf, sizeof(buf), &len, "ERR") != 0 ||
+	    appf(buf, sizeof(buf), &len, "%d", error) != 0 ||
+	    app(buf, sizeof(buf), &len, msg) != 0) {
+		len = 0;
+		(void)app(buf, sizeof(buf), &len, "ERR");
+		(void)appf(buf, sizeof(buf), &len, "%d", error);
+		(void)app(buf, sizeof(buf), &len, "");
+	}
+	return frame_write(fd, buf, len);
+}
+
+static int
+parse_u(const char *s, unsigned long long max, unsigned long long *out)
+{
+	char *end;
+	unsigned long long v;
+
+	if (*s == '\0' || *s < '0' || *s > '9')
+		return -1;
+	errno = 0;
+	v = strtoull(s, &end, 10);
+	if (errno != 0 || *end != '\0' || v > max)
+		return -1;
+	*out = v;
+	return 0;
+}
+
+static int
+same_file(const char *a, const char *b)
+{
+	struct stat sa, sb;
+
+	if (stat(a, &sa) != 0 || stat(b, &sb) != 0)
+		return 0;
+	if (S_ISBLK(sa.st_mode) || S_ISCHR(sa.st_mode))
+		return (S_ISBLK(sb.st_mode) || S_ISCHR(sb.st_mode)) &&
+		    sa.st_rdev == sb.st_rdev;
+	return sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
+}
+
+static void
+srv_grow(struct vibefs_ctlsrv *s, int fd, char **f, int nf)
+{
+	struct vibefs_grow_args ga;
+	struct vibefs_grow_result res;
+	struct vibefs_dev *nd[VIBEFS_CTL_MAXDEVS];
+	uint8_t buf[512];
+	char msg[512];
+	unsigned long long flags;
+	unsigned n = (unsigned)nf - 2, i, j, nopen = 0;
+	size_t len = 0;
+	int error = 0;
+
+	msg[0] = '\0';
+	if (nf < 2 || parse_u(f[1], VIBEFS_GROW_DRYRUN | VIBEFS_GROW_FORCE,
+	    &flags) != 0) {
+		(void)send_err(fd, EINVAL, "bad flags");
+		return;
+	}
+	if (n > VIBEFS_CTL_MAXDEVS || s->cs_ndevs + n > VIBEFS_CTL_MAXDEVS) {
+		(void)send_err(fd, E2BIG, "too many disks");
+		return;
+	}
+	for (i = 0; i < n; i++) {
+		if (f[2 + i][0] != '/') {
+			(void)send_err(fd, EINVAL, "the path of a disk must "
+			    "be absolute");
+			return;
+		}
+		for (j = 0; j < i; j++)
+			if (strcmp(f[2 + i], f[2 + j]) == 0 ||
+			    same_file(f[2 + i], f[2 + j])) {
+				(void)send_err(fd, EEXIST, "a disk is given "
+				    "twice");
+				return;
+			}
+	}
+	for (i = 0; i < n && error == 0; i++) {
+		error = vibefs_user_dev_open(f[2 + i], 0, s->cs_sector,
+		    &nd[nopen]);
+		if (error != 0)
+			setmsg(msg, sizeof(msg), "%s: %s", f[2 + i],
+			    strerror(error));
+		else
+			nopen++;
+	}
+	if (error == 0) {
+		memset(&ga, 0, sizeof(ga));
+		ga.ga_new = nd;
+		ga.ga_nnew = n;
+		ga.ga_flags = (int)flags;
+		memset(&res, 0, sizeof(res));
+		error = vibefs_mount_grow(s->cs_mount, &ga, &res, msg,
+		    sizeof(msg));
+	}
+	/* The file system keeps the devices it took, and only those. */
+	for (i = 0; i < nopen; i++) {
+		if (vibefs_mount_has_dev(s->cs_mount, nd[i]))
+			s->cs_devs[s->cs_ndevs++] = nd[i];
+		else
+			vibefs_dev_close(nd[i]);
+	}
+	if (error != 0) {
+		(void)send_err(fd, error, msg);
+		return;
+	}
+	if (app(buf, sizeof(buf), &len, "OK") != 0 ||
+	    appf(buf, sizeof(buf), &len, "%u", res.gr_disks_added) != 0 ||
+	    appf(buf, sizeof(buf), &len, "%u", res.gr_disks_grown) != 0 ||
+	    appf(buf, sizeof(buf), &len, "%u", res.gr_regions_added) != 0 ||
+	    appf(buf, sizeof(buf), &len, "%llu",
+	    (unsigned long long)res.gr_blocks_added) != 0 ||
+	    appf(buf, sizeof(buf), &len, "%d", res.gr_capped) != 0 ||
+	    appf(buf, sizeof(buf), &len, "%d", res.gr_strip_moved) != 0 ||
+	    appf(buf, sizeof(buf), &len, "%u", res.gr_nregions) != 0 ||
+	    appf(buf, sizeof(buf), &len, "%u", res.gr_ndisks) != 0) {
+		(void)send_err(fd, EMSGSIZE, "reply too long");
+		return;
+	}
+	(void)frame_write(fd, buf, len);
+}
+
+static void
+srv_info(struct vibefs_ctlsrv *s, int fd)
+{
+	struct vibefs_ctl_info ci;
+	char uu[VIBEFS_UUID_TEXT_LEN + 1];
+	uint8_t buf[512];
+	size_t len = 0;
+
+	vibefs_mount_ctl_info(s->cs_mount, &ci);
+	vibefs_uuid_format(&ci.ci_fs_uuid, uu);
+	if (app(buf, sizeof(buf), &len, "OK") != 0 ||
+	    app(buf, sizeof(buf), &len, uu) != 0 ||
+	    app(buf, sizeof(buf), &len, ci.ci_name) != 0 ||
+	    appf(buf, sizeof(buf), &len, "%u", ci.ci_ndisks) != 0 ||
+	    appf(buf, sizeof(buf), &len, "%u", ci.ci_nregions) != 0 ||
+	    appf(buf, sizeof(buf), &len, "%d", ci.ci_rdonly) != 0) {
+		(void)send_err(fd, EMSGSIZE, "reply too long");
+		return;
+	}
+	(void)frame_write(fd, buf, len);
+}
+
+static void
+srv_conn(struct vibefs_ctlsrv *s, int fd)
+{
+	static const char eproto[] = "malformed request";
+	uint8_t buf[FRAME_MAX + 1];
+	char *f[MAX_FIELDS];
+	size_t len;
+	int nf;
+
+	if (!peer_ok(fd)) {
+		(void)send_err(fd, EPERM, "not the user of this mount");
+		return;
+	}
+	if (frame_read(fd, buf, sizeof(buf), &len, REQ_TIMEOUT_MS) != 0)
+		return;
+	nf = frame_fields(buf, len, f, MAX_FIELDS);
+	if (nf < 1) {
+		(void)send_err(fd, EPROTO, eproto);
+		return;
+	}
+	if (strcmp(f[0], "INFO") == 0 && nf == 1)
+		srv_info(s, fd);
+	else if (strcmp(f[0], "GROW") == 0)
+		srv_grow(s, fd, f, nf);
+	else
+		(void)send_err(fd, EPROTO, "unknown request");
+}
+
+static void
+srv_main(void *arg)
+{
+	struct vibefs_ctlsrv *s = arg;
+	struct pollfd p[2];
+	int fd;
+
+	for (;;) {
+		p[0].fd = s->cs_lfd;
+		p[0].events = POLLIN;
+		p[1].fd = s->cs_wake[0];
+		p[1].events = POLLIN;
+		p[0].revents = p[1].revents = 0;
+		if (poll(p, 2, -1) < 0) {
+			if (errno == EINTR)
+				continue;
+			vibefs_os_log(VIBEFS_LOG_ERR, "control socket: poll: "
+			    "%s", strerror(errno));
+			return;
+		}
+		if (p[1].revents != 0)
+			return;
+		if (p[0].revents == 0)
+			continue;
+		fd = accept(s->cs_lfd, NULL, NULL);
+		if (fd < 0) {
+			/* A peer that left before we looked is no news. */
+			continue;
+		}
+		srv_conn(s, fd);
+		(void)close(fd);
+	}
+}
+
+/* Is anybody answering at path? */
+static int
+sock_alive(const char *path)
+{
+	struct sockaddr_un sa;
+	int fd, r;
+
+	fd = socket(AF_UNIX, SOCK_STREAM, 0);
+	if (fd < 0)
+		return 0;
+	memset(&sa, 0, sizeof(sa));
+	sa.sun_family = AF_UNIX;
+	snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", path);
+	r = connect(fd, (struct sockaddr *)&sa, sizeof(sa));
+	(void)close(fd);
+	return r == 0;
+}
+
+int
+vibefs_ctlsrv_start(struct vibefs_ctlsrv **sp, struct vibefs_mount *m,
+    const char *mountpoint, const char *sockpath, uint32_t sector, char *msg,
+    size_t msglen)
+{
+	struct vibefs_ctlsrv *s;
+	struct sockaddr_un sa;
+	char path[PATH_MAX];
+	mode_t old;
+	int error;
+
+	*sp = NULL;
+	if (sockpath == NULL) {
+		error = vibefs_ctlsock_path(mountpoint, 1, path, sizeof(path));
+		if (error != 0) {
+			setmsg(msg, msglen, "control socket path: %s",
+			    strerror(error));
+			return error;
+		}
+		sockpath = path;
+	}
+	if (strlen(sockpath) >= sizeof(sa.sun_path)) {
+		setmsg(msg, msglen, "control socket path too long");
+		return ENAMETOOLONG;
+	}
+	s = vibefs_os_alloc(sizeof(*s));
+	if (s == NULL) {
+		setmsg(msg, msglen, "out of memory");
+		return ENOMEM;
+	}
+	memset(s, 0, sizeof(*s));
+	s->cs_mount = m;
+	s->cs_sector = sector;
+	s->cs_lfd = -1;
+	s->cs_wake[0] = s->cs_wake[1] = -1;
+	snprintf(s->cs_path, sizeof(s->cs_path), "%s", sockpath);
+
+	if (sock_alive(sockpath)) {
+		setmsg(msg, msglen, "%s: another daemon answers there",
+		    sockpath);
+		error = EADDRINUSE;
+		goto fail;
+	}
+	if (unlink(sockpath) != 0 && errno != ENOENT) {
+		setmsg(msg, msglen, "%s: %s", sockpath, strerror(errno));
+		error = errno;
+		goto fail;
+	}
+	s->cs_lfd = socket(AF_UNIX, SOCK_STREAM, 0);
+	if (s->cs_lfd < 0) {
+		error = errno;
+		setmsg(msg, msglen, "socket: %s", strerror(error));
+		goto fail;
+	}
+	memset(&sa, 0, sizeof(sa));
+	sa.sun_family = AF_UNIX;
+	snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", sockpath);
+	old = umask(0177);
+	error = bind(s->cs_lfd, (struct sockaddr *)&sa, sizeof(sa)) != 0 ?
+	    errno : 0;
+	(void)umask(old);
+	if (error != 0) {
+		setmsg(msg, msglen, "%s: %s", sockpath, strerror(error));
+		goto fail;
+	}
+	if (chmod(sockpath, 0600) != 0 || listen(s->cs_lfd, 4) != 0) {
+		error = errno;
+		setmsg(msg, msglen, "%s: %s", sockpath, strerror(error));
+		(void)unlink(sockpath);
+		goto fail;
+	}
+	if (pipe(s->cs_wake) != 0) {
+		error = errno;
+		setmsg(msg, msglen, "pipe: %s", strerror(error));
+		(void)unlink(sockpath);
+		goto fail;
+	}
+	error = vibefs_thread_create(&s->cs_thread, srv_main, s, "vibefs-ctl");
+	if (error != 0) {
+		setmsg(msg, msglen, "cannot start the thread (errno %d)",
+		    error);
+		(void)unlink(sockpath);
+		goto fail;
+	}
+	s->cs_running = 1;
+	*sp = s;
+	return 0;
+fail:
+	if (s->cs_lfd >= 0)
+		(void)close(s->cs_lfd);
+	if (s->cs_wake[0] >= 0)
+		(void)close(s->cs_wake[0]);
+	if (s->cs_wake[1] >= 0)
+		(void)close(s->cs_wake[1]);
+	vibefs_os_free(s, sizeof(*s));
+	return error;
+}
+
+void
+vibefs_ctlsrv_stop(struct vibefs_ctlsrv *s)
+{
+	ssize_t r;
+
+	if (s == NULL || !s->cs_running)
+		return;
+	r = write(s->cs_wake[1], "x", 1);
+	(void)r;
+	vibefs_thread_join(&s->cs_thread);
+	s->cs_running = 0;
+	(void)unlink(s->cs_path);
+	(void)close(s->cs_lfd);
+	(void)close(s->cs_wake[0]);
+	(void)close(s->cs_wake[1]);
+	s->cs_lfd = s->cs_wake[0] = s->cs_wake[1] = -1;
+}
+
+void
+vibefs_ctlsrv_destroy(struct vibefs_ctlsrv *s)
+{
+	unsigned i;
+
+	if (s == NULL)
+		return;
+	vibefs_ctlsrv_stop(s);
+	for (i = 0; i < s->cs_ndevs; i++)
+		vibefs_dev_close(s->cs_devs[i]);
+	vibefs_os_free(s, sizeof(*s));
+}
+
+/* ------------------------------------------------------------------ */
+/* The client side */
+
+/* One request, one reply; *f are the fields of the reply, in buf. */
+static int
+client_call(const char *sockpath, const uint8_t *req, size_t reqlen,
+    uint8_t *buf, size_t cap, char **f, int *nf, char *msg, size_t msglen)
+{
+	struct sockaddr_un sa;
+	size_t len;
+	int fd, error, e;
+
+	if (strlen(sockpath) >= sizeof(sa.sun_path)) {
+		setmsg(msg, msglen, "socket path too long");
+		return ENAMETOOLONG;
+	}
+	fd = socket(AF_UNIX, SOCK_STREAM, 0);
+	if (fd < 0) {
+		error = errno;
+		setmsg(msg, msglen, "socket: %s", strerror(error));
+		return error;
+	}
+	memset(&sa, 0, sizeof(sa));
+	sa.sun_family = AF_UNIX;
+	snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", sockpath);
+	if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+		error = errno;
+		setmsg(msg, msglen, "%s: %s", sockpath, strerror(error));
+		(void)close(fd);
+		return error;
+	}
+	error = frame_write(fd, req, reqlen);
+	if (error == 0)
+		/* A grow may take long: no limit on the wait for the answer. */
+		error = frame_read(fd, buf, cap, &len, -1);
+	(void)close(fd);
+	if (error != 0) {
+		setmsg(msg, msglen, "%s: %s", sockpath, strerror(error));
+		return error;
+	}
+	*nf = frame_fields(buf, len, f, 16);
+	if (*nf < 1) {
+		setmsg(msg, msglen, "%s: malformed answer", sockpath);
+		return EPROTO;
+	}
+	if (strcmp(f[0], "ERR") == 0) {
+		unsigned long long v;
+
+		if (*nf != 3 || parse_u(f[1], INT_MAX, &v) != 0) {
+			setmsg(msg, msglen, "%s: malformed answer", sockpath);
+			return EPROTO;
+		}
+		e = (int)v;
+		setmsg(msg, msglen, "%s", f[2]);
+		return e != 0 ? e : EIO;
+	}
+	if (strcmp(f[0], "OK") != 0) {
+		setmsg(msg, msglen, "%s: malformed answer", sockpath);
+		return EPROTO;
+	}
+	return 0;
+}
+
+int
+vibefs_ctlsock_info(const char *sockpath, struct vibefs_ctl_info *ci,
+    char *msg, size_t msglen)
+{
+	uint8_t req[16], buf[1024];
+	char *f[16];
+	unsigned long long nd, nr, ro;
+	size_t len = 0;
+	int nf, error;
+
+	if (app(req, sizeof(req), &len, "INFO") != 0)
+		return EMSGSIZE;
+	error = client_call(sockpath, req, len, buf, sizeof(buf), f, &nf, msg,
+	    msglen);
+	if (error != 0)
+		return error;
+	if (nf != 6 || vibefs_uuid_parse(f[1], &ci->ci_fs_uuid) != 0 ||
+	    strlen(f[2]) > VIBEFS_FS_NAME_FIELD ||
+	    parse_u(f[3], UINT32_MAX, &nd) != 0 ||
+	    parse_u(f[4], UINT32_MAX, &nr) != 0 ||
+	    parse_u(f[5], 1, &ro) != 0) {
+		setmsg(msg, msglen, "%s: malformed answer", sockpath);
+		return EPROTO;
+	}
+	memset(ci->ci_name, 0, sizeof(ci->ci_name));
+	memcpy(ci->ci_name, f[2], strlen(f[2]));
+	ci->ci_ndisks = (uint32_t)nd;
+	ci->ci_nregions = (uint32_t)nr;
+	ci->ci_rdonly = (int)ro;
+	return 0;
+}
+
+int
+vibefs_ctlsock_grow(const char *sockpath, const char *const *paths,
+    unsigned npaths, int flags, struct vibefs_grow_result *res, char *msg,
+    size_t msglen)
+{
+	uint8_t req[FRAME_MAX], buf[1024];
+	char *f[16];
+	unsigned long long v[8];
+	size_t len = 0;
+	unsigned i;
+	int nf, error;
+
+	if (npaths > VIBEFS_CTL_MAXDEVS)
+		return E2BIG;
+	if (app(req, sizeof(req), &len, "GROW") != 0 ||
+	    appf(req, sizeof(req), &len, "%d", flags) != 0)
+		return EMSGSIZE;
+	for (i = 0; i < npaths; i++)
+		if (app(req, sizeof(req), &len, paths[i]) != 0) {
+			setmsg(msg, msglen, "path too long");
+			return ENAMETOOLONG;
+		}
+	error = client_call(sockpath, req, len, buf, sizeof(buf), f, &nf, msg,
+	    msglen);
+	if (error != 0)
+		return error;
+	if (nf != 9)
+		goto bad;
+	for (i = 0; i < 8; i++)
+		if (parse_u(f[1 + i], UINT64_MAX, &v[i]) != 0)
+			goto bad;
+	if (v[0] > UINT32_MAX || v[1] > UINT32_MAX || v[2] > UINT32_MAX ||
+	    v[4] > 1 || v[5] > 1 || v[6] > UINT32_MAX || v[7] > UINT32_MAX)
+		goto bad;
+	memset(res, 0, sizeof(*res));
+	res->gr_disks_added = (uint32_t)v[0];
+	res->gr_disks_grown = (uint32_t)v[1];
+	res->gr_regions_added = (uint32_t)v[2];
+	res->gr_blocks_added = v[3];
+	res->gr_capped = (int)v[4];
+	res->gr_strip_moved = (int)v[5];
+	res->gr_nregions = (uint32_t)v[6];
+	res->gr_ndisks = (uint32_t)v[7];
+	return 0;
+bad:
+	setmsg(msg, msglen, "%s: malformed answer", sockpath);
+	return EPROTO;
+}
