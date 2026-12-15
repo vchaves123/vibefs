@@ -1,0 +1,30 @@
+.\" SPDX-License-Identifier: BSD-2-Clause
+.Dd December 15, 2026
+.Dt RUMP_VIBEFS 8
+.Os
+.Sh NAME
+.Nm rump_vibefs
+.Nd mount a Vibe FS file system in user space
+.Sh SYNOPSIS
+.Nm
+.Op Fl o Ar options
+.Ar device Op Ar device ...
+.Ar node
+.Sh DESCRIPTION
+The
+.Nm
+utility mounts a Vibe FS file system, from an image file or a disk,
+through
+.Xr rump 3
+and
+.Xr puffs 3 ,
+the way
+.Xr rump_ffs 8
+does: the file system code is that of the kernel, running in the process.
+Every disk of the file system is given on the command line.
+The options are those of
+.Xr mount_vibefs 8 ,
+except that the disks are not looked for.
+.Sh SEE ALSO
+.Xr mount_vibefs 8 ,
+.Xr rump_ffs 8

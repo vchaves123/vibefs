@@ -1,0 +1,11 @@
+#	The sources of the core that the NetBSD kernel and rump builds use
+#	(all but the control library of user space, vibefs_ctl.c). Included
+#	by the Makefiles of this directory; the portable Makefile of the
+#	top level lists the same files.
+
+VIBEFS_CORE_SRCS=	vibefs_crc.c vibefs_siphash.c vibefs_uuid.c \
+		vibefs_meta.c vibefs_gpt.c vibefs_label.c vibefs_region.c \
+		vibefs_mkfs.c vibefs_btree.c vibefs_btwrite.c vibefs_fsread.c \
+		vibefs_check.c vibefs_cache.c vibefs_mount.c vibefs_alloc.c \
+		vibefs_inode.c vibefs_file.c vibefs_dir.c vibefs_vfs.c \
+		vibefs_crit.c

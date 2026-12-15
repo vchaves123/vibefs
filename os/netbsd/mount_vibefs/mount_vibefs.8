@@ -1,0 +1,56 @@
+.\" SPDX-License-Identifier: BSD-2-Clause
+.Dd December 15, 2026
+.Dt MOUNT_VIBEFS 8
+.Os
+.Sh NAME
+.Nm mount_vibefs
+.Nd mount a Vibe FS file system
+.Sh SYNOPSIS
+.Nm
+.Op Fl o Ar options
+.Ar device Op Ar device ...
+.Ar node
+.Sh DESCRIPTION
+The
+.Nm
+command attaches a Vibe FS file system to the file system tree at
+.Ar node .
+A file system may live on several disks; the kernel mounts exactly the
+disks it is given.
+When one
+.Ar device
+is given and it is a disk or a partition,
+.Nm
+reads the labels of the disks of the machine, finds the others of the
+same file system, and passes all of them to the kernel (unless
+.Cm noscan
+is given).
+.Pp
+The options are:
+.Bl -tag -width indent
+.It Cm ro
+Mount read-only.
+.It Cm degraded
+Mount although some disks are missing; always read-only.
+.It Cm force
+Mount although the labels say the file system is dirty or in use.
+.It Cm sysvgroups
+New files take the group of the caller, not of the directory.
+.It Cm noscan
+Do not look for the other disks; mount only the devices named.
+.It Cm dev Ns = Ns Ar path
+Another disk of the file system (may be repeated).
+.It Cm cache Ns = Ns Ar MiB
+Size of the metadata cache.
+.It Cm subvol Ns = Ns Ar n
+Subvolume to mount (default 0).
+.It Cm sector Ns = Ns Ar n
+Logical sector size of devices that do not say it.
+.El
+.Pp
+Those of
+.Xr mount 8
+(noatime, relatime and the others) are accepted.
+.Sh SEE ALSO
+.Xr mount 8 ,
+.Xr rump_vibefs 8
