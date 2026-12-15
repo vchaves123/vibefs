@@ -37,3 +37,31 @@ UndefinedBehaviorSanitizer.
 
 Os scripts recebem o diretório do build como argumento e usam `$TMPDIR`
 (padrão `/tmp`) para as imagens, que são arquivos esparsos.
+
+## NetBSD (fora de `make test`)
+
+Só rodam no NetBSD, como superusuário, e precisam do rump feito pelo make do
+BSD (`os/netbsd/README.md`); onde não podem rodar o script de rump diz o que
+falta e sai com 1 (com `VIBEFS_RUMP_SKIP_OK=1` sai com 0, "pulou"). `make
+test-rump` roda o script e depois a bateria ATF.
+
+- `tests/netbsd/test_rump_vibefs.sh BUILD RUMP_VIBEFS` (ou `make test-rump`):
+  monta imagens com o `rump_vibefs` e confere as operações com as ferramentas
+  do sistema e o `rump_helper.c` (516 verificações): nomes, links, `rename` em
+  todos os casos, atributos, tempos, flags, `dd` e `cmp` de vários tamanhos,
+  truncamento, esparso, `mmap` com escrita, `O_APPEND`, fifo usado, dispositivos
+  com `rdev`, deslocamentos perto de 2^63, handles de arquivo, concorrência,
+  disco cheio, diretório grande, montagens que têm de falhar, desmontagem,
+  `vibefsdebug check`, nova sessão de leitura e escrita, só leitura e
+  degradado com uma bateria de operações que têm de falhar, e duas imagens.
+  Limites do puffs (cache de páginas própria, sem checagem de acesso por
+  usuário, sem `statvfs` nem `fallocate`) estão em `docs/arquitetura.md`; o
+  que o puffs esconde fica para os casos ATF abaixo e para o módulo do kernel.
+- `tests/netbsd/fstest_vibefs.c`, `build_atf_vfs.sh` e `run_atf_vfs.sh`: o
+  vibefs na bateria `tests/fs/vfs` do NetBSD (ATF). O primeiro é o gancho do
+  framework (`newfs_vibefs` e montagem por `rump_sys_mount`); o segundo copia
+  a bateria de `/usr/src/tests/fs` para um diretório de trabalho, acrescenta o
+  vibefs a todos os testes e compila; o terceiro roda só os casos `vibefs_*`,
+  um por vez, e conta. Os `t_rwtoro` falham por desenho (o driver não troca
+  leitura e escrita por só leitura numa montagem) e são contados à parte, como
+  falha esperada (`VFSTEST_XFAIL`); qualquer outra falha dá status 1.
