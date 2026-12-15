@@ -51,6 +51,8 @@
 #include <sys/fcntl.h>
 #include <sys/conf.h>
 #include <sys/statvfs.h>
+#include <sys/sysctl.h>
+#include <sys/atomic.h>
 
 #include <miscfs/genfs/genfs.h>
 #include <miscfs/genfs/genfs_node.h>
@@ -59,6 +61,18 @@
 #include "vibefs_nb.h"
 
 MODULE(MODULE_CLASS_VFS, vibefs, NULL);
+
+/*
+ * What the module counts, for vfs.vibefs (read-only): the mounts, the
+ * vnodes alive, and the bytes the core holds from vibefs_os_alloc (which is
+ * all the core allocates). All three are zero when no file system is
+ * mounted; the module says so at unload if the last one is not.
+ */
+static volatile unsigned vibefs_nb_nmounts;
+volatile unsigned vibefs_nb_nnodes;
+volatile uint64_t vibefs_nb_kmem;
+
+static struct sysctllog *vibefs_sysctllog;
 
 /* The key of a vnode in the cache is its inode number. */
 
@@ -156,6 +170,7 @@ vibefs_loadvnode(struct mount *mp, struct vnode *vp, const void *key,
 
 	vp->v_tag = VT_NON;
 	vp->v_data = vn;
+	atomic_inc_uint(&vibefs_nb_nnodes);
 	genfs_node_init(vp, &vibefs_genfsops);
 	switch (vp->v_type) {
 	case VBLK:
@@ -340,10 +355,8 @@ vibefs_nbmount_free(struct vibefs_nbmount *nm)
 	unsigned i;
 
 	for (i = 0; i < nm->nm_ndevs; i++) {
-		if (nm->nm_devs[i] != NULL) {
-			vibefs_nbdev_setmount(nm->nm_devs[i], NULL);
+		if (nm->nm_devs[i] != NULL)
 			vibefs_dev_close(nm->nm_devs[i]);
-		}
 	}
 	kmem_free(nm->nm_devs, nm->nm_ndevs * sizeof(*nm->nm_devs));
 	rw_destroy(&nm->nm_namelock);
@@ -501,9 +514,8 @@ vibefs_nb_mount(struct mount *mp, const char *path, void *data, size_t *data_len
 		mp->mnt_data = NULL;
 		goto failcore;
 	}
-	for (i = 0; i < nm->nm_ndevs; i++)
-		vibefs_nbdev_setmount(nm->nm_devs[i], mp);
 	kmem_free(paths, (size_t)args->va_ndevs * MAXPATHLEN);
+	atomic_inc_uint(&vibefs_nb_nmounts);
 	return 0;
 
 failcore:
@@ -547,6 +559,7 @@ vibefs_nb_unmount(struct mount *mp, int mntflags)
 		    "clean (error %d)\n", mp->mnt_stat.f_mntonname, error);
 	vibefs_nbmount_free(nm);
 	mp->mnt_data = NULL;
+	atomic_dec_uint(&vibefs_nb_nmounts);
 	return 0;
 }
 
@@ -593,15 +606,57 @@ struct vfsops vibefs_vfsops = {
 	.vfs_opv_descs = vibefs_vnodeopv_descs,
 };
 
+/* vfs.vibefs: read-only counters, for the tests and for whoever debugs. */
+static void
+vibefs_sysctl_setup(void)
+{
+	const struct sysctlnode *node = NULL;
+
+	if (sysctl_createv(&vibefs_sysctllog, 0, NULL, &node,
+	    CTLFLAG_PERMANENT, CTLTYPE_NODE, "vibefs",
+	    SYSCTL_DESCR("Vibe FS"), NULL, 0, NULL, 0,
+	    CTL_VFS, CTL_CREATE, CTL_EOL) != 0)
+		return;
+	(void)sysctl_createv(&vibefs_sysctllog, 0, &node, NULL,
+	    CTLFLAG_PERMANENT | CTLFLAG_READONLY, CTLTYPE_INT, "mounts",
+	    SYSCTL_DESCR("Vibe FS file systems mounted"), NULL, 0,
+	    __UNVOLATILE(&vibefs_nb_nmounts), 0, CTL_CREATE, CTL_EOL);
+	(void)sysctl_createv(&vibefs_sysctllog, 0, &node, NULL,
+	    CTLFLAG_PERMANENT | CTLFLAG_READONLY, CTLTYPE_INT, "vnodes",
+	    SYSCTL_DESCR("Vibe FS vnodes in use"), NULL, 0,
+	    __UNVOLATILE(&vibefs_nb_nnodes), 0, CTL_CREATE, CTL_EOL);
+	(void)sysctl_createv(&vibefs_sysctllog, 0, &node, NULL,
+	    CTLFLAG_PERMANENT | CTLFLAG_READONLY, CTLTYPE_QUAD, "kmem",
+	    SYSCTL_DESCR("Bytes of kernel memory held by the core"), NULL, 0,
+	    __UNVOLATILE(&vibefs_nb_kmem), 0, CTL_CREATE, CTL_EOL);
+}
+
 static int
 vibefs_modcmd(modcmd_t cmd, void *arg)
 {
+	int error;
+
 	(void)arg;
 	switch (cmd) {
 	case MODULE_CMD_INIT:
-		return vfs_attach(&vibefs_vfsops);
+		vibefs_nbdev_init();
+		error = vfs_attach(&vibefs_vfsops);
+		if (error == 0)
+			vibefs_sysctl_setup();
+		else
+			vibefs_nbdev_fini();
+		return error;
 	case MODULE_CMD_FINI:
-		return vfs_detach(&vibefs_vfsops);
+		error = vfs_detach(&vibefs_vfsops);
+		if (error != 0)
+			return error;
+		sysctl_teardown(&vibefs_sysctllog);
+		vibefs_nbdev_fini();
+		if (vibefs_nb_nnodes != 0 || vibefs_nb_kmem != 0)
+			printf("vibefs: unloaded with %u vnodes and %llu bytes "
+			    "of memory not given back\n", vibefs_nb_nnodes,
+			    (unsigned long long)vibefs_nb_kmem);
+		return 0;
 	default:
 		return ENOTTY;
 	}

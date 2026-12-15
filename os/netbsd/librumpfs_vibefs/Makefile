@@ -1,8 +1,8 @@
 #	Vibe FS as a rump kernel component: librumpfs_vibefs.
 #
 #	Built with the rump Makefiles of the NetBSD source tree (see
-#	os/netbsd/README.md): the same sources become a kernel module in
-#	os/netbsd/module (not yet). The core is the portable one in ../../../core;
+#	os/netbsd/README.md): the same sources are the kernel module
+#	in os/netbsd/vibefs_kmod. The core is the portable one in ../../../core;
 #	vibefs_ctl.c (scan, grow, recreate) is for user space only.
 
 VIBEFS=		${.CURDIR}/../../..
