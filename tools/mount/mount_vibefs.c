@@ -64,6 +64,7 @@
 #include <syslog.h>
 #include <unistd.h>
 
+#include "vibefs_ctlsock.h"
 #include "vibefs_fuse.h"
 #include "vibefs_user.h"
 
@@ -84,6 +85,9 @@ struct opts {
 	int		o_export;
 	int		o_foreground, o_debug;
 	int		o_ro;
+	/* The control socket of vibefsctl (os/user/vibefs_ctlsock.h). */
+	char		*o_ctl;		/* path given with ctl=, else derived */
+	int		o_noctl;
 	/* What goes to the kernel mount and to libfuse. */
 	int		o_allow_other, o_allow_root;
 	const char	*o_kopts[8];
@@ -130,6 +134,9 @@ usage(void)
 	    "  threads=N           request threads\n"
 	    "  export              accept file handles of nodes the kernel\n"
 	    "                      forgot (NFS export hook)\n"
+	    "  ctl=PATH, noctl     socket of vibefsctl (grow while mounted); "
+	    "default\n"
+	    "                      derived from the mount point; noctl: none\n"
 	    "  nosuid, nodev, noexec, suid, dev, exec  passed to the kernel\n"
 	    "-d prints the requests and the debug messages (and stays in "
 	    "the\nforeground); -f does not detach; -r is -o ro.\n");
@@ -308,6 +315,8 @@ parse_option(struct opts *o, char *s)
 			o->o_debug = o->o_foreground = 1;
 		else if (strcmp(s, "export") == 0)
 			o->o_export = 1;
+		else if (strcmp(s, "noctl") == 0)
+			o->o_noctl = 1;
 		else if (kopt(o, s))
 			;
 		else if (strcmp(s, "defaults") == 0 || strcmp(s, "auto") == 0 ||
@@ -318,7 +327,12 @@ parse_option(struct opts *o, char *s)
 			die("unknown option: %s", s);
 		return;
 	}
-	if (strcmp(s, "cache") == 0) {
+	if (strcmp(s, "ctl") == 0) {
+		free(o->o_ctl);
+		o->o_ctl = strdup(val);
+		if (o->o_ctl == NULL || val[0] != '/')
+			die("ctl= wants an absolute path");
+	} else if (strcmp(s, "cache") == 0) {
 		/* MiB; up to 1 TiB. */
 		if (parse_u64(val, 1ull << 20, &v) != 0 || v == 0)
 			die("bad value for cache: %s", val);
@@ -490,6 +504,7 @@ main(int argc, char **argv)
 	struct vibefs_mount_args ma;
 	struct vibefs_vfs_args va;
 	struct vibefs_fuse vx;
+	struct vibefs_ctlsrv *ctl = NULL;
 	struct fuse_args fargs = FUSE_ARGS_INIT(0, NULL);
 	struct fuse_session *se;
 	pthread_t workers[MAX_THREADS], sigt;
@@ -646,6 +661,24 @@ main(int argc, char **argv)
 		fuse_session_destroy(se);
 		die_mounted(&vx, "cannot start the thread of signals");
 	}
+	/*
+	 * The control socket: a daemon that cannot make it still serves the
+	 * mount, unless the socket was asked for by name.
+	 */
+	if (!o.o_noctl) {
+		error = vibefs_ctlsrv_start(&ctl, vibefs_vfs_mount_of(G.s_vfs),
+		    mntpath, o.o_ctl, o.o_sector, msg, sizeof(msg));
+		if (error != 0 && o.o_ctl != NULL) {
+			(void)pthread_kill(sigt, SIGUSR2);
+			(void)pthread_join(sigt, NULL);
+			fuse_session_unmount(se);
+			fuse_session_destroy(se);
+			die_mounted(&vx, msg);
+		}
+		if (error != 0)
+			vibefs_os_log(VIBEFS_LOG_WARN, "no control socket "
+			    "(vibefsctl cannot grow this mount): %s", msg);
+	}
 	if (fcntl(fuse_session_fd(se), F_SETFL, O_NONBLOCK) != 0) {
 		fail_msg = "cannot make the FUSE device non-blocking";
 		nthreads = 0;
@@ -690,6 +723,9 @@ main(int argc, char **argv)
 	(void)pthread_kill(sigt, SIGUSR2);
 	(void)pthread_join(sigt, NULL);
 
+	/* A grow in progress finishes; no new one starts. */
+	vibefs_ctlsrv_stop(ctl);
+
 	/* Out of the kernel first, then the file system is closed clean. */
 	fuse_session_unmount(se);
 	error = vibefs_fuse_shutdown(&vx);
@@ -710,6 +746,7 @@ main(int argc, char **argv)
 		rc = 1;
 	}
 	G.s_vfs = NULL;
+	vibefs_ctlsrv_destroy(ctl);	/* closes the disks it added: after the unmount */
 	fuse_session_destroy(se);
 	for (i = 0; i < ndevs; i++)
 		vibefs_dev_close(devs[i]);

@@ -1,0 +1,828 @@
+/*-
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * Copyright (c) 2026 Vicente Melo
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+ * A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+ * HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+ * LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
+/*
+ * vibefsctl: administration of Vibe FS file systems on their disks.
+ *
+ *   vibefsctl scan [-pv] [-S sector] [device ...]
+ *   vibefsctl grow [-NUfp] [-S sector] [-s socket] [-a disk]... target ...
+ *   vibefsctl recreate [-Nfp] [-n name] [-S sector] disk ...
+ *   vibefsctl help
+ *
+ * The work is in core/vibefs_ctl.c; this file opens the devices, talks to
+ * the daemon of a mounted file system (os/user/vibefs_ctlsock.h) and
+ * prints. Exit status: 0 success, 1 the operation failed or was refused,
+ * 2 usage.
+ */
+
+#include <sys/stat.h>
+#include <sys/types.h>
+
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "vibefs_ctl.h"
+#include "vibefs_ctlsock.h"
+#include "vibefs_gpt.h"
+#include "vibefs_mkfs.h"
+#include "vibefs_user.h"
+#include "vibefs_uuid.h"
+
+#define PROG		"vibefsctl"
+#define MAX_DEVS	1024
+
+static int script;	/* -p: tab separated, no prose */
+static int verbose;
+
+static void
+usage(void)
+{
+	fprintf(stderr,
+	    "usage: " PROG " scan [-pv] [-S sector] [device ...]\n"
+	    "       " PROG " grow [-NUfp] [-S sector] [-s socket] [-a disk]... "
+	    "target ...\n"
+	    "       " PROG " recreate [-Nfp] [-n name] [-S sector] disk ...\n"
+	    "       " PROG " help\n");
+	exit(2);
+}
+
+static void
+help(void)
+{
+	printf(
+	    "usage: " PROG " command [options] ...\n\n"
+	    "scan [-pv] [-S sector] [device ...]\n"
+	    "    Lists the file systems the devices make up: the disks present\n"
+	    "    and the ones missing, and what looks wrong (duplicates and\n"
+	    "    storage copies, a snapshot copy, a recreate that did not\n"
+	    "    finish, disks of different generations, a dirty file system).\n"
+	    "    Writes nothing. Without devices, looks at every disk of the\n"
+	    "    machine (Linux; elsewhere the devices are named). -p: one\n"
+	    "    line of tab separated fields per fact, for scripts. -v: also\n"
+	    "    the devices that are not Vibe FS.\n\n"
+	    "grow [-NUfp] [-S sector] [-s socket] [-a disk]... target ...\n"
+	    "    More space for a file system.\n"
+	    "      mounted:  grow MOUNTPOINT [-a newdisk]...\n"
+	    "                (or -s SOCKET, the control socket of the daemon,\n"
+	    "                 when the mount was made by another user)\n"
+	    "      unmounted: grow disk... [-a newdisk]...  (every disk of the\n"
+	    "                 file system, open for writing)\n"
+	    "    -a names a disk to add (blank, or -f to take over what it\n"
+	    "    holds); disks of the file system that were enlarged by the\n"
+	    "    storage (a LUN) are looked at again and their new space is\n"
+	    "    used. -N shows the plan and writes nothing. -U (unmounted):\n"
+	    "    go on although the labels say the file system was not\n"
+	    "    unmounted cleanly, to finish a grow that was interrupted.\n\n"
+	    "recreate [-Nfp] [-n name] [-S sector] disk ...\n"
+	    "    Gives a copy of a file system made by the storage (same\n"
+	    "    identity as the original) an identity of its own, so that\n"
+	    "    both can be used on one machine. Every disk of the copy, and\n"
+	    "    only those, unmounted. -n: the new name. -f: go on although\n"
+	    "    the labels are dirty (the copy is a crash-consistent snapshot).\n"
+	    "    May be repeated if it was interrupted.\n");
+}
+
+static void
+fail(const char *fmt, ...) __attribute__((__noreturn__,
+    __format__(__printf__, 1, 2)));
+
+static void
+fail(const char *fmt, ...)
+{
+	va_list ap;
+
+	fprintf(stderr, PROG ": ");
+	va_start(ap, fmt);
+	vfprintf(stderr, fmt, ap);
+	va_end(ap);
+	fprintf(stderr, "\n");
+	exit(1);
+}
+
+static void
+human(uint64_t bytes, char *out, size_t n)
+{
+	static const char *const unit[] = { "B", "KiB", "MiB", "GiB", "TiB",
+	    "PiB" };
+	unsigned u = 0;
+	uint64_t whole = bytes, frac = 0;
+
+	while (whole >= 1024 && u < 5) {
+		frac = whole % 1024;
+		whole /= 1024;
+		u++;
+	}
+	if (u == 0)
+		snprintf(out, n, "%llu B", (unsigned long long)bytes);
+	else
+		snprintf(out, n, "%llu.%llu %s", (unsigned long long)whole,
+		    (unsigned long long)(frac * 10 / 1024), unit[u]);
+}
+
+static int
+parse_sector(const char *s, uint32_t *out)
+{
+	char *end;
+	unsigned long v;
+
+	errno = 0;
+	v = strtoul(s, &end, 10);
+	if (errno != 0 || *s == '\0' || *end != '\0' || (v != 512 &&
+	    v != 1024 && v != 2048 && v != 4096))
+		return -1;
+	*out = (uint32_t)v;
+	return 0;
+}
+
+/* Opens the devices; stops at the first that cannot be. */
+static void
+open_all(char *const *paths, unsigned n, int flags, uint32_t sector,
+    struct vibefs_dev **devs)
+{
+	struct stat a, b;
+	unsigned i, j;
+	int error;
+
+	for (i = 0; i < n; i++) {
+		/* The same disk named twice would be written twice. */
+		for (j = 0; j < i; j++)
+			if (stat(paths[i], &a) == 0 && stat(paths[j], &b) == 0 &&
+			    ((S_ISREG(a.st_mode) && a.st_dev == b.st_dev &&
+			    a.st_ino == b.st_ino) || (!S_ISREG(a.st_mode) &&
+			    !S_ISREG(b.st_mode) && a.st_rdev == b.st_rdev)))
+				fail("%s and %s are the same disk", paths[j],
+				    paths[i]);
+		error = vibefs_user_dev_open(paths[i], flags, sector, &devs[i]);
+		if (error != 0)
+			fail("%s: %s", paths[i], strerror(error));
+	}
+}
+
+static void
+close_all(struct vibefs_dev **devs, unsigned n)
+{
+	unsigned i;
+
+	for (i = 0; i < n; i++)
+		if (devs[i] != NULL)
+			vibefs_dev_close(devs[i]);
+}
+
+static void
+uuid_text(const vibefs_uuid_t *u, char out[VIBEFS_UUID_TEXT_LEN + 1])
+{
+	vibefs_uuid_format(u, out);
+}
+
+/* ------------------------------------------------------------------ */
+/* scan */
+
+#ifdef __linux__
+static int
+is_partition(const char *name)
+{
+	char p[PATH_MAX];
+
+	snprintf(p, sizeof(p), "/sys/class/block/%s/partition", name);
+	return access(p, F_OK) == 0;
+}
+
+/* The disk a partition is on: the directory above it in sysfs. */
+static int
+parent_disk(const char *name, char *out, size_t n)
+{
+	char p[PATH_MAX], real[PATH_MAX], *slash, *base;
+
+	snprintf(p, sizeof(p), "/sys/class/block/%s", name);
+	if (realpath(p, real) == NULL)
+		return -1;
+	slash = strrchr(real, '/');
+	if (slash == NULL || slash == real)
+		return -1;
+	*slash = '\0';
+	base = strrchr(real, '/');
+	if (base == NULL)
+		return -1;
+	snprintf(out, n, "%s", base + 1);
+	return 0;
+}
+
+/*
+ * Is this a disk the scan should read the labels of? Not one whose GPT
+ * has no Vibe FS partition (the filter on the partition type): that
+ * saves reading disks that belong to somebody else. A device with no
+ * GPT at all can still carry a label in its first blocks, so it stays.
+ */
+static int
+candidate(const char *path, int *has_gpt_vibefs)
+{
+	struct vibefs_dev *dev;
+	struct vibefs_gpt_info gi;
+	int error, r = 1;
+
+	*has_gpt_vibefs = 0;
+	error = vibefs_user_dev_open(path, VIBEFS_USER_RDONLY, 0, &dev);
+	if (error != 0)
+		return 0;
+	error = vibefs_gpt_read(dev, dev->dv_sector, 0, &gi);
+	if (error == ENOENT || error == EBADMSG || error == ENXIO ||
+	    error == EINVAL)
+		error = vibefs_gpt_read(dev, dev->dv_sector, 1, &gi);
+	if (error == 0)
+		*has_gpt_vibefs = 1;
+	else if (error == ENXIO)
+		r = 0;		/* a GPT, and not one of ours */
+	vibefs_dev_close(dev);
+	return r;
+}
+
+/* Every block device of the machine that may hold a label. */
+static void
+enumerate(char ***listp, unsigned *np)
+{
+	FILE *f;
+	char line[256], name[128], path[PATH_MAX], par[128];
+	char **list;
+	unsigned long long blocks;
+	unsigned maj, min, n = 0, i;
+	int gpt;
+
+	list = calloc(MAX_DEVS, sizeof(*list));
+	if (list == NULL)
+		fail("out of memory");
+	f = fopen("/proc/partitions", "r");
+	if (f == NULL)
+		fail("/proc/partitions: %s", strerror(errno));
+	/* Whole disks first, then the partitions of disks without a GPT. */
+	for (i = 0; i < 2; i++) {
+		rewind(f);
+		while (fgets(line, sizeof(line), f) != NULL && n < MAX_DEVS) {
+			if (sscanf(line, "%u %u %llu %127s", &maj, &min, &blocks,
+			    name) != 4 || blocks == 0)
+				continue;
+			if (is_partition(name) != (int)i)
+				continue;
+			if (strncmp(name, "ram", 3) == 0 ||
+			    strncmp(name, "zram", 4) == 0)
+				continue;
+			if (i == 1) {
+				if (parent_disk(name, par, sizeof(par)) != 0)
+					continue;
+				snprintf(path, sizeof(path), "/dev/%s", par);
+				/* Its disk has a Vibe FS GPT: the disk is read. */
+				if (candidate(path, &gpt) && gpt)
+					continue;
+			}
+			snprintf(path, sizeof(path), "/dev/%s", name);
+			if (!candidate(path, &gpt))
+				continue;
+			list[n] = strdup(path);
+			if (list[n] == NULL)
+				fail("out of memory");
+			n++;
+		}
+	}
+	fclose(f);
+	*listp = list;
+	*np = n;
+}
+#endif
+
+static const char *
+flag_words(unsigned flags, char *out, size_t n)
+{
+	static const struct {
+		unsigned	bit;
+		const char	*word;
+	} w[] = {
+		{ VIBEFS_SCAN_DUPLICATE, "duplicate" },
+		{ VIBEFS_SCAN_COPY, "copy" },
+		{ VIBEFS_SCAN_PENDING, "recreate-pending" },
+		{ VIBEFS_SCAN_FREEZE, "freeze-mark" },
+		{ VIBEFS_SCAN_MIXED, "mixed-freeze" },
+		{ VIBEFS_SCAN_GENDIFF, "generations-differ" },
+		{ VIBEFS_SCAN_DIRTY, "dirty" },
+		{ VIBEFS_SCAN_MISSING, "missing" },
+		{ VIBEFS_SCAN_LABELBAD, "label-damaged" },
+	};
+	size_t l = 0, i;
+
+	out[0] = '\0';
+	for (i = 0; i < sizeof(w) / sizeof(w[0]); i++)
+		if ((flags & w[i].bit) != 0 && l + strlen(w[i].word) + 2 < n) {
+			l += (size_t)snprintf(out + l, n - l, "%s%s",
+			    l != 0 ? "," : "", w[i].word);
+		}
+	if (l == 0)
+		snprintf(out, n, "-");
+	return out;
+}
+
+static const char *
+state_word(uint32_t st)
+{
+	return st == VIBEFS_SB_CLEAN ? "clean" : st == VIBEFS_SB_DIRTY ?
+	    "dirty" : "unknown";
+}
+
+static void
+scan_print_human(const struct vibefs_scan *sc, struct vibefs_dev *const *devs)
+{
+	char u[VIBEFS_UUID_TEXT_LEN + 1], u2[VIBEFS_UUID_TEXT_LEN + 1], sz[32];
+	unsigned s, i;
+	uint32_t m;
+
+	if (sc->sc_nsets == 0)
+		printf("no Vibe FS file system found\n");
+	for (s = 0; s < sc->sc_nsets; s++) {
+		const struct vibefs_scan_set *ss = &sc->sc_sets[s];
+
+		uuid_text(&ss->ss_fs_uuid, u);
+		printf("%s  %s  %u of %u disks present%s\n", ss->ss_name, u,
+		    ss->ss_present, ss->ss_nmembers,
+		    (ss->ss_flags & VIBEFS_SCAN_MISSING) ? "  (INCOMPLETE)" : "");
+		for (i = 0; i < sc->sc_ndisks; i++) {
+			const struct vibefs_scan_disk *sd = &sc->sc_disks[i];
+
+			if (sd->sd_set != s)
+				continue;
+			uuid_text(&sd->sd_dev_uuid, u2);
+			human(sd->sd_part_blocks * VIBEFS_META_SIZE, sz,
+			    sizeof(sz));
+			printf("    disk %u  %s  %s  %s  %s, generation %llu%s\n",
+			    sd->sd_index, u2, devs[sd->sd_dev]->dv_name, sz,
+			    state_word(sd->sd_state),
+			    (unsigned long long)sd->sd_gen,
+			    sd->sd_gpt ? "" : "  (no GPT)");
+		}
+		for (m = 0; m < ss->ss_nmembers; m++)
+			if (!ss->ss_have[m]) {
+				uuid_text(&ss->ss_members[m].m_dev_uuid, u2);
+				printf("    disk %u  %s  MISSING\n",
+				    (unsigned)vibefs_le32_get(
+				    &ss->ss_members[m].m_index), u2);
+			}
+		if (ss->ss_flags & VIBEFS_SCAN_DUPLICATE)
+			printf("    warning: another set of disks has this "
+			    "same fs_uuid (a copy made by the storage): mount "
+			    "by device list only, and use recreate on one of "
+			    "them\n");
+		if (ss->ss_flags & VIBEFS_SCAN_FREEZE)
+			printf("    snapshot copy: the disks carry the freeze "
+			    "mark %llu; recreate it before mounting read-write\n",
+			    (unsigned long long)ss->ss_freeze_id);
+		if (ss->ss_flags & VIBEFS_SCAN_MIXED)
+			printf("    warning: the disks carry different freeze "
+			    "marks: an incomplete copy, or disks of different "
+			    "snapshots\n");
+		if (ss->ss_flags & VIBEFS_SCAN_PENDING)
+			printf("    warning: a recreate did not finish: run "
+			    "recreate again on these disks\n");
+		if (ss->ss_flags & VIBEFS_SCAN_GENDIFF)
+			printf("    warning: the labels are of different "
+			    "generations (a disk was out of the file system)\n");
+		if (ss->ss_flags & VIBEFS_SCAN_DIRTY)
+			printf("    not unmounted cleanly (or mounted now)\n");
+		if (ss->ss_flags & VIBEFS_SCAN_LABELBAD)
+			printf("    warning: a label of a disk is damaged\n");
+		for (i = 0; i < sc->sc_ndisks; i++) {
+			const struct vibefs_scan_disk *sd = &sc->sc_disks[i];
+
+			if (sd->sd_set == s &&
+			    !vibefs_uuid_is_nil(&sd->sd_origin)) {
+				uuid_text(&sd->sd_origin, u2);
+				printf("    made by recreate from %s (freeze "
+				    "mark %llu)\n", u2, (unsigned long long)
+				    sd->sd_origin_freeze_id);
+				break;
+			}
+		}
+	}
+	if (verbose)
+		for (i = 0; i < sc->sc_ndisks; i++)
+			if (sc->sc_disks[i].sd_set == UINT_MAX)
+				printf("%s: not Vibe FS (%s)\n",
+				    devs[i]->dv_name, strerror(
+				    sc->sc_disks[i].sd_err));
+}
+
+static void
+scan_print_script(const struct vibefs_scan *sc, struct vibefs_dev *const *devs)
+{
+	char u[VIBEFS_UUID_TEXT_LEN + 1], u2[VIBEFS_UUID_TEXT_LEN + 1], fl[160];
+	unsigned s, i;
+	uint32_t m;
+
+	for (s = 0; s < sc->sc_nsets; s++) {
+		const struct vibefs_scan_set *ss = &sc->sc_sets[s];
+
+		uuid_text(&ss->ss_fs_uuid, u);
+		printf("fs\t%u\t%s\t%s\t%u\t%u\t%s\t%llu\n", s, u, ss->ss_name,
+		    ss->ss_present, ss->ss_nmembers, flag_words(ss->ss_flags,
+		    fl, sizeof(fl)), (unsigned long long)ss->ss_gen);
+		for (i = 0; i < sc->sc_ndisks; i++) {
+			const struct vibefs_scan_disk *sd = &sc->sc_disks[i];
+
+			if (sd->sd_set != s)
+				continue;
+			uuid_text(&sd->sd_dev_uuid, u2);
+			printf("disk\t%u\t%s\t%u\t%s\t%s\t%llu\n", s, u2,
+			    sd->sd_index, devs[sd->sd_dev]->dv_name,
+			    state_word(sd->sd_state),
+			    (unsigned long long)sd->sd_part_blocks);
+		}
+		for (m = 0; m < ss->ss_nmembers; m++)
+			if (!ss->ss_have[m]) {
+				uuid_text(&ss->ss_members[m].m_dev_uuid, u2);
+				printf("missing\t%u\t%u\t%s\n", s,
+				    (unsigned)vibefs_le32_get(
+				    &ss->ss_members[m].m_index), u2);
+			}
+	}
+	if (verbose)
+		for (i = 0; i < sc->sc_ndisks; i++)
+			if (sc->sc_disks[i].sd_set == UINT_MAX)
+				printf("other\t%s\t%s\n", devs[i]->dv_name,
+				    strerror(sc->sc_disks[i].sd_err));
+}
+
+static int
+cmd_scan(int argc, char **argv)
+{
+	struct vibefs_dev **devs;
+	struct vibefs_scan sc;
+	char **paths = NULL;
+	unsigned n, i, nopened = 0;
+	uint32_t sector = 0;
+	int ch, error, enumerated = 0;
+
+	optind = 1;
+	while ((ch = getopt(argc, argv, "pS:v")) != -1) {
+		switch (ch) {
+		case 'p':
+			script = 1;
+			break;
+		case 'S':
+			if (parse_sector(optarg, &sector) != 0)
+				usage();
+			break;
+		case 'v':
+			verbose = 1;
+			break;
+		default:
+			usage();
+		}
+	}
+	argc -= optind;
+	argv += optind;
+	if (argc == 0) {
+#ifdef __linux__
+		enumerate(&paths, &n);
+		enumerated = 1;
+#else
+		fail("name the devices to look at: this system cannot list "
+		    "its disks");
+#endif
+	} else {
+		paths = argv;
+		n = (unsigned)argc;
+	}
+	if (n > MAX_DEVS)
+		fail("too many devices");
+	devs = calloc(n + 1, sizeof(*devs));
+	if (devs == NULL)
+		fail("out of memory");
+	/* Devices that cannot be opened are told (named) or skipped (found). */
+	for (i = 0; i < n; i++) {
+		error = vibefs_user_dev_open(paths[i], VIBEFS_USER_RDONLY,
+		    sector, &devs[nopened]);
+		if (error != 0) {
+			if (!enumerated)
+				fail("%s: %s", paths[i], strerror(error));
+			continue;
+		}
+		nopened++;
+	}
+	error = vibefs_scan(devs, nopened, &sc);
+	if (error != 0)
+		fail("scan: %s", strerror(error));
+	if (script)
+		scan_print_script(&sc, devs);
+	else
+		scan_print_human(&sc, devs);
+	vibefs_scan_free(&sc);
+	close_all(devs, nopened);
+	free(devs);
+	if (enumerated) {
+		for (i = 0; i < n; i++)
+			free(paths[i]);
+		free(paths);
+	}
+	return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* grow */
+
+static void
+grow_print(const struct vibefs_grow_result *r, int dry)
+{
+	char sz[32];
+
+	if (script) {
+		printf("%s\tdisks_added=%u\tdisks_grown=%u\tregions_added=%u\t"
+		    "blocks_added=%llu\tcapped=%d\tstrip_moved=%d\t"
+		    "nregions=%u\tndisks=%u\n", dry ? "plan" : "grown",
+		    r->gr_disks_added, r->gr_disks_grown, r->gr_regions_added,
+		    (unsigned long long)r->gr_blocks_added, r->gr_capped,
+		    r->gr_strip_moved, r->gr_nregions, r->gr_ndisks);
+		return;
+	}
+	if (r->gr_disks_added == 0 && r->gr_disks_grown == 0 &&
+	    r->gr_regions_added == 0) {
+		printf("nothing to grow: no new disk, and no disk got bigger\n");
+		return;
+	}
+	human(r->gr_blocks_added * VIBEFS_META_SIZE, sz, sizeof(sz));
+	printf("%s: %u disk%s added, %u disk%s enlarged, %u region%s (%s) %s; "
+	    "the file system has %u regions on %u disks\n",
+	    dry ? "plan (nothing written)" : "grown", r->gr_disks_added,
+	    r->gr_disks_added == 1 ? "" : "s", r->gr_disks_grown,
+	    r->gr_disks_grown == 1 ? "" : "s", r->gr_regions_added,
+	    r->gr_regions_added == 1 ? "" : "s", sz,
+	    dry ? "would be added" : "added", r->gr_nregions, r->gr_ndisks);
+	if (r->gr_strip_moved)
+		printf("the second copy of the critical metadata %s to a new "
+		    "place (far from region 0)\n", dry ? "would move" : "moved");
+	if (r->gr_capped)
+		printf("warning: space was left out: the region map is full\n");
+}
+
+static int
+is_dir(const char *p)
+{
+	struct stat st;
+
+	return stat(p, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static int
+cmd_grow(int argc, char **argv)
+{
+	struct vibefs_dev *devs[MAX_DEVS], *nd[MAX_DEVS];
+	struct vibefs_grow_args ga;
+	struct vibefs_grow_result res;
+	char *add[MAX_DEVS];
+	const char *addc[MAX_DEVS];
+	char msg[512], sock[PATH_MAX], real[PATH_MAX];
+	const char *sockpath = NULL;
+	unsigned nadd = 0, i, ndevs = 0, nnew = 0;
+	uint32_t sector = 0;
+	int ch, error, flags = 0, dry = 0;
+
+	optind = 1;
+	while ((ch = getopt(argc, argv, "NUa:fpS:s:")) != -1) {
+		switch (ch) {
+		case 'N':
+			dry = 1;
+			flags |= VIBEFS_GROW_DRYRUN;
+			break;
+		case 'U':
+			flags |= VIBEFS_GROW_UNCLEAN;
+			break;
+		case 'a':
+			if (nadd == MAX_DEVS)
+				fail("too many disks");
+			add[nadd++] = optarg;
+			break;
+		case 'f':
+			flags |= VIBEFS_GROW_FORCE;
+			break;
+		case 'p':
+			script = 1;
+			break;
+		case 'S':
+			if (parse_sector(optarg, &sector) != 0)
+				usage();
+			break;
+		case 's':
+			sockpath = optarg;
+			break;
+		default:
+			usage();
+		}
+	}
+	argc -= optind;
+	argv += optind;
+	memset(devs, 0, sizeof(devs));
+	memset(nd, 0, sizeof(nd));
+
+	if (sockpath != NULL || (argc == 1 && is_dir(argv[0]))) {
+		/* Mounted: the daemon grows it. */
+		struct vibefs_ctl_info ci;
+		char u[VIBEFS_UUID_TEXT_LEN + 1];
+
+		if ((flags & VIBEFS_GROW_UNCLEAN) != 0)
+			fail("-U is for an unmounted file system");
+		if (sockpath != NULL && argc != 0)
+			fail("with -s, no target is given");
+		if (sockpath == NULL) {
+			error = vibefs_ctlsock_path(argv[0], 0, sock,
+			    sizeof(sock));
+			if (error != 0)
+				fail("%s: no control socket (%s); was it "
+				    "mounted by this user with mount_vibefs? "
+				    "else name it with -s", argv[0],
+				    strerror(error));
+			sockpath = sock;
+		}
+		for (i = 0; i < nadd; i++) {
+			/* The daemon has another working directory. */
+			if (realpath(add[i], real) == NULL)
+				fail("%s: %s", add[i], strerror(errno));
+			addc[i] = strdup(real);
+			if (addc[i] == NULL)
+				fail("out of memory");
+		}
+		(void)signal(SIGPIPE, SIG_IGN);
+		error = vibefs_ctlsock_info(sockpath, &ci, msg, sizeof(msg));
+		if (error != 0)
+			fail("%s", msg);
+		if (ci.ci_rdonly)
+			fail("%s is mounted read-only", ci.ci_name);
+		if (!script) {
+			uuid_text(&ci.ci_fs_uuid, u);
+			printf("%s  %s  mounted, %u regions on %u disks\n",
+			    ci.ci_name, u, ci.ci_nregions, ci.ci_ndisks);
+		}
+		error = vibefs_ctlsock_grow(sockpath, addc, nadd, flags &
+		    (VIBEFS_GROW_DRYRUN | VIBEFS_GROW_FORCE), &res, msg,
+		    sizeof(msg));
+		for (i = 0; i < nadd; i++)
+			free((void *)addc[i]);
+		if (error != 0)
+			fail("%s (errno %d)", msg, error);
+		grow_print(&res, dry);
+		return 0;
+	}
+
+	/* Unmounted: the disks of the file system, and the ones to add. */
+	if (argc == 0)
+		usage();
+	if ((unsigned)argc + nadd > MAX_DEVS)
+		fail("too many disks");
+	ndevs = (unsigned)argc;
+	nnew = nadd;
+	open_all(argv, ndevs, 0, sector, devs);
+	/* The same disk as a member and as a new one would be wiped. */
+	open_all(add, nnew, 0, sector, nd);
+	for (i = 0; i < nnew; i++) {
+		unsigned j;
+		struct stat a, b;
+
+		for (j = 0; j < ndevs; j++)
+			if (stat(add[i], &a) == 0 && stat(argv[j], &b) == 0 &&
+			    ((S_ISREG(a.st_mode) && a.st_dev == b.st_dev &&
+			    a.st_ino == b.st_ino) || (!S_ISREG(a.st_mode) &&
+			    !S_ISREG(b.st_mode) && a.st_rdev == b.st_rdev)))
+				fail("%s is named as a disk of the file system "
+				    "and as one to add", add[i]);
+	}
+	memset(&ga, 0, sizeof(ga));
+	ga.ga_new = nd;
+	ga.ga_nnew = nnew;
+	ga.ga_flags = flags;
+	error = vibefs_grow_offline(devs, ndevs, &ga, &res, msg, sizeof(msg));
+	close_all(devs, ndevs);
+	close_all(nd, nnew);
+	if (error != 0)
+		fail("%s (errno %d)", msg, error);
+	grow_print(&res, dry);
+	return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* recreate */
+
+static int
+cmd_recreate(int argc, char **argv)
+{
+	struct vibefs_dev *devs[MAX_DEVS];
+	struct vibefs_recreate_args ra;
+	struct vibefs_recreate_result rr;
+	char msg[512], u1[VIBEFS_UUID_TEXT_LEN + 1], u2[VIBEFS_UUID_TEXT_LEN + 1];
+	uint32_t sector = 0;
+	int ch, error, flags = 0;
+	const char *name = NULL;
+
+	optind = 1;
+	while ((ch = getopt(argc, argv, "Nfn:pS:")) != -1) {
+		switch (ch) {
+		case 'N':
+			flags |= VIBEFS_RECREATE_DRYRUN;
+			break;
+		case 'f':
+			flags |= VIBEFS_RECREATE_FORCE;
+			break;
+		case 'n':
+			name = optarg;
+			break;
+		case 'p':
+			script = 1;
+			break;
+		case 'S':
+			if (parse_sector(optarg, &sector) != 0)
+				usage();
+			break;
+		default:
+			usage();
+		}
+	}
+	argc -= optind;
+	argv += optind;
+	if (argc == 0)
+		usage();
+	if (argc > MAX_DEVS)
+		fail("too many disks");
+	memset(devs, 0, sizeof(devs));
+	open_all(argv, (unsigned)argc, (flags & VIBEFS_RECREATE_DRYRUN) ?
+	    VIBEFS_USER_RDONLY : 0, sector, devs);
+	memset(&ra, 0, sizeof(ra));
+	ra.ra_name = name;
+	ra.ra_flags = flags;
+	error = vibefs_recreate(devs, (unsigned)argc, &ra, &rr, msg,
+	    sizeof(msg));
+	close_all(devs, (unsigned)argc);
+	if (error != 0)
+		fail("%s (errno %d)", msg[0] != '\0' ? msg : strerror(error),
+		    error);
+	uuid_text(&rr.rr_old_uuid, u1);
+	uuid_text(&rr.rr_fs_uuid, u2);
+	if (script)
+		printf("%s\told_uuid=%s\tfs_uuid=%s\tresumed=%u\tdisks=%u\n",
+		    (flags & VIBEFS_RECREATE_DRYRUN) ? "plan" : "recreated",
+		    u1, u2, rr.rr_resumed, rr.rr_ndisks);
+	else
+		printf("%s: %u disks, %s -> %s%s\n",
+		    (flags & VIBEFS_RECREATE_DRYRUN) ? "plan (nothing "
+		    "written)" : "recreated", rr.rr_ndisks, u1, u2,
+		    rr.rr_resumed ? " (an interrupted recreate, finished)" : "");
+	return 0;
+}
+
+int
+main(int argc, char **argv)
+{
+	if (argc < 2)
+		usage();
+	if (strcmp(argv[1], "help") == 0 || strcmp(argv[1], "-h") == 0 ||
+	    strcmp(argv[1], "--help") == 0) {
+		help();
+		return 0;
+	}
+	argc--;
+	argv++;
+	if (strcmp(argv[0], "scan") == 0)
+		return cmd_scan(argc, argv);
+	if (strcmp(argv[0], "grow") == 0)
+		return cmd_grow(argc, argv);
+	if (strcmp(argv[0], "recreate") == 0)
+		return cmd_recreate(argc, argv);
+	fprintf(stderr, PROG ": unknown command: %s\n", argv[0]);
+	usage();
+	return 2;
+}

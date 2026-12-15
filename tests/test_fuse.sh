@@ -462,6 +462,60 @@ if is_mounted "$M"; then
 	do_umount "$M"
 fi
 
+# --- 2b. vibefsctl grow while mounted, with another process writing.
+
+CTL=$B/vibefsctl
+if [ -x "$CTL" ]; then
+	G1=$T/g1.img; G2=$T/g2.img; G3=$T/g3.img
+	rm -f "$G1" "$G2" "$G3"
+	"$NEWFS" -n growtest -r 256m -c 300m "$G1" >"$T/newfs.out" 2>&1 ||
+	    { echo "newfs failed: $(cat "$T/newfs.out")"; exit 1; }
+	truncate -s 400m "$G2"
+	truncate -s 300m "$G3"
+	do_mount "$M" defaults "$G1" || fail "mount for grow: $(cat "$T/mount.out")"
+	if is_mounted "$M"; then
+		ok "write before the grow" dd if=/dev/urandom of="$M/before" bs=1M count=20 conv=fsync 2>/dev/null
+		sum=$(sha256sum "$M/before" | cut -d' ' -f1)
+		free0=$(stat -f -c %f "$M")
+		"$STRESS" stress "$M/gstress" -t 4 -s 8 -S 11 >"$T/gstress.out" 2>&1 &
+		SPID=$!
+		sleep 1
+		bad "grow with a disk that is not blank is refused unless forced" \
+		    "$CTL" grow -N -a "$T/mount.out" "$M"
+		ok "grow, plan only" "$CTL" grow -N -a "$G2" "$M"
+		ok "grow, a new disk, while mounted" "$CTL" grow -a "$G2" "$M"
+		[ $(stat -f -c %f "$M") -gt $free0 ] || fail "no free space gained by the grow"
+		CHECKS=$((CHECKS + 1))
+		bad "the same disk again" "$CTL" grow -a "$G2" "$M"
+		# The storage makes the first disk bigger.
+		truncate -s 700m "$G1"
+		ok "grow, a disk that got bigger" "$CTL" grow "$M"
+		ok "grow, a second new disk" "$CTL" grow -p -a "$G3" "$M"
+		wait $SPID || fail "stress during the grow: $(tail -3 "$T/gstress.out")"
+		CHECKS=$((CHECKS + 1))
+		eq "data from before the grow" "$sum" "$(sha256sum "$M/before" | cut -d' ' -f1)"
+		ok "new space is used" dd if=/dev/urandom of="$M/after" bs=1M count=200 conv=fsync 2>/dev/null
+		sum2=$(sha256sum "$M/after" | cut -d' ' -f1)
+		ok "scan of a mounted file system" "$CTL" scan "$G1" "$G2" "$G3"
+		do_umount "$M"
+		check_image "$G1" "$G2" "$G3"
+		do_mount "$M" defaults "$G3" "$G1" "$G2" || fail "remount after the grow"
+		eq "data from before, after the remount" "$sum" "$(sha256sum "$M/before" | cut -d' ' -f1)"
+		eq "data from after, after the remount" "$sum2" "$(sha256sum "$M/after" | cut -d' ' -f1)"
+		do_umount "$M"
+		# noctl: no socket, so the grow is refused with a message.
+		do_mount "$M" noctl "$G1" "$G2" "$G3" || fail "mount with noctl"
+		bad "grow without a control socket" "$CTL" grow "$M"
+		do_umount "$M"
+		# Unmounted: it works on the disks.
+		truncate -s 800m "$G1"
+		ok "grow of a disk that got bigger, unmounted" "$CTL" grow "$G1" "$G2" "$G3"
+		check_image "$G1" "$G2" "$G3"
+	fi
+else
+	skipped "vibefsctl not built"
+fi
+
 # --- 3. Options and refusals.
 
 do_mount "$M" ro "$IMG" || fail "ro mount: $(cat "$T/mount.out")"
