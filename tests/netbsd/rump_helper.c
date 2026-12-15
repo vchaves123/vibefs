@@ -362,6 +362,70 @@ cmd_bigoff(const char *path)
 	return 0;
 }
 
+/*
+ * A mapping that only reads must not make the file dirty: the pages that
+ * the read faults bring in are clean, so neither the sync of the mapping nor
+ * the sync of the file writes them back, and the times of the file stay
+ * what they were. (A page marked dirty by the read fault is written back
+ * and the write changes the modification and change times.) The size is
+ * not a whole number of pages: the end of the last page is zeroes.
+ */
+static int
+cmd_mapro(const char *path)
+{
+	const size_t ps = (size_t)pagesz();
+	const size_t len = 3 * ps + 100;
+	unsigned char *map, *buf;
+	struct stat a, b;
+	size_t i;
+	int fd, pass;
+
+	if ((buf = malloc(len)) == NULL)
+		die("malloc");
+	for (i = 0; i < len; i++)
+		buf[i] = (unsigned char)(i * 7 + 3);
+	fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+	if (fd < 0)
+		die("open %s: %s", path, strerror(errno));
+	wr(fd, 0, buf, len);
+	if (fsync(fd) != 0)
+		die("fsync: %s", strerror(errno));
+	if (fstat(fd, &a) != 0)
+		die("fstat: %s", strerror(errno));
+	/* Far enough that a change of the times shows in the clock. */
+	(void)sleep(2);
+	for (pass = 0; pass < 2; pass++) {
+		map = mmap(NULL, len, PROT_READ, MAP_SHARED, fd, 0);
+		if (map == MAP_FAILED)
+			die("mmap: %s", strerror(errno));
+		for (i = 0; i < len; i++)
+			if (map[i] != buf[i])
+				die("byte %zu of a read mapping is wrong", i);
+		if (msync(map, len, MS_SYNC) != 0)
+			die("msync: %s", strerror(errno));
+		if (munmap(map, len) != 0)
+			die("munmap: %s", strerror(errno));
+		if (fsync(fd) != 0)
+			die("fsync: %s", strerror(errno));
+		if (fstat(fd, &b) != 0)
+			die("fstat: %s", strerror(errno));
+		if (b.st_mtimespec.tv_sec != a.st_mtimespec.tv_sec ||
+		    b.st_mtimespec.tv_nsec != a.st_mtimespec.tv_nsec)
+			die("a read mapping changed the mtime (pass %d)",
+			    pass);
+		if (b.st_ctimespec.tv_sec != a.st_ctimespec.tv_sec ||
+		    b.st_ctimespec.tv_nsec != a.st_ctimespec.tv_nsec)
+			die("a read mapping changed the ctime (pass %d)",
+			    pass);
+		if (b.st_size != (off_t)len)
+			die("a read mapping changed the size");
+	}
+	free(buf);
+	(void)close(fd);
+	(void)unlink(path);
+	return 0;
+}
+
 /* File handles: getfh, then the file goes and its inode comes back. */
 static int
 cmd_fh(const char *dir)
@@ -474,6 +538,7 @@ main(int argc, char *argv[])
 		{ "fill", cmd_fill },
 		{ "bigoff", cmd_bigoff },
 		{ "fh", cmd_fh },
+		{ "mapro", cmd_mapro },
 	};
 	size_t i;
 

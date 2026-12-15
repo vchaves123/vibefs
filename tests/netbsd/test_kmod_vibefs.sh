@@ -1,0 +1,368 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+#
+# Copyright (c) 2026 Vicente Melo
+# All rights reserved.
+#
+# Redistribution and use in source and binary forms, with or without
+# modification, are permitted provided that the following conditions
+# are met:
+# 1. Redistributions of source code must retain the above copyright
+#    notice, this list of conditions and the following disclaimer.
+# 2. Redistributions in binary form must reproduce the above copyright
+#    notice, this list of conditions and the following disclaimer in the
+#    documentation and/or other materials provided with the distribution.
+#
+# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+# "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+# LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+# A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+# HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+# SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+# LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+# DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+# THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+# (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+# OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+
+#
+# The kernel module of Vibe FS (vibefs.kmod) on NetBSD: loading and
+# unloading (again and again, with no memory left behind), mounts of images
+# through vnd(4) with mount_vibefs(8), what the kernel refuses (a disk
+# mounted twice, an unload with a mount), the operations battery of
+# test_rump_vibefs.sh on the native mount, and a stress of the data path
+# (random reads, writes, cuts and mappings, trees copied in parallel, names
+# moved), with a check of the image and a compare of the data after each
+# unmount.
+#
+# usage: sh tests/netbsd/test_kmod_vibefs.sh BUILD_DIR KMOD MOUNT_VIBEFS
+#   BUILD_DIR     where newfs_vibefs and vibefsdebug are (the portable build)
+#   KMOD          the module (os/netbsd/vibefs_kmod, vibefs.kmod)
+#   MOUNT_VIBEFS  the mount_vibefs program (os/netbsd/mount_vibefs)
+#
+# It must be root on a NetBSD that takes modules (modload) and has vnd(4).
+# Without them it says so and exits 1: a gate that could not run is not a
+# pass; with VIBEFS_KMOD_SKIP_OK=1 it exits 0 instead (a system with no
+# module to test). The module is left unloaded, as it was found; one
+# that was already loaded is an error (unload it first).
+#
+# A bug in the module can stop the machine: run it where that is allowed.
+#
+
+PATH=$PATH:/sbin:/usr/sbin
+export PATH
+B=${1:?usage: test_kmod_vibefs.sh BUILD_DIR KMOD MOUNT_VIBEFS}
+KMOD=${2:?usage: test_kmod_vibefs.sh BUILD_DIR KMOD MOUNT_VIBEFS}
+MV=${3:?usage: test_kmod_vibefs.sh BUILD_DIR KMOD MOUNT_VIBEFS}
+T=${TMPDIR:-/tmp}/vibefs-test-kmod-$$
+IMG=$T.img
+MNT=$T.mnt
+D=$(dirname "$0")
+VNDS=$T.vnds
+n=0
+loaded=0
+
+if [ "$(uname -s)" != NetBSD ] || [ "$(id -u)" != 0 ] ||
+    ! command -v modload >/dev/null 2>&1 ||
+    ! command -v vnconfig >/dev/null 2>&1; then
+	echo "test_kmod_vibefs: cannot run (needs root on NetBSD with modload and vnd)"
+	[ "${VIBEFS_KMOD_SKIP_OK:-0}" = 1 ] && exit 0
+	exit 1
+fi
+
+vnd_attach() {
+	u=0
+	while [ $u -lt 8 ]; do
+		if vnconfig vnd$u "$1" >/dev/null 2>&1; then
+			echo $u >>"$VNDS"
+			echo /dev/vnd${u}d
+			return 0
+		fi
+		u=$((u + 1))
+	done
+	return 1
+}
+
+vnd_detach_all() {
+	[ -f "$VNDS" ] || return 0
+	for u in $(cat "$VNDS"); do
+		k=0
+		while ! vnconfig -u vnd$u >/dev/null 2>&1; do
+			k=$((k + 1))
+			[ $k -gt 50 ] && break
+			sleep 0.1
+		done
+	done
+	rm -f "$VNDS"
+}
+
+cleanup() {
+	umount "$MNT" >/dev/null 2>&1
+	umount -f "$MNT" >/dev/null 2>&1
+	vnd_detach_all
+	[ $loaded = 1 ] && modunload vibefs >/dev/null 2>&1
+	rm -rf "$IMG" "$IMG".* "$MNT" "$T".*
+}
+
+fail() {
+	echo "test_kmod_vibefs: FAILED: $*"
+	[ -f "$T.out" ] && sed 's/^/  | /' "$T.out"
+	dmesg | tail -15 | sed 's/^/  dmesg| /'
+	cleanup
+	exit 1
+}
+
+ok() {
+	n=$((n + 1))
+	"$@" >"$T.out" 2>&1 || fail "should succeed: $*"
+}
+
+out() {
+	want=$1; shift
+	n=$((n + 1))
+	got=$("$@" 2>&1) || fail "should succeed: $*"
+	[ "$got" = "$want" ] || fail "$*: got [$got], want [$want]"
+}
+
+# Something that must fail.
+bad() {
+	n=$((n + 1))
+	"$@" >"$T.out" 2>&1 && fail "should have failed: $*"
+	return 0
+}
+
+# What the module counts (vfs.vibefs).
+cnt() {
+	sysctl -n vfs.vibefs.$1
+}
+
+# (the counter is mw: the callers loop on i, and the shell has no locals)
+modwait() {
+	# modload and modunload are synchronous; the counters are exact after
+	# an unmount returns, but the vnodes of a mount go with the next
+	# reclaim: give them a moment.
+	mw=0
+	while [ "$(cnt "$1")" != 0 ]; do
+		mw=$((mw + 1))
+		[ $mw -gt 50 ] && return 1
+		sleep 0.1
+	done
+	return 0
+}
+
+# Whether the module is loaded. modstat -n exits 0 with only the header when
+# there is no such module, so the exit status says nothing: look for the row.
+isloaded() {
+	modstat -n vibefs 2>/dev/null | grep '^vibefs ' >/dev/null
+}
+
+trap cleanup 0 1 2 15
+mkdir -p "$MNT" || fail "mkdir"
+if isloaded; then
+	fail "the module vibefs is already loaded: unload it first"
+fi
+ok cc -O1 -Wall -Wextra -o "$T.fsx" "$D/fsx_vibefs.c"
+ok cc -O1 -Wall -o "$T.hlp" "$D/rump_helper.c"
+ok "$B/newfs_vibefs" -n kmodtest -M -c 160m "$IMG"
+dmesg >"$T.dmesg0"
+
+# Load and unload, several times: the module is there while loaded and the
+# system has no trace of it after. No mount works without it.
+i=0
+while [ $i -lt 4 ]; do
+	ok modload "$KMOD"
+	loaded=1
+	ok isloaded
+	out 0 sysctl -n vfs.vibefs.mounts
+	out 0 sysctl -n vfs.vibefs.vnodes
+	out 0 sysctl -n vfs.vibefs.kmem
+	ok modunload vibefs
+	loaded=0
+	n=$((n + 1)); isloaded && fail "the module is still there"
+	n=$((n + 1)); sysctl -n vfs.vibefs.mounts >/dev/null 2>&1 && fail "vfs.vibefs is still there"
+	i=$((i + 1))
+done
+dev=$(vnd_attach "$IMG") || fail "vnd"
+bad "$MV" "$dev" "$MNT"
+vnd_detach_all
+
+ok modload "$KMOD"
+loaded=1
+
+# The same disk twice in one mount, and two mounts of one disk at the same
+# time (the test of "one file system per disk" and the mark that the disk is
+# taken are one step: exactly one of the two wins, and the disk is free after
+# the unmount).
+mkdir "$T.mnt2" || fail "mkdir"
+dev=$(vnd_attach "$IMG") || fail "vnd"
+# mount_vibefs drops a path given twice, so the second name is another node of
+# the same disk: the kernel is what must see that it is taken.
+rdev=$(stat -f '%Hr %Lr' "$dev") || fail "stat"
+mknod "$T.dup" b $rdev || fail "mknod"
+bad "$MV" "$dev" "$T.dup" "$MNT"
+n=$((n + 1)); [ "$(cnt mounts)" = 0 ] || fail "a refused mount is counted"
+r=0
+while [ $r -lt 8 ]; do
+	"$MV" "$dev" "$MNT" >"$T.m1" 2>&1 &
+	p1=$!
+	"$MV" "$dev" "$T.mnt2" >"$T.m2" 2>&1 &
+	p2=$!
+	wait $p1; r1=$?
+	wait $p2; r2=$?
+	n=$((n + 1))
+	if [ $r1 = 0 ] && [ $r2 != 0 ]; then
+		umount "$MNT" || fail "umount"
+	elif [ $r1 != 0 ] && [ $r2 = 0 ]; then
+		umount "$T.mnt2" || fail "umount"
+	else
+		cat "$T.m1" "$T.m2" >"$T.out"
+		fail "two mounts of one disk at once: results $r1 and $r2"
+	fi
+	r=$((r + 1))
+done
+vnd_detach_all
+
+# A mount, a second one of the same disk (must be refused, whatever the
+# place), the module that stays while there is a mount, and the counters.
+dev=$(vnd_attach "$IMG") || fail "vnd"
+ok "$MV" "$dev" "$MNT"
+out 1 sysctl -n vfs.vibefs.mounts
+bad "$MV" "$dev" "$T.mnt2"
+bad "$MV" -o ro "$dev" "$MNT"
+bad modunload vibefs
+ok isloaded
+out 1 sysctl -n vfs.vibefs.mounts
+n=$((n + 1)); [ "$(cnt kmem)" -gt 0 ] || fail "a mount holds no memory"
+# A mount update that changes the mode is refused and leaves the file system
+# as it was.
+bad mount -u -o ro "$MNT"
+ok sh -c "echo still > $MNT/w"
+out still cat "$MNT/w"
+ok umount "$MNT"
+vnd_detach_all
+modwait mounts || fail "mounts did not go to 0"
+modwait vnodes || fail "vnodes did not go to 0"
+modwait kmem || fail "the core kept $(cnt kmem) bytes after the unmount"
+ok "$B/vibefsdebug" "$IMG" check
+
+# Read-only through the kernel (the flag of mount(2)).
+dev=$(vnd_attach "$IMG") || fail "vnd"
+ok "$MV" -o ro "$dev" "$MNT"
+out still cat "$MNT/w"
+bad sh -c "echo x > $MNT/w"
+bad touch "$MNT/new"
+bad rm "$MNT/w"
+ok umount "$MNT"
+vnd_detach_all
+modwait kmem || fail "the core kept $(cnt kmem) bytes after a read-only mount"
+
+# Mounts and unmounts in a loop, with a little work in each: nothing
+# accumulates (the counters are zero between mounts).
+i=0
+while [ $i -lt 25 ]; do
+	dev=$(vnd_attach "$IMG") || fail "vnd"
+	ok "$MV" "$dev" "$MNT"
+	ok sh -c "echo $i > $MNT/loop; mkdir -p $MNT/ld/$i; cp /bin/ls $MNT/ld/$i/"
+	out $i cat "$MNT/loop"
+	ok umount "$MNT"
+	vnd_detach_all
+	modwait vnodes || fail "vnodes ($(cnt vnodes)) left after unmount $i"
+	modwait kmem || fail "$(cnt kmem) bytes left after unmount $i"
+	i=$((i + 1))
+done
+ok "$B/vibefsdebug" "$IMG" check
+rm -f "$IMG"
+
+# The operations of test_rump_vibefs.sh, on the native mount.
+ok env VIBEFS_NATIVE="$MV" sh "$D/test_rump_vibefs.sh" "$B" -
+modwait kmem || fail "$(cnt kmem) bytes left after the operations battery"
+modwait vnodes || fail "vnodes left after the operations battery"
+echo "  the operations battery passed on the module"
+
+# Stress of the data path.
+ok "$B/newfs_vibefs" -n kmodstress -M -c 400m "$IMG"
+dev=$(vnd_attach "$IMG") || fail "vnd"
+ok "$MV" "$dev" "$MNT"
+# Random operations against a model, three files at the same time.
+for s in 1 2 3; do
+	"$T.fsx" -n 6000 -s $s -l 300000 "$MNT/fsx$s" >"$T.fsx$s.out" 2>&1 &
+done
+wait
+for s in 1 2 3; do
+	n=$((n + 1)); grep -q ": ok" "$T.fsx$s.out" || { cat "$T.fsx$s.out" >"$T.out"; fail "fsx $s"; }
+done
+# A bigger file, with only the plain calls, and then a longer run.
+ok "$T.fsx" -n 4000 -s 4 -l 8000000 "$MNT/fsxbig"
+ok "$T.fsx" -n 20000 -s 5 -l 100000 "$MNT/fsxlong"
+# Trees copied at the same time (the sources of the system), read back and
+# compared, then archived and extracted.
+SRC=/usr/include
+[ -d "$SRC" ] || SRC=/usr/share
+ok mkdir "$MNT/t1" "$MNT/t2" "$MNT/t3"
+(cp -R "$SRC" "$MNT/t1/a" 2>"$T.cp1"; echo $? >"$T.cp1.rc") &
+(cp -R "$SRC" "$MNT/t2/a" 2>"$T.cp2"; echo $? >"$T.cp2.rc") &
+(cp -R /usr/bin "$MNT/t3/bin" 2>"$T.cp3"; echo $? >"$T.cp3.rc") &
+(find "$MNT" -type f >/dev/null 2>&1; find "$MNT" -type d >/dev/null 2>&1) &
+wait
+for k in 1 2 3; do
+	n=$((n + 1)); [ "$(cat "$T.cp$k.rc")" = 0 ] || { cat "$T.cp$k" >"$T.out"; fail "cp -R $k"; }
+done
+ok diff -r "$SRC" "$MNT/t1/a"
+ok diff -r "$SRC" "$MNT/t2/a"
+ok diff -r /usr/bin "$MNT/t3/bin"
+ok sh -c "cd $MNT/t1 && tar cf $MNT/t1.tar a"
+ok mkdir "$MNT/t1x"
+ok sh -c "cd $MNT/t1x && tar xpf $MNT/t1.tar"
+ok diff -r "$SRC" "$MNT/t1x/a"
+# Names moved and trees removed with other work going on.
+(i=0; while [ $i -lt 100 ]; do mv "$MNT/t2/a" "$MNT/t2/b" 2>/dev/null; mv "$MNT/t2/b" "$MNT/t2/a" 2>/dev/null; i=$((i + 1)); done) &
+(i=0; while [ $i -lt 100 ]; do ls -lR "$MNT/t3" >/dev/null 2>&1; i=$((i + 1)); done) &
+(rm -rf "$MNT/t1x") &
+wait
+[ -d "$MNT/t2/a" ] || [ -d "$MNT/t2/b" ] || fail "a moved tree is lost"
+n=$((n + 1))
+[ -d "$MNT/t1x" ] && fail "the tree that was removed is still there"
+n=$((n + 1))
+sync
+ok "$T.hlp" coherence "$MNT/coh"
+ok "$T.hlp" mapro "$MNT/mapro"
+ok sh -c "md5 $MNT/fsxbig $MNT/fsxlong $MNT/t1.tar > $T.md5a"
+ok umount "$MNT"
+vnd_detach_all
+modwait kmem || fail "$(cnt kmem) bytes left after the stress"
+ok "$B/vibefsdebug" "$IMG" check
+# Mounted again: the same data, and what was moved is where it was left.
+dev=$(vnd_attach "$IMG") || fail "vnd"
+ok "$MV" "$dev" "$MNT"
+ok sh -c "md5 $MNT/fsxbig $MNT/fsxlong $MNT/t1.tar > $T.md5b"
+ok cmp "$T.md5a" "$T.md5b"
+ok diff -r /usr/bin "$MNT/t3/bin"
+ok rm -rf "$MNT/t1" "$MNT/t2" "$MNT/t3" "$MNT/fsxbig" "$MNT/fsxlong"
+ok umount "$MNT"
+vnd_detach_all
+ok "$B/vibefsdebug" "$IMG" check
+echo "  the stress passed"
+
+# Out of the module: no leak, and it unloads.
+modwait mounts || fail "mounts left"
+modwait vnodes || fail "vnodes left"
+modwait kmem || fail "$(cnt kmem) bytes left"
+ok modunload vibefs
+loaded=0
+dmesg >"$T.dmesg1"
+n=$((n + 1)); diff "$T.dmesg0" "$T.dmesg1" | grep -q "not given back" && fail "the module reported a leak when it was unloaded"
+# And again: the module that was unloaded loads and mounts as the first time.
+ok modload "$KMOD"
+loaded=1
+dev=$(vnd_attach "$IMG") || fail "vnd"
+ok "$MV" "$dev" "$MNT"
+ok sh -c "echo again > $MNT/again"
+out again cat "$MNT/again"
+ok umount "$MNT"
+vnd_detach_all
+ok modunload vibefs
+loaded=0
+ok "$B/vibefsdebug" "$IMG" check
+
+echo "test_kmod_vibefs: $n checks passed"

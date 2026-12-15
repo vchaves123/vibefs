@@ -35,11 +35,18 @@
 #   BUILD_DIR     where newfs_vibefs and vibefsdebug are (the portable build)
 #   RUMP_VIBEFS   the rump_vibefs program (os/netbsd/rump_vibefs)
 #
-# It needs to be root (puffs mounts are made through /dev/puffs) and a
-# NetBSD with puffs, and a C compiler for rump_helper.c. Without them it
-# says so and exits 1: a gate that could not run is not a pass. Set
-# VIBEFS_RUMP_SKIP_OK=1 to have it exit 0 (skipped) instead, for a build of
-# every system that has no rump to test with.
+# The same checks run on the module of the kernel (vibefs.kmod) when
+# VIBEFS_NATIVE is set in the environment to the mount_vibefs program
+# (os/netbsd/mount_vibefs; RUMP_VIBEFS is not used then, "-" will do): each
+# image is attached to a vnd(4) disk and mounted through mount(2). The
+# module must be loaded; tests/netbsd/test_kmod_vibefs.sh loads it, runs
+# this script and does the tests that only the kernel has.
+#
+# It needs to be root (puffs mounts are made through /dev/puffs; a native
+# mount needs the module and vnd) and a NetBSD, and a C compiler for
+# rump_helper.c. Without them it says so and exits 1: a gate that could not
+# run is not a pass. Set VIBEFS_RUMP_SKIP_OK=1 to have it exit 0 (skipped)
+# instead, for a build of every system that has no rump to test with.
 #
 
 PATH=$PATH:/sbin:/usr/sbin
@@ -51,15 +58,86 @@ IMG=$T.img
 MNT=$T.mnt
 n=0
 
-if [ "$(uname -s)" != NetBSD ] || [ "$(id -u)" != 0 ] || [ ! -c /dev/puffs ]; then
-	echo "test_rump_vibefs: cannot run (needs root on NetBSD with puffs)"
+NATIVE=${VIBEFS_NATIVE:-}
+have=0
+if [ -n "$NATIVE" ]; then
+	need="the module vibefs loaded and vnd"
+	[ "$(uname -s)" = NetBSD ] && [ "$(id -u)" = 0 ] &&
+	    sysctl -n vfs.vibefs.mounts >/dev/null 2>&1 && have=1
+else
+	need=puffs
+	[ "$(uname -s)" = NetBSD ] && [ "$(id -u)" = 0 ] &&
+	    [ -c /dev/puffs ] && have=1
+fi
+if [ $have = 0 ]; then
+	echo "test_rump_vibefs: cannot run (needs root on NetBSD with $need)"
 	[ "${VIBEFS_RUMP_SKIP_OK:-0}" = 1 ] && exit 0
 	exit 1
 fi
 
+# The vnd(4) units this run attached (native mounts), one per line.
+VNDS=$T.vnds
+
+# Attaches image to a free vnd; prints the block device of the whole disk.
+vnd_attach() {
+	u=0
+	while [ $u -lt 8 ]; do
+		if vnconfig vnd$u "$1" >/dev/null 2>&1; then
+			echo $u >>"$VNDS"
+			echo /dev/vnd${u}d
+			return 0
+		fi
+		u=$((u + 1))
+	done
+	return 1
+}
+
+# Detaches what vnd_attach attached (the wedges of the image go with it).
+vnd_detach_all() {
+	[ -f "$VNDS" ] || return 0
+	for u in $(cat "$VNDS"); do
+		k=0
+		while ! vnconfig -u vnd$u >/dev/null 2>&1; do
+			k=$((k + 1))
+			[ $k -gt 50 ] && break
+			sleep 0.1
+		done
+	done
+	rm -f "$VNDS"
+}
+
+# vmount [-o options] image...: mounts the disks on $MNT (rump, or the
+# kernel through vnd); the status is the one of the mount.
+vmount() {
+	if [ -z "$NATIVE" ]; then
+		o=
+		if [ "$1" = -o ]; then
+			o="-o $2"
+			shift 2
+		fi
+		"$RUMP" $o "$@" "$MNT"
+		return
+	fi
+	o=
+	if [ "$1" = -o ]; then
+		o="-o $2"
+		shift 2
+	fi
+	devs=
+	for im in "$@"; do
+		d=$(vnd_attach "$im") || { vnd_detach_all; return 1; }
+		devs="$devs $d"
+	done
+	$NATIVE $o $devs "$MNT"
+	rc=$?
+	[ $rc != 0 ] && vnd_detach_all
+	return $rc
+}
+
 cleanup() {
 	umount "$MNT" >/dev/null 2>&1
 	umount -f "$MNT" >/dev/null 2>&1
+	vnd_detach_all
 	rm -rf "$IMG" "$IMG".* "$MNT" "$T".*
 }
 
@@ -117,13 +195,18 @@ readonlybattery() {
 }
 
 mountfs() {
-	"$RUMP" "$@" "$IMG" "$MNT" >"$T.out" 2>&1 || fail "rump_vibefs $*"
+	vmount "$@" "$IMG" >"$T.out" 2>&1 || fail "mount $*"
 	n=$((n + 1))
 }
 
 umountfs() {
 	umount "$MNT" >"$T.out" 2>&1 || fail "umount"
 	n=$((n + 1))
+	if [ -n "$NATIVE" ]; then
+		# The kernel is done with the disks when umount returns.
+		vnd_detach_all
+		return 0
+	fi
 	# The rump process ends after the unmount.
 	i=0
 	while pgrep -f "rump_vibefs.*${1:-$IMG}" >/dev/null 2>&1; do
@@ -150,14 +233,14 @@ ok "$B/newfs_vibefs" -n other -M -c 96m "$T.other"
 i=0
 while [ $i -lt 10 ]; do
 	n=$((n + 1))
-	"$RUMP" "$T.bad" "$MNT" >"$T.out" 2>&1 && fail "mounted zeros"
+	vmount "$T.bad" >"$T.out" 2>&1 && fail "mounted zeros"
 	n=$((n + 1))
-	"$RUMP" "$T.trunc" "$MNT" >"$T.out" 2>&1 && fail "mounted a truncated image"
+	vmount "$T.trunc" >"$T.out" 2>&1 && fail "mounted a truncated image"
 	i=$((i + 1))
 done
-n=$((n + 1)); "$RUMP" "$T.missing" "$MNT" >"$T.out" 2>&1 && fail "mounted a file that is not there"
-n=$((n + 1)); "$RUMP" -o cache=2000000 "$IMG" "$MNT" >"$T.out" 2>&1 && fail "mounted with a cache of 2 TiB"
-n=$((n + 1)); "$RUMP" "$IMG" "$T.other" "$MNT" >"$T.out" 2>&1 && fail "mounted disks of two file systems"
+n=$((n + 1)); vmount "$T.missing" >"$T.out" 2>&1 && fail "mounted a file that is not there"
+n=$((n + 1)); vmount -o cache=2000000 "$IMG" >"$T.out" 2>&1 && fail "mounted with a cache of 2 TiB"
+n=$((n + 1)); vmount "$IMG" "$T.other" >"$T.out" 2>&1 && fail "mounted disks of two file systems"
 n=$((n + 1)); [ -z "$(mount | grep "$MNT")" ] || fail "a failed mount is in the mount table"
 mountfs
 
@@ -343,6 +426,7 @@ ok rm "$MNT/f640tmp"
 # runs after this script. posix_fallocate is not here either: p2k does not
 # pass it on, so it cannot be reached through a puffs mount.)
 ok "$H" coherence "$MNT/coh"
+ok "$H" mapro "$MNT/mapro"
 ok "$H" bigoff "$MNT/bigoff"
 ok "$H" fh "$MNT"
 # Several processes at once: names moved and linked in one directory, and
@@ -436,7 +520,7 @@ ok "$B/vibefsdebug" "$IMG" check
 # ENOSPC, as it does in any file system that writes the new tree before it
 # drops the old one; it is tried, not required.)
 ok "$B/newfs_vibefs" -n full -M -c 24m "$T.full"
-"$RUMP" "$T.full" "$MNT" >"$T.out" 2>&1 || fail "mount of the small image"
+vmount "$T.full" >"$T.out" 2>&1 || fail "mount of the small image"
 n=$((n + 1))
 ok "$H" fill "$MNT/fill"
 rm -f "$MNT/fill" >/dev/null 2>&1
@@ -489,7 +573,7 @@ ok "$B/vibefsdebug" "$IMG" check
 IMG2=$T.img2
 rm -f "$IMG"
 ok "$B/newfs_vibefs" -n rumpmulti -M -c 96m "$IMG" "$IMG2"
-"$RUMP" "$IMG" "$IMG2" "$MNT" >"$T.out" 2>&1 || fail "rump_vibefs with two disks"
+vmount "$IMG" "$IMG2" >"$T.out" 2>&1 || fail "rump_vibefs with two disks"
 n=$((n + 1))
 ok dd if=/dev/urandom of="$T.src" bs=1048576 count=20
 ok cp "$T.src" "$MNT/big"
@@ -501,7 +585,7 @@ ok touch "$MNT/f" "$MNT/ov"
 ok mkdir "$MNT/d"
 umountfs
 ok "$B/vibefsdebug" "$IMG" "$IMG2" check
-"$RUMP" -o degraded "$IMG" "$MNT" >"$T.out" 2>&1 || fail "degraded mount"
+vmount -o degraded "$IMG" >"$T.out" 2>&1 || fail "degraded mount"
 n=$((n + 1))
 ok ls "$MNT"   # what is on the missing disk may not be readable
 n=$((n + 1)); touch "$MNT/new" 2>/dev/null && fail "wrote on a degraded mount"
@@ -509,16 +593,16 @@ readonlybattery
 umountfs
 # Without the first disk there is nothing to mount (the root of the file
 # system is there): it must be refused, not hang, and leave nothing behind.
-n=$((n + 1)); "$RUMP" -o degraded "$IMG2" "$MNT" >"$T.out" 2>&1 && fail "mounted with the first disk missing"
+n=$((n + 1)); vmount -o degraded "$IMG2" >"$T.out" 2>&1 && fail "mounted with the first disk missing"
 n=$((n + 1)); [ -z "$(mount | grep "$MNT")" ] || fail "a failed mount is in the mount table"
 # With all of them (the option asks for a mount that never writes).
-"$RUMP" -o degraded "$IMG" "$IMG2" "$MNT" >"$T.out" 2>&1 || fail "degraded mount with both disks"
+vmount -o degraded "$IMG" "$IMG2" >"$T.out" 2>&1 || fail "degraded mount with both disks"
 n=$((n + 1))
 ok cmp "$T.src" "$MNT/big"
 n=$((n + 1)); touch "$MNT/new" 2>/dev/null && fail "wrote on a degraded mount (both disks)"
 readonlybattery
 umountfs
-n=$((n + 1)); "$RUMP" "$IMG" "$MNT" >"$T.out" 2>&1 && fail "mounted with a disk missing"
+n=$((n + 1)); vmount "$IMG" >"$T.out" 2>&1 && fail "mounted with a disk missing"
 n=$((n + 1)); grep -qi "disk" "$T.out" || fail "the refusal does not say that a disk is missing"
 
-echo "test_rump_vibefs: $n checks passed"
+echo "test_rump_vibefs: $n checks passed${NATIVE:+ (kernel module)}"
