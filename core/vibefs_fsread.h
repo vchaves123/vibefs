@@ -69,6 +69,18 @@ int	vibefs_fs_probe_dev(struct vibefs_dev *dev, struct vibefs_fs_disk *fd,
 	    struct vibefs_member *members, uint32_t *nmembers);
 
 struct vibefs_fs {
+	/*
+	 * Guards what the grow of a mounted file system replaces: fs_ndisks,
+	 * fs_disks, fs_members, fs_nregions and fs_rmap (and the sizes the
+	 * region map gives). Readers that run while the file system is mounted
+	 * (everything in vibefs_fsread.c, vibefs_fs_region_info, the callers of
+	 * vibefs_fs_nregions) hold it shared while they look at those fields;
+	 * vibefs_fs_topo_install holds it exclusive for a few assignments. It
+	 * is a leaf: nothing is called with it held, and it can be taken with
+	 * any other lock held. The devices themselves are never removed in
+	 * this phase, so a device pointer read under it stays good.
+	 */
+	vibefs_rwlock_t	fs_topo;
 	struct vibefs_sb fs_sb;			/* newest label */
 	vibefs_uuid_t	fs_meta;
 	uint32_t	fs_seed;
@@ -172,5 +184,30 @@ uint64_t vibefs_fs_dirhash(const struct vibefs_fs *fs, const uint8_t *name,
 
 /* Size in blocks of a region, 0 if it does not exist. */
 uint32_t vibefs_fs_region_size(const struct vibefs_fs *fs, uint32_t region);
+
+/* Regions in the map, and what the map says about one; ENOENT past the end. */
+uint32_t vibefs_fs_nregions(const struct vibefs_fs *fs);
+int	vibefs_fs_region_info(const struct vibefs_fs *fs, uint32_t region,
+	    uint8_t *state, uint32_t *size);
+
+/* Is disk d there (a member, with its device)? */
+int	vibefs_fs_disk_present(const struct vibefs_fs *fs, uint32_t d);
+
+/*
+ * What the grow of a mounted file system installs, all at once: every
+ * disk (the old ones as they are, then the new ones), the member list, and
+ * the whole region map. The arrays are allocated with vibefs_os_alloc by the
+ * caller, who gives them up; the old ones are freed. Cannot fail. The
+ * caller holds off other writers of these fields (the label lock of the
+ * mount); readers are guarded by fs_topo.
+ */
+struct vibefs_fs_topo {
+	uint32_t	ft_ndisks;
+	struct vibefs_fs_disk *ft_disks;	/* ft_ndisks entries */
+	struct vibefs_member *ft_members;	/* ft_ndisks entries */
+	uint32_t	ft_nregions;
+	struct vibefs_rmap_entry *ft_rmap;	/* ft_nregions entries */
+};
+void	vibefs_fs_topo_install(struct vibefs_fs *fs, struct vibefs_fs_topo *t);
 
 #endif /* !VIBEFS_FSREAD_H */

@@ -74,16 +74,18 @@ CORE_HDRS=	core/vibefs_endian.h core/vibefs_format.h core/vibefs_crc.h \
 		core/vibefs_fsread.h core/vibefs_check.h core/vibefs_cache.h \
 		core/vibefs_mount.h core/vibefs_alloc.h core/vibefs_inode.h \
 		core/vibefs_inode_priv.h core/vibefs_dir.h core/vibefs_vfs.h \
-		core/vibefs_crit.h
+		core/vibefs_crit.h core/vibefs_ctl.h
 CORE_SRCS=	core/vibefs_crc.c core/vibefs_siphash.c core/vibefs_uuid.c \
 		core/vibefs_meta.c core/vibefs_gpt.c core/vibefs_label.c \
 		core/vibefs_region.c core/vibefs_mkfs.c core/vibefs_btree.c \
 		core/vibefs_btwrite.c core/vibefs_fsread.c core/vibefs_check.c \
 		core/vibefs_cache.c core/vibefs_mount.c core/vibefs_alloc.c \
 		core/vibefs_inode.c core/vibefs_file.c core/vibefs_dir.c \
-		core/vibefs_vfs.c core/vibefs_crit.c
-OSUSER_HDRS=	os/user/vibefs_os_types.h os/user/vibefs_user.h
-OSUSER_SRCS=	os/user/vibefs_os_user.c os/user/vibefs_user_dev.c
+		core/vibefs_vfs.c core/vibefs_crit.c core/vibefs_ctl.c
+OSUSER_HDRS=	os/user/vibefs_os_types.h os/user/vibefs_user.h \
+		os/user/vibefs_ctlsock.h
+OSUSER_SRCS=	os/user/vibefs_os_user.c os/user/vibefs_user_dev.c \
+		os/user/vibefs_ctlsock.c
 
 # Everything a user-space program links with.
 LIB_HDRS=	$(CORE_HDRS) $(OSUSER_HDRS)
@@ -95,19 +97,21 @@ LIBS=		-pthread
 TESTS=		test_platform test_format test_crc test_siphash test_os_user \
 		test_uuid test_mkfs test_check test_btree test_cache test_mount \
 		test_alloc test_inode test_dir test_vfs test_model test_crit \
-		test_fnode
+		test_ctl test_fnode
 TEST_PROGS=	$(BUILD)/test_platform $(BUILD)/test_format \
 		$(BUILD)/test_crc $(BUILD)/test_siphash $(BUILD)/test_os_user \
 		$(BUILD)/test_uuid $(BUILD)/test_mkfs $(BUILD)/test_check \
 		$(BUILD)/test_btree $(BUILD)/test_cache $(BUILD)/test_mount \
 		$(BUILD)/test_alloc $(BUILD)/test_inode $(BUILD)/test_dir \
 		$(BUILD)/test_vfs $(BUILD)/test_model $(BUILD)/test_crit \
-		$(BUILD)/test_fnode
+		$(BUILD)/test_ctl $(BUILD)/test_fnode
 TEST_HDRS=	tests/vibefs_test.h tests/vibefs_testimg.h
+# Programs the shell tests use (not tests themselves).
+TEST_HELPERS=	$(BUILD)/ctl_helper
 TEST_DEPS=	$(LIB_HDRS) $(LIB_SRCS) $(TEST_HDRS)
 # Shell tests, run with the build directory as argument.
 TEST_SCRIPTS=	tests/test_newfs.sh tests/test_vibefsdebug.sh \
-		tests/test_matrix.sh
+		tests/test_vibefsctl.sh tests/test_matrix.sh
 
 # The table of nodes of the FUSE driver. It needs no FUSE, so it is tested
 # with everything else, on every system.
@@ -115,9 +119,9 @@ FNODE_HDRS=	os/fuse/vibefs_fnode.h
 FNODE_SRCS=	os/fuse/vibefs_fnode.c
 
 # Tools, one directory each in tools/.
-TOOL_PROGS=	$(BUILD)/newfs_vibefs $(BUILD)/vibefsdebug
+TOOL_PROGS=	$(BUILD)/newfs_vibefs $(BUILD)/vibefsdebug $(BUILD)/vibefsctl
 
-all: $(TOOL_PROGS) $(TEST_PROGS)
+all: $(TOOL_PROGS) $(TEST_PROGS) $(TEST_HELPERS)
 
 $(BUILD)/newfs_vibefs: tools/newfs/newfs_vibefs.c $(LIB_HDRS) $(LIB_SRCS)
 	@mkdir -p $(BUILD)
@@ -128,6 +132,12 @@ $(BUILD)/newfs_vibefs: tools/newfs/newfs_vibefs.c $(LIB_HDRS) $(LIB_SRCS)
 $(BUILD)/vibefsdebug: tools/debug/vibefsdebug.c $(LIB_HDRS) $(LIB_SRCS)
 	@mkdir -p $(BUILD)
 	$(CC) $(VFS_CFLAGS) $(CFLAGS) -o $@ tools/debug/vibefsdebug.c \
+	    $(LIB_SRCS) $(VFS_LDFLAGS) $(LDFLAGS) $(LIBS)
+	$(SANMARK) $@
+
+$(BUILD)/vibefsctl: tools/ctl/vibefsctl.c $(LIB_HDRS) $(LIB_SRCS)
+	@mkdir -p $(BUILD)
+	$(CC) $(VFS_CFLAGS) $(CFLAGS) -o $@ tools/ctl/vibefsctl.c \
 	    $(LIB_SRCS) $(VFS_LDFLAGS) $(LDFLAGS) $(LIBS)
 	$(SANMARK) $@
 
@@ -233,6 +243,19 @@ $(BUILD)/test_crit: tests/test_crit.c $(TEST_DEPS)
 	    $(VFS_LDFLAGS) $(LDFLAGS) $(LIBS)
 	$(SANMARK) $@
 
+$(BUILD)/test_ctl: tests/test_ctl.c $(TEST_DEPS)
+	@mkdir -p $(BUILD)
+	$(CC) $(VFS_CFLAGS) -DVIBEFS_CTL_MAXDEVS=4 $(CFLAGS) \
+	    -o $@ tests/test_ctl.c $(LIB_SRCS) \
+	    $(VFS_LDFLAGS) $(LDFLAGS) $(LIBS)
+	$(SANMARK) $@
+
+$(BUILD)/ctl_helper: tests/ctl_helper.c $(TEST_DEPS)
+	@mkdir -p $(BUILD)
+	$(CC) $(VFS_CFLAGS) $(CFLAGS) -o $@ tests/ctl_helper.c $(LIB_SRCS) \
+	    $(VFS_LDFLAGS) $(LDFLAGS) $(LIBS)
+	$(SANMARK) $@
+
 $(BUILD)/test_fnode: tests/test_fnode.c $(FNODE_HDRS) $(FNODE_SRCS) $(TEST_DEPS)
 	@mkdir -p $(BUILD)
 	$(CC) $(VFS_CFLAGS) -Ios/fuse $(CFLAGS) -o $@ tests/test_fnode.c \
@@ -290,7 +313,7 @@ test-fuse:
 	    fuse-check
 
 # Build and run the tests of one build directory.
-check: $(TOOL_PROGS) $(TEST_PROGS)
+check: $(TOOL_PROGS) $(TEST_PROGS) $(TEST_HELPERS)
 	@for t in $(TESTS); do \
 		./$(BUILD)/$$t || { echo "FAIL: $(BUILD)/$$t"; exit 1; }; \
 	done

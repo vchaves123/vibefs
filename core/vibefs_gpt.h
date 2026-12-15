@@ -80,6 +80,14 @@ int	vibefs_gpt_write(struct vibefs_dev *dev,
 	    const struct vibefs_gpt_layout *gl, const vibefs_uuid_t *disk_guid,
 	    const vibefs_uuid_t *part_guid, const char *name);
 
+/*
+ * Is the entry array (VIBEFS_GPT_ENTRIES_BYTES bytes) exactly what
+ * vibefs_gpt_write puts there for this layout and file system name, for any
+ * partition GUID? Used to recognize what an interrupted write left behind.
+ */
+int	vibefs_gpt_entries_match(const uint8_t *entries,
+	    const struct vibefs_gpt_layout *gl, const char *name);
+
 /* What vibefs_gpt_read found. */
 struct vibefs_gpt_info {
 	uint64_t	gi_self;		/* LBA of the header read */
@@ -93,6 +101,7 @@ struct vibefs_gpt_info {
 	uint64_t	gi_part_first;
 	uint64_t	gi_part_last;		/* inclusive */
 	char		gi_name[VIBEFS_GPT_NAME_CHARS + 1];	/* '?' if not ASCII */
+	unsigned	gi_others;	/* other entries in use (any type) */
 };
 
 /*

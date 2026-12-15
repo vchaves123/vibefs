@@ -137,13 +137,6 @@ user_close(struct vibefs_dev *dev)
 	free(ud);
 }
 
-static const struct vibefs_dev_ops user_dev_ops = {
-	.d_read = user_read,
-	.d_write = user_write,
-	.d_flush = user_flush,
-	.d_close = user_close,
-};
-
 static int
 sector_ok(uint32_t s)
 {
@@ -192,6 +185,43 @@ is_disk(const struct stat *st)
 	return S_ISBLK(st->st_mode);
 #endif
 }
+
+/*
+ * Reads the size again: a LUN that grew shows its new size through the
+ * descriptor already open once the system has rescanned it. A device
+ * never gets smaller than what the file system was told.
+ */
+static int
+user_refresh(struct vibefs_dev *dev)
+{
+	struct user_dev *ud = dev->dv_priv;
+	struct stat st;
+	uint64_t size = 0;
+	uint32_t ssz = 0;
+	int error;
+
+	if (ud->ud_disk) {
+		error = disk_geometry(ud->ud_fd, &size, &ssz);
+		if (error != 0)
+			return error;
+		if (ssz != dev->dv_sector)
+			return EINVAL;
+	} else {
+		if (fstat(ud->ud_fd, &st) != 0)
+			return errno;
+		size = (uint64_t)st.st_size;
+	}
+	dev->dv_size = size;
+	return 0;
+}
+
+static const struct vibefs_dev_ops user_dev_ops = {
+	.d_read = user_read,
+	.d_write = user_write,
+	.d_flush = user_flush,
+	.d_close = user_close,
+	.d_refresh = user_refresh,
+};
 
 int
 vibefs_user_dev_open(const char *path, int flags, uint32_t sector,

@@ -21,6 +21,8 @@ credenciais e permissões POSIX, arquivos abertos, identificadores NFS,
 Segunda cópia dos metadados críticos da região 0 (R31: bloco de inodes de
 sistema, mapa de regiões e tabela de dispositivos): onde fica, como se grava
 (original, flush, cópia, flush), como se lê (a cópia válida de versão maior,
-inode por inode) e o reparo: `vibefs_crit.h` (regras) e `vibefs_crit.c`. Todo
+inode por inode) e o reparo: `vibefs_crit.h` (regras) e `vibefs_crit.c`.
 `vibefs_fs_read` e `vibefs_fs_write` de um bloco crítico passa por ele; o
 `newfs` grava a cópia, a montagem de gravação repara e o `vibefs_check` confere.
+
+O `vibefsctl` está em `vibefs_ctl.h` e `vibefs_ctl.c`: `vibefs_scan` (agrupa os discos por `fs_uuid`, sem gravar), `vibefs_mount_grow` e `vibefs_grow_offline` (disco novo e disco que cresceu, com a ordem de escritas descrita no cabeçalho), e `vibefs_recreate` (identidade nova, retomável); o canal de controle do daemon fica em `os/user/vibefs_ctlsock.[ch]`. Todo

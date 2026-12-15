@@ -109,8 +109,9 @@ vibefs_fs_dirhash(const struct vibefs_fs *fs, const uint8_t *name, size_t len)
 	return vibefs_siphash24(fs->fs_sb.sb_hash_seed, name, len);
 }
 
-uint32_t
-vibefs_fs_region_size(const struct vibefs_fs *fs, uint32_t region)
+/* With fs_topo held (or while the file system is still being opened). */
+static uint32_t
+region_size_nl(const struct vibefs_fs *fs, uint32_t region)
 {
 	if (fs->fs_rmap == NULL || region >= fs->fs_nregions ||
 	    fs->fs_rmap[region].rm_state == VIBEFS_REGION_UNUSED)
@@ -118,9 +119,91 @@ vibefs_fs_region_size(const struct vibefs_fs *fs, uint32_t region)
 	return vibefs_le32_get(&fs->fs_rmap[region].rm_size);
 }
 
-/* Disk and byte offset of a logical block. */
+uint32_t
+vibefs_fs_region_size(const struct vibefs_fs *fs, uint32_t region)
+{
+	struct vibefs_fs *w = (struct vibefs_fs *)(uintptr_t)fs;
+	uint32_t size;
+
+	vibefs_rwlock_rdlock(&w->fs_topo);
+	size = region_size_nl(fs, region);
+	vibefs_rwlock_unlock(&w->fs_topo);
+	return size;
+}
+
+uint32_t
+vibefs_fs_nregions(const struct vibefs_fs *fs)
+{
+	struct vibefs_fs *w = (struct vibefs_fs *)(uintptr_t)fs;
+	uint32_t n;
+
+	vibefs_rwlock_rdlock(&w->fs_topo);
+	n = fs->fs_nregions;
+	vibefs_rwlock_unlock(&w->fs_topo);
+	return n;
+}
+
+int
+vibefs_fs_region_info(const struct vibefs_fs *fs, uint32_t region,
+    uint8_t *state, uint32_t *size)
+{
+	struct vibefs_fs *w = (struct vibefs_fs *)(uintptr_t)fs;
+	int error = 0;
+
+	vibefs_rwlock_rdlock(&w->fs_topo);
+	if (fs->fs_rmap == NULL || region >= fs->fs_nregions)
+		error = ENOENT;
+	else {
+		*state = fs->fs_rmap[region].rm_state;
+		*size = vibefs_le32_get(&fs->fs_rmap[region].rm_size);
+	}
+	vibefs_rwlock_unlock(&w->fs_topo);
+	return error;
+}
+
+int
+vibefs_fs_disk_present(const struct vibefs_fs *fs, uint32_t d)
+{
+	struct vibefs_fs *w = (struct vibefs_fs *)(uintptr_t)fs;
+	int present;
+
+	vibefs_rwlock_rdlock(&w->fs_topo);
+	present = d < fs->fs_ndisks && fs->fs_disks[d].fd_dev != NULL;
+	vibefs_rwlock_unlock(&w->fs_topo);
+	return present;
+}
+
+void
+vibefs_fs_topo_install(struct vibefs_fs *fs, struct vibefs_fs_topo *t)
+{
+	struct vibefs_fs_disk *odisks;
+	struct vibefs_member *omembers;
+	struct vibefs_rmap_entry *ormap;
+	uint32_t ondisks, onregions;
+
+	vibefs_rwlock_wrlock(&fs->fs_topo);
+	odisks = fs->fs_disks;
+	omembers = fs->fs_members;
+	ormap = fs->fs_rmap;
+	ondisks = fs->fs_ndisks;
+	onregions = fs->fs_nregions;
+	fs->fs_disks = t->ft_disks;
+	fs->fs_members = t->ft_members;
+	fs->fs_ndisks = t->ft_ndisks;
+	fs->fs_rmap = t->ft_rmap;
+	fs->fs_nregions = t->ft_nregions;
+	vibefs_rwlock_unlock(&fs->fs_topo);
+	t->ft_disks = NULL;
+	t->ft_members = NULL;
+	t->ft_rmap = NULL;
+	vibefs_os_free(odisks, ondisks * sizeof(*odisks));
+	vibefs_os_free(omembers, ondisks * sizeof(*omembers));
+	vibefs_os_free(ormap, onregions * sizeof(*ormap));
+}
+
+/* Disk and byte offset of a logical block; fs_topo held. */
 static int
-locate(struct vibefs_fs *fs, vibefs_baddr_t addr, struct vibefs_dev **devp,
+locate_nl(struct vibefs_fs *fs, vibefs_baddr_t addr, struct vibefs_dev **devp,
     uint64_t *offp)
 {
 	const struct vibefs_fs_disk *fd;
@@ -135,7 +218,7 @@ locate(struct vibefs_fs *fs, vibefs_baddr_t addr, struct vibefs_dev **devp,
 		dev = fs->fs_r0_dev;
 		pos = fs->fs_r0_pos;
 	} else {
-		if (b >= vibefs_fs_region_size(fs, r))
+		if (b >= region_size_nl(fs, r))
 			return EINVAL;
 		dev = vibefs_le32_get(&fs->fs_rmap[r].rm_dev);
 		pos = vibefs_le64_get(&fs->fs_rmap[r].rm_pos);
@@ -150,6 +233,18 @@ locate(struct vibefs_fs *fs, vibefs_baddr_t addr, struct vibefs_dev **devp,
 	*devp = fd->fd_dev;
 	*offp = fd->fd_part_off + (pos + b) * VIBEFS_META_SIZE;
 	return 0;
+}
+
+static int
+locate(struct vibefs_fs *fs, vibefs_baddr_t addr, struct vibefs_dev **devp,
+    uint64_t *offp)
+{
+	int error;
+
+	vibefs_rwlock_rdlock(&fs->fs_topo);
+	error = locate_nl(fs, addr, devp, offp);
+	vibefs_rwlock_unlock(&fs->fs_topo);
+	return error;
 }
 
 int
@@ -207,17 +302,24 @@ disk_locate(struct vibefs_fs *fs, uint32_t d, uint64_t pos,
     struct vibefs_dev **devp, uint64_t *offp)
 {
 	const struct vibefs_fs_disk *fd;
+	int error = 0;
 
+	vibefs_rwlock_rdlock(&fs->fs_topo);
 	if (d >= fs->fs_ndisks)
-		return EINVAL;
-	fd = &fs->fs_disks[d];
-	if (fd->fd_dev == NULL)
-		return ENXIO;
-	if (pos >= fd->fd_part_blocks)
-		return EINVAL;
-	*devp = fd->fd_dev;
-	*offp = fd->fd_part_off + pos * VIBEFS_META_SIZE;
-	return 0;
+		error = EINVAL;
+	else {
+		fd = &fs->fs_disks[d];
+		if (fd->fd_dev == NULL)
+			error = ENXIO;
+		else if (pos >= fd->fd_part_blocks)
+			error = EINVAL;
+		else {
+			*devp = fd->fd_dev;
+			*offp = fd->fd_part_off + pos * VIBEFS_META_SIZE;
+		}
+	}
+	vibefs_rwlock_unlock(&fs->fs_topo);
+	return error;
 }
 
 int
@@ -250,11 +352,18 @@ vibefs_fs_disk_write(struct vibefs_fs *fs, uint32_t d, uint64_t pos,
 int
 vibefs_fs_disk_flush(struct vibefs_fs *fs, uint32_t d)
 {
+	struct vibefs_dev *dev = NULL;
+	int error = 0;
+
+	vibefs_rwlock_rdlock(&fs->fs_topo);
 	if (d >= fs->fs_ndisks)
-		return EINVAL;
-	if (fs->fs_disks[d].fd_dev == NULL)
-		return ENXIO;
-	return vibefs_dev_flush(fs->fs_disks[d].fd_dev);
+		error = EINVAL;
+	else if (fs->fs_disks[d].fd_dev == NULL)
+		error = ENXIO;
+	else
+		dev = fs->fs_disks[d].fd_dev;
+	vibefs_rwlock_unlock(&fs->fs_topo);
+	return error != 0 ? error : vibefs_dev_flush(dev);
 }
 
 int
@@ -276,6 +385,8 @@ vibefs_fs_flush(struct vibefs_fs *fs)
 	uint32_t d;
 	int error, first = 0;
 
+	/* Shared while it flushes: a grow waits for this, never the reverse. */
+	vibefs_rwlock_rdlock(&fs->fs_topo);
 	for (d = 0; d < fs->fs_ndisks; d++) {
 		if (fs->fs_disks[d].fd_dev == NULL)
 			continue;
@@ -283,6 +394,7 @@ vibefs_fs_flush(struct vibefs_fs *fs)
 		if (error != 0 && first == 0)
 			first = error;
 	}
+	vibefs_rwlock_unlock(&fs->fs_topo);
 	return first;
 }
 
@@ -500,6 +612,8 @@ vibefs_fs_open_flags(struct vibefs_dev *const *devs, unsigned ndevs,
 	fds = vibefs_os_alloc(ndevs * sizeof(*fds));
 	members = vibefs_os_alloc(VIBEFS_MEMBERS_MAX * sizeof(*members));
 	fs = vibefs_os_alloc(sizeof(*fs));
+	if (fs != NULL)
+		vibefs_rwlock_init(&fs->fs_topo);
 	if (fds == NULL || members == NULL || fs == NULL) {
 		error = ENOMEM;
 		snprintf(msg, msglen, "out of memory");
@@ -664,5 +778,7 @@ vibefs_fs_close(struct vibefs_fs *fs)
 	if (fs->fs_disks != NULL)
 		vibefs_os_free(fs->fs_disks,
 		    fs->fs_ndisks * sizeof(*fs->fs_disks));
+	vibefs_crit_destroy(fs);
+	vibefs_rwlock_destroy(&fs->fs_topo);
 	vibefs_os_free(fs, sizeof(*fs));
 }

@@ -61,6 +61,68 @@
  */
 static unsigned long ti_seq;
 
+/*
+ * Crash injection: while ti_budget is not negative, it counts the writes (of
+ * all the disks) that may still happen; when it reaches 0 every write and
+ * every flush fails with EIO, as if the machine had stopped. -1: off.
+ */
+static long ti_budget = -1;
+
+/*
+ * One failing write: while ti_once is not negative, it counts the writes that
+ * go through; the next one fails with EIO (once) and the counter is off again,
+ * as a transient error of the disk. -1: off.
+ */
+static long ti_once = -1;
+
+/*
+ * A call in the middle of an operation: while ti_after is not negative, it
+ * counts the writes that go through; at the next one ti_after_fn(ti_after_arg)
+ * is called (once, before the write) and the counter is off again. -1: off.
+ */
+static long ti_after = -1;
+static void (*ti_after_fn)(void *);
+static void *ti_after_arg;
+
+/* Does this write have to fail? Uses up one unit of the budget if not. */
+static inline int
+ti_crash_write(void)
+{
+	long b, o = __atomic_load_n(&ti_once, __ATOMIC_SEQ_CST);
+	long a = __atomic_load_n(&ti_after, __ATOMIC_SEQ_CST);
+
+	while (a >= 0) {
+		if (__atomic_compare_exchange_n(&ti_after, &a, a == 0 ? -1 : a - 1,
+		    0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+			if (a == 0 && ti_after_fn != NULL)
+				ti_after_fn(ti_after_arg);
+			break;
+		}
+	}
+
+	while (o >= 0) {
+		if (__atomic_compare_exchange_n(&ti_once, &o, o == 0 ? -1 : o - 1,
+		    0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+			return o == 0;
+	}
+	b = __atomic_load_n(&ti_budget, __ATOMIC_SEQ_CST);
+	for (;;) {
+		if (b < 0)
+			return 0;
+		if (b == 0)
+			return 1;
+		if (__atomic_compare_exchange_n(&ti_budget, &b, b - 1, 0,
+		    __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+			return 0;
+	}
+}
+
+static inline int
+ti_crash_flush(void)
+{
+	return __atomic_load_n(&ti_budget, __ATOMIC_SEQ_CST) == 0;
+}
+
 struct wdev_event {
 	unsigned long	we_seq;
 	int		we_flush;	/* a flush, else a write */
@@ -134,6 +196,8 @@ w_write(struct vibefs_dev *dev, uint64_t off, const void *buf, size_t len)
 	int fail;
 	unsigned delay;
 
+	if (ti_crash_write())
+		return EIO;
 	vibefs_mutex_lock(&w->w_lock);
 	delay = w->w_delay_ms;
 	if (delay != 0)
@@ -164,6 +228,8 @@ w_flush(struct vibefs_dev *dev)
 	struct wdev *w = dev->dv_priv;
 	int fail;
 
+	if (ti_crash_flush())
+		return EIO;
 	vibefs_mutex_lock(&w->w_lock);
 	fail = w->w_fail && w->w_flo == 0 && w->w_fhi == UINT64_MAX;
 	if (w->w_tracing && w->w_nev < WDEV_EVENTS_MAX) {
@@ -188,8 +254,21 @@ w_close(struct vibefs_dev *dev)
 	free(w);
 }
 
+/* The size of the file behind the device again (a LUN that grew). */
+static inline int
+w_refresh(struct vibefs_dev *dev)
+{
+	struct wdev *w = dev->dv_priv;
+	int error;
+
+	error = vibefs_dev_refresh(w->w_inner);
+	if (error == 0)
+		dev->dv_size = w->w_inner->dv_size;
+	return error;
+}
+
 static const struct vibefs_dev_ops w_ops = { w_read, w_write, w_flush,
-    w_close };
+    w_close, w_refresh };
 
 /* Opens path behind a wrapper; NULL if it cannot. */
 static inline struct wdev *

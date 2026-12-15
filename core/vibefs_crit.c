@@ -231,8 +231,9 @@ unit_size(const struct vibefs_crit_look *l)
 	return VIBEFS_META_SIZE / l->cl_nunits;
 }
 
-void
-vibefs_crit_look(struct vibefs_fs *fs, const struct vibefs_crit_blk *cb,
+/* The lock held, or the file system closed to writers. */
+static void
+look_nl(struct vibefs_fs *fs, const struct vibefs_crit_blk *cb,
     struct vibefs_crit_look *l)
 {
 	const struct vibefs_crit *c = &fs->fs_crit;
@@ -279,6 +280,15 @@ vibefs_crit_look(struct vibefs_fs *fs, const struct vibefs_crit_blk *cb,
 	}
 }
 
+void
+vibefs_crit_look(struct vibefs_fs *fs, const struct vibefs_crit_blk *cb,
+    struct vibefs_crit_look *l)
+{
+	vibefs_rwlock_rdlock(&fs->fs_crit.cr_lock);
+	look_nl(fs, cb, l);
+	vibefs_rwlock_unlock(&fs->fs_crit.cr_lock);
+}
+
 int
 vibefs_crit_state(const struct vibefs_crit_look *l)
 {
@@ -315,13 +325,19 @@ vibefs_crit_read(struct vibefs_fs *fs, vibefs_baddr_t addr, void *buf,
 	int error = 0;
 
 	*handled = 0;
-	if (!fs->fs_crit.cr_on || !crit_find(&fs->fs_crit, addr, &cb))
+	vibefs_rwlock_rdlock(&fs->fs_crit.cr_lock);
+	if (!fs->fs_crit.cr_on || !crit_find(&fs->fs_crit, addr, &cb)) {
+		vibefs_rwlock_unlock(&fs->fs_crit.cr_lock);
 		return 0;
+	}
 	*handled = 1;
 	l = vibefs_os_alloc(sizeof(*l));
-	if (l == NULL)
+	if (l == NULL) {
+		vibefs_rwlock_unlock(&fs->fs_crit.cr_lock);
 		return ENOMEM;
-	vibefs_crit_look(fs, &cb, l);
+	}
+	look_nl(fs, &cb, l);
+	vibefs_rwlock_unlock(&fs->fs_crit.cr_lock);
 	if (l->cl_err[0] != 0 && l->cl_err[1] != 0)
 		error = l->cl_err[0] != ENXIO ? l->cl_err[0] : l->cl_err[1];
 	else
@@ -339,17 +355,21 @@ vibefs_crit_write(struct vibefs_fs *fs, vibefs_baddr_t addr, const void *buf,
 	int error;
 
 	*handled = 0;
-	if (!c->cr_on || !crit_find(c, addr, &cb))
+	vibefs_rwlock_rdlock(&fs->fs_crit.cr_lock);
+	if (!c->cr_on || !crit_find(c, addr, &cb)) {
+		vibefs_rwlock_unlock(&fs->fs_crit.cr_lock);
 		return 0;
+	}
 	*handled = 1;
 	/*
 	 * Primary, flush, second copy, flush. A copy that cannot be reached
 	 * is an error: a block written once is not a critical block that
 	 * survives.
 	 */
-	if (fs->fs_disks[c->cr_dev].fd_dev == NULL)
-		return ENXIO;
-	error = vibefs_fs_write_plain(fs, addr, buf);
+	if (!vibefs_fs_disk_present(fs, c->cr_dev))
+		error = ENXIO;
+	else
+		error = vibefs_fs_write_plain(fs, addr, buf);
 	if (error == 0)
 		error = vibefs_fs_flush_block(fs, addr);
 	if (error == 0)
@@ -357,11 +377,12 @@ vibefs_crit_write(struct vibefs_fs *fs, vibefs_baddr_t addr, const void *buf,
 		    c->cr_pos + cb.cb_mirror, buf);
 	if (error == 0)
 		error = vibefs_fs_disk_flush(fs, c->cr_dev);
+	vibefs_rwlock_unlock(&fs->fs_crit.cr_lock);
 	return error;
 }
 
-int
-vibefs_crit_repair(struct vibefs_fs *fs, struct vibefs_crit_repair *rp)
+static int
+repair_nl(struct vibefs_fs *fs, struct vibefs_crit_repair *rp)
 {
 	const struct vibefs_crit *c = &fs->fs_crit;
 	struct vibefs_crit_blk cb;
@@ -378,12 +399,14 @@ vibefs_crit_repair(struct vibefs_fs *fs, struct vibefs_crit_repair *rp)
 	if (l == NULL || want == NULL) {
 		if (l != NULL)
 			vibefs_os_free(l, sizeof(*l));
+		if (want != NULL)
+			vibefs_os_free(want, VIBEFS_META_SIZE);
 		return ENOMEM;
 	}
 	for (i = 0; i < n; i++) {
 		if (vibefs_crit_get(fs, i, &cb) != 0)
 			continue;
-		vibefs_crit_look(fs, &cb, l);
+		look_nl(fs, &cb, l);
 		rp->rp_blocks++;
 		us = unit_size(l);
 		lost = 0;
@@ -519,6 +542,8 @@ vibefs_crit_init(struct vibefs_fs *fs, char *msg, size_t msglen)
 	int error = 0;
 
 	memset(c, 0, sizeof(*c));
+	vibefs_rwlock_init(&c->cr_lock);
+	c->cr_lock_on = 1;
 	ino[VIBEFS_CRIT_RMAP] = vibefs_le64_get(&sb->sb_region_map);
 	ino[VIBEFS_CRIT_DEVS] = vibefs_le64_get(&sb->sb_devices);
 	if (ino[VIBEFS_CRIT_RMAP] == 0 ||
@@ -569,7 +594,7 @@ vibefs_crit_init(struct vibefs_fs *fs, char *msg, size_t msglen)
 	cb.cb_index = 0;
 	cb.cb_mirror = 0;
 	cb.cb_addr = c->cr_ino_addr;
-	vibefs_crit_look(fs, &cb, l);
+	look_nl(fs, &cb, l);
 	if (l->cl_err[0] != 0 && l->cl_err[1] != 0) {
 		if (l->cl_err[0] == ENXIO && l->cl_err[1] == ENXIO) {
 			error = ENXIO;
@@ -618,7 +643,46 @@ vibefs_crit_init(struct vibefs_fs *fs, char *msg, size_t msglen)
 	c->cr_on = 1;
 out:
 	vibefs_os_free(l, sizeof(*l));
-	if (error != 0)
+	if (error != 0) {
+		vibefs_crit_destroy(fs);
 		memset(c, 0, sizeof(*c));
+	}
+	return error;
+}
+
+void
+vibefs_crit_destroy(struct vibefs_fs *fs)
+{
+	struct vibefs_crit *c = &fs->fs_crit;
+
+	if (c->cr_lock_on)
+		vibefs_rwlock_destroy(&c->cr_lock);
+	c->cr_lock_on = 0;
+}
+
+int
+vibefs_crit_repair(struct vibefs_fs *fs, struct vibefs_crit_repair *rp)
+{
+	return repair_nl(fs, rp);
+}
+
+int
+vibefs_crit_install(struct vibefs_fs *fs, const struct vibefs_crit *nc,
+    struct vibefs_crit_repair *rp)
+{
+	struct vibefs_crit *c = &fs->fs_crit;
+	int error = 0;
+
+	vibefs_rwlock_wrlock(&c->cr_lock);
+	c->cr_on = nc->cr_on;
+	c->cr_dev = nc->cr_dev;
+	c->cr_pos = nc->cr_pos;
+	c->cr_blocks = nc->cr_blocks;
+	c->cr_ino_addr = nc->cr_ino_addr;
+	memcpy(c->cr_file, nc->cr_file, sizeof(c->cr_file));
+	/* No writer is inside: the copies are made equal with none racing. */
+	if (rp != NULL)
+		error = repair_nl(fs, rp);
+	vibefs_rwlock_unlock(&c->cr_lock);
 	return error;
 }

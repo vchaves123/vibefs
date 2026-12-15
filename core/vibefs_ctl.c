@@ -1,0 +1,2224 @@
+/*-
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * Copyright (c) 2026 Vicente Melo
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+ * A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+ * HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+ * LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
+#include <limits.h>
+#include <stdarg.h>
+#include <stdio.h>
+
+#include "vibefs_crit.h"
+#include "vibefs_ctl.h"
+#include "vibefs_fsread.h"
+#include "vibefs_gpt.h"
+#include "vibefs_label.h"
+#include "vibefs_meta.h"
+#include "vibefs_mkfs.h"
+#include "vibefs_region.h"
+#include "vibefs_uuid.h"
+
+#define DIV_UP(a, b)	(((a) + (b) - 1) / (b))
+
+static void
+setmsg(char *msg, size_t msglen, const char *fmt, ...)
+{
+	va_list ap;
+
+	if (msg == NULL || msglen == 0)
+		return;
+	va_start(ap, fmt);
+	vsnprintf(msg, msglen, fmt, ap);
+	va_end(ap);
+}
+
+static void
+name_copy(char *out, const uint8_t *field)
+{
+	memcpy(out, field, VIBEFS_FS_NAME_FIELD);
+	out[VIBEFS_FS_NAME_FIELD] = '\0';
+}
+
+/* The fields of a superblock that are per disk start here (vibefs_mount.c). */
+#define SB_DISK_PART	offsetof(struct vibefs_sb, sb_dev_uuid)
+
+/* ------------------------------------------------------------------ */
+/* scan */
+
+void
+vibefs_scan_free(struct vibefs_scan *sc)
+{
+	unsigned i;
+
+	if (sc->sc_disks != NULL)
+		vibefs_os_free(sc->sc_disks,
+		    sc->sc_ndisks * sizeof(*sc->sc_disks));
+	if (sc->sc_sets != NULL) {
+		for (i = 0; i < sc->sc_nsets; i++) {
+			struct vibefs_scan_set *s = &sc->sc_sets[i];
+
+			if (s->ss_members != NULL)
+				vibefs_os_free(s->ss_members,
+				    s->ss_nmembers * sizeof(*s->ss_members));
+			if (s->ss_have != NULL)
+				vibefs_os_free(s->ss_have, s->ss_nmembers);
+		}
+		vibefs_os_free(sc->sc_sets,
+		    sc->sc_ndisks * sizeof(*sc->sc_sets));
+	}
+	memset(sc, 0, sizeof(*sc));
+}
+
+static void
+scan_fill(struct vibefs_scan_disk *sd, const struct vibefs_fs_disk *fd)
+{
+	const struct vibefs_sb *sb = &fd->fd_sb;
+	int l;
+
+	sd->sd_gpt = fd->fd_gpt;
+	for (l = 0; l < 2; l++) {
+		sd->sd_lchk[l] = fd->fd_lchk[l];
+		sd->sd_lerr[l] = fd->fd_lerr[l];
+	}
+	sd->sd_fs_uuid = sb->sb_fs_uuid;
+	sd->sd_dev_uuid = sb->sb_dev_uuid;
+	name_copy(sd->sd_name, sb->sb_name);
+	sd->sd_index = vibefs_le32_get(&sb->sb_dev_index);
+	sd->sd_state = vibefs_le32_get(&sb->sb_state);
+	sd->sd_ndisks = vibefs_le32_get(&sb->sb_ndisks);
+	sd->sd_gen = vibefs_le64_get(&sb->sb_hdr.h_version);
+	sd->sd_part_blocks = fd->fd_part_blocks;
+	sd->sd_freeze_id = vibefs_le64_get(&sb->sb_freeze_id);
+	sd->sd_origin_freeze_id = vibefs_le64_get(&sb->sb_origin_freeze_id);
+	sd->sd_origin = sb->sb_origin_fs_uuid;
+	sd->sd_pending = sb->sb_pending_fs_uuid;
+}
+
+/* Does set s (disks of sc) already hold a disk with this dev_uuid? */
+static int
+set_has_dev(const struct vibefs_scan *sc, unsigned s,
+    const vibefs_uuid_t *dev_uuid)
+{
+	unsigned i;
+
+	for (i = 0; i < sc->sc_ndisks; i++)
+		if (sc->sc_disks[i].sd_set == s && vibefs_uuid_equal(
+		    &sc->sc_disks[i].sd_dev_uuid, dev_uuid))
+			return 1;
+	return 0;
+}
+
+/* Keeps the member list of the newest label seen for the set. */
+static int
+scan_set_members(struct vibefs_scan_set *ss, uint64_t gen,
+    const struct vibefs_member *mem, uint32_t nm)
+{
+	struct vibefs_member *nmem;
+	uint8_t *have;
+
+	if (ss->ss_members != NULL && gen <= ss->ss_gen)
+		return 0;
+	nmem = vibefs_os_alloc((size_t)(nm != 0 ? nm : 1) * sizeof(*nmem));
+	have = vibefs_os_alloc(nm != 0 ? nm : 1);
+	if (nmem == NULL || have == NULL) {
+		if (nmem != NULL)
+			vibefs_os_free(nmem, (size_t)(nm != 0 ? nm : 1) *
+			    sizeof(*nmem));
+		if (have != NULL)
+			vibefs_os_free(have, nm != 0 ? nm : 1);
+		return ENOMEM;
+	}
+	memcpy(nmem, mem, (size_t)nm * sizeof(*nmem));
+	memset(have, 0, nm != 0 ? nm : 1);
+	if (ss->ss_members != NULL)
+		vibefs_os_free(ss->ss_members, (ss->ss_nmembers != 0 ?
+		    ss->ss_nmembers : 1) * sizeof(*ss->ss_members));
+	if (ss->ss_have != NULL)
+		vibefs_os_free(ss->ss_have, ss->ss_nmembers != 0 ?
+		    ss->ss_nmembers : 1);
+	ss->ss_members = nmem;
+	ss->ss_have = have;
+	ss->ss_nmembers = nm;
+	ss->ss_gen = gen;
+	return 0;
+}
+
+/* Which member is each present disk, what is wrong with the set. */
+static void
+scan_set_finish(struct vibefs_scan *sc, unsigned s)
+{
+	struct vibefs_scan_set *ss = &sc->sc_sets[s];
+	const struct vibefs_scan_disk *sd;
+	unsigned k, first = 1;
+	uint32_t i;
+
+	for (k = 0; k < sc->sc_ndisks; k++) {
+		sd = &sc->sc_disks[k];
+		if (sd->sd_set != s)
+			continue;
+		ss->ss_present++;
+		if (first) {
+			ss->ss_freeze_id = sd->sd_freeze_id;
+			name_copy(ss->ss_name, (const uint8_t *)sd->sd_name);
+			first = 0;
+		} else if (sd->sd_freeze_id != ss->ss_freeze_id)
+			ss->ss_flags |= VIBEFS_SCAN_MIXED;
+		if (sd->sd_gen != ss->ss_gen)
+			ss->ss_flags |= VIBEFS_SCAN_GENDIFF;
+		if (sd->sd_freeze_id != 0)
+			ss->ss_flags |= VIBEFS_SCAN_FREEZE;
+		if (!vibefs_uuid_is_nil(&sd->sd_origin))
+			ss->ss_flags |= VIBEFS_SCAN_COPY;
+		if (!vibefs_uuid_is_nil(&sd->sd_pending))
+			ss->ss_flags |= VIBEFS_SCAN_PENDING;
+		if (sd->sd_state != VIBEFS_SB_CLEAN)
+			ss->ss_flags |= VIBEFS_SCAN_DIRTY;
+		if (sd->sd_lchk[0] != VIBEFS_CHK_OK ||
+		    sd->sd_lchk[1] != VIBEFS_CHK_OK ||
+		    sd->sd_lerr[0] != 0 || sd->sd_lerr[1] != 0)
+			ss->ss_flags |= VIBEFS_SCAN_LABELBAD;
+		for (i = 0; i < ss->ss_nmembers; i++)
+			if (vibefs_uuid_equal(&ss->ss_members[i].m_dev_uuid,
+			    &sd->sd_dev_uuid))
+				ss->ss_have[i] = 1;
+	}
+	for (i = 0; i < ss->ss_nmembers; i++)
+		if (!ss->ss_have[i])
+			ss->ss_flags |= VIBEFS_SCAN_MISSING;
+}
+
+int
+vibefs_scan(struct vibefs_dev *const *devs, unsigned ndevs,
+    struct vibefs_scan *sc)
+{
+	struct vibefs_member *mem;
+	struct vibefs_fs_disk fd;
+	struct vibefs_scan_disk *sd;
+	struct vibefs_scan_set *ss;
+	uint32_t nm;
+	unsigned i, j, k, nd = 0;
+	int error = 0;
+
+	memset(sc, 0, sizeof(*sc));
+	if (ndevs == 0)
+		return 0;
+	mem = vibefs_os_alloc(VIBEFS_MEMBERS_MAX * sizeof(*mem));
+	sc->sc_disks = vibefs_os_alloc(ndevs * sizeof(*sc->sc_disks));
+	sc->sc_sets = vibefs_os_alloc(ndevs * sizeof(*sc->sc_sets));
+	if (mem == NULL || sc->sc_disks == NULL || sc->sc_sets == NULL) {
+		error = ENOMEM;
+		goto fail;
+	}
+	memset(sc->sc_disks, 0, ndevs * sizeof(*sc->sc_disks));
+	memset(sc->sc_sets, 0, ndevs * sizeof(*sc->sc_sets));
+	sc->sc_ndisks = ndevs;	/* for vibefs_scan_free from here on */
+
+	for (i = 0; i < ndevs; i++) {
+		sd = &sc->sc_disks[i];
+		sd->sd_dev = i;
+		sd->sd_set = UINT_MAX;
+		error = vibefs_fs_probe_dev(devs[i], &fd, mem, &nm);
+		if (error == ENOMEM)
+			goto fail;
+		if (error != 0) {
+			sd->sd_err = error;
+			error = 0;
+			continue;
+		}
+		scan_fill(sd, &fd);
+
+		/* The first set of this file system without this disk. */
+		for (j = 0; j < sc->sc_nsets; j++)
+			if (vibefs_uuid_equal(&sc->sc_sets[j].ss_fs_uuid,
+			    &sd->sd_fs_uuid) &&
+			    !set_has_dev(sc, j, &sd->sd_dev_uuid))
+				break;
+		if (j == sc->sc_nsets) {
+			sc->sc_sets[j].ss_fs_uuid = sd->sd_fs_uuid;
+			sc->sc_nsets++;
+		}
+		sd->sd_set = j;
+		error = scan_set_members(&sc->sc_sets[j], sd->sd_gen, mem, nm);
+		if (error != 0)
+			goto fail;
+		ss = &sc->sc_sets[j];
+		ss->ss_gen = sd->sd_gen > ss->ss_gen ? sd->sd_gen : ss->ss_gen;
+	}
+	for (j = 0; j < sc->sc_nsets; j++) {
+		/* ss_gen is the newest; disks of other generations differ. */
+		scan_set_finish(sc, j);
+		for (k = 0; k < sc->sc_nsets; k++)
+			if (k != j && vibefs_uuid_equal(
+			    &sc->sc_sets[j].ss_fs_uuid,
+			    &sc->sc_sets[k].ss_fs_uuid))
+				sc->sc_sets[j].ss_flags |=
+				    VIBEFS_SCAN_DUPLICATE;
+	}
+	vibefs_os_free(mem, VIBEFS_MEMBERS_MAX * sizeof(*mem));
+	return 0;
+fail:
+	if (mem != NULL)
+		vibefs_os_free(mem, VIBEFS_MEMBERS_MAX * sizeof(*mem));
+	if (sc->sc_disks != NULL && sc->sc_sets != NULL)
+		vibefs_scan_free(sc);
+	else {
+		if (sc->sc_disks != NULL)
+			vibefs_os_free(sc->sc_disks,
+			    ndevs * sizeof(*sc->sc_disks));
+		if (sc->sc_sets != NULL)
+			vibefs_os_free(sc->sc_sets,
+			    ndevs * sizeof(*sc->sc_sets));
+		memset(sc, 0, sizeof(*sc));
+	}
+	(void)nd;
+	return error;
+}
+
+/* ------------------------------------------------------------------ */
+/* recreate */
+
+struct rdisk {
+	struct vibefs_dev *rd_dev;
+	struct vibefs_fs_disk rd_fd;
+	vibefs_uuid_t	rd_new;		/* its new dev_uuid */
+	int		rd_final;	/* its newest label carries the result */
+	int		rd_pending;	/* its newest label says "pending" */
+	struct vibefs_sb rd_cp[2];	/* each copy of the label, if valid */
+	int		rd_ok[2];
+};
+
+/*
+ * Writes the labels sbs[i] of the selected disks: primary on all, flush,
+ * backup on all, flush, so that one of the two is always whole.
+ */
+static int
+labels_put(struct rdisk *rd, unsigned n, const struct vibefs_sb *sbs,
+    const uint8_t *sel, const struct vibefs_member *members, uint32_t nm,
+    char *msg, size_t msglen)
+{
+	unsigned i;
+	int round, error;
+
+	for (round = 0; round < 2; round++) {
+		for (i = 0; i < n; i++) {
+			if (!sel[i])
+				continue;
+			error = vibefs_label_write(rd[i].rd_dev,
+			    rd[i].rd_fd.fd_part_off, round == 0 ?
+			    VIBEFS_LABEL_PRIMARY : vibefs_label_backup_pos(
+			    rd[i].rd_fd.fd_part_blocks), &sbs[i], members, nm);
+			if (error != 0) {
+				setmsg(msg, msglen, "%s: writing the label "
+				    "failed (errno %d)", rd[i].rd_dev->dv_name,
+				    error);
+				return error;
+			}
+		}
+		for (i = 0; i < n; i++) {
+			if (!sel[i])
+				continue;
+			error = vibefs_dev_flush(rd[i].rd_dev);
+			if (error != 0) {
+				setmsg(msg, msglen, "%s: flush failed (errno "
+				    "%d)", rd[i].rd_dev->dv_name, error);
+				return error;
+			}
+		}
+	}
+	return 0;
+}
+
+/* The disk of the file system with this index among those given. */
+static const struct rdisk *
+rd_by_index(const struct rdisk *rd, unsigned n, uint32_t idx)
+{
+	unsigned k;
+
+	for (k = 0; k < n; k++)
+		if (vibefs_le32_get(&rd[k].rd_fd.fd_sb.sb_dev_index) == idx)
+			return &rd[k];
+	return NULL;
+}
+
+/* The device table gets the new dev_uuids, both copies, in order. */
+static int
+recreate_devs(struct vibefs_dev *const *devs, unsigned ndevs,
+    const struct rdisk *rd, uint32_t nm, char *msg, size_t msglen)
+{
+	struct vibefs_fs *fs;
+	struct vibefs_crit_blk cb;
+	struct vibefs_sysfile_block *sf;
+	const struct rdisk *r;
+	uint8_t *buf;
+	uint32_t j, e, idx, n;
+	int error, changed;
+
+	error = vibefs_fs_open(devs, ndevs, &fs, msg, msglen);
+	if (error != 0)
+		return error;
+	buf = vibefs_os_alloc(VIBEFS_META_SIZE);
+	if (buf == NULL) {
+		vibefs_fs_close(fs);
+		return ENOMEM;
+	}
+	sf = (struct vibefs_sysfile_block *)(void *)buf;
+	n = vibefs_crit_count(fs);
+	for (j = 0; j < n && error == 0; j++) {
+		if (vibefs_crit_get(fs, j, &cb) != 0 ||
+		    cb.cb_kind != VIBEFS_CRIT_K_DEVS)
+			continue;
+		error = vibefs_fs_read(fs, cb.cb_addr, buf);
+		if (error != 0)
+			break;
+		changed = 0;
+		for (e = 0; e < VIBEFS_DEVS_PER_BLOCK; e++) {
+			idx = cb.cb_index * VIBEFS_DEVS_PER_BLOCK + e;
+			if (idx >= nm)
+				break;
+			r = rd_by_index(rd, ndevs, idx);
+			if (r == NULL || vibefs_uuid_equal(
+			    &sf->sf_u.dev[e].d_dev_uuid, &r->rd_new))
+				continue;
+			sf->sf_u.dev[e].d_dev_uuid = r->rd_new;
+			changed = 1;
+		}
+		/*
+		 * Written even when nothing changes: a stop between the two
+		 * copies of the block leaves them different, and writing
+		 * the original over both mends that.
+		 */
+		if (changed) {
+			vibefs_le64_set(&sf->sf_hdr.h_version,
+			    vibefs_le64_get(&sf->sf_hdr.h_version) + 1);
+			vibefs_hdr_seal(buf, fs->fs_seed);
+		}
+		error = vibefs_fs_write(fs, cb.cb_addr, buf);
+	}
+	if (error != 0)
+		setmsg(msg, msglen, "device table: errno %d", error);
+	vibefs_os_free(buf, VIBEFS_META_SIZE);
+	vibefs_fs_close(fs);
+	return error;
+}
+
+/* GPT identity: new disk GUID, partition GUID = the new dev_uuid, name. */
+static int
+recreate_gpt(struct rdisk *r, const char *name, char *msg, size_t msglen)
+{
+	struct vibefs_dev *dev = r->rd_dev;
+	struct vibefs_gpt_info gi, gb;
+	struct vibefs_gpt_layout gl;
+	vibefs_uuid_t dguid;
+	char full[VIBEFS_GPT_NAME_CHARS + 1];
+	int error, berr;
+
+	if (!r->rd_fd.fd_gpt)
+		return 0;
+	error = vibefs_gpt_read(dev, dev->dv_sector, 0, &gi);
+	berr = vibefs_gpt_read(dev, dev->dv_sector, 1, &gb);
+	if (error == ENOENT || error == EBADMSG || error == ENXIO) {
+		/* The primary is damaged (a stop while it was written). */
+		gi = gb;
+		if (berr == 0)
+			error = 0;
+		else
+			error = berr;
+		berr = ENOENT;
+	} else if (error == 0 && (berr == ENOENT || berr == EBADMSG ||
+	    berr == ENXIO))
+		berr = ENOENT;
+	if (error != 0 || (berr != 0 && berr != ENOENT)) {
+		setmsg(msg, msglen, "%s: GPT cannot be read (errno %d)",
+		    dev->dv_name, error != 0 ? error : berr);
+		return error != 0 ? error : berr;
+	}
+	snprintf(full, sizeof(full), "%s%s", VIBEFS_GPT_NAME_PREFIX, name);
+	/* Done only when both copies are whole and say the new identity. */
+	if (berr == 0 && vibefs_uuid_equal(&gi.gi_part_guid, &r->rd_new) &&
+	    strcmp(gi.gi_name, full) == 0 &&
+	    vibefs_uuid_equal(&gb.gi_part_guid, &r->rd_new) &&
+	    strcmp(gb.gi_name, full) == 0)
+		return 0;
+	error = vibefs_gpt_layout(dev->dv_size, dev->dv_sector, &gl);
+	if (error == 0 && (gl.gl_part_first != gi.gi_part_first ||
+	    gl.gl_part_last != gi.gi_part_last || gi.gi_others != 0))
+		error = ENOTSUP;
+	if (error != 0) {
+		setmsg(msg, msglen, "%s: the partition table is not what "
+		    "vibefs writes (other partitions, or a layout of its own): "
+		    "the GPT identity cannot be changed", dev->dv_name);
+		return error;
+	}
+	vibefs_uuid_generate(&dguid);
+	error = vibefs_gpt_write(dev, &gl, &dguid, &r->rd_new, name);
+	if (error == 0)
+		error = vibefs_dev_flush(dev);
+	if (error != 0)
+		setmsg(msg, msglen, "%s: writing the GPT failed (errno %d)",
+		    dev->dv_name, error);
+	return error;
+}
+
+/* The state of the labels of the devices given. */
+struct rstate {
+	vibefs_uuid_t	target;		/* the new fs_uuid */
+	int		mixed;		/* some label already has the new identity */
+	unsigned	npend;		/* disks whose newest label says pending */
+	unsigned	nfinal;		/* disks whose newest label is the result */
+	unsigned	best;		/* disk whose label has the member list */
+	uint64_t	maxgen;
+	int		dirty;
+	int		resumed;	/* a recreate was under way */
+};
+
+/* Both copies of the label of a disk. */
+static int
+rd_read_copies(struct rdisk *r, char *msg, size_t msglen)
+{
+	uint32_t nm;
+	uint64_t pos[2];
+	int l, error, chk;
+
+	pos[0] = VIBEFS_LABEL_PRIMARY;
+	pos[1] = vibefs_label_backup_pos(r->rd_fd.fd_part_blocks);
+	for (l = 0; l < 2; l++) {
+		error = vibefs_label_read(r->rd_dev, r->rd_fd.fd_part_off,
+		    pos[l], &r->rd_cp[l], NULL, &nm, &chk);
+		if (error != 0) {
+			setmsg(msg, msglen, "%s: reading the label failed "
+			    "(errno %d)", r->rd_dev->dv_name, error);
+			return error;
+		}
+		r->rd_ok[l] = chk == VIBEFS_CHK_OK;
+	}
+	return 0;
+}
+
+/*
+ * Classifies the labels, every copy of every disk: a fresh recreate, or
+ * one to go on with. The identities that may be present are the old one
+ * and the new one (the target); the target is told by the pending marks.
+ * A disk is final when its newest label has the target, pending when it
+ * has the mark; the older copy of a disk may be of a step behind.
+ */
+static int
+recreate_classify(struct rdisk *rd, unsigned ndevs, struct rstate *st,
+    char *msg, size_t msglen)
+{
+	vibefs_uuid_t fsu[2];
+	unsigned i, j, nfs = 0;
+	int l, have = 0;
+	uint64_t g;
+
+	memset(st, 0, sizeof(*st));
+	for (i = 0; i < ndevs; i++) {
+		const struct vibefs_sb *nb = &rd[i].rd_fd.fd_sb;
+
+		for (j = 0; j < i; j++)
+			if (vibefs_uuid_equal(&rd[j].rd_fd.fd_sb.sb_dev_uuid,
+			    &nb->sb_dev_uuid)) {
+				setmsg(msg, msglen, "%s and %s are the same "
+				    "disk (same UUID)", rd[j].rd_dev->dv_name,
+				    rd[i].rd_dev->dv_name);
+				return EINVAL;
+			}
+		if (vibefs_le32_get(&nb->sb_state) != VIBEFS_SB_CLEAN)
+			st->dirty = 1;
+		for (l = 0; l < 2; l++) {
+			const struct vibefs_sb *sb = &rd[i].rd_cp[l];
+
+			if (!rd[i].rd_ok[l])
+				continue;
+			g = vibefs_le64_get(&sb->sb_hdr.h_version);
+			if (g > st->maxgen)
+				st->maxgen = g;
+			for (j = 0; j < nfs; j++)
+				if (vibefs_uuid_equal(&fsu[j], &sb->sb_fs_uuid))
+					break;
+			if (j == nfs) {
+				if (nfs == 2) {
+					setmsg(msg, msglen, "the devices are not "
+					    "one file system");
+					return EINVAL;
+				}
+				fsu[nfs++] = sb->sb_fs_uuid;
+			}
+			if (vibefs_uuid_is_nil(&sb->sb_pending_fs_uuid))
+				continue;
+			if (have && !vibefs_uuid_equal(&st->target,
+			    &sb->sb_pending_fs_uuid)) {
+				setmsg(msg, msglen, "%s: another recreate was "
+				    "under way on it", rd[i].rd_dev->dv_name);
+				return EINVAL;
+			}
+			st->target = sb->sb_pending_fs_uuid;
+			have = 1;
+		}
+	}
+	st->resumed = have;
+	if (!have) {
+		if (nfs != 1) {
+			setmsg(msg, msglen, "the devices are not one file "
+			    "system");
+			return EINVAL;
+		}
+		vibefs_uuid_generate(&st->target);
+		return 0;
+	}
+	/* Under way: the labels are the old identity or the target. */
+	for (i = 0; i < nfs; i++)
+		if (vibefs_uuid_equal(&fsu[i], &st->target))
+			st->mixed = 1;
+	if (nfs == 2 && !st->mixed) {
+		setmsg(msg, msglen, "the labels do not make one recreate");
+		return EINVAL;
+	}
+	for (i = 0; i < ndevs; i++) {
+		const struct vibefs_sb *sb = &rd[i].rd_fd.fd_sb;
+
+		if (vibefs_uuid_equal(&sb->sb_fs_uuid, &st->target)) {
+			rd[i].rd_final = 1;
+			if (!vibefs_uuid_is_nil(&sb->sb_pending_fs_uuid)) {
+				setmsg(msg, msglen, "the labels do not make "
+				    "one recreate");
+				return EINVAL;
+			}
+			if (st->nfinal == 0 || vibefs_le64_get(
+			    &sb->sb_hdr.h_version) > vibefs_le64_get(
+			    &rd[st->best].rd_fd.fd_sb.sb_hdr.h_version))
+				st->best = i;
+			st->nfinal++;
+		} else if (vibefs_uuid_equal(&sb->sb_pending_fs_uuid,
+		    &st->target)) {
+			rd[i].rd_pending = 1;
+			st->npend++;
+		} else if (st->mixed) {
+			setmsg(msg, msglen, "the labels do not make one "
+			    "recreate");
+			return EINVAL;
+		}
+	}
+	if (st->nfinal == 0) {
+		/* Not mixed in the newest labels: the member list is any. */
+		for (i = 0; i < ndevs; i++)
+			if (vibefs_le64_get(&rd[i].rd_fd.fd_sb.sb_hdr.
+			    h_version) > vibefs_le64_get(&rd[st->best].rd_fd.
+			    fd_sb.sb_hdr.h_version))
+				st->best = i;
+	}
+	return 0;
+}
+
+int
+vibefs_recreate(struct vibefs_dev *const *devs, unsigned ndevs,
+    const struct vibefs_recreate_args *a, struct vibefs_recreate_result *res,
+    char *msg, size_t msglen)
+{
+	struct rdisk *rd = NULL;
+	struct vibefs_sb *sbs = NULL, ref;
+	struct vibefs_member *mem = NULL, *newm = NULL;
+	uint8_t *sel = NULL;
+	struct rstate st;
+	struct vibefs_timespec now;
+	vibefs_uuid_t old_fs;
+	char name[VIBEFS_FS_NAME_FIELD + 1];
+	uint64_t gen, old_freeze;
+	uint32_t nm = 0, idx;
+	unsigned i, j;
+	int error, resumed;
+	int dry = a != NULL && (a->ra_flags & VIBEFS_RECREATE_DRYRUN) != 0;
+	int force = a != NULL && (a->ra_flags & VIBEFS_RECREATE_FORCE) != 0;
+
+	if (ndevs == 0) {
+		setmsg(msg, msglen, "no devices");
+		return EINVAL;
+	}
+	rd = vibefs_os_alloc(ndevs * sizeof(*rd));
+	sbs = vibefs_os_alloc(ndevs * sizeof(*sbs));
+	sel = vibefs_os_alloc(ndevs);
+	mem = vibefs_os_alloc(VIBEFS_MEMBERS_MAX * sizeof(*mem));
+	newm = vibefs_os_alloc(VIBEFS_MEMBERS_MAX * sizeof(*newm));
+	if (rd == NULL || sbs == NULL || sel == NULL || mem == NULL ||
+	    newm == NULL) {
+		error = ENOMEM;
+		setmsg(msg, msglen, "out of memory");
+		goto out;
+	}
+	memset(rd, 0, ndevs * sizeof(*rd));
+	if (res != NULL)
+		memset(res, 0, sizeof(*res));
+
+	for (i = 0; i < ndevs; i++) {
+		rd[i].rd_dev = devs[i];
+		error = vibefs_fs_probe_dev(devs[i], &rd[i].rd_fd, NULL, &nm);
+		if (error != 0) {
+			setmsg(msg, msglen, "%s: no usable label (errno %d)",
+			    devs[i]->dv_name, error);
+			goto out;
+		}
+		error = rd_read_copies(&rd[i], msg, msglen);
+		if (error != 0)
+			goto out;
+	}
+	error = recreate_classify(rd, ndevs, &st, msg, msglen);
+	if (error != 0)
+		goto out;
+	resumed = st.resumed;
+
+	/* The member list of the best label, the old identity, the name. */
+	error = vibefs_fs_probe_dev(devs[st.best], &rd[st.best].rd_fd, mem,
+	    &nm);
+	if (error != 0) {
+		setmsg(msg, msglen, "%s: cannot read the label (errno %d)",
+		    devs[st.best]->dv_name, error);
+		goto out;
+	}
+	ref = rd[st.best].rd_fd.fd_sb;
+	if (st.mixed) {
+		name_copy(name, ref.sb_name);
+		old_fs = ref.sb_origin_fs_uuid;
+		old_freeze = vibefs_le64_get(&ref.sb_origin_freeze_id);
+	} else {
+		old_fs = ref.sb_fs_uuid;
+		old_freeze = vibefs_le64_get(&ref.sb_freeze_id);
+		if (st.npend != 0)
+			name_copy(name, ref.sb_pending_name);
+		else if (a != NULL && a->ra_name != NULL)
+			snprintf(name, sizeof(name), "%s", a->ra_name);
+		else
+			name_copy(name, ref.sb_name);
+	}
+	if (vibefs_mkfs_check_name(name) != 0) {
+		setmsg(msg, msglen, "invalid name: 1 to %d characters from "
+		    "A-Z a-z 0-9 . _ -", VIBEFS_FS_NAME_MAX);
+		error = EINVAL;
+		goto out;
+	}
+	if (ndevs != nm) {
+		setmsg(msg, msglen, ndevs < nm ? "%u disks given, the file "
+		    "system has %u: every disk of the copy is needed" :
+		    "%u disks given, the file system has only %u", ndevs, nm);
+		error = ndevs < nm ? ENXIO : EINVAL;
+		goto out;
+	}
+	if (st.dirty && !force && !resumed) {
+		setmsg(msg, msglen, "the file system was not unmounted "
+		    "cleanly (or is mounted): refusing; force it only if the "
+		    "copy is a crash-consistent snapshot");
+		error = EBUSY;
+		goto out;
+	}
+
+	/* New dev_uuids: the pending ones, or fresh; every disk checked. */
+	for (i = 0; i < ndevs; i++) {
+		const struct vibefs_sb *sb = &rd[i].rd_fd.fd_sb;
+
+		idx = vibefs_le32_get(&sb->sb_dev_index);
+		for (j = 0; j < i; j++)
+			if (vibefs_le32_get(&rd[j].rd_fd.fd_sb.sb_dev_index) ==
+			    idx) {
+				setmsg(msg, msglen, "%s and %s are both disk "
+				    "%u", devs[j]->dv_name, devs[i]->dv_name,
+				    idx);
+				error = EINVAL;
+				goto out;
+			}
+		if (rd[i].rd_final)
+			rd[i].rd_new = sb->sb_dev_uuid;
+		else if (rd[i].rd_pending)
+			rd[i].rd_new = sb->sb_pending_dev_uuid;
+		else
+			vibefs_uuid_generate(&rd[i].rd_new);
+		/*
+		 * The disk must be the member idx of the list: its own UUID
+		 * in the list before the change, the new one after it.
+		 */
+		if (idx >= nm || !vibefs_uuid_equal(&mem[idx].m_dev_uuid,
+		    st.mixed ? &rd[i].rd_new : &sb->sb_dev_uuid)) {
+			setmsg(msg, msglen, "%s: not the disk %u of the file "
+			    "system", devs[i]->dv_name, idx);
+			error = EINVAL;
+			goto out;
+		}
+	}
+	if (res != NULL) {
+		res->rr_fs_uuid = st.target;
+		res->rr_old_uuid = old_fs;
+		res->rr_resumed = resumed;
+		res->rr_ndisks = ndevs;
+	}
+	if (dry) {
+		error = 0;
+		goto out;
+	}
+	vibefs_os_realtime(&now);
+
+	/* Step 1: the pending identity in the label of every disk. */
+	if (!st.mixed && st.npend != ndevs) {
+		gen = st.maxgen + 1;
+		memset(sel, 0, ndevs);
+		for (i = 0; i < ndevs; i++) {
+			if (rd[i].rd_pending)
+				continue;
+			sbs[i] = rd[i].rd_fd.fd_sb;
+			vibefs_le64_set(&sbs[i].sb_hdr.h_version, gen);
+			sbs[i].sb_pending_fs_uuid = st.target;
+			memset(sbs[i].sb_pending_name, 0,
+			    sizeof(sbs[i].sb_pending_name));
+			memcpy(sbs[i].sb_pending_name, name, strlen(name));
+			sbs[i].sb_pending_dev_uuid = rd[i].rd_new;
+			sel[i] = 1;
+		}
+		error = labels_put(rd, ndevs, sbs, sel, mem, nm, msg, msglen);
+		if (error != 0)
+			goto out;
+		for (i = 0; i < ndevs; i++)
+			if (sel[i]) {
+				rd[i].rd_fd.fd_sb = sbs[i];
+				rd[i].rd_pending = 1;
+			}
+		st.maxgen = gen;
+	}
+
+	/* Steps 2 and 3: device table, GPT identities. */
+	if (!st.mixed) {
+		error = recreate_devs(devs, ndevs, rd, nm, msg, msglen);
+		if (error != 0)
+			goto out;
+		for (i = 0; i < ndevs; i++) {
+			error = recreate_gpt(&rd[i], name, msg, msglen);
+			if (error != 0)
+				goto out;
+		}
+	}
+
+	/* Step 4: the final labels. */
+	for (i = 0; i < nm; i++) {
+		newm[i] = mem[i];
+		if (!st.mixed && rd_by_index(rd, ndevs, i) != NULL)
+			newm[i].m_dev_uuid = rd_by_index(rd, ndevs, i)->rd_new;
+	}
+	gen = st.mixed ? vibefs_le64_get(&ref.sb_hdr.h_version) :
+	    st.maxgen + 1;
+	memset(sel, 0, ndevs);
+	for (i = 0; i < ndevs; i++) {
+		struct vibefs_sb *s = &sbs[i];
+
+		*s = rd[i].rd_fd.fd_sb;
+		sel[i] = 1;
+		if (rd[i].rd_final)
+			continue;	/* written again, to mend the other copy */
+		if (st.mixed) {
+			/*
+			 * The others are final already: this one gets what is
+			 * the same on every disk from them, to the byte (the
+			 * check compares it), and its own part from its label.
+			 */
+			memcpy(s, &ref, SB_DISK_PART);
+			memcpy((uint8_t *)s + SB_DISK_PART,
+			    (const uint8_t *)&rd[i].rd_fd.fd_sb + SB_DISK_PART,
+			    sizeof(*s) - SB_DISK_PART);
+			s->sb_dev_uuid = rd[i].rd_new;
+			memset(&s->sb_pending_dev_uuid, 0,
+			    sizeof(s->sb_pending_dev_uuid));
+			memset(&s->sb_last_host, 0, sizeof(s->sb_last_host));
+			memset(s->sb_last_hostname, 0, sizeof(s->sb_last_hostname));
+			continue;
+		}
+		vibefs_le64_set(&s->sb_hdr.h_version, gen);
+		s->sb_fs_uuid = st.target;
+		memset(s->sb_name, 0, sizeof(s->sb_name));
+		memcpy(s->sb_name, name, strlen(name));
+		memset(&s->sb_pending_fs_uuid, 0,
+		    sizeof(s->sb_pending_fs_uuid));
+		memset(s->sb_pending_name, 0, sizeof(s->sb_pending_name));
+		memset(&s->sb_pending_dev_uuid, 0,
+		    sizeof(s->sb_pending_dev_uuid));
+		vibefs_le64_set(&s->sb_freeze_id, 0);
+		memset(&s->sb_freeze_time, 0, sizeof(s->sb_freeze_time));
+		memset(&s->sb_freeze_host, 0, sizeof(s->sb_freeze_host));
+		memset(s->sb_freeze_text, 0, sizeof(s->sb_freeze_text));
+		s->sb_origin_fs_uuid = old_fs;
+		vibefs_le64_set(&s->sb_origin_freeze_id, old_freeze);
+		vibefs_time16_set(&s->sb_origin_time, &now);
+		s->sb_dev_uuid = rd[i].rd_new;
+		memset(&s->sb_last_host, 0, sizeof(s->sb_last_host));
+		memset(s->sb_last_hostname, 0, sizeof(s->sb_last_hostname));
+		vibefs_time16_set(&s->sb_write_time, &now);
+	}
+	error = labels_put(rd, ndevs, sbs, sel, newm, nm, msg, msglen);
+out:
+	if (rd != NULL)
+		vibefs_os_free(rd, ndevs * sizeof(*rd));
+	if (sbs != NULL)
+		vibefs_os_free(sbs, ndevs * sizeof(*sbs));
+	if (sel != NULL)
+		vibefs_os_free(sel, ndevs);
+	if (mem != NULL)
+		vibefs_os_free(mem, VIBEFS_MEMBERS_MAX * sizeof(*mem));
+	if (newm != NULL)
+		vibefs_os_free(newm, VIBEFS_MEMBERS_MAX * sizeof(*newm));
+	return error;
+}
+
+/* ------------------------------------------------------------------ */
+/* grow */
+
+/* A region to create. */
+struct gnew {
+	uint32_t	gn_dev;
+	uint64_t	gn_pos;		/* physical, 4 KiB blocks */
+	uint32_t	gn_size;
+};
+
+struct gdisk {
+	struct vibefs_dev *gd_dev;
+	int		gd_new;		/* the file system does not have it yet */
+	int		gd_grown;	/* the partition gets bigger */
+	int		gd_gpt;		/* the GPT must be written */
+	struct vibefs_gpt_layout gd_gl;
+	uint64_t	gd_part_off;	/* bytes; new */
+	uint64_t	gd_part_blocks;	/* new */
+	uint64_t	gd_old_blocks;	/* what the labels say */
+	uint64_t	gd_zoff[2];	/* stale bytes to zero: device offsets */
+	uint64_t	gd_zlen[2];
+	vibefs_uuid_t	gd_dev_uuid;	/* new disks */
+	vibefs_uuid_t	gd_disk_guid;	/* GPT, kept for grown disks */
+	vibefs_uuid_t	gd_part_guid;
+};
+
+struct gplan {
+	struct vibefs_dev **p_new;	/* the devices that are new */
+	unsigned	p_nnew;
+	struct gdisk	*p_disk;	/* nd_new entries, by disk index */
+	struct gnew	*p_reg;		/* regions to add, by new number */
+	uint32_t	p_nd_old, p_nd_new;
+	uint32_t	p_nr_old, p_nr_new;	/* regions added: p_nr_new */
+	uint32_t	p_cap;		/* regions the tables can describe */
+	int		p_capped;
+	int		p_move;		/* the second copy moves */
+	uint32_t	p_strip_reg;	/* index in p_reg of its new home */
+	uint64_t	p_strip_pos;	/* physical, on that region's disk */
+	uint64_t	p_blocks_added;
+};
+
+static int
+zero_range(struct vibefs_dev *dev, uint64_t off, uint64_t len)
+{
+	static const uint8_t zero[VIBEFS_META_SIZE];
+	uint64_t n;
+	int error = 0;
+
+	while (len > 0 && error == 0) {
+		n = len < sizeof(zero) ? len : sizeof(zero);
+		error = vibefs_dev_write(dev, off, zero, (size_t)n);
+		off += n;
+		len -= n;
+	}
+	return error;
+}
+
+/* All zero in the first and last MiB (or the whole device if smaller)? */
+static int
+dev_blank(struct vibefs_dev *dev, int *blank)
+{
+	uint8_t *buf;
+	uint64_t off, end, n;
+	uint64_t span = VIBEFS_PART_START_BYTES;
+	unsigned pass;
+	size_t i;
+	int error = 0;
+
+	*blank = 1;
+	buf = vibefs_os_alloc(VIBEFS_META_SIZE);
+	if (buf == NULL)
+		return ENOMEM;
+	for (pass = 0; pass < 2 && error == 0 && *blank; pass++) {
+		if (dev->dv_size <= 2 * span && pass == 1)
+			break;
+		off = pass == 0 ? 0 : dev->dv_size - span;
+		end = pass == 0 ? (span < dev->dv_size ? span : dev->dv_size) :
+		    dev->dv_size;
+		for (; off < end && error == 0 && *blank; off += n) {
+			n = end - off < VIBEFS_META_SIZE ? end - off :
+			    VIBEFS_META_SIZE;
+			error = vibefs_dev_read(dev, off, buf, (size_t)n);
+			for (i = 0; error == 0 && i < n; i++)
+				if (buf[i] != 0) {
+					*blank = 0;
+					break;
+				}
+		}
+	}
+	vibefs_os_free(buf, VIBEFS_META_SIZE);
+	return error;
+}
+
+/* Is [off, off + len) of the device all zero? */
+static int
+range_zero(struct vibefs_dev *dev, uint8_t *buf, uint64_t off, uint64_t len,
+    int *zero)
+{
+	uint64_t n;
+	size_t i;
+	int error;
+
+	for (; len > 0; off += n, len -= n) {
+		n = len < VIBEFS_META_SIZE ? len : VIBEFS_META_SIZE;
+		error = vibefs_dev_read(dev, off, buf, (size_t)n);
+		if (error != 0)
+			return error;
+		for (i = 0; i < n; i++)
+			if (buf[i] != 0) {
+				*zero = 0;
+				return 0;
+			}
+	}
+	return 0;
+}
+
+/* Is the sector the protective MBR vibefs_gpt_write makes (or zero)? */
+static int
+mbr_ours(const uint8_t *s, uint32_t sector)
+{
+	const struct vibefs_mbr *mbr = (const struct vibefs_mbr *)(const void *)s;
+	uint32_t i;
+
+	for (i = 0; i < sector; i++)
+		if (s[i] != 0)
+			break;
+	if (i == sector)
+		return 1;
+	if (mbr->mbr_sig[0] != 0x55 || mbr->mbr_sig[1] != 0xaa ||
+	    mbr->mbr_part[0].mp_type != VIBEFS_MBR_TYPE_GPT)
+		return 0;
+	for (i = 0; i < sizeof(mbr->mbr_boot); i++)
+		if (mbr->mbr_boot[i] != 0)
+			return 0;
+	for (i = 1; i < 4; i++) {
+		const uint8_t *p = (const uint8_t *)&mbr->mbr_part[i];
+		size_t j;
+
+		for (j = 0; j < sizeof(mbr->mbr_part[i]); j++)
+			if (p[j] != 0)
+				return 0;
+	}
+	return vibefs_le32_get(&mbr->mbr_disk_sig) == 0 &&
+	    vibefs_le16_get(&mbr->mbr_reserved) == 0;
+}
+
+/*
+ * Does the device hold nothing but what an interrupted grow of the file
+ * system called name leaves on a new disk? The first and last MiB are zero
+ * except for the places of the protective MBR and of the two GPTs; those
+ * hold zeros, or the pieces vibefs_gpt_write makes for this file system (it
+ * writes backup entries, backup header, primary entries, primary header and
+ * the MBR, so a stop leaves any prefix of that). Anything else, a partition
+ * table of someone else in particular, makes the answer no.
+ */
+static int
+dev_leftover(struct vibefs_dev *dev, const char *name, int *ours)
+{
+	struct vibefs_gpt_layout gl;
+	struct vibefs_gpt_info gi;
+	char full[VIBEFS_FS_NAME_FIELD + sizeof(VIBEFS_GPT_NAME_PREFIX) + 1];
+	uint8_t *buf = NULL, *ent = NULL;
+	uint64_t es, last, span = VIBEFS_PART_START_BYTES, lo, bstart, pend;
+	uint32_t sector = dev->dv_sector;
+	unsigned c;
+	size_t k;
+	int error = 0, zero = 1;
+
+	*ours = 0;
+	if (vibefs_gpt_layout(dev->dv_size, sector, &gl) != 0)
+		return 0;
+	es = gl.gl_entry_sectors;
+	last = gl.gl_sectors - 1;
+	pend = (2 + es) * sector;
+	bstart = (last - es) * sector;
+	snprintf(full, sizeof(full), "%s%s", VIBEFS_GPT_NAME_PREFIX, name);
+	buf = vibefs_os_alloc(VIBEFS_META_SIZE);
+	ent = vibefs_os_alloc(VIBEFS_GPT_ENTRIES_BYTES);
+	if (buf == NULL || ent == NULL) {
+		error = ENOMEM;
+		goto out;
+	}
+	/* Zeros everywhere else in the first and last MiB. */
+	lo = dev->dv_size > span ? dev->dv_size - span : 0;
+	if (lo < pend)
+		lo = pend;
+	if (span > pend)
+		error = range_zero(dev, buf, pend, span - pend, &zero);
+	if (error == 0 && zero && bstart > lo)
+		error = range_zero(dev, buf, lo, bstart - lo, &zero);
+	if (error == 0 && zero && dev->dv_size > (last + 1) * sector)
+		error = range_zero(dev, buf, (last + 1) * sector,
+		    dev->dv_size - (last + 1) * sector, &zero);
+	if (error != 0 || !zero)
+		goto out;
+	/* The protective MBR. */
+	error = vibefs_dev_read(dev, 0, buf, sector);
+	if (error != 0 || !mbr_ours(buf, sector))
+		goto out;
+	for (c = 0; c < 2; c++) {
+		/* Entries, then the header, of the primary and the backup. */
+		error = vibefs_dev_read(dev, c == 0 ? 2ull * sector : bstart,
+		    ent, VIBEFS_GPT_ENTRIES_BYTES);
+		if (error != 0)
+			goto out;
+		for (k = 0; k < VIBEFS_GPT_ENTRIES_BYTES && ent[k] == 0; k++)
+			;
+		if (k != VIBEFS_GPT_ENTRIES_BYTES &&
+		    !vibefs_gpt_entries_match(ent, &gl, name))
+			goto out;
+		error = vibefs_dev_read(dev, c == 0 ? sector : last * sector,
+		    buf, sector);
+		if (error != 0)
+			goto out;
+		for (k = 0; k < sector && buf[k] == 0; k++)
+			;
+		if (k == sector)
+			continue;
+		error = vibefs_gpt_read(dev, sector, c, &gi);
+		if (error != 0) {
+			error = error == ENOENT || error == EBADMSG ||
+			    error == ENXIO ? 0 : error;
+			goto out;
+		}
+		if (gi.gi_others != 0 || strcmp(gi.gi_name, full) != 0 ||
+		    gi.gi_part_first != gl.gl_part_first ||
+		    gi.gi_part_last != gl.gl_part_last)
+			goto out;
+	}
+	*ours = 1;
+out:
+	if (buf != NULL)
+		vibefs_os_free(buf, VIBEFS_META_SIZE);
+	if (ent != NULL)
+		vibefs_os_free(ent, VIBEFS_GPT_ENTRIES_BYTES);
+	return error;
+}
+
+/* May this device become a new disk of fs? */
+static int
+new_disk_check(struct vibefs_fs *fs, struct vibefs_dev *dev, int force,
+    char *msg, size_t msglen)
+{
+	struct vibefs_fs_disk fd;
+	uint32_t nm, i;
+	char name[VIBEFS_FS_NAME_FIELD + 1];
+	int error, found = 0, blank = 1, ours = 0, left = 0, perr;
+
+	error = vibefs_mkfs_probe(dev, &found);
+	if (error != 0) {
+		setmsg(msg, msglen, "%s: cannot be read (errno %d)",
+		    dev->dv_name, error);
+		return error;
+	}
+	perr = vibefs_fs_probe_dev(dev, &fd, NULL, &nm);
+	if (perr == 0 && vibefs_uuid_equal(&fd.fd_sb.sb_fs_uuid,
+	    &fs->fs_sb.sb_fs_uuid)) {
+		for (i = 0; i < fs->fs_ndisks; i++)
+			if (vibefs_uuid_equal(&fs->fs_members[i].m_dev_uuid,
+			    &fd.fd_sb.sb_dev_uuid)) {
+				setmsg(msg, msglen, "%s is already disk %u of "
+				    "this file system", dev->dv_name, i);
+				return EEXIST;
+			}
+		/* A grow that stopped halfway: the disk is ours, go on. */
+		ours = 1;
+	} else if (perr == ENOMEM)
+		return ENOMEM;
+	if (!ours) {
+		error = dev_blank(dev, &blank);
+		if (error != 0) {
+			setmsg(msg, msglen, "%s: cannot be read (errno %d)",
+			    dev->dv_name, error);
+			return error;
+		}
+		if (!blank && perr != 0 && (found & VIBEFS_PROBE_LABEL) == 0) {
+			/* Maybe what an interrupted grow of ours left. */
+			name_copy(name, fs->fs_sb.sb_name);
+			error = dev_leftover(dev, name, &left);
+			if (error != 0) {
+				setmsg(msg, msglen, "%s: cannot be read (errno "
+				    "%d)", dev->dv_name, error);
+				return error;
+			}
+		}
+		if (!force && !left && (found != 0 || perr == 0 || !blank)) {
+			setmsg(msg, msglen, "%s is not blank (%s): refusing "
+			    "to overwrite it; use force if its contents are "
+			    "to be lost", dev->dv_name, perr == 0 ?
+			    "it holds a Vibe FS label of another file system" :
+			    (found & (VIBEFS_PROBE_GPT | VIBEFS_PROBE_MBR)) ?
+			    "it has a partition table" : (found != 0) ?
+			    "it has a Vibe FS label" : "it holds data");
+			return EEXIST;
+		}
+	}
+	return 0;
+}
+
+/* Appends the regions that fit between start and end on disk d. */
+static void
+carve(struct gplan *p, const struct vibefs_fs *fs, uint32_t d, uint64_t start,
+    uint64_t end)
+{
+	uint32_t full = fs->fs_full, dpb = fs->fs_dpb;
+	uint32_t align = dpb > 256 ? dpb : 256;
+	uint32_t nbm = vibefs_bitmap_blocks(full), size;
+	uint64_t need = (uint64_t)DIV_UP(1 + nbm, dpb) * dpb +
+	    (uint64_t)VIBEFS_REGION_MIN_DATA_BLOCKS * dpb, avail;
+
+	start = DIV_UP(start, align) * align;
+	while (start < end) {
+		avail = end - start;
+		size = avail >= full ? full : (uint32_t)(avail / dpb * dpb);
+		if (size < need)
+			break;
+		if (p->p_nr_old + p->p_nr_new >= p->p_cap) {
+			p->p_capped = 1;
+			break;
+		}
+		p->p_reg[p->p_nr_new].gn_dev = d;
+		p->p_reg[p->p_nr_new].gn_pos = start;
+		p->p_reg[p->p_nr_new].gn_size = size;
+		p->p_nr_new++;
+		p->p_blocks_added += size;
+		start += size;
+	}
+}
+
+/* The region (and its start on the disk) that holds block pos of disk dev. */
+static int
+region_of(const struct vibefs_fs *fs, uint32_t dev, uint64_t pos,
+    uint32_t *region, uint32_t *block)
+{
+	uint32_t r;
+
+	for (r = 0; r < fs->fs_nregions; r++) {
+		const struct vibefs_rmap_entry *e = &fs->fs_rmap[r];
+		uint64_t rpos = vibefs_le64_get(&e->rm_pos);
+
+		if ((e->rm_state != VIBEFS_REGION_ACTIVE &&
+		    e->rm_state != VIBEFS_REGION_DRAINING) ||
+		    vibefs_le32_get(&e->rm_dev) != dev || pos < rpos ||
+		    pos - rpos >= vibefs_le32_get(&e->rm_size))
+			continue;
+		*region = r;
+		*block = (uint32_t)(pos - rpos);
+		return 0;
+	}
+	return ENOENT;
+}
+
+/* Plans a disk that exists: did its device grow? */
+static int
+plan_existing(struct gplan *p, struct vibefs_fs *fs, uint32_t d, char *msg,
+    size_t msglen)
+{
+	struct gdisk *g = &p->p_disk[d];
+	const struct vibefs_fs_disk *fd = &fs->fs_disks[d];
+	struct vibefs_dev *dev = fd->fd_dev;
+	struct vibefs_gpt_info gi, gb;
+	struct vibefs_gpt_layout gl, ogl;
+	uint64_t target, e_old = 0, e, old_last, newtail, oldtail, oldend;
+	uint32_t r;
+	int error, already, berr;
+
+	g->gd_dev = dev;
+	g->gd_part_off = fd->fd_part_off;
+	g->gd_part_blocks = fd->fd_part_blocks;
+	g->gd_old_blocks = vibefs_le64_get(&fs->fs_members[d].m_size);
+	error = vibefs_dev_refresh(dev);
+	if (error != 0 && error != ENOTSUP) {
+		setmsg(msg, msglen, "%s: size cannot be read again (errno %d)",
+		    dev->dv_name, error);
+		return error;
+	}
+	if (dev->dv_sector != vibefs_le32_get(&fd->fd_sb.sb_dev_sector)) {
+		setmsg(msg, msglen, "%s: sector size changed", dev->dv_name);
+		return EINVAL;
+	}
+	if (!fd->fd_gpt) {
+		/* No partition table to move: nothing to grow here. */
+		if (dev->dv_size / VIBEFS_META_SIZE > g->gd_old_blocks) {
+			setmsg(msg, msglen, "%s has no GPT and grew: growing "
+			    "a disk without a partition table is not "
+			    "supported", dev->dv_name);
+			return ENOTSUP;
+		}
+		return 0;
+	}
+	error = vibefs_gpt_layout(dev->dv_size, dev->dv_sector, &gl);
+	if (error != 0) {
+		setmsg(msg, msglen, "%s: no room for a partition (errno %d)",
+		    dev->dv_name, error);
+		return error;
+	}
+	target = vibefs_gpt_part_bytes(&gl) / VIBEFS_META_SIZE;
+	if (target < g->gd_old_blocks) {
+		setmsg(msg, msglen, "%s is smaller than the file system "
+		    "uses: shrinking is not supported", dev->dv_name);
+		return EINVAL;
+	}
+	if (target == g->gd_old_blocks)
+		return 0;
+
+	/* The disk grew. Is the GPT what vibefs wrote? */
+	error = vibefs_gpt_read(dev, dev->dv_sector, 0, &gi);
+	berr = error;	/* the primary is the one to trust; else the backup */
+	if (error == ENOENT || error == EBADMSG || error == ENXIO)
+		error = vibefs_gpt_read(dev, dev->dv_sector, 1, &gi);
+	if (error != 0) {
+		setmsg(msg, msglen, "%s: GPT cannot be read (errno %d)",
+		    dev->dv_name, error);
+		return error;
+	}
+	/*
+	 * Done already only if both copies are whole and the new ones: a
+	 * stop in the middle of the write leaves one of them damaged or old.
+	 */
+	already = gi.gi_part_first == gl.gl_part_first &&
+	    gi.gi_part_last == gl.gl_part_last && gi.gi_others == 0;
+	if (already) {
+		berr = berr == 0 ? vibefs_gpt_read(dev, dev->dv_sector, 1, &gb)
+		    : ENOENT;
+		if (berr == ENOENT || berr == EBADMSG || berr == ENXIO)
+			already = 0;
+		else if (berr != 0) {
+			setmsg(msg, msglen, "%s: GPT cannot be read (errno "
+			    "%d)", dev->dv_name, berr);
+			return berr;
+		} else
+			already = gb.gi_part_first == gl.gl_part_first &&
+			    gb.gi_part_last == gl.gl_part_last &&
+			    gb.gi_others == 0 && vibefs_uuid_equal(
+			    &gb.gi_part_guid, &gi.gi_part_guid) &&
+			    gb.gi_self == gl.gl_sectors - 1;
+	}
+	if (!already) {
+		old_last = gi.gi_self == 1 ? gi.gi_alt : gi.gi_self;
+		error = vibefs_gpt_layout((old_last + 1) * dev->dv_sector,
+		    dev->dv_sector, &ogl);
+		if (error != 0 || ogl.gl_part_first != gi.gi_part_first ||
+		    ogl.gl_part_last != gi.gi_part_last ||
+		    gi.gi_others != 0 || gl.gl_part_first != gi.gi_part_first) {
+			setmsg(msg, msglen, "%s: the partition table is not "
+			    "what vibefs writes (other partitions or a layout "
+			    "of its own): grow the partition by hand",
+			    dev->dv_name);
+			return ENOTSUP;
+		}
+		g->gd_gpt = 1;
+		/* The old backup GPT, unless the new one covers it. */
+		oldtail = (old_last - ogl.gl_entry_sectors) * dev->dv_sector;
+		oldend = (old_last + 1) * dev->dv_sector;
+		newtail = (gl.gl_sectors - 1 - gl.gl_entry_sectors) *
+		    dev->dv_sector;
+		if (newtail < oldend)
+			oldend = newtail > oldtail ? newtail : oldtail;
+		if (oldend > oldtail) {
+			g->gd_zoff[1] = oldtail;
+			g->gd_zlen[1] = oldend - oldtail;
+		}
+	}
+	g->gd_grown = 1;
+	g->gd_gl = gl;
+	g->gd_part_off = vibefs_gpt_part_offset(&gl);
+	g->gd_part_blocks = target;
+	g->gd_disk_guid = gi.gi_disk_guid;
+	g->gd_part_guid = gi.gi_part_guid;
+	/* The old backup label sits where space is going to be. */
+	g->gd_zoff[0] = fd->fd_part_off + (g->gd_old_blocks -
+	    VIBEFS_LABEL_BLOCKS) * VIBEFS_META_SIZE;
+	g->gd_zlen[0] = (uint64_t)VIBEFS_LABEL_BLOCKS * VIBEFS_META_SIZE;
+
+	for (r = 0; r < fs->fs_nregions; r++) {
+		if (vibefs_le32_get(&fs->fs_rmap[r].rm_dev) != d)
+			continue;
+		e = vibefs_le64_get(&fs->fs_rmap[r].rm_pos) +
+		    vibefs_le32_get(&fs->fs_rmap[r].rm_size);
+		if (e > e_old)
+			e_old = e;
+	}
+	if (e_old == 0)
+		e_old = VIBEFS_REGIONS_START > fs->fs_dpb ?
+		    VIBEFS_REGIONS_START : fs->fs_dpb;
+	carve(p, fs, d, e_old, vibefs_label_backup_pos(target));
+	return 0;
+}
+
+/* Plans a new disk. */
+static int
+plan_new(struct gplan *p, struct vibefs_fs *fs, uint32_t d,
+    struct vibefs_dev *dev, int force, char *msg, size_t msglen)
+{
+	struct gdisk *g = &p->p_disk[d];
+	struct vibefs_mkfs_params mp;
+	struct vibefs_mkfs_disk md;
+	char name[VIBEFS_FS_NAME_FIELD + 1];
+	uint32_t before = p->p_nr_new;
+	int error;
+
+	error = new_disk_check(fs, dev, force, msg, msglen);
+	if (error != 0)
+		return error;
+	name_copy(name, fs->fs_sb.sb_name);
+	vibefs_mkfs_defaults(&mp);
+	mp.mp_name = name;
+	mp.mp_data_shift = fs->fs_sb.sb_data_shift;
+	mp.mp_region_shift = fs->fs_sb.sb_region_shift;
+	error = vibefs_mkfs_layout(&mp, dev, &md, msg, msglen);
+	if (error != 0)
+		return error;
+	g->gd_dev = dev;
+	g->gd_new = 1;
+	g->gd_gpt = 1;
+	g->gd_gl = md.md_gpt;
+	g->gd_part_off = md.md_part_off;
+	g->gd_part_blocks = md.md_part_blocks;
+	g->gd_old_blocks = 0;
+	vibefs_uuid_generate(&g->gd_dev_uuid);
+	vibefs_uuid_generate(&g->gd_disk_guid);
+	carve(p, fs, d, md.md_first_pos,
+	    vibefs_label_backup_pos(md.md_part_blocks));
+	if (p->p_nr_new == before) {
+		setmsg(msg, msglen, "%s: no region fits%s", dev->dv_name,
+		    p->p_capped ? " (the region map is full)" : "");
+		return p->p_capped ? EFBIG : ENOSPC;
+	}
+	return 0;
+}
+
+/* Where the second copy of the critical metadata must be after the grow. */
+static int
+plan_strip(struct gplan *p, struct vibefs_fs *fs, char *msg, size_t msglen)
+{
+	const struct vibefs_crit *c = &fs->fs_crit;
+	uint32_t n = vibefs_crit_count(fs), home = UINT32_MAX, blk, i;
+	uint32_t nbm = vibefs_bitmap_blocks(fs->fs_full);
+
+	if (n == 0 || !c->cr_on)
+		return 0;
+	if (region_of(fs, c->cr_dev, c->cr_pos, &home, &blk) != 0)
+		home = UINT32_MAX;
+	/* The rules of vibefs_check (R31) for the new shape. */
+	p->p_move = (p->p_nd_new > 1 && c->cr_dev == fs->fs_r0_dev) ||
+	    (p->p_nd_new == 1 && p->p_nr_old + p->p_nr_new > 1 && home == 0);
+	if (!p->p_move)
+		return 0;
+	for (i = p->p_nr_new; i-- > 0; ) {
+		const struct gnew *g = &p->p_reg[i];
+
+		if (p->p_nd_new > 1 && g->gn_dev == fs->fs_r0_dev)
+			continue;
+		if (g->gn_size < 1 + nbm + n)
+			continue;
+		p->p_strip_reg = i;
+		p->p_strip_pos = g->gn_pos + g->gn_size - n;
+		return 0;
+	}
+	setmsg(msg, msglen, "no place for the second copy of the critical "
+	    "metadata far from region 0 in the space that is being added");
+	return ENOSPC;
+}
+
+static int
+grow_plan(struct vibefs_mount *m, const struct vibefs_grow_args *a,
+    struct gplan *p, char *msg, size_t msglen)
+{
+	struct vibefs_fs *fs = m->mnt_fs;
+	uint32_t nrmap = fs->fs_crit.cr_file[VIBEFS_CRIT_RMAP].cf_nblocks;
+	uint32_t ndevblk = fs->fs_crit.cr_file[VIBEFS_CRIT_DEVS].cf_nblocks;
+	uint64_t cap, cap2;
+	unsigned k;
+	uint32_t d;
+	int error;
+
+	memset(p, 0, sizeof(*p));
+	p->p_nd_old = fs->fs_ndisks;
+	p->p_nr_old = fs->fs_nregions;
+	/* A device that is already a disk of the file system is no news. */
+	p->p_new = vibefs_os_alloc((a->ga_nnew + 1) * sizeof(*p->p_new));
+	if (p->p_new == NULL) {
+		setmsg(msg, msglen, "out of memory");
+		return ENOMEM;
+	}
+	for (k = 0; k < a->ga_nnew; k++) {
+		for (d = 0; d < p->p_nd_old; d++)
+			if (fs->fs_disks[d].fd_dev == a->ga_new[k])
+				break;
+		if (d == p->p_nd_old)
+			p->p_new[p->p_nnew++] = a->ga_new[k];
+	}
+	p->p_nd_new = p->p_nd_old + p->p_nnew;
+	if ((uint64_t)p->p_nd_new > (uint64_t)ndevblk * VIBEFS_DEVS_PER_BLOCK) {
+		setmsg(msg, msglen, "the device table has room for %llu disks, "
+		    "not %u", (unsigned long long)ndevblk *
+		    VIBEFS_DEVS_PER_BLOCK, p->p_nd_new);
+		return EFBIG;
+	}
+	cap = (uint64_t)nrmap * VIBEFS_RMAP_PER_BLOCK;
+	cap2 = (uint64_t)DIV_UP(p->p_nr_old, VIBEFS_FSUM_PER_BLOCK) *
+	    VIBEFS_FSUM_PER_BLOCK;
+	p->p_cap = (uint32_t)(cap < cap2 ? cap : cap2);
+	if (p->p_cap < p->p_nr_old)
+		p->p_cap = p->p_nr_old;
+	p->p_disk = vibefs_os_alloc(p->p_nd_new * sizeof(*p->p_disk));
+	p->p_reg = vibefs_os_alloc((size_t)(p->p_cap - p->p_nr_old + 1) *
+	    sizeof(*p->p_reg));
+	if (p->p_disk == NULL || p->p_reg == NULL) {
+		setmsg(msg, msglen, "out of memory");
+		return ENOMEM;
+	}
+	memset(p->p_disk, 0, p->p_nd_new * sizeof(*p->p_disk));
+	for (d = 0; d < p->p_nd_old; d++) {
+		if (fs->fs_disks[d].fd_dev == NULL) {
+			setmsg(msg, msglen, "disk %u is missing", d);
+			return ENXIO;
+		}
+		error = plan_existing(p, fs, d, msg, msglen);
+		if (error != 0)
+			return error;
+	}
+	for (k = 0; k < p->p_nnew; k++) {
+		for (d = p->p_nd_old; d < p->p_nd_old + k; d++)
+			if (p->p_disk[d].gd_dev == p->p_new[k]) {
+				setmsg(msg, msglen, "%s is given twice",
+				    p->p_new[k]->dv_name);
+				return EEXIST;
+			}
+		error = plan_new(p, fs, p->p_nd_old + k, p->p_new[k],
+		    (a->ga_flags & VIBEFS_GROW_FORCE) != 0, msg, msglen);
+		if (error != 0)
+			return error;
+	}
+	return plan_strip(p, fs, msg, msglen);
+}
+
+static void
+grow_plan_free(struct gplan *p, unsigned nnew_given)
+{
+	if (p->p_new != NULL)
+		vibefs_os_free(p->p_new, (nnew_given + 1) * sizeof(*p->p_new));
+	if (p->p_disk != NULL)
+		vibefs_os_free(p->p_disk, p->p_nd_new * sizeof(*p->p_disk));
+	if (p->p_reg != NULL)
+		vibefs_os_free(p->p_reg, (size_t)(p->p_cap - p->p_nr_old + 1) *
+		    sizeof(*p->p_reg));
+	memset(p, 0, sizeof(*p));
+}
+
+/* Address of block index of the critical file of the given kind. */
+static int
+crit_block_addr(const struct vibefs_fs *fs, unsigned kind, uint32_t index,
+    vibefs_baddr_t *addr)
+{
+	struct vibefs_crit_blk cb;
+	uint32_t j, n = vibefs_crit_count(fs);
+
+	for (j = 0; j < n; j++)
+		if (vibefs_crit_get(fs, j, &cb) == 0 && cb.cb_kind == kind &&
+		    cb.cb_index == index) {
+			*addr = cb.cb_addr;
+			return 0;
+		}
+	return ENOENT;
+}
+
+/* Reads a system file block, lets fn change it, writes it if it did. */
+typedef int (*sysblk_fn)(void *arg, uint32_t blk, struct vibefs_sysfile_block *sf);
+
+static int
+sysfile_edit(struct vibefs_fs *fs, unsigned kind, uint32_t nblocks,
+    sysblk_fn fn, void *arg, uint8_t *buf)
+{
+	struct vibefs_sysfile_block *sf = (struct vibefs_sysfile_block *)
+	    (void *)buf;
+	vibefs_baddr_t addr;
+	uint32_t j;
+	int error, changed;
+
+	for (j = 0; j < nblocks; j++) {
+		error = crit_block_addr(fs, kind, j, &addr);
+		if (error == 0)
+			error = vibefs_fs_read(fs, addr, buf);
+		if (error != 0)
+			return error;
+		changed = fn(arg, j, sf);
+		if (!changed)
+			continue;
+		vibefs_le64_set(&sf->sf_hdr.h_version,
+		    vibefs_le64_get(&sf->sf_hdr.h_version) + 1);
+		vibefs_hdr_seal(buf, fs->fs_seed);
+		error = vibefs_fs_write(fs, addr, buf);
+		if (error != 0)
+			return error;
+	}
+	return 0;
+}
+
+struct rmap_arg {
+	const struct vibefs_rmap_entry *ra_map;
+	uint32_t	ra_old, ra_new;
+};
+
+static int
+rmap_fn(void *arg, uint32_t blk, struct vibefs_sysfile_block *sf)
+{
+	const struct rmap_arg *ra = arg;
+	uint32_t e, r, changed = 0;
+
+	for (e = 0; e < VIBEFS_RMAP_PER_BLOCK; e++) {
+		r = blk * VIBEFS_RMAP_PER_BLOCK + e;
+		if (r < ra->ra_old || r >= ra->ra_new)
+			continue;
+		sf->sf_u.rmap[e] = ra->ra_map[r];
+		changed = 1;
+	}
+	return (int)changed;
+}
+
+struct devs_arg {
+	const struct gplan *da_plan;
+};
+
+static int
+devs_fn(void *arg, uint32_t blk, struct vibefs_sysfile_block *sf)
+{
+	const struct gplan *p = ((const struct devs_arg *)arg)->da_plan;
+	uint32_t e, d;
+	int changed = 0;
+
+	for (e = 0; e < VIBEFS_DEVS_PER_BLOCK; e++) {
+		struct vibefs_dev_entry *de = &sf->sf_u.dev[e];
+		const struct gdisk *g;
+
+		d = blk * VIBEFS_DEVS_PER_BLOCK + e;
+		if (d >= p->p_nd_new)
+			break;
+		g = &p->p_disk[d];
+		if (!g->gd_new && !g->gd_grown)
+			continue;
+		if (g->gd_new) {
+			memset(de, 0, sizeof(*de));
+			de->d_dev_uuid = g->gd_dev_uuid;
+			vibefs_le32_set(&de->d_index, d);
+			de->d_state = VIBEFS_DEV_ACTIVE;
+			de->d_role = VIBEFS_ROLE_DATA;
+			vibefs_le32_set(&de->d_sector, g->gd_dev->dv_sector);
+		}
+		vibefs_le64_set(&de->d_size, g->gd_part_blocks);
+		changed = 1;
+	}
+	return changed;
+}
+
+/* Writes header and bitmap of a region that is to exist (and its strip). */
+static int
+write_new_region(struct vibefs_fs *fs, const struct gplan *p, uint32_t i,
+    uint32_t number, uint32_t ncrit)
+{
+	const struct gnew *g = &p->p_reg[i];
+	const struct gdisk *gd = &p->p_disk[g->gn_dev];
+	struct vibefs_region_img ri;
+	int error;
+
+	error = vibefs_region_img_init(&ri, number, g->gn_size, fs->fs_full);
+	if (error != 0)
+		return error;
+	if (p->p_move && p->p_strip_reg == i)
+		vibefs_region_img_mark(&ri, g->gn_size - ncrit, ncrit);
+	vibefs_region_img_finish(&ri, &fs->fs_meta, 0, 0);
+	error = vibefs_region_img_write(&ri, gd->gd_dev, gd->gd_part_off +
+	    g->gn_pos * VIBEFS_META_SIZE);
+	vibefs_region_img_free(&ri);
+	return error;
+}
+
+/*
+ * What vibefs_mount_grow keeps to undo step 4 (the topology in memory) when
+ * a later step fails: the topology and the second-copy description as they
+ * were, and the numbers of the superblock that the grow changes. The arrays
+ * are made before anything is changed, so the undo cannot fail for lack of
+ * memory.
+ */
+struct gsave {
+	struct vibefs_fs_disk *gs_disks;	/* gs_nd entries */
+	struct vibefs_member *gs_members;	/* gs_nd entries */
+	struct vibefs_rmap_entry *gs_rmap;	/* gs_nr entries (at least 1) */
+	uint32_t	gs_nd, gs_nr;
+	struct vibefs_crit gs_crit;		/* lock unused */
+	uint32_t	gs_sb_ndisks, gs_sb_nregions, gs_sb_crit_dev;
+	uint64_t	gs_sb_crit_pos;
+};
+
+struct uned_arg {
+	const struct gsave *ua_gs;
+	const struct vibefs_fs *ua_fs;	/* the topology put back */
+	const struct gplan *ua_plan;
+};
+
+/* The region map as it was: entries past the old count are zero again. */
+static int
+unrmap_fn(void *arg, uint32_t blk, struct vibefs_sysfile_block *sf)
+{
+	const struct uned_arg *ua = arg;
+	static const struct vibefs_rmap_entry zero;
+	uint32_t e, r;
+	int changed = 0;
+
+	for (e = 0; e < VIBEFS_RMAP_PER_BLOCK; e++) {
+		r = blk * VIBEFS_RMAP_PER_BLOCK + e;
+		if (r < ua->ua_gs->gs_nr ||
+		    memcmp(&sf->sf_u.rmap[e], &zero, sizeof(zero)) == 0)
+			continue;
+		memset(&sf->sf_u.rmap[e], 0, sizeof(sf->sf_u.rmap[e]));
+		changed = 1;
+	}
+	return changed;
+}
+
+/*
+ * The device table as it was: entries of the new disks zero, the size of a
+ * grown disk what it was.
+ */
+static int
+undevs_fn(void *arg, uint32_t blk, struct vibefs_sysfile_block *sf)
+{
+	const struct uned_arg *ua = arg;
+	static const struct vibefs_dev_entry zero;
+	uint32_t e, d;
+	int changed = 0;
+
+	for (e = 0; e < VIBEFS_DEVS_PER_BLOCK; e++) {
+		struct vibefs_dev_entry *de = &sf->sf_u.dev[e];
+
+		d = blk * VIBEFS_DEVS_PER_BLOCK + e;
+		if (d >= ua->ua_gs->gs_nd) {
+			if (memcmp(de, &zero, sizeof(zero)) != 0) {
+				memset(de, 0, sizeof(*de));
+				changed = 1;
+			}
+		} else if (ua->ua_plan->p_disk[d].gd_grown &&
+		    vibefs_le64_get(&de->d_size) !=
+		    ua->ua_fs->fs_disks[d].fd_part_blocks) {
+			vibefs_le64_set(&de->d_size,
+			    ua->ua_fs->fs_disks[d].fd_part_blocks);
+			changed = 1;
+		}
+	}
+	return changed;
+}
+
+/*
+ * Puts the topology and the superblock numbers back as gs says, with the
+ * label lock held. What the steps before the failure wrote to the disks is
+ * what a stop at that point would have left (a region map or a device
+ * table with entries past the counts of the labels, a second copy at the
+ * new place); the region map and the device table are put back as they
+ * were at the end of this function, so the file system goes on as it was
+ * and the same command can be given again.
+ * The old second copy is made equal to the originals again, as far as the
+ * disks allow (a failure there is what the next mount repairs).
+ */
+static void
+grow_undo(struct vibefs_fs *fs, struct gsave *gs, const struct gplan *p,
+    int crit_moved, uint8_t *buf)
+{
+	struct vibefs_fs_topo topo;
+	struct vibefs_crit_repair rp;
+	struct uned_arg ua;
+	int error;
+
+	if (crit_moved)
+		(void)vibefs_crit_install(fs, &gs->gs_crit, NULL);
+	topo.ft_ndisks = gs->gs_nd;
+	topo.ft_disks = gs->gs_disks;
+	topo.ft_members = gs->gs_members;
+	topo.ft_nregions = gs->gs_nr;
+	topo.ft_rmap = gs->gs_rmap;
+	vibefs_fs_topo_install(fs, &topo);
+	gs->gs_disks = NULL;
+	gs->gs_members = NULL;
+	gs->gs_rmap = NULL;
+	vibefs_le32_set(&fs->fs_sb.sb_ndisks, gs->gs_sb_ndisks);
+	vibefs_le32_set(&fs->fs_sb.sb_nregions, gs->gs_sb_nregions);
+	vibefs_le32_set(&fs->fs_sb.sb_crit_dev, gs->gs_sb_crit_dev);
+	vibefs_le64_set(&fs->fs_sb.sb_crit_pos, gs->gs_sb_crit_pos);
+	if (crit_moved) {
+		memset(&rp, 0, sizeof(rp));
+		if (vibefs_crit_install(fs, &gs->gs_crit, &rp) != 0 ||
+		    rp.rp_failed != 0)
+			vibefs_os_log(VIBEFS_LOG_ERR, "grow: the second copy "
+			    "of the critical metadata could not be made equal "
+			    "again; the next mount repairs it");
+	}
+	/*
+	 * The region map and the device table as they were on the disks, so
+	 * that the file system is as the check expects it with no new grow
+	 * needed: entries past the old counts zero, the sizes of the grown
+	 * disks as they were. A failure here leaves what a stop would have.
+	 */
+	ua.ua_gs = gs;
+	ua.ua_fs = fs;
+	ua.ua_plan = p;
+	error = sysfile_edit(fs, VIBEFS_CRIT_K_RMAP,
+	    fs->fs_crit.cr_file[VIBEFS_CRIT_RMAP].cf_nblocks, unrmap_fn, &ua,
+	    buf);
+	if (error == 0)
+		error = sysfile_edit(fs, VIBEFS_CRIT_K_DEVS,
+		    fs->fs_crit.cr_file[VIBEFS_CRIT_DEVS].cf_nblocks, undevs_fn,
+		    &ua, buf);
+	if (error != 0)
+		vibefs_os_log(VIBEFS_LOG_ERR, "grow: the region map or the "
+		    "device table could not be put back (errno %d); the next "
+		    "grow command overwrites them", error);
+}
+
+int
+vibefs_mount_grow(struct vibefs_mount *m, const struct vibefs_grow_args *a,
+    struct vibefs_grow_result *res, char *msg, size_t msglen)
+{
+	struct vibefs_fs *fs = m->mnt_fs;
+	struct gplan p;
+	struct vibefs_fs_topo topo;
+	struct vibefs_crit nc;
+	struct vibefs_fs_disk *nd = NULL;
+	struct vibefs_member *nmem = NULL;
+	struct vibefs_rmap_entry *nmap = NULL;
+	struct vibefs_crit_repair rp;
+	struct vibefs_alloc *alloc = m->mnt_alloc;
+	struct gsave gs;
+	uint8_t *buf = NULL;
+	char name[VIBEFS_FS_NAME_FIELD + 1];
+	struct rmap_arg ra;
+	struct devs_arg da;
+	uint32_t d, i, ncrit, old_home = UINT32_MAX, old_blk = 0, nr = 0;
+	uint32_t old_dev = 0;
+	uint64_t old_pos = 0;
+	int error, locked = 0, undo = 0, crit_moved = 0;
+
+	memset(&gs, 0, sizeof(gs));
+	if (res != NULL)
+		memset(res, 0, sizeof(*res));
+	if (m->mnt_rdonly || alloc == NULL) {
+		setmsg(msg, msglen, "the file system is mounted read-only");
+		return EROFS;
+	}
+	vibefs_mutex_lock(&m->mnt_grow_lock);
+	/*
+	 * A disk that failed at run time leaves the file system read-only
+	 * (vibefs_vfs_fail): nothing is written to it, and the critical
+	 * metadata may be degraded. Asked again before the topology changes.
+	 */
+	if (vibefs_mount_failed(m) != 0) {
+		error = EROFS;
+		setmsg(msg, msglen, "the file system is read-only after a "
+		    "failure (errno %d); mount it again", vibefs_mount_failed(m));
+		goto out;
+	}
+	error = grow_plan(m, a, &p, msg, msglen);
+	if (error != 0)
+		goto out;
+	nr = p.p_nr_old + p.p_nr_new;
+	if (res != NULL) {
+		for (d = 0; d < p.p_nd_new; d++) {
+			res->gr_disks_added += p.p_disk[d].gd_new;
+			res->gr_disks_grown += p.p_disk[d].gd_grown;
+		}
+		res->gr_regions_added = p.p_nr_new;
+		res->gr_blocks_added = p.p_blocks_added;
+		res->gr_capped = p.p_capped;
+		res->gr_strip_moved = p.p_move;
+		res->gr_nregions = nr;
+		res->gr_ndisks = p.p_nd_new;
+	}
+	/* Disks that need only their partition table or labels count too. */
+	if (p.p_nd_new == p.p_nd_old) {
+		for (d = 0; d < p.p_nd_old && !p.p_disk[d].gd_grown; d++)
+			;
+		if (d == p.p_nd_old) {
+			/*
+			 * Nothing to grow; but regions that an earlier grow wrote
+			 * and the allocator could not take (out of memory) are
+			 * taken now: the same command is how it is retried.
+			 */
+			if ((a->ga_flags & VIBEFS_GROW_DRYRUN) == 0) {
+				error = vibefs_alloc_grow(alloc);
+				if (error != 0)
+					setmsg(msg, msglen, "the allocator "
+					    "could not take the new regions "
+					    "(errno %d)", error);
+			}
+			goto out;
+		}
+	}
+	if ((a->ga_flags & VIBEFS_GROW_DRYRUN) != 0)
+		goto out;
+
+	name_copy(name, fs->fs_sb.sb_name);
+	ncrit = vibefs_crit_count(fs);
+	buf = vibefs_os_alloc(VIBEFS_META_SIZE);
+	nd = vibefs_os_alloc(p.p_nd_new * sizeof(*nd));
+	nmem = vibefs_os_alloc(p.p_nd_new * sizeof(*nmem));
+	nmap = vibefs_os_alloc((nr != 0 ? nr : 1) * sizeof(*nmap));
+	gs.gs_nd = p.p_nd_old;
+	gs.gs_nr = p.p_nr_old;
+	gs.gs_disks = vibefs_os_alloc(gs.gs_nd * sizeof(*gs.gs_disks));
+	gs.gs_members = vibefs_os_alloc(gs.gs_nd * sizeof(*gs.gs_members));
+	gs.gs_rmap = vibefs_os_alloc((gs.gs_nr != 0 ? gs.gs_nr : 1) *
+	    sizeof(*gs.gs_rmap));
+	if (buf == NULL || nd == NULL || nmem == NULL || nmap == NULL ||
+	    gs.gs_disks == NULL || gs.gs_members == NULL ||
+	    gs.gs_rmap == NULL) {
+		error = ENOMEM;
+		setmsg(msg, msglen, "out of memory");
+		goto out;
+	}
+
+	/* 1. GPT of the grown disks; what the move leaves behind is zeroed. */
+	for (d = 0; d < p.p_nd_old; d++) {
+		struct gdisk *g = &p.p_disk[d];
+
+		if (!g->gd_grown)
+			continue;
+		if (g->gd_gpt)
+			error = vibefs_gpt_write(g->gd_dev, &g->gd_gl,
+			    &g->gd_disk_guid, &g->gd_part_guid, name);
+		for (i = 0; i < 2 && error == 0; i++)
+			if (g->gd_zlen[i] != 0)
+				error = zero_range(g->gd_dev, g->gd_zoff[i],
+				    g->gd_zlen[i]);
+		if (error == 0)
+			error = vibefs_dev_flush(g->gd_dev);
+		if (error != 0) {
+			setmsg(msg, msglen, "%s: writing the partition table "
+			    "failed (errno %d)", g->gd_dev->dv_name, error);
+			goto out;
+		}
+	}
+	/* 2. GPT of the new disks. */
+	for (d = p.p_nd_old; d < p.p_nd_new; d++) {
+		struct gdisk *g = &p.p_disk[d];
+
+		error = vibefs_gpt_write(g->gd_dev, &g->gd_gl,
+		    &g->gd_disk_guid, &g->gd_dev_uuid, name);
+		if (error == 0)
+			error = vibefs_dev_flush(g->gd_dev);
+		if (error != 0) {
+			setmsg(msg, msglen, "%s: writing the partition table "
+			    "failed (errno %d)", g->gd_dev->dv_name, error);
+			goto out;
+		}
+	}
+	/* 3. Header and bitmap of every new region. */
+	for (i = 0; i < p.p_nr_new; i++) {
+		error = write_new_region(fs, &p, i, p.p_nr_old + i, ncrit);
+		if (error != 0) {
+			setmsg(msg, msglen, "%s: writing region %u failed "
+			    "(errno %d)",
+			    p.p_disk[p.p_reg[i].gn_dev].gd_dev->dv_name,
+			    p.p_nr_old + i, error);
+			goto out;
+		}
+	}
+	for (d = 0; d < p.p_nd_new; d++) {
+		error = vibefs_dev_flush(p.p_disk[d].gd_dev);
+		if (error != 0) {
+			setmsg(msg, msglen, "%s: flush failed (errno %d)",
+			    p.p_disk[d].gd_dev->dv_name, error);
+			goto out;
+		}
+	}
+
+	/* A failure may have come while the disks were being written. */
+	if (vibefs_mount_failed(m) != 0) {
+		error = EROFS;
+		setmsg(msg, msglen, "the file system became read-only after a "
+		    "failure (errno %d)", vibefs_mount_failed(m));
+		goto out;
+	}
+
+	/* 4. The topology in memory. */
+	memcpy(nd, fs->fs_disks, p.p_nd_old * sizeof(*nd));
+	memcpy(nmem, fs->fs_members, p.p_nd_old * sizeof(*nmem));
+	memcpy(nmap, fs->fs_rmap, p.p_nr_old * sizeof(*nmap));
+	for (d = 0; d < p.p_nd_new; d++) {
+		struct gdisk *g = &p.p_disk[d];
+
+		if (g->gd_new) {
+			memset(&nd[d], 0, sizeof(nd[d]));
+			nd[d].fd_dev = g->gd_dev;
+			nd[d].fd_gpt = 1;
+			nd[d].fd_lchk[0] = nd[d].fd_lchk[1] = VIBEFS_CHK_OK;
+			nd[d].fd_sb = fs->fs_disks[0].fd_sb;
+			nd[d].fd_sb.sb_dev_uuid = g->gd_dev_uuid;
+			vibefs_le32_set(&nd[d].fd_sb.sb_dev_index, d);
+			vibefs_le32_set(&nd[d].fd_sb.sb_dev_sector,
+			    g->gd_dev->dv_sector);
+			memset(&nmem[d], 0, sizeof(nmem[d]));
+			nmem[d].m_dev_uuid = g->gd_dev_uuid;
+			vibefs_le32_set(&nmem[d].m_index, d);
+			vibefs_le32_set(&nmem[d].m_state, VIBEFS_DEV_ACTIVE);
+		}
+		if (g->gd_new || g->gd_grown) {
+			nd[d].fd_part_off = g->gd_part_off;
+			nd[d].fd_part_blocks = g->gd_part_blocks;
+			vibefs_le64_set(&nd[d].fd_sb.sb_dev_size,
+			    g->gd_part_blocks);
+			vibefs_le64_set(&nmem[d].m_size, g->gd_part_blocks);
+		}
+	}
+	for (i = 0; i < p.p_nr_new; i++) {
+		struct vibefs_rmap_entry *e = &nmap[p.p_nr_old + i];
+
+		memset(e, 0, sizeof(*e));
+		vibefs_le32_set(&e->rm_dev, p.p_reg[i].gn_dev);
+		vibefs_le32_set(&e->rm_size, p.p_reg[i].gn_size);
+		vibefs_le64_set(&e->rm_pos, p.p_reg[i].gn_pos);
+		e->rm_state = VIBEFS_REGION_ACTIVE;
+		e->rm_type = VIBEFS_RTYPE_MIXED;
+	}
+	if (p.p_move) {
+		old_dev = fs->fs_crit.cr_dev;
+		old_pos = fs->fs_crit.cr_pos;
+		if (region_of(fs, old_dev, old_pos, &old_home, &old_blk) != 0)
+			old_home = UINT32_MAX;
+	}
+
+	vibefs_mount_label_lock(m);
+	locked = 1;
+	/* What step 4 changes, to put back if a step after it fails. */
+	memcpy(gs.gs_disks, fs->fs_disks, gs.gs_nd * sizeof(*gs.gs_disks));
+	memcpy(gs.gs_members, fs->fs_members,
+	    gs.gs_nd * sizeof(*gs.gs_members));
+	memcpy(gs.gs_rmap, fs->fs_rmap, gs.gs_nr * sizeof(*gs.gs_rmap));
+	gs.gs_sb_ndisks = vibefs_le32_get(&fs->fs_sb.sb_ndisks);
+	gs.gs_sb_nregions = vibefs_le32_get(&fs->fs_sb.sb_nregions);
+	gs.gs_sb_crit_dev = vibefs_le32_get(&fs->fs_sb.sb_crit_dev);
+	gs.gs_sb_crit_pos = vibefs_le64_get(&fs->fs_sb.sb_crit_pos);
+	memset(&gs.gs_crit, 0, sizeof(gs.gs_crit));
+	gs.gs_crit.cr_on = fs->fs_crit.cr_on;
+	gs.gs_crit.cr_dev = fs->fs_crit.cr_dev;
+	gs.gs_crit.cr_pos = fs->fs_crit.cr_pos;
+	gs.gs_crit.cr_blocks = fs->fs_crit.cr_blocks;
+	gs.gs_crit.cr_ino_addr = fs->fs_crit.cr_ino_addr;
+	memcpy(gs.gs_crit.cr_file, fs->fs_crit.cr_file,
+	    sizeof(gs.gs_crit.cr_file));
+	undo = 1;
+	topo.ft_ndisks = p.p_nd_new;
+	topo.ft_disks = nd;
+	topo.ft_members = nmem;
+	topo.ft_nregions = nr;
+	topo.ft_rmap = nmap;
+	vibefs_fs_topo_install(fs, &topo);
+	nd = NULL;
+	nmem = NULL;
+	nmap = NULL;
+	vibefs_le32_set(&fs->fs_sb.sb_ndisks, p.p_nd_new);
+	vibefs_le32_set(&fs->fs_sb.sb_nregions, nr);
+	if (p.p_move) {
+		const struct gnew *g = &p.p_reg[p.p_strip_reg];
+
+		vibefs_le32_set(&fs->fs_sb.sb_crit_dev, g->gn_dev);
+		vibefs_le64_set(&fs->fs_sb.sb_crit_pos, p.p_strip_pos);
+	}
+
+	/* 5. The label of each new disk, before anyone lists it. */
+	for (d = p.p_nd_old; d < p.p_nd_new && error == 0; d++) {
+		error = vibefs_mount_label_disk(m, d);
+		if (error != 0)
+			setmsg(msg, msglen, "%s: writing the label failed "
+			    "(errno %d)", p.p_disk[d].gd_dev->dv_name, error);
+	}
+	if (error != 0)
+		goto out;
+
+	/* 6. Region map and device table, both copies; the new second copy. */
+	if (p.p_move) {
+		memset(&nc, 0, sizeof(nc));
+		nc.cr_on = 1;
+		nc.cr_dev = p.p_reg[p.p_strip_reg].gn_dev;
+		nc.cr_pos = p.p_strip_pos;
+		nc.cr_blocks = fs->fs_crit.cr_blocks;
+		nc.cr_ino_addr = fs->fs_crit.cr_ino_addr;
+		memcpy(nc.cr_file, fs->fs_crit.cr_file, sizeof(nc.cr_file));
+		/* Copies made equal to the originals with no writer inside. */
+		crit_moved = 1;
+		error = vibefs_crit_install(fs, &nc, &rp);
+		if (error == 0 && rp.rp_failed != 0)
+			error = rp.rp_error != 0 ? rp.rp_error : EIO;
+		if (error != 0) {
+			setmsg(msg, msglen, "second copy of the critical "
+			    "metadata: errno %d", error);
+			goto out;
+		}
+	}
+	ra.ra_map = fs->fs_rmap;
+	ra.ra_old = p.p_nr_old;
+	ra.ra_new = nr;
+	error = sysfile_edit(fs, VIBEFS_CRIT_K_RMAP,
+	    fs->fs_crit.cr_file[VIBEFS_CRIT_RMAP].cf_nblocks, rmap_fn, &ra,
+	    buf);
+	if (error == 0) {
+		da.da_plan = &p;
+		error = sysfile_edit(fs, VIBEFS_CRIT_K_DEVS,
+		    fs->fs_crit.cr_file[VIBEFS_CRIT_DEVS].cf_nblocks, devs_fn,
+		    &da, buf);
+	}
+	if (error != 0) {
+		setmsg(msg, msglen, "region map or device table: errno %d",
+		    error);
+		goto out;
+	}
+
+	/* 7. The labels of all disks. */
+	error = vibefs_mount_labels_write(m, VIBEFS_SB_DIRTY);
+	if (error != 0) {
+		setmsg(msg, msglen, "writing the labels failed (errno %d)",
+		    error);
+		goto out;
+	}
+	/* Done: the topology stays, whatever comes next. */
+	undo = 0;
+	vibefs_mount_label_unlock(m);
+	locked = 0;
+
+	/*
+	 * 8. The old copy is freed, and the allocator takes the new regions.
+	 * The free comes first so that it is not lost if the allocator runs
+	 * out of memory; then the same command, given again, takes the
+	 * regions (it has nothing else to do, see above).
+	 */
+	if (p.p_move && old_home != UINT32_MAX) {
+		vibefs_alloc_free(alloc, vibefs_baddr(old_home, old_blk),
+		    ncrit, VIBEFS_ALLOC_META);
+		/*
+		 * Until the allocator writes it (the next write-back) a stop
+		 * leaks the old blocks: vibefs_check names them.
+		 */
+	}
+	error = vibefs_alloc_grow(alloc);
+	if (error != 0)
+		setmsg(msg, msglen, "the allocator could not take the new "
+		    "regions (errno %d): give the grow command again with no new disks, or they are "
+		    "used after the next mount", error);
+out:
+	if (undo) {
+		/* A step after the topology failed: the file system as it was. */
+		grow_undo(fs, &gs, &p, crit_moved, buf);
+	}
+	if (locked)
+		vibefs_mount_label_unlock(m);
+	vibefs_mutex_unlock(&m->mnt_grow_lock);
+	if (buf != NULL)
+		vibefs_os_free(buf, VIBEFS_META_SIZE);
+	if (nd != NULL)
+		vibefs_os_free(nd, p.p_nd_new * sizeof(*nd));
+	if (nmem != NULL)
+		vibefs_os_free(nmem, p.p_nd_new * sizeof(*nmem));
+	if (nmap != NULL)
+		vibefs_os_free(nmap, (nr != 0 ? nr : 1) * sizeof(*nmap));
+	if (gs.gs_disks != NULL)
+		vibefs_os_free(gs.gs_disks, gs.gs_nd * sizeof(*gs.gs_disks));
+	if (gs.gs_members != NULL)
+		vibefs_os_free(gs.gs_members,
+		    gs.gs_nd * sizeof(*gs.gs_members));
+	if (gs.gs_rmap != NULL)
+		vibefs_os_free(gs.gs_rmap, (gs.gs_nr != 0 ? gs.gs_nr : 1) *
+		    sizeof(*gs.gs_rmap));
+	grow_plan_free(&p, a->ga_nnew);
+	return error;
+}
+
+int
+vibefs_mount_has_dev(struct vibefs_mount *m, const struct vibefs_dev *dev)
+{
+	struct vibefs_fs *fs = m->mnt_fs;
+	uint32_t d;
+	int found = 0;
+
+	vibefs_rwlock_rdlock(&fs->fs_topo);
+	for (d = 0; d < fs->fs_ndisks; d++)
+		if (fs->fs_disks[d].fd_dev == dev)
+			found = 1;
+	vibefs_rwlock_unlock(&fs->fs_topo);
+	return found;
+}
+
+void
+vibefs_mount_ctl_info(struct vibefs_mount *m, struct vibefs_ctl_info *ci)
+{
+	struct vibefs_fs *fs = m->mnt_fs;
+
+	memset(ci, 0, sizeof(*ci));
+	vibefs_rwlock_rdlock(&fs->fs_topo);
+	ci->ci_ndisks = fs->fs_ndisks;
+	ci->ci_nregions = fs->fs_nregions;
+	vibefs_rwlock_unlock(&fs->fs_topo);
+	/* Neither of these changes while the file system is mounted. */
+	ci->ci_fs_uuid = fs->fs_sb.sb_fs_uuid;
+	name_copy(ci->ci_name, fs->fs_sb.sb_name);
+	ci->ci_rdonly = m->mnt_rdonly || vibefs_mount_failed(m) != 0;
+}
+
+int
+vibefs_grow_offline(struct vibefs_dev *const *devs, unsigned ndevs,
+    const struct vibefs_grow_args *a, struct vibefs_grow_result *res,
+    char *msg, size_t msglen)
+{
+	struct vibefs_mount_args ma;
+	struct vibefs_mount *m;
+	struct vibefs_dev **all;
+	int error, uerror;
+
+	vibefs_mount_defaults(&ma);
+	if ((a->ga_flags & VIBEFS_GROW_UNCLEAN) != 0)
+		ma.ma_flags |= VIBEFS_MNT_FORCE;
+	error = vibefs_mount(devs, ndevs, &ma, &m, msg, msglen);
+	if (error == ENXIO && a->ga_nnew != 0) {
+		/* The labels already list the new disks: they are needed. */
+		all = vibefs_os_alloc((ndevs + a->ga_nnew) * sizeof(*all));
+		if (all == NULL)
+			return ENOMEM;
+		memcpy(all, devs, ndevs * sizeof(*all));
+		memcpy(all + ndevs, a->ga_new, a->ga_nnew * sizeof(*all));
+		error = vibefs_mount(all, ndevs + a->ga_nnew, &ma, &m, msg,
+		    msglen);
+		vibefs_os_free(all, (ndevs + a->ga_nnew) * sizeof(*all));
+	}
+	if (error != 0)
+		return error;
+	error = vibefs_mount_grow(m, a, res, msg, msglen);
+	uerror = vibefs_unmount(m);
+	if (error == 0 && uerror != 0) {
+		setmsg(msg, msglen, "unmounting failed (errno %d)", uerror);
+		error = uerror;
+	}
+	return error;
+}

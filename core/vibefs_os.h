@@ -145,6 +145,11 @@ struct vibefs_dev_ops {
 		    const void *buf, size_t len);
 	int	(*d_flush)(struct vibefs_dev *dev);	/* disk cache too */
 	void	(*d_close)(struct vibefs_dev *dev);	/* frees dev */
+	/*
+	 * Reads the size of the device again (a LUN that grew) into dv_size.
+	 * Optional: NULL when the implementation cannot.
+	 */
+	int	(*d_refresh)(struct vibefs_dev *dev);
 };
 
 struct vibefs_dev {
@@ -193,6 +198,15 @@ static inline void
 vibefs_dev_close(struct vibefs_dev *dev)
 {
 	dev->dv_ops->d_close(dev);
+}
+
+/* ENOTSUP if the device cannot say that its size changed. */
+static inline int
+vibefs_dev_refresh(struct vibefs_dev *dev)
+{
+	if (dev->dv_ops->d_refresh == NULL)
+		return ENOTSUP;
+	return dev->dv_ops->d_refresh(dev);
 }
 
 #endif /* !VIBEFS_OS_H */
