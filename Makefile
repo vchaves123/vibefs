@@ -50,6 +50,11 @@
 #                         /usr/src/tests) for access as other users, full disks and
 #                         races; fails where it cannot run; separate from make test,
 #                         which needs no rump
+#   make test-kmod        NetBSD only, as root: loads the kernel module (KMOD=path of
+#                         vibefs.kmod, MOUNT_VIBEFS_NB=path of the native mount_vibefs)
+#                         and runs tests/netbsd/test_kmod_vibefs.sh on it, then the
+#                         check of the stack of the module (check_kmod_stack.sh);
+#                         a bug in the module can stop the machine
 #
 # On NetBSD, where make is BSD make and the base compiler is gcc:
 #   make test-all MAKES="make gmake"     (gmake and clang from pkgsrc)
@@ -62,6 +67,9 @@ RUMP_VIBEFS=	os/netbsd/rump_vibefs/rump_vibefs
 LIBVIBEFSDIR=	os/netbsd/librumpfs_vibefs
 # Where test-rump builds and runs the ATF cases of the file system tests.
 ATFDIR=		/tmp/vibefs-atf
+# Used by test-kmod only (NetBSD): the module and the mount program of os/netbsd.
+KMOD=		os/netbsd/vibefs_kmod/vibefs.kmod
+MOUNT_VIBEFS_NB=	os/netbsd/mount_vibefs/mount_vibefs
 SAN=
 # Run after each link; the sanitizer build marks programs for NetBSD.
 SANMARK=	:
@@ -123,7 +131,7 @@ TEST_HELPERS=	$(BUILD)/ctl_helper
 TEST_DEPS=	$(LIB_HDRS) $(LIB_SRCS) $(TEST_HDRS)
 # Shell tests, run with the build directory as argument.
 TEST_SCRIPTS=	tests/test_newfs.sh tests/test_vibefsdebug.sh \
-		tests/test_vibefsctl.sh tests/test_matrix.sh
+		tests/test_vibefsctl.sh tests/test_matrix.sh tests/test_stackdepth.sh
 
 # The table of nodes of the FUSE driver. It needs no FUSE, so it is tested
 # with everything else, on every system.
@@ -343,6 +351,14 @@ test-rump: $(TOOL_PROGS)
 	LD_LIBRARY_PATH=$$top/$(LIBVIBEFSDIR) VIBEFS_NEWFS=$$top/$(BUILD)/newfs_vibefs \
 	    sh tests/netbsd/run_atf_vfs.sh $$d || { echo "FAIL: run_atf_vfs.sh"; exit 1; }
 
+# The kernel module (needs the BSD build of os/netbsd/vibefs_kmod, see
+# os/netbsd/README.md, and root: it loads the module).
+test-kmod: $(TOOL_PROGS)
+	@sh tests/netbsd/test_kmod_vibefs.sh $(BUILD) $(KMOD) $(MOUNT_VIBEFS_NB) || \
+	    { echo "FAIL: test_kmod_vibefs.sh"; exit 1; }
+	@sh tests/netbsd/check_kmod_stack.sh || \
+	    { echo "FAIL: check_kmod_stack.sh"; exit 1; }
+
 test:
 	$(MAKE) BUILD=build check
 	$(MAKE) BUILD=build-san SAN="$(SANFLAGS)" SANMARK="sh tests/sanmark.sh" \
@@ -363,4 +379,4 @@ test-all:
 clean:
 	rm -rf build build-san
 
-.PHONY: all check test test-all clean fuse fuse-check test-fuse test-rump
+.PHONY: all check test test-all clean fuse fuse-check test-fuse test-rump test-kmod
