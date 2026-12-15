@@ -1,0 +1,561 @@
+/*-
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * Copyright (c) 2026 Vicente Melo
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+ * A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+ * HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+ * LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
+/*
+ * The OS interface of the core (core/vibefs_os.h) for the NetBSD kernel
+ * and for rump: memory, locks, threads, time, random bytes, messages and
+ * block devices, with the APIs of NetBSD 11 (kmem(9), mutex(9), rwlock(9),
+ * condvar(9), kthread(9), cprng(9) and the vnode interface).
+ *
+ * Block devices. A disk is a vnode, the block device (VBLK) of a disk, a
+ * partition or a wedge, or a regular file (an image). All I/O goes through
+ * vn_rdwr on that vnode, so a block device is read and written through the
+ * buffer cache, as the FFS does. A write is synchronous (IO_SYNC), so its
+ * error, and a failure of the medium, come back to the core at once; the
+ * flush then asks the disk to empty its own cache (DIOCCACHESYNC).
+ */
+
+#include <sys/cdefs.h>
+
+#include <sys/param.h>
+#include <sys/systm.h>
+#include <sys/types.h>
+#include <sys/buf.h>
+#include <sys/conf.h>
+#include <sys/cprng.h>
+#include <sys/disk.h>
+#include <sys/dkio.h>
+#include <sys/disklabel.h>
+#include <sys/kernel.h>
+#include <sys/fcntl.h>
+#include <sys/kauth.h>
+#include <sys/kmem.h>
+#include <sys/kthread.h>
+#include <sys/namei.h>
+#include <sys/proc.h>
+#include <sys/stdarg.h>
+#include <sys/time.h>
+#include <sys/vnode.h>
+
+#include <miscfs/specfs/specdev.h>
+
+#include "vibefs_os.h"
+#include "vibefs_nb.h"
+
+/*
+ * Memory. A request of this size or more is not allowed to sleep for
+ * ever (the cache of metadata is one: a mount that asks for more than
+ * the machine has must fail, not hang).
+ */
+#define VIBEFS_NB_BIGALLOC	(256 * 1024)
+
+void *
+vibefs_os_alloc(size_t size)
+{
+	/* kmem_zalloc(0) is a bug; the core never asks, and gets 1 byte. */
+	if (size == 0)
+		size = 1;
+	return kmem_zalloc(size, size >= VIBEFS_NB_BIGALLOC ?
+	    KM_NOSLEEP : KM_SLEEP);
+}
+
+void
+vibefs_os_free(void *p, size_t size)
+{
+	if (p == NULL)
+		return;
+	if (size == 0)
+		size = 1;
+	kmem_free(p, size);
+}
+
+/*
+ * Locks. The kernel panics on misuse (a lock released by a thread that
+ * does not hold it, destroying a held lock) with LOCKDEBUG, as the
+ * interface allows.
+ */
+void
+vibefs_mutex_init(vibefs_mutex_t *m)
+{
+	mutex_init(&m->m, MUTEX_DEFAULT, IPL_NONE);
+}
+
+void
+vibefs_mutex_destroy(vibefs_mutex_t *m)
+{
+	mutex_destroy(&m->m);
+}
+
+void
+vibefs_mutex_lock(vibefs_mutex_t *m)
+{
+	mutex_enter(&m->m);
+}
+
+void
+vibefs_mutex_unlock(vibefs_mutex_t *m)
+{
+	mutex_exit(&m->m);
+}
+
+void
+vibefs_rwlock_init(vibefs_rwlock_t *l)
+{
+	rw_init(&l->l);
+}
+
+void
+vibefs_rwlock_destroy(vibefs_rwlock_t *l)
+{
+	rw_destroy(&l->l);
+}
+
+void
+vibefs_rwlock_rdlock(vibefs_rwlock_t *l)
+{
+	rw_enter(&l->l, RW_READER);
+}
+
+void
+vibefs_rwlock_wrlock(vibefs_rwlock_t *l)
+{
+	rw_enter(&l->l, RW_WRITER);
+}
+
+void
+vibefs_rwlock_unlock(vibefs_rwlock_t *l)
+{
+	rw_exit(&l->l);
+}
+
+void
+vibefs_cond_init(vibefs_cond_t *c)
+{
+	cv_init(&c->c, "vibefs");
+}
+
+void
+vibefs_cond_destroy(vibefs_cond_t *c)
+{
+	cv_destroy(&c->c);
+}
+
+void
+vibefs_cond_wait(vibefs_cond_t *c, vibefs_mutex_t *m)
+{
+	cv_wait(&c->c, &m->m);
+}
+
+/*
+ * Waits at most ns nanoseconds, in whole ticks, rounded up (a wait is
+ * never shorter than asked, and never zero: zero ticks means for ever to
+ * cv_timedwait).
+ */
+int
+vibefs_cond_timedwait(vibefs_cond_t *c, vibefs_mutex_t *m, uint64_t ns)
+{
+	uint64_t tick_ns, ticks;
+	int error;
+
+	tick_ns = 1000000000ull / (uint64_t)hz;
+	if (tick_ns == 0)
+		tick_ns = 1;
+	ticks = ns / tick_ns + (ns % tick_ns != 0);
+	if (ticks == 0)
+		ticks = 1;
+	if (ticks > (uint64_t)INT_MAX)
+		ticks = INT_MAX;
+	error = cv_timedwait(&c->c, &m->m, (int)ticks);
+	return error == EWOULDBLOCK ? ETIMEDOUT : 0;
+}
+
+void
+vibefs_cond_signal(vibefs_cond_t *c)
+{
+	cv_signal(&c->c);
+}
+
+void
+vibefs_cond_broadcast(vibefs_cond_t *c)
+{
+	cv_broadcast(&c->c);
+}
+
+/*
+ * Threads: kernel threads that someone must join, with no big kernel
+ * lock.
+ */
+static void
+vibefs_thread_main(void *arg)
+{
+	vibefs_thread_t *t = arg;
+
+	t->fn(t->arg);
+	kthread_exit(0);
+}
+
+int
+vibefs_thread_create(vibefs_thread_t *t, void (*fn)(void *), void *arg,
+    const char *name)
+{
+	t->fn = fn;
+	t->arg = arg;
+	t->l = NULL;
+	return kthread_create(PRI_NONE, KTHREAD_MPSAFE | KTHREAD_MUSTJOIN,
+	    NULL, vibefs_thread_main, t, &t->l, "%s", name);
+}
+
+void
+vibefs_thread_join(vibefs_thread_t *t)
+{
+	(void)kthread_join(t->l);
+	t->l = NULL;
+}
+
+/*
+ * Time. nanotime and nanouptime read the clock itself, not the value of
+ * the last tick, so that two changes of a file a few microseconds apart
+ * get different times.
+ */
+void
+vibefs_os_realtime(struct vibefs_timespec *ts)
+{
+	struct timespec now;
+
+	nanotime(&now);
+	ts->ts_sec = (int64_t)now.tv_sec;
+	ts->ts_nsec = (uint32_t)now.tv_nsec;
+}
+
+uint64_t
+vibefs_os_monotime_ns(void)
+{
+	struct timespec now;
+
+	nanouptime(&now);
+	return (uint64_t)now.tv_sec * 1000000000u + (uint64_t)now.tv_nsec;
+}
+
+/*
+ * Random bytes: the strong generator of the kernel without blocking, and
+ * the fast one for whatever it could not give (it is seeded from the strong
+ * one).
+ */
+void
+vibefs_os_random(void *buf, size_t len)
+{
+	uint8_t *p = buf;
+	size_t n;
+
+	n = cprng_strong(kern_cprng, p, len, FNONBLOCK);
+	if (n < len)
+		cprng_fast(p + n, len - n);
+}
+
+/*
+ * This machine: a hash of the host name (FNV-1a with two seeds), as the
+ * user-space layer does when there is no machine-id. The kernel has no
+ * identifier that survives a change of the name; MULTIHOST (phase 3)
+ * will want a better one.
+ */
+void
+vibefs_os_hostid(uint8_t id[16], char *name, size_t len)
+{
+	uint64_t h[2] = { 0xcbf29ce484222325ull, 0x84222325cbf29ce4ull };
+	size_t i;
+	int k;
+
+	if (len > 0) {
+		strlcpy(name, hostname, len);
+	}
+	for (k = 0; k < 2; k++)
+		for (i = 0; i < hostnamelen && hostname[i] != '\0'; i++) {
+			h[k] ^= (unsigned char)hostname[i];
+			h[k] *= 0x100000001b3ull;
+		}
+	for (i = 0; i < 16; i++)
+		id[i] = (uint8_t)(h[i / 8] >> (8 * (i % 8)));
+}
+
+void
+vibefs_os_log(int level, const char *fmt, ...)
+{
+	static const char *const names[] = { "error", "warning", "", "" };
+	va_list ap;
+	char line[256];
+
+	if (level > VIBEFS_LOG_INFO)
+		return;
+	if (level < 0 || level > VIBEFS_LOG_DEBUG)
+		level = VIBEFS_LOG_ERR;
+	va_start(ap, fmt);
+	vsnprintf(line, sizeof(line), fmt, ap);
+	va_end(ap);
+	if (names[level][0] != '\0')
+		printf("vibefs: %s: %s\n", names[level], line);
+	else
+		printf("vibefs: %s\n", line);
+}
+
+/*
+ * Block devices.
+ */
+
+/* One request to vn_rdwr moves at most this many bytes (its length is int). */
+#define NBDEV_CHUNK	(1024 * 1024)
+
+struct nb_dev {
+	struct vibefs_dev nd_dev;	/* first: the core sees this */
+	struct vnode	*nd_vp;		/* open, referenced, not locked */
+	int		nd_mode;	/* FREAD, FREAD | FWRITE */
+};
+
+#define NBDEV(d)	((struct nb_dev *)(d))
+
+static int
+nbdev_rw(struct nb_dev *nd, enum uio_rw rw, uint64_t off, void *buf,
+    size_t len)
+{
+	uint8_t *p = buf;
+	size_t n, resid;
+	int error;
+
+	while (len > 0) {
+		n = len < NBDEV_CHUNK ? len : NBDEV_CHUNK;
+		resid = 0;
+		error = vn_rdwr(rw, nd->nd_vp, p, (int)n, (off_t)off,
+		    UIO_SYSSPACE, rw == UIO_WRITE ? IO_SYNC : 0, FSCRED,
+		    &resid, curlwp);
+		if (error != 0)
+			return error;
+		/* A short transfer without an error: the device ends early. */
+		if (resid != 0)
+			return EIO;
+		p += n;
+		off += n;
+		len -= n;
+	}
+	return 0;
+}
+
+static int
+nbdev_read(struct vibefs_dev *dev, uint64_t off, void *buf, size_t len)
+{
+	return nbdev_rw(NBDEV(dev), UIO_READ, off, buf, len);
+}
+
+static int
+nbdev_write(struct vibefs_dev *dev, uint64_t off, const void *buf,
+    size_t len)
+{
+	/* vn_rdwr takes a non-const buffer for both directions. */
+	return nbdev_rw(NBDEV(dev), UIO_WRITE, off, __UNCONST(buf), len);
+}
+
+static int
+nbdev_flush(struct vibefs_dev *dev)
+{
+	struct nb_dev *nd = NBDEV(dev);
+	int error, force = 1;
+
+	if (!(nd->nd_mode & FWRITE))
+		return 0;
+	vn_lock(nd->nd_vp, LK_EXCLUSIVE | LK_RETRY);
+	error = VOP_FSYNC(nd->nd_vp, FSCRED, FSYNC_WAIT, 0, 0);
+	VOP_UNLOCK(nd->nd_vp);
+	if (error != 0)
+		return error;
+	if (nd->nd_vp->v_type == VBLK) {
+		error = VOP_IOCTL(nd->nd_vp, DIOCCACHESYNC, &force, FWRITE,
+		    curlwp->l_cred);
+		/* A device with no cache to flush, or no ioctl for it. */
+		if (error == ENOTTY || error == EOPNOTSUPP || error == ENODEV)
+			error = 0;
+	}
+	return error;
+}
+
+/* Size and logical sector of the vnode. */
+static int
+nbdev_geometry(struct vnode *vp, uint32_t sector_hint, uint64_t *sizep,
+    uint32_t *sectorp)
+{
+	kauth_cred_t cred = curlwp->l_cred;
+	struct vattr va;
+	struct partinfo pi;
+	off_t bytes = 0;
+	u_int ssz = 0;
+	int error;
+
+	if (vp->v_type == VBLK) {
+		error = VOP_IOCTL(vp, DIOCGMEDIASIZE, &bytes, FREAD, cred);
+		if (error != 0 || bytes <= 0) {
+			error = VOP_IOCTL(vp, DIOCGPARTINFO, &pi, FREAD, cred);
+			if (error != 0)
+				return error;
+			bytes = (off_t)((uint64_t)pi.pi_size * pi.pi_secsize);
+		}
+		/* A device that does not say (rumpblk) has the sector of the hint. */
+		if (VOP_IOCTL(vp, DIOCGSECTORSIZE, &ssz, FREAD, cred) != 0 ||
+		    ssz == 0)
+			ssz = sector_hint != 0 ? sector_hint : 512;
+		*sizep = (uint64_t)bytes;
+		*sectorp = ssz;
+		return 0;
+	}
+	vn_lock(vp, LK_SHARED | LK_RETRY);
+	error = VOP_GETATTR(vp, &va, cred);
+	VOP_UNLOCK(vp);
+	if (error != 0)
+		return error;
+	*sizep = (uint64_t)va.va_size;
+	*sectorp = sector_hint != 0 ? sector_hint : 512;
+	return 0;
+}
+
+/* Reads the size again; a device never shrinks under the file system. */
+static int
+nbdev_refresh(struct vibefs_dev *dev)
+{
+	struct nb_dev *nd = NBDEV(dev);
+	uint64_t size;
+	uint32_t sector;
+	int error;
+
+	error = nbdev_geometry(nd->nd_vp, dev->dv_sector, &size, &sector);
+	if (error != 0)
+		return error;
+	if (size > dev->dv_size)
+		dev->dv_size = size;
+	return 0;
+}
+
+static void
+nbdev_close_ops(struct vibefs_dev *dev)
+{
+	vibefs_nbdev_close(dev);
+}
+
+static const struct vibefs_dev_ops nbdev_ops = {
+	.d_read = nbdev_read,
+	.d_write = nbdev_write,
+	.d_flush = nbdev_flush,
+	.d_close = nbdev_close_ops,
+	.d_refresh = nbdev_refresh,
+};
+
+int
+vibefs_nbdev_open(struct mount *mp, const char *path, int rdonly,
+    uint32_t sector_hint, struct vibefs_dev **devp)
+{
+	struct lwp *l = curlwp;
+	struct nb_dev *nd;
+	struct vnode *vp;
+	uint64_t size;
+	uint32_t sector;
+	int error, mode, opened = 0;
+
+	*devp = NULL;
+	error = namei_simple_kernel(path, NSM_FOLLOW_NOEMULROOT, &vp);
+	if (error != 0)
+		return error;
+	if (vp->v_type != VBLK && vp->v_type != VREG) {
+		error = ENOTBLK;
+		goto fail;
+	}
+	if (vp->v_type == VBLK) {
+		/* One file system per disk. */
+		if (spec_node_getmountedfs(vp) != NULL) {
+			error = EBUSY;
+			goto fail;
+		}
+	}
+	mode = rdonly ? FREAD : (FREAD | FWRITE);
+	vn_lock(vp, LK_EXCLUSIVE | LK_RETRY);
+	error = kauth_authorize_system(l->l_cred, KAUTH_SYSTEM_MOUNT,
+	    KAUTH_REQ_SYSTEM_MOUNT_DEVICE, mp, vp,
+	    KAUTH_ARG(rdonly ? VREAD : (VREAD | VWRITE)));
+	if (error == 0) {
+		error = VOP_OPEN(vp, mode, FSCRED);
+		opened = (error == 0);
+	}
+	if (error == 0) {
+		/* Whatever an older use of the device left in the cache. */
+		error = vinvalbuf(vp, V_SAVE, l->l_cred, l, 0, 0);
+	}
+	VOP_UNLOCK(vp);
+	if (error != 0)
+		goto fail;
+	error = nbdev_geometry(vp, sector_hint, &size, &sector);
+	if (error != 0)
+		goto fail;
+	nd = kmem_zalloc(sizeof(*nd), KM_SLEEP);
+	nd->nd_vp = vp;
+	nd->nd_mode = mode;
+	nd->nd_dev.dv_ops = &nbdev_ops;
+	nd->nd_dev.dv_size = size;
+	nd->nd_dev.dv_sector = sector;
+	nd->nd_dev.dv_priv = nd;
+	strlcpy(nd->nd_dev.dv_name, path, sizeof(nd->nd_dev.dv_name));
+	*devp = &nd->nd_dev;
+	return 0;
+
+fail:
+	if (opened) {
+		vn_lock(vp, LK_EXCLUSIVE | LK_RETRY);
+		(void)VOP_CLOSE(vp, mode, NOCRED);
+		VOP_UNLOCK(vp);
+	}
+	vrele(vp);
+	return error;
+}
+
+/* Frees dev; it was made by vibefs_nbdev_open. */
+void
+vibefs_nbdev_close(struct vibefs_dev *dev)
+{
+	struct nb_dev *nd = NBDEV(dev);
+	struct vnode *vp = nd->nd_vp;
+
+	vn_lock(vp, LK_EXCLUSIVE | LK_RETRY);
+	/* Nothing is dirty (writes are synchronous); this drops the cache. */
+	(void)vinvalbuf(vp, V_SAVE, NOCRED, curlwp, 0, 0);
+	(void)VOP_CLOSE(vp, nd->nd_mode, NOCRED);
+	VOP_UNLOCK(vp);
+	vrele(vp);
+	kmem_free(nd, sizeof(*nd));
+}
+
+void
+vibefs_nbdev_setmount(struct vibefs_dev *dev, struct mount *mp)
+{
+	struct nb_dev *nd = NBDEV(dev);
+
+	if (nd->nd_vp->v_type == VBLK)
+		spec_node_setmountedfs(nd->nd_vp, mp);
+}
