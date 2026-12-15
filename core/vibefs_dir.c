@@ -1690,15 +1690,23 @@ sv_free(void *arg, vibefs_baddr_t addr)
 	(void)addr;
 }
 
-int
-vibefs_dir_root(struct vibefs_ictx *ix, uint32_t subvol, struct vibefs_ic **icp)
-{
+/*
+ * The scratch of vibefs_dir_root: on the heap, the stack of the kernel is
+ * small and the frame of this function was the largest of the core.
+ */
+struct dirroot {
 	struct vibefs_inode si;
 	struct vibefs_cache_store st;
 	struct vibefs_bt_tree t;
 	struct vibefs_subvol_rec sr;
-	struct vibefs_ic *ic;
 	uint8_t rec[VIBEFS_BT_RECORD_MAX];
+};
+
+int
+vibefs_dir_root(struct vibefs_ictx *ix, uint32_t subvol, struct vibefs_ic **icp)
+{
+	struct dirroot *d;
+	struct vibefs_ic *ic;
 	vibefs_ino_t sino = vibefs_le64_get(&ix->ix_fs->fs_sb.sb_subvols);
 	vibefs_ino_t root;
 	const char *why;
@@ -1707,28 +1715,40 @@ vibefs_dir_root(struct vibefs_ictx *ix, uint32_t subvol, struct vibefs_ic **icp)
 	int error;
 
 	*icp = NULL;
-	error = vibefs_cache_read_inode(ix->ix_cache, sino, &si);
+	d = vibefs_os_alloc(sizeof(*d));
+	if (d == NULL)
+		return ENOMEM;
+	error = vibefs_cache_read_inode(ix->ix_cache, sino, &d->si);
 	if (error != 0)
-		return error;
-	if (si.i_format != VIBEFS_IFMT_SYSTREE ||
-	    vibefs_bt_iroot_check(&si.i_u.root, &why) != VIBEFS_CHK_OK)
-		return EBADMSG;
-	vibefs_cache_store_init(&st, ix->ix_cache, sv_alloc, sv_free, NULL);
-	memset(&t, 0, sizeof(t));
-	t.bt_store = &st.cs_store;
-	t.bt_meta = &ix->ix_fs->fs_meta;
-	t.bt_owner = sino;
-	t.bt_type = VIBEFS_T_SUBVOLS;
-	t.bt_iroot = &si.i_u.root;
-	error = vibefs_bt_find(&t, subvol, VIBEFS_BT_EXACT, &found, rec, &size);
+		goto out;
+	if (d->si.i_format != VIBEFS_IFMT_SYSTREE ||
+	    vibefs_bt_iroot_check(&d->si.i_u.root, &why) != VIBEFS_CHK_OK) {
+		error = EBADMSG;
+		goto out;
+	}
+	vibefs_cache_store_init(&d->st, ix->ix_cache, sv_alloc, sv_free, NULL);
+	d->t.bt_store = &d->st.cs_store;
+	d->t.bt_meta = &ix->ix_fs->fs_meta;
+	d->t.bt_owner = sino;
+	d->t.bt_type = VIBEFS_T_SUBVOLS;
+	d->t.bt_iroot = &d->si.i_u.root;
+	error = vibefs_bt_find(&d->t, subvol, VIBEFS_BT_EXACT, &found, d->rec,
+	    &size);
 	if (error != 0)
-		return error;
-	if (size < sizeof(sr))
-		return EBADMSG;
-	memcpy(&sr, rec, sizeof(sr));
-	if (sr.sv_state != VIBEFS_SUBVOL_ACTIVE)
-		return ENOENT;
-	root = vibefs_le64_get(&sr.sv_root);
+		goto out;
+	if (size < sizeof(d->sr)) {
+		error = EBADMSG;
+		goto out;
+	}
+	memcpy(&d->sr, d->rec, sizeof(d->sr));
+	if (d->sr.sv_state != VIBEFS_SUBVOL_ACTIVE) {
+		error = ENOENT;
+		goto out;
+	}
+	root = vibefs_le64_get(&d->sr.sv_root);
+	/* The inode of the root is read after the scratch is gone. */
+	vibefs_os_free(d, sizeof(*d));
+	d = NULL;
 	error = vibefs_ic_get(ix, root, &ic);
 	if (error == ENOENT || error == EPERM || error == EINVAL)
 		return EBADMSG;
@@ -1740,4 +1760,7 @@ vibefs_dir_root(struct vibefs_ictx *ix, uint32_t subvol, struct vibefs_ic **icp)
 	}
 	*icp = ic;
 	return 0;
+out:
+	vibefs_os_free(d, sizeof(*d));
+	return error;
 }

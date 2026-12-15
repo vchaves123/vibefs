@@ -280,14 +280,14 @@ vibefs_bt_walk_block(const struct vibefs_bt_ctx *c, vibefs_baddr_t root,
 }
 
 int
-vibefs_bt_lookup_iroot(const struct vibefs_bt_ctx *c,
+vibefs_bt_lookup_iroot_cap(const struct vibefs_bt_ctx *c,
     const struct vibefs_ino_btroot *r, uint64_t key, uint64_t *found,
-    void *rec, unsigned *size)
+    void *rec, unsigned cap, unsigned *size)
 {
 	struct vibefs_bt_node *n;
 	const char *why;
 	vibefs_baddr_t addr = 0;
-	unsigned i, count, lvl;
+	unsigned i, count, lvl, sz;
 	int error, pick = -1;
 
 	if (vibefs_bt_iroot_check(r, &why) != VIBEFS_CHK_OK)
@@ -335,13 +335,27 @@ vibefs_bt_lookup_iroot(const struct vibefs_bt_ctx *c,
 			addr = vibefs_le64_get(&n->bt_u.ptrs[pick].p_child);
 			continue;
 		}
+		sz = vibefs_le16_get(&n->bt_u.items[pick].it_size);
+		if (sz > cap) {
+			error = EBADMSG;
+			break;
+		}
 		*found = vibefs_le64_get(&n->bt_u.items[pick].it_key);
-		*size = vibefs_le16_get(&n->bt_u.items[pick].it_size);
+		*size = sz;
 		memcpy(rec, (const uint8_t *)n +
-		    vibefs_le16_get(&n->bt_u.items[pick].it_off), *size);
+		    vibefs_le16_get(&n->bt_u.items[pick].it_off), sz);
 		error = 0;
 		break;
 	}
 	vibefs_os_free(n, sizeof(*n));
 	return error;
+}
+
+int
+vibefs_bt_lookup_iroot(const struct vibefs_bt_ctx *c,
+    const struct vibefs_ino_btroot *r, uint64_t key, uint64_t *found,
+    void *rec, unsigned *size)
+{
+	return vibefs_bt_lookup_iroot_cap(c, r, key, found, rec,
+	    VIBEFS_BT_RECORD_MAX, size);
 }

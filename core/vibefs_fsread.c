@@ -462,7 +462,6 @@ vibefs_fs_bmap(struct vibefs_fs *fs, const struct vibefs_inode *ino,
 {
 	struct vibefs_bt_ctx c;
 	struct vibefs_extent e;
-	uint8_t rec[VIBEFS_BT_RECORD_MAX];
 	uint64_t key;
 	unsigned i, n, size;
 	int error;
@@ -482,13 +481,12 @@ vibefs_fs_bmap(struct vibefs_fs *fs, const struct vibefs_inode *ino,
 	case VIBEFS_IFMT_EXTTREE:
 		vibefs_fs_bt_ctx(fs, &c, vibefs_le64_get(&ino->i_ino),
 		    VIBEFS_T_EXTENTS);
-		error = vibefs_bt_lookup_iroot(&c, &ino->i_u.root, off, &key,
-		    rec, &size);
+		error = vibefs_bt_lookup_iroot_cap(&c, &ino->i_u.root, off,
+		    &key, &e, sizeof(e), &size);
 		if (error != 0)
 			return error;
 		if (size != sizeof(e))
 			return EBADMSG;
-		memcpy(&e, rec, sizeof(e));
 		if (vibefs_le64_get(&e.e_off) != key)
 			return EBADMSG;
 		return ext_map(&e, off, addr, contig);

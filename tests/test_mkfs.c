@@ -732,7 +732,7 @@ corruption(void)
 	uint32_t nm, seed;
 	uint8_t blk[VIBEFS_META_SIZE];
 	char msg[256];
-	int chk;
+	int chk, k;
 
 	memset(&im, 0, sizeof(im));
 	img_open(&im, 1, &size, 512);
@@ -741,6 +741,20 @@ corruption(void)
 	p.mp_region_shift = 28;
 	CHECK(vibefs_mkfs(&p, im.dev, 1, &res, msg, sizeof(msg)) == 0);
 	seed = vibefs_meta_crc_seed(&res.mr_meta_uuid);
+
+	/*
+	 * The header is read into a block of the heap, and the image is
+	 * another allocation: each one that fails is ENOMEM, with nothing
+	 * left in ri.
+	 */
+	for (k = 0; k < 2; k++) {
+		vibefs_user_alloc_fail_after = k;
+		CHECK(vibefs_region_img_read(&ri, im.dev[0], r0, 0, 65536,
+		    &res.mr_meta_uuid, &chk) == ENOMEM);
+		CHECK(vibefs_user_alloc_fail_after == -1);
+		vibefs_user_alloc_fail_after = -1;
+		CHECK(ri.ri_hdr == NULL && ri.ri_bm == NULL);
+	}
 
 	/* A block of another file system fails the checksum. */
 	CHECK(vibefs_dev_read(im.dev[0], r0, blk, sizeof(blk)) == 0);

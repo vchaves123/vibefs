@@ -1944,7 +1944,7 @@ pass_totals(struct ck *k)
 	const struct used *u;
 	uint32_t r, b, start = 0, size;
 	unsigned shown;
-	int chk, state, cur, run;
+	int error, chk, state, cur, run;
 	size_t i;
 
 	for (i = 0; i < k->nused && k->error == 0; i++) {
@@ -1991,10 +1991,15 @@ pass_totals(struct ck *k)
 		if (!k->rok[r])
 			continue;
 		fd = &fs->fs_disks[vibefs_le32_get(&fs->fs_rmap[r].rm_dev)];
-		if (vibefs_region_img_read(&ri, fd->fd_dev, fd->fd_part_off +
+		error = vibefs_region_img_read(&ri, fd->fd_dev, fd->fd_part_off +
 		    vibefs_le64_get(&fs->fs_rmap[r].rm_pos) * VIBEFS_META_SIZE,
-		    r, fs->fs_full, &fs->fs_meta, &chk) != 0 ||
-		    chk != VIBEFS_CHK_OK)
+		    r, fs->fs_full, &fs->fs_meta, &chk);
+		/* An allocation that fails is not a region that is clean. */
+		if (error == ENOMEM) {
+			k->error = error;
+			break;
+		}
+		if (error != 0 || chk != VIBEFS_CHK_OK)
 			continue;
 		size = ri.ri_size;
 		shown = 0;

@@ -219,42 +219,49 @@ vibefs_region_img_read(struct vibefs_region_img *ri, struct vibefs_dev *dev,
     uint64_t off, uint32_t region, uint32_t full_size,
     const vibefs_uuid_t *meta_uuid, int *chk)
 {
-	struct vibefs_region_hdr rh;
+	struct vibefs_region_hdr *rh;
 	uint32_t seed, size;
 	int error, c;
 
 	*chk = VIBEFS_CHK_OK;
 	memset(ri, 0, sizeof(*ri));
 	seed = vibefs_meta_crc_seed(meta_uuid);
-	error = vibefs_dev_read(dev, off, &rh, sizeof(rh));
+	/* A whole block: on the heap, the stack of the kernel is small. */
+	rh = vibefs_os_alloc(sizeof(*rh));
+	if (rh == NULL)
+		return ENOMEM;
+	error = vibefs_dev_read(dev, off, rh, sizeof(*rh));
 	if (error != 0)
-		return error;
-	c = vibefs_hdr_check(&rh, seed, VIBEFS_MAGIC_REGION,
+		goto out;
+	c = vibefs_hdr_check(rh, seed, VIBEFS_MAGIC_REGION,
 	    vibefs_baddr(region, 0), meta_uuid);
 	if (c != VIBEFS_CHK_OK) {
 		*chk = c;
-		return 0;
+		goto out;
 	}
-	size = vibefs_le32_get(&rh.rh_size);
-	if (vibefs_le32_get(&rh.rh_region) != region ||
-	    vibefs_le32_get(&rh.rh_bitmap_blocks) !=
+	size = vibefs_le32_get(&rh->rh_size);
+	if (vibefs_le32_get(&rh->rh_region) != region ||
+	    vibefs_le32_get(&rh->rh_bitmap_blocks) !=
 	    vibefs_bitmap_blocks(full_size)) {
 		*chk = VIBEFS_CHK_FIELD;
-		return 0;
+		goto out;
 	}
 	error = region_img_alloc(ri, region, size, full_size);
 	if (error == EINVAL) {
 		*chk = VIBEFS_CHK_FIELD;
-		return 0;
+		error = 0;
+		goto out;
 	}
 	if (error != 0)
-		return error;
-	memcpy(ri->ri_hdr, &rh, sizeof(rh));
+		goto out;
+	memcpy(ri->ri_hdr, rh, sizeof(*rh));
 	error = vibefs_dev_read(dev, off + VIBEFS_META_SIZE, ri->ri_bm,
 	    (size_t)ri->ri_nbm * sizeof(*ri->ri_bm));
 	if (error == 0)
 		*chk = region_img_check(ri, seed, meta_uuid);
 	if (error != 0 || *chk != VIBEFS_CHK_OK)
 		vibefs_region_img_free(ri);
+out:
+	vibefs_os_free(rh, sizeof(*rh));
 	return error;
 }

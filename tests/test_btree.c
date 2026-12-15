@@ -1006,6 +1006,105 @@ test_enospc_full(void)
 	fx_free(&f);
 }
 
+/*
+ * The record buffer of the lookups that know the size of what they look
+ * for (vibefs_bt_find_cap, vibefs_bt_lookup_iroot_cap): a record that fits
+ * comes whole, one that is longer than the buffer is EBADMSG and nothing
+ * is written (not even past the end of the buffer: the canary stays).
+ */
+static void
+test_cap(int iroot)
+{
+	struct fx f;
+	struct vibefs_bt_ctx c;
+	uint8_t buf[RECMAX + 16], want[RECMAX];
+	uint64_t found;
+	unsigned size, sz, cap, k, kk;
+	int error;
+
+	fx_init(&f, iroot ? "cap (inode)" : "cap (block)", 512, iroot, 0, 0);
+	for (k = 1; k <= 300; k++)
+		do_insert(&f, k, (k % 2) != 0 ? 30 : 90);
+	/* The largest record there is, last in the tree. */
+	do_insert(&f, 1000, RECMAX);
+	st_flush(&f.st);
+	memset(&c, 0, sizeof(c));
+	c.bc_read = st_read;
+	c.bc_rctx = &f.st;
+	c.bc_seed = f.st.seed;
+	c.bc_meta = &f.st.meta;
+	c.bc_owner = f.t.bt_owner;
+	c.bc_type = f.t.bt_type;
+	for (k = 1; k <= 300; k += 7) {
+		sz = (k % 2) != 0 ? 30 : 90;
+		/* Cap below, at, and above the size; and the loose maximum. */
+		for (kk = 0; kk < 4; kk++) {
+			cap = kk == 0 ? sz - 1 : kk == 1 ? sz : kk == 2 ?
+			    sz + 1 : RECMAX;
+			memset(buf, 0xA5, sizeof(buf));
+			found = 0xdeadbeef;
+			size = 0xdeadbeef;
+			error = vibefs_bt_find_cap(&f.t, k, VIBEFS_BT_EXACT,
+			    &found, buf, cap, &size);
+			if (cap < sz) {
+				CHECK(error == EBADMSG);
+				/* Nothing touched, buffer or results. */
+				CHECK(found == 0xdeadbeef &&
+				    size == 0xdeadbeef);
+			} else {
+				fill(want, k, f.m[k - 1].gen, sz);
+				CHECK(error == 0 && found == k && size == sz &&
+				    memcmp(buf, want, sz) == 0);
+			}
+			/* The canary after the cap bytes is never written. */
+			for (size = cap; size < sizeof(buf); size++)
+				CHECK(buf[size] == 0xA5);
+			if (!iroot)
+				continue;
+			memset(buf, 0xA5, sizeof(buf));
+			found = 0xdeadbeef;
+			size = 0xdeadbeef;
+			error = vibefs_bt_lookup_iroot_cap(&c, f.t.bt_iroot, k,
+			    &found, buf, cap, &size);
+			if (cap < sz) {
+				CHECK(error == EBADMSG);
+				CHECK(found == 0xdeadbeef &&
+				    size == 0xdeadbeef);
+			} else {
+				CHECK(error == 0 && found == k && size == sz &&
+				    memcmp(buf, want, sz) == 0);
+			}
+			for (size = cap; size < sizeof(buf); size++)
+				CHECK(buf[size] == 0xA5);
+		}
+	}
+	/* The plain calls keep their meaning: the maximum record size. */
+	memset(buf, 0, sizeof(buf));
+	CHECK(vibefs_bt_find(&f.t, 2, VIBEFS_BT_EXACT, &found, buf, &size) ==
+	    0 && size == 90);
+	if (iroot)
+		CHECK(vibefs_bt_lookup_iroot(&c, f.t.bt_iroot, 2, &found, buf,
+		    &size) == 0 && size == 90);
+	/* The plain calls take a record of the maximum size whole. */
+	CHECK(f.n == 301 && f.m[300].key == 1000 && f.m[300].size == RECMAX);
+	fill(want, 1000, f.m[300].gen, RECMAX);
+	memset(buf, 0xA5, sizeof(buf));
+	size = 0;
+	CHECK(vibefs_bt_find(&f.t, 1000, VIBEFS_BT_EXACT, &found, buf,
+	    &size) == 0 && found == 1000 && size == RECMAX &&
+	    memcmp(buf, want, RECMAX) == 0);
+	if (iroot) {
+		memset(buf, 0xA5, sizeof(buf));
+		size = 0;
+		found = 0;
+		CHECK(vibefs_bt_lookup_iroot(&c, f.t.bt_iroot, 1000, &found,
+		    buf, &size) == 0 && found == 1000 && size == RECMAX &&
+		    memcmp(buf, want, RECMAX) == 0);
+	}
+	drain(&f);
+	fx_free(&f);
+}
+
 int
 main(void)
 {
@@ -1016,6 +1115,8 @@ main(void)
 	test_height(1);
 	test_height(0);
 	test_enospc_full();
+	test_cap(1);
+	test_cap(0);
 	test_rebalance(1);
 	test_rebalance(0);
 	test_random("random inode, 8 per node", 1, 8, 4, 0, 3);

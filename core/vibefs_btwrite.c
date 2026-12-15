@@ -952,15 +952,15 @@ out:
 }
 
 int
-vibefs_bt_find(struct vibefs_bt_tree *t, uint64_t key, int how,
-    uint64_t *found, void *rec, unsigned *size)
+vibefs_bt_find_cap(struct vibefs_bt_tree *t, uint64_t key, int how,
+    uint64_t *found, void *rec, unsigned cap, unsigned *size)
 {
 	struct vibefs_ino_btroot *r = t->bt_iroot;
 	struct vibefs_bt_ctx c;
 	struct vibefs_bt_node *n;
 	const char *why;
 	vibefs_baddr_t addr;
-	unsigned cnt, lvl, pos;
+	unsigned cnt, lvl, pos, sz;
 	int error, level;
 
 	if (how != VIBEFS_BT_EXACT && how != VIBEFS_BT_FLOOR)
@@ -1007,14 +1007,27 @@ vibefs_bt_find(struct vibefs_bt_tree *t, uint64_t key, int how,
 			}
 			pos--;
 		}
+		sz = vibefs_le16_get(&n->bt_u.items[pos].it_size);
+		if (sz > cap) {
+			error = EBADMSG;
+			break;
+		}
 		*found = item_key(n, pos);
-		*size = vibefs_le16_get(&n->bt_u.items[pos].it_size);
+		*size = sz;
 		memcpy(rec, (const uint8_t *)n +
-		    vibefs_le16_get(&n->bt_u.items[pos].it_off), *size);
+		    vibefs_le16_get(&n->bt_u.items[pos].it_off), sz);
 		break;
 	}
 	vibefs_os_free(n, sizeof(*n));
 	return error;
+}
+
+int
+vibefs_bt_find(struct vibefs_bt_tree *t, uint64_t key, int how,
+    uint64_t *found, void *rec, unsigned *size)
+{
+	return vibefs_bt_find_cap(t, key, how, found, rec,
+	    VIBEFS_BT_RECORD_MAX, size);
 }
 
 struct iter {

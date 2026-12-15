@@ -567,6 +567,48 @@ damaged_tree(void)
 	img_close();
 }
 
+/*
+ * An allocation that fails inside the check is an error of the check, never
+ * a clean report: with a leak in the image, every point of failure ends in
+ * ENOMEM or in the report of the leak (the bitmap pass used to skip the
+ * region it could not read and say nothing).
+ */
+static void
+check_nomem(void)
+{
+	struct vibefs_fs *fs;
+	char msg[256];
+	unsigned n, enomem = 0;
+	long k;
+	int error, fired;
+
+	img_small();
+	bitmap_edit(1000, 4, 1);
+	CHECK(vibefs_fs_open(im.dev, (unsigned)im.n, &fs, msg, sizeof(msg)) ==
+	    0);
+	for (k = 0; k < 4000; k++) {
+		nreports = 0;
+		reports[0] = '\0';
+		n = 0;
+		vibefs_user_alloc_fail_after = k;
+		error = vibefs_check(fs, report, NULL, &n);
+		fired = vibefs_user_alloc_fail_after == -1;
+		vibefs_user_alloc_fail_after = -1;
+		if (!fired) {
+			/* Past the last allocation: the whole check ran. */
+			CHECK(error == 0 && n > 0);
+			break;
+		}
+		CHECK(error == ENOMEM || (error == 0 && n > 0 &&
+		    found("marked in use but used by nothing")));
+		if (error == ENOMEM)
+			enomem++;
+	}
+	CHECK(k < 4000 && enomem > 0);
+	vibefs_fs_close(fs);
+	img_close();
+}
+
 /* Damage to the file system structures. */
 static void
 damaged_fs(void)
@@ -745,6 +787,7 @@ main(void)
 	populated();
 	damaged_tree();
 	damaged_fs();
+	check_nomem();
 	random_damage();
 	return TEST_DONE("test_check");
 }
