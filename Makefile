@@ -43,6 +43,13 @@
 #                         which needs no FUSE); build/ and build-san/
 #   make CC=clang test    pick the compiler
 #   make clean
+#   make test-rump        NetBSD only, as root: runs tests/netbsd/test_rump_vibefs.sh
+#                         with the rump_vibefs that os/netbsd built (RUMP_VIBEFS=
+#                         path and LIBVIBEFSDIR=dir of librumpfs_vibefs), then the
+#                         cases of tests/fs/vfs of NetBSD (ATF, in ATFDIR, from
+#                         /usr/src/tests) for access as other users, full disks and
+#                         races; fails where it cannot run; separate from make test,
+#                         which needs no rump
 #
 # On NetBSD, where make is BSD make and the base compiler is gcc:
 #   make test-all MAKES="make gmake"     (gmake and clang from pkgsrc)
@@ -50,6 +57,11 @@
 #
 
 BUILD=		build
+# Used by test-rump only (NetBSD): where the BSD build of os/netbsd put them.
+RUMP_VIBEFS=	os/netbsd/rump_vibefs/rump_vibefs
+LIBVIBEFSDIR=	os/netbsd/librumpfs_vibefs
+# Where test-rump builds and runs the ATF cases of the file system tests.
+ATFDIR=		/tmp/vibefs-atf
 SAN=
 # Run after each link; the sanitizer build marks programs for NetBSD.
 SANMARK=	:
@@ -321,6 +333,16 @@ check: $(TOOL_PROGS) $(TEST_PROGS) $(TEST_HELPERS)
 		sh $$t $(BUILD) || { echo "FAIL: $$t $(BUILD)"; exit 1; }; \
 	done
 
+# The rump driver (needs the BSD build of os/netbsd, see os/netbsd/README.md).
+test-rump: $(TOOL_PROGS)
+	@LD_LIBRARY_PATH=$(LIBVIBEFSDIR) sh tests/netbsd/test_rump_vibefs.sh \
+	    $(BUILD) $(RUMP_VIBEFS) || { echo "FAIL: test_rump_vibefs.sh"; exit 1; }
+	@d=$(ATFDIR); top=`pwd`; \
+	sh tests/netbsd/build_atf_vfs.sh $$d $$top/$(LIBVIBEFSDIR) || \
+	    { echo "FAIL: build_atf_vfs.sh"; exit 1; }; \
+	LD_LIBRARY_PATH=$$top/$(LIBVIBEFSDIR) VIBEFS_NEWFS=$$top/$(BUILD)/newfs_vibefs \
+	    sh tests/netbsd/run_atf_vfs.sh $$d || { echo "FAIL: run_atf_vfs.sh"; exit 1; }
+
 test:
 	$(MAKE) BUILD=build check
 	$(MAKE) BUILD=build-san SAN="$(SANFLAGS)" SANMARK="sh tests/sanmark.sh" \
@@ -341,4 +363,4 @@ test-all:
 clean:
 	rm -rf build build-san
 
-.PHONY: all check test test-all clean fuse fuse-check test-fuse
+.PHONY: all check test test-all clean fuse fuse-check test-fuse test-rump
