@@ -65,3 +65,17 @@ test-rump` roda o script e depois a bateria ATF.
   um por vez, e conta. Os `t_rwtoro` falham por desenho (o driver não troca
   leitura e escrita por só leitura numa montagem) e são contados à parte, como
   falha esperada (`VFSTEST_XFAIL`); qualquer outra falha dá status 1.
+- `tests/netbsd/test_kmod_vibefs.sh BUILD KMOD MOUNT_VIBEFS` (ou `make
+  test-kmod`): o módulo do kernel de verdade, como root; um defeito do módulo
+  pode parar a máquina. Quatro ciclos de `modload` e `modunload` com o
+  `sysctl vfs.vibefs` conferido, `modunload` recusado com montagem, imagem pelo
+  `vnd`, só leitura, 25 montagens em laço, a bateria de `test_rump_vibefs.sh`
+  em modo nativo (`VIBEFS_NATIVE=mount_vibefs`, cada imagem num `vnd`),
+  `fsx_vibefs.c` (aleatório contra um modelo: `read`, `write`, `truncate`,
+  `mmap` com e sem `msync`, `fsync`, reabrir, `fallocate`) em paralelo e longo,
+  `cp -R`, `diff -r`, `tar`, `mv` e `rm` em paralelo, `vibefsdebug check`,
+  remontagem com o mesmo `md5`, e os contadores em zero depois de desmontar
+  e antes do `modunload` (vazamento).
+- `tests/netbsd/check_kmod_stack.sh [CADEIA [QUADRO]]` e `stackdepth.awk`:
+  compila o módulo com `-fcallgraph-info=su` e falha se um quadro passa de
+  2048 bytes ou a cadeia estática mais funda passa de 4608.
