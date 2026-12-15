@@ -1364,6 +1364,65 @@ test_formats(void)
 	timg_close(&ti);
 }
 
+/*
+ * Memory that runs out in the middle of the move of the 13 extents of the
+ * inode into a tree (and anywhere else in the write that makes the
+ * fourteenth): the write says ENOMEM and the file is as it was, or it
+ * succeeds; the file system checks clean either way. Every allocation of
+ * the write is tried as the one that fails.
+ */
+static void
+test_formats_nomem(void)
+{
+	struct vibefs_mount *m;
+	struct vibefs_ic *ic;
+	struct model mo;
+	uint8_t buf[4096];
+	size_t done;
+	unsigned i, failed = 0;
+	long k;
+	int error = ENOMEM;
+
+	timg_make(&ti, "ino-nomem", 1, 600 * MIB, 0);
+	CHECK(mnt(0, &m) == 0);
+	if (m == NULL) {
+		timg_close(&ti);
+		return;
+	}
+	mo_init(&mo, 32 * MIB);
+	ic = mkf(m);
+	link_root(m, "f", ic);
+	for (i = 0; i < 13; i++)
+		do_write(ic, &mo, (uint64_t)i * 8192, 4096, 10 + i);
+	CHECK(fmt_of(ic) == VIBEFS_IFMT_EXTENTS && blocks_of(ic) == 13);
+	fill(buf, sizeof(buf), 77);
+	for (k = 0; k < 200 && error == ENOMEM; k++) {
+		done = 0;
+		vibefs_user_alloc_fail_after = k;
+		error = vibefs_ic_write(ic, 13 * 8192, buf, sizeof(buf), &done);
+		vibefs_user_alloc_fail_after = -1;
+		if (error == ENOMEM) {
+			failed++;
+			CHECK(done == 0);
+			CHECK(matches(ic, &mo) &&
+			    fmt_of(ic) == VIBEFS_IFMT_EXTENTS &&
+			    blocks_of(ic) == 13);
+		}
+	}
+	/* The write got through once the failure was past its allocations. */
+	CHECK(error == 0 && done == sizeof(buf));
+	CHECK(failed > 0);
+	if (error == 0)
+		mo_write(&mo, 13 * 8192, buf, sizeof(buf));
+	CHECK(matches(ic, &mo) && fmt_of(ic) == VIBEFS_IFMT_EXTTREE &&
+	    blocks_of(ic) == 15);
+	CHECK(vibefs_ic_put(ic) == 0);
+	CHECK(vibefs_unmount(m) == 0);
+	CHECK(fs_problems() == 0);
+	free(mo.d);
+	timg_close(&ti);
+}
+
 /* Blocks written one after the other, or from the end, are one extent. */
 static void
 test_coalesce(void)
@@ -2394,6 +2453,124 @@ test_damage(void)
 	CHECK(dmg_case(6, 0, 1) > 0 && said("extent beyond the largest "
 	    "file"));
 	CHECK(dmg_case(7, 0, 1) > 0 && said("nlink 2, named by 1 entries"));
+}
+
+/*
+ * A record of the extent tree that is longer than an extent, behind good
+ * checksums (a damaged or hostile disk). The readers copy a record into
+ * a variable of the size of an extent: they must refuse the longer one
+ * with EBADMSG and never copy it (under ASan a copy of the whole record
+ * is a stack overflow, so the cap given to the tree is tested for real,
+ * in vibefs_fs_bmap and in the extent lookup of the file code).
+ */
+#define LONG_EXTRA	40
+
+static void
+patch_long_record(struct vibefs_fs *fs, uint8_t *blk, uint64_t *keyp)
+{
+	struct vibefs_bt_node *n = (struct vibefs_bt_node *)(void *)blk;
+	struct vibefs_hdr_btree *hn =
+	    (struct vibefs_hdr_btree *)n->bt_hdr.h_specific;
+	unsigned i, nitems = vibefs_le16_get(&hn->hn_nitems), pick = 0;
+	unsigned off, size, lo = VIBEFS_META_SIZE;
+
+	/* The record at the lowest address: it can grow down into the gap. */
+	for (i = 0; i < nitems; i++) {
+		off = vibefs_le16_get(&n->bt_u.items[i].it_off);
+		if (off < lo) {
+			lo = off;
+			pick = i;
+		}
+	}
+	size = vibefs_le16_get(&n->bt_u.items[pick].it_size);
+	CHECK(vibefs_le16_get(&n->bt_hdr.h_level) == 0 && nitems > 1);
+	CHECK(vibefs_le16_get(&hn->hn_data_start) >= LONG_EXTRA +
+	    VIBEFS_HDR_SIZE + nitems * sizeof(struct vibefs_bt_item));
+	vibefs_le16_set(&n->bt_u.items[pick].it_off, lo - LONG_EXTRA);
+	vibefs_le16_set(&n->bt_u.items[pick].it_size, size + LONG_EXTRA);
+	vibefs_le16_set(&hn->hn_data_start, lo - LONG_EXTRA);
+	*keyp = vibefs_le64_get(&n->bt_u.items[pick].it_key);
+	vibefs_hdr_seal(blk, fs->fs_seed);
+}
+
+static void
+test_long_record(void)
+{
+	struct vibefs_mount *m;
+	struct vibefs_ic *ic;
+	struct vibefs_fs *fs;
+	struct vibefs_inode di;
+	struct model mo;
+	vibefs_ino_t ino;
+	vibefs_baddr_t leaf, a;
+	uint8_t *blk, buf[BS];
+	uint64_t key = 0, pos;
+	size_t done;
+	unsigned i, nbad = 0;
+	int chk, error;
+
+	timg_make(&ti, "ino-longrec", 1, 600 * MIB, 0);
+	CHECK(mnt(0, &m) == 0);
+	if (m == NULL) {
+		timg_close(&ti);
+		return;
+	}
+	mo_init(&mo, 32 * MIB);
+	ic = mkf(m);
+	ino = vibefs_ic_ino(ic);
+	link_root(m, "f", ic);
+	for (i = 0; i < 30; i++)
+		do_write(ic, &mo, (uint64_t)i * 8192, 4096, 10 + i);
+	CHECK(fmt_of(ic) == VIBEFS_IFMT_EXTTREE);
+	settle(m);
+	CHECK(vibefs_ic_put(ic) == 0);
+	CHECK(vibefs_unmount(m) == 0);
+	CHECK(fs_problems() == 0);
+
+	blk = malloc(BS);
+	fs = fs_open();
+	CHECK(blk != NULL && fs != NULL);
+	if (blk == NULL || fs == NULL) {
+		free(blk);
+		if (fs != NULL)
+			vibefs_fs_close(fs);
+		free(mo.d);
+		timg_close(&ti);
+		return;
+	}
+	CHECK(vibefs_fs_read_inode(fs, ino, &di, &chk) == 0 &&
+	    chk == VIBEFS_CHK_OK);
+	CHECK(vibefs_le16_get(&di.i_u.root.ir_level) == 1 &&
+	    vibefs_le16_get(&di.i_u.root.ir_count) == 1);
+	leaf = vibefs_le64_get(&di.i_u.root.ir_ptrs[0].p_child);
+	CHECK(vibefs_fs_read(fs, leaf, blk) == 0);
+	patch_long_record(fs, blk, &key);
+	CHECK(vibefs_fs_write(fs, leaf, blk) == 0);
+	CHECK(vibefs_fs_flush(fs) == 0);
+	/* bmap (the cap of the lookup in the inode root). */
+	CHECK(vibefs_fs_bmap(fs, &di, key, &a, NULL) == EBADMSG);
+	/* A record of the right size beside it is read as before. */
+	CHECK(vibefs_fs_bmap(fs, &di, key == 0 ? 2 : 0, &a, NULL) == 0);
+	vibefs_fs_close(fs);
+	free(blk);
+
+	/* The file code (the floor lookup of the extent map). */
+	CHECK(mnt(0, &m) == 0);
+	if (m != NULL) {
+		CHECK(vibefs_ic_get(m->mnt_ictx, ino, &ic) == 0);
+		for (pos = 0; pos < mo.size; pos += BS) {
+			error = vibefs_ic_read(ic, pos, buf, BS, &done);
+			if (error != 0) {
+				CHECK(error == EBADMSG);
+				nbad++;
+			}
+		}
+		CHECK(nbad > 0);
+		CHECK(vibefs_ic_put(ic) == 0);
+		CHECK(vibefs_unmount(m) == 0);
+	}
+	free(mo.d);
+	timg_close(&ti);
 }
 
 /* What the check accepts: unwritten blocks past the end, and orphans. */
@@ -3644,6 +3821,7 @@ main(void)
 	test_readonly_orphan();
 	test_inline();
 	test_formats();
+	test_formats_nomem();
 	test_coalesce();
 	test_bigtree();
 	test_unwritten();
@@ -3654,6 +3832,7 @@ main(void)
 	test_enospc();
 	test_eio();
 	test_damage();
+	test_long_record();
 	test_check_ok();
 	test_check_orphans();
 	test_model();

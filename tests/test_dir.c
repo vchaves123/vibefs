@@ -517,6 +517,11 @@ test_root(void)
 	CHECK(a.ia_nlink == 2 && a.ia_parent == a.ia_ino);
 	CHECK(a.ia_format == VIBEFS_IFMT_DIRINLINE && a.ia_blocks == 0);
 	CHECK(vibefs_dir_root(m->mnt_ictx, 1, &r2) == ENOENT && r2 == NULL);
+	/* The scratch of the lookup comes from the heap: ENOMEM, no root. */
+	vibefs_user_alloc_fail_after = 0;
+	CHECK(vibefs_dir_root(m->mnt_ictx, 0, &r2) == ENOMEM && r2 == NULL);
+	CHECK(vibefs_user_alloc_fail_after == -1);
+	vibefs_user_alloc_fail_after = -1;
 	/* Empty: only . and .. */
 	CHECK(list_dir(root, 0, &l) == 0);
 	CHECK(l.n == 2 && strcmp(l.e[0].name, ".") == 0 &&

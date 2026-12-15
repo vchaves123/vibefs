@@ -113,6 +113,16 @@ int	vibefs_bt_lookup_iroot(const struct vibefs_bt_ctx *c,
 	    void *rec, unsigned *size);
 
 /*
+ * The same for a caller that knows how big the record is: rec has room for
+ * cap bytes only, and a longer record is EBADMSG (the stack of the kernel
+ * is small: a caller with a fixed-size record does not make a buffer of
+ * VIBEFS_BT_RECORD_MAX bytes).
+ */
+int	vibefs_bt_lookup_iroot_cap(const struct vibefs_bt_ctx *c,
+	    const struct vibefs_ino_btroot *r, uint64_t key, uint64_t *found,
+	    void *rec, unsigned cap, unsigned *size);
+
+/*
  * Write side (vibefs_btwrite.c).
  *
  * The tree does not know the cache or the allocator: it reads, writes,
@@ -172,6 +182,10 @@ int	vibefs_bt_delete(struct vibefs_bt_tree *t, uint64_t key); /* ENOENT */
 #define VIBEFS_BT_FLOOR	1
 int	vibefs_bt_find(struct vibefs_bt_tree *t, uint64_t key, int how,
 	    uint64_t *found, void *rec, unsigned *size);
+
+/* As vibefs_bt_find, with room for cap bytes: a longer record is EBADMSG. */
+int	vibefs_bt_find_cap(struct vibefs_bt_tree *t, uint64_t key, int how,
+	    uint64_t *found, void *rec, unsigned cap, unsigned *size);
 
 /*
  * Calls fn for every record with key >= start, in key order, until fn

@@ -509,7 +509,7 @@ cmd_summary(struct vibefs_fs *fs)
 	const struct vibefs_fs_disk *fd;
 	uint64_t total = 0, freeb = 0;
 	uint32_t r, i, nact = 0;
-	int chk, bad = 0;
+	int error, chk, bad = 0;
 	char buf[VIBEFS_UUID_TEXT_LEN + 1];
 
 	pr_text("name", sb->sb_name, sizeof(sb->sb_name));
@@ -543,9 +543,14 @@ cmd_summary(struct vibefs_fs *fs)
 		nact++;
 		total += vibefs_le32_get(&e->rm_size);
 		fd = &fs->fs_disks[vibefs_le32_get(&e->rm_dev)];
-		if (vibefs_region_img_read(&ri, fd->fd_dev, fd->fd_part_off +
+		error = vibefs_region_img_read(&ri, fd->fd_dev, fd->fd_part_off +
 		    vibefs_le64_get(&e->rm_pos) * VIBEFS_META_SIZE, r,
-		    fs->fs_full, &fs->fs_meta, &chk) != 0) {
+		    fs->fs_full, &fs->fs_meta, &chk);
+		if (error == ENOMEM) {
+			fprintf(stderr, PROG ": out of memory\n");
+			return EX_FAIL;
+		}
+		if (error != 0) {
 			bad++;
 			continue;
 		}
@@ -571,7 +576,7 @@ cmd_regions(struct vibefs_fs *fs)
 	struct vibefs_region_img ri;
 	const struct vibefs_fs_disk *fd;
 	uint32_t r, dev;
-	int chk;
+	int error, chk;
 
 	printf("regions: %u\n", fs->fs_nregions);
 	for (r = 0; r < fs->fs_nregions; r++) {
@@ -590,9 +595,14 @@ cmd_regions(struct vibefs_fs *fs)
 			continue;
 		}
 		fd = &fs->fs_disks[dev];
-		if (vibefs_region_img_read(&ri, fd->fd_dev, fd->fd_part_off +
+		error = vibefs_region_img_read(&ri, fd->fd_dev, fd->fd_part_off +
 		    vibefs_le64_get(&e->rm_pos) * VIBEFS_META_SIZE, r,
-		    fs->fs_full, &fs->fs_meta, &chk) != 0) {
+		    fs->fs_full, &fs->fs_meta, &chk);
+		if (error == ENOMEM) {
+			fprintf(stderr, PROG ": out of memory\n");
+			return EX_FAIL;
+		}
+		if (error != 0) {
 			printf(" header=unreadable\n");
 			continue;
 		}

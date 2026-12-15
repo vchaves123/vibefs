@@ -304,18 +304,17 @@ static int
 tree_floor(struct fop *fo, uint64_t fb, struct ext *e)
 {
 	struct vibefs_extent d;
-	uint8_t rec[VIBEFS_BT_RECORD_MAX];
 	uint64_t key;
 	unsigned size;
 	int error;
 
-	error = vibefs_bt_find(&fo->fo_t, fb, VIBEFS_BT_FLOOR, &key, rec,
-	    &size);
+	/* A record of another size is a damaged tree (the cap says too long). */
+	error = vibefs_bt_find_cap(&fo->fo_t, fb, VIBEFS_BT_FLOOR, &key, &d,
+	    sizeof(d), &size);
 	if (error != 0)
 		return error;
 	if (size != sizeof(d))
 		return EBADMSG;
-	memcpy(&d, rec, sizeof(d));
 	ext_get(&d, e);
 	if (e->off != key)
 		return EBADMSG;
@@ -505,24 +504,31 @@ static int
 em_to_tree(struct fop *fo)
 {
 	struct vibefs_ic *ic = fo->fo_ic;
-	struct vibefs_inode saved;
-	struct vibefs_extent d[VIBEFS_INO_EXTENTS_MAX];
+	/* The copies are on the heap: the stack of the kernel is small. */
+	struct save {
+		struct vibefs_inode saved;
+		struct vibefs_extent d[VIBEFS_INO_EXTENTS_MAX];
+	} *sv;
 	unsigned n = arr_count(ic), i;
 	uint64_t off;
 	int error = 0;
 
-	memcpy(&saved, &ic->ic_di, sizeof(saved));
-	memcpy(d, ic->ic_di.i_u.ext.ie_ext, sizeof(d));
+	sv = vibefs_os_alloc(sizeof(*sv));
+	if (sv == NULL)
+		return ENOMEM;
+	memcpy(&sv->saved, &ic->ic_di, sizeof(sv->saved));
+	memcpy(sv->d, ic->ic_di.i_u.ext.ie_ext, sizeof(sv->d));
 	memset(&ic->ic_di.i_u, 0, sizeof(ic->ic_di.i_u));
 	ic->ic_di.i_format = VIBEFS_IFMT_EXTTREE;
 	vibefs_le16_set(&ic->ic_di.i_u.root.ir_level, 1);
 	fo->fo_nnew = 0;
 	for (i = 0; i < n && error == 0; i++) {
-		off = vibefs_le64_get(&d[i].e_off);
-		error = vibefs_bt_insert(&fo->fo_t, off, &d[i], sizeof(d[i]));
+		off = vibefs_le64_get(&sv->d[i].e_off);
+		error = vibefs_bt_insert(&fo->fo_t, off, &sv->d[i],
+		    sizeof(sv->d[i]));
 	}
 	if (error != 0) {
-		memcpy(&ic->ic_di, &saved, sizeof(saved));
+		memcpy(&ic->ic_di, &sv->saved, sizeof(sv->saved));
 		/* Everything the tree took here was ours; give it back. */
 		fo->fo_st.cs_nheld = 0;
 		for (i = 0; i < fo->fo_nnew; i++) {
@@ -532,6 +538,7 @@ em_to_tree(struct fop *fo)
 		}
 		fo->fo_nnew = 0;
 	}
+	vibefs_os_free(sv, sizeof(*sv));
 	return error;
 }
 

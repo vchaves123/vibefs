@@ -1824,6 +1824,8 @@ vibefs_mount_grow(struct vibefs_mount *m, const struct vibefs_grow_args *a,
 	int error, locked = 0, undo = 0, crit_moved = 0;
 
 	memset(&gs, 0, sizeof(gs));
+	/* The early exits below reach grow_plan_free() before the plan. */
+	memset(&p, 0, sizeof(p));
 	if (res != NULL)
 		memset(res, 0, sizeof(*res));
 	if (m->mnt_rdonly || alloc == NULL) {
