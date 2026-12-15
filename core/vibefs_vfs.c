@@ -95,6 +95,7 @@ vibefs_vfs_fail(struct vibefs_vfs *v, int error)
 		first = 1;
 	}
 	vibefs_mutex_unlock(&v->vv_lock);
+	vibefs_mount_set_failed(v->vv_mnt, error);
 	if (first)
 		vibefs_os_log(VIBEFS_LOG_ERR, "a disk failed (errno %d): the "
 		    "file system is read-only until it is mounted again",
@@ -1278,13 +1279,14 @@ stat_from_headers(struct vibefs_vfs *v, uint64_t *fb, uint64_t *fi)
 {
 	struct vibefs_fs *fs = v->vv_mnt->mnt_fs;
 	struct vibefs_region_hdr *rh;
-	uint32_t r;
+	uint32_t r, size;
+	uint8_t state;
 
 	rh = vibefs_os_alloc(sizeof(*rh));
 	if (rh == NULL)
 		return;
-	for (r = 0; r < fs->fs_nregions; r++) {
-		if (fs->fs_rmap[r].rm_state != VIBEFS_REGION_ACTIVE)
+	for (r = 0; vibefs_fs_region_info(fs, r, &state, &size) == 0; r++) {
+		if (state != VIBEFS_REGION_ACTIVE)
 			continue;
 		if (vibefs_cache_read(v->vv_mnt->mnt_cache, vibefs_baddr(r, 0),
 		    VIBEFS_MAGIC_REGION, rh) != 0)
@@ -1301,12 +1303,13 @@ vibefs_vfs_statvfs(struct vibefs_vfs *v, struct vibefs_vstat *s)
 	struct vibefs_fs *fs = v->vv_mnt->mnt_fs;
 	struct vibefs_alloc_stats st;
 	uint64_t total = 0, fb = 0, fi = 0, room;
-	uint32_t r;
+	uint32_t r, size;
+	uint8_t state;
 
 	memset(s, 0, sizeof(*s));
-	for (r = 0; r < fs->fs_nregions; r++)
-		if (fs->fs_rmap[r].rm_state == VIBEFS_REGION_ACTIVE)
-			total += vibefs_le32_get(&fs->fs_rmap[r].rm_size);
+	for (r = 0; vibefs_fs_region_info(fs, r, &state, &size) == 0; r++)
+		if (state == VIBEFS_REGION_ACTIVE)
+			total += size;
 	if (v->vv_mnt->mnt_alloc != NULL) {
 		vibefs_alloc_get_stats(v->vv_mnt->mnt_alloc, &st);
 		fb = st.as_free_blocks;

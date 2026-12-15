@@ -73,6 +73,7 @@
 #include <stdint.h>
 
 #include "vibefs_format.h"
+#include "vibefs_os.h"
 
 struct vibefs_fs;
 
@@ -103,8 +104,22 @@ struct vibefs_crit_file {
 #define VIBEFS_CRIT_K_RMAP	1
 #define VIBEFS_CRIT_K_DEVS	2
 
-/* Where the copy is and what it covers; part of struct vibefs_fs. */
+/*
+ * Where the copy is and what it covers; part of struct vibefs_fs.
+ *
+ * cr_lock guards the description (everything but the lock itself) against
+ * the grow of a mounted file system, which replaces it (vibefs_crit_install).
+ * vibefs_crit_read, vibefs_crit_write and vibefs_crit_look hold it shared
+ * for the whole operation, I/O included, so a grow that takes it exclusive
+ * waits for the writes in flight and every later one sees the new area. Order:
+ * after the locks of the cache, before fs_topo (the I/O inside takes that).
+ * The functions that walk the description for the tools (vibefs_crit_get,
+ * vibefs_crit_count, vibefs_crit_repair) do not lock: they run with the file
+ * system closed to writers (a tool, or the mount before the cache starts).
+ */
 struct vibefs_crit {
+	vibefs_rwlock_t	cr_lock;
+	int		cr_lock_on;	/* the lock exists */
 	int		cr_on;		/* set once the description is valid */
 	uint32_t	cr_dev;		/* disk of the area */
 	uint64_t	cr_pos;		/* its first block on that disk */
@@ -164,6 +179,19 @@ struct vibefs_crit_repair {
  * damaged in both copies.
  */
 int	vibefs_crit_init(struct vibefs_fs *fs, char *msg, size_t msglen);
+/* Destroys the lock; the file system is going away. */
+void	vibefs_crit_destroy(struct vibefs_fs *fs);
+/*
+ * Replaces the description (area and files) by *nc, as the grow of a
+ * mounted file system does once the new area is written. The lock of nc is
+ * ignored. A write of a critical block that began before it finishes with
+ * the old area; the next one uses the new. If rp is not NULL, the copies are
+ * made equal to the originals (as vibefs_crit_repair) before any writer
+ * can come in, so a write that raced with the copying of the area is not
+ * lost; the result is the one of vibefs_crit_repair.
+ */
+int	vibefs_crit_install(struct vibefs_fs *fs, const struct vibefs_crit *nc,
+	    struct vibefs_crit_repair *rp);
 
 /* Number of critical blocks (the area has as many), 0 if not described. */
 uint32_t vibefs_crit_count(const struct vibefs_fs *fs);

@@ -42,7 +42,10 @@
  * supports none); read-write with an ro_compat feature; read-write
  * after an unclean stop, unless forced; read-write while the heartbeat
  * of another mount still moves (MULTIHOST, dirty labels), unless
- * forced; a missing disk, unless degraded, which is read-only.
+ * forced; a missing disk, unless degraded, which is read-only; a set whose
+ * labels say that a recreate (vibefsctl) was interrupted; disks with
+ * different freeze marks; read-write with a freeze mark (a snapshot copy:
+ * vibefsctl recreate makes it a file system of its own).
  */
 
 #ifndef VIBEFS_MOUNT_H
@@ -80,6 +83,20 @@ struct vibefs_mount {
 	struct vibefs_alloc *mnt_alloc;		/* read-write only */
 	struct vibefs_ictx *mnt_ictx;		/* inodes and file data */
 	int		mnt_rdonly;
+	/*
+	 * The first errno of a failure the layer above reported
+	 * (vibefs_mount_set_failed); 0 if none. A leaf lock of its own.
+	 * Once set the file system is read-only until it is mounted again,
+	 * and the grow refuses.
+	 */
+	vibefs_mutex_t	mnt_fail_lock;
+	int		mnt_failed;
+
+	/*
+	 * Serializes the grow of this mount (vibefs_ctl.h). The outermost lock
+	 * of that operation: taken before mnt_label_lock and every other lock.
+	 */
+	vibefs_mutex_t	mnt_grow_lock;
 
 	/* Private. */
 	vibefs_mutex_t	mnt_label_lock;
@@ -96,6 +113,32 @@ struct vibefs_mount {
 };
 
 void	vibefs_mount_defaults(struct vibefs_mount_args *a);
+
+/*
+ * Records that the file system failed at run time (a disk went away: the
+ * VFS calls it from vibefs_vfs_fail), keeping the first errno; and asks
+ * for it, 0 if none. Safe from any thread; the lock is a leaf.
+ */
+void	vibefs_mount_set_failed(struct vibefs_mount *m, int error);
+int	vibefs_mount_failed(struct vibefs_mount *m);
+
+/*
+ * For vibefs_ctl: rewrite the labels of every disk (primary on all, flush,
+ * backup on all, flush) from the superblock and the member list in memory,
+ * one generation up, with the given state (VIBEFS_SB_*). The label lock
+ * must be held around the changes to those and the call; it is held
+ * for the whole of a vibefs_mount_labels_write.
+ */
+void	vibefs_mount_label_lock(struct vibefs_mount *m);
+void	vibefs_mount_label_unlock(struct vibefs_mount *m);
+int	vibefs_mount_labels_write(struct vibefs_mount *m, uint32_t state);
+/*
+ * Writes the label of disk d (primary, flush, backup, flush) with the
+ * generation vibefs_mount_labels_write will use next, without changing
+ * the superblock in memory: a disk the others list but that has no label
+ * yet must never exist, so the grow gives a new disk its label first.
+ */
+int	vibefs_mount_label_disk(struct vibefs_mount *m, uint32_t d);
 
 /*
  * Mounts the file system on the given devices (any order). Errors:

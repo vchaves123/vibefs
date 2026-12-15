@@ -94,24 +94,64 @@ gpt_hdr_build(struct vibefs_gpt_hdr *h, const struct vibefs_gpt_layout *gl,
 	vibefs_le32_set(&h->gh_crc, vibefs_crc32_ieee(h, GPT_HDR_SIZE));
 }
 
+/* The entry array: one partition of ours, the rest unused (zero). */
+static void
+gpt_entries_build(uint8_t *entries, const struct vibefs_gpt_layout *gl,
+    const vibefs_uuid_t *part_guid, const char *name)
+{
+	const size_t plen = sizeof(VIBEFS_GPT_NAME_PREFIX) - 1;
+	struct vibefs_gpt_entry *ent = (struct vibefs_gpt_entry *)entries;
+	size_t nlen = strlen(name), i;
+
+	memset(entries, 0, VIBEFS_GPT_ENTRIES_BYTES);
+	gpt_type_guid(ent->ge_type);
+	vibefs_uuid_to_gpt(part_guid, ent->ge_guid);
+	vibefs_le64_set(&ent->ge_lba_first, gl->gl_part_first);
+	vibefs_le64_set(&ent->ge_lba_last, gl->gl_part_last);
+	vibefs_le64_set(&ent->ge_attrs, 0);
+	for (i = 0; i < plen + nlen; i++)
+		vibefs_le16_set(&ent->ge_name[i], (uint8_t)(i < plen ?
+		    VIBEFS_GPT_NAME_PREFIX[i] : name[i - plen]));
+}
+
+int
+vibefs_gpt_entries_match(const uint8_t *entries,
+    const struct vibefs_gpt_layout *gl, const char *name)
+{
+	const struct vibefs_gpt_entry *ent = (const struct vibefs_gpt_entry *)
+	    entries;
+	vibefs_uuid_t guid;
+	uint8_t *want;
+	int same;
+
+	if (sizeof(VIBEFS_GPT_NAME_PREFIX) - 1 + strlen(name) >
+	    VIBEFS_GPT_NAME_CHARS)
+		return 0;
+	want = vibefs_os_alloc(VIBEFS_GPT_ENTRIES_BYTES);
+	if (want == NULL)
+		return 0;
+	vibefs_uuid_from_gpt(ent->ge_guid, &guid);
+	gpt_entries_build(want, gl, &guid, name);
+	same = memcmp(want, entries, VIBEFS_GPT_ENTRIES_BYTES) == 0;
+	vibefs_os_free(want, VIBEFS_GPT_ENTRIES_BYTES);
+	return same;
+}
+
 int
 vibefs_gpt_write(struct vibefs_dev *dev, const struct vibefs_gpt_layout *gl,
     const vibefs_uuid_t *disk_guid, const vibefs_uuid_t *part_guid,
     const char *name)
 {
-	const size_t plen = sizeof(VIBEFS_GPT_NAME_PREFIX) - 1;
 	const uint32_t sector = gl->gl_sector;
 	const uint64_t last = gl->gl_sectors - 1;
-	struct vibefs_gpt_entry *ent;
 	struct vibefs_mbr *mbr;
 	uint8_t *entries, *sbuf, dguid[16];
 	uint32_t entries_crc;
 	uint64_t count;
-	size_t nlen, i;
 	int error;
 
-	nlen = strlen(name);
-	if (plen + nlen > VIBEFS_GPT_NAME_CHARS)
+	if (sizeof(VIBEFS_GPT_NAME_PREFIX) - 1 + strlen(name) >
+	    VIBEFS_GPT_NAME_CHARS)
 		return EINVAL;
 	entries = vibefs_os_alloc(VIBEFS_GPT_ENTRIES_BYTES);
 	sbuf = vibefs_os_alloc(sector);
@@ -121,15 +161,7 @@ vibefs_gpt_write(struct vibefs_dev *dev, const struct vibefs_gpt_layout *gl,
 	}
 
 	/* The entry array: one partition, the rest unused (zero). */
-	ent = (struct vibefs_gpt_entry *)entries;
-	gpt_type_guid(ent->ge_type);
-	vibefs_uuid_to_gpt(part_guid, ent->ge_guid);
-	vibefs_le64_set(&ent->ge_lba_first, gl->gl_part_first);
-	vibefs_le64_set(&ent->ge_lba_last, gl->gl_part_last);
-	vibefs_le64_set(&ent->ge_attrs, 0);
-	for (i = 0; i < plen + nlen; i++)
-		vibefs_le16_set(&ent->ge_name[i], (uint8_t)(i < plen ?
-		    VIBEFS_GPT_NAME_PREFIX[i] : name[i - plen]));
+	gpt_entries_build(entries, gl, part_guid, name);
 	entries_crc = vibefs_crc32_ieee(entries, VIBEFS_GPT_ENTRIES_BYTES);
 	vibefs_uuid_to_gpt(disk_guid, dguid);
 
@@ -257,8 +289,19 @@ vibefs_gpt_read(struct vibefs_dev *dev, uint32_t sector, int backup,
 	error = ENXIO;
 	for (i = 0; i < n; i++) {
 		ent = (const struct vibefs_gpt_entry *)(entries + i * entsize);
-		if (memcmp(ent->ge_type, type, 16) != 0)
+		if (memcmp(ent->ge_type, type, 16) != 0) {
+			for (j = 0; j < 16; j++)
+				if (ent->ge_type[j] != 0) {
+					gi->gi_others++;
+					break;
+				}
 			continue;
+		}
+		if (error == 0) {
+			/* a second Vibe FS partition counts as foreign */
+			gi->gi_others++;
+			continue;
+		}
 		gi->gi_index = (unsigned)i;
 		vibefs_uuid_from_gpt(ent->ge_guid, &gi->gi_part_guid);
 		gi->gi_part_first = vibefs_le64_get(&ent->ge_lba_first);
@@ -271,7 +314,6 @@ vibefs_gpt_read(struct vibefs_dev *dev, uint32_t sector, int backup,
 			gi->gi_name[j] = c < 0x80 ? (char)c : '?';
 		}
 		error = 0;
-		break;
 	}
 out:
 	if (entries != NULL)

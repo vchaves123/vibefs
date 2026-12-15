@@ -144,6 +144,20 @@ int	vibefs_alloc_flush(struct vibefs_alloc *a);
 void	vibefs_alloc_get_stats(struct vibefs_alloc *a,
 	    struct vibefs_alloc_stats *s);
 
+/*
+ * Growing a mounted file system (vibefs_ctl.h): the region map of the file
+ * system has already got the new regions (appended; the old ones do not
+ * change). The allocator takes them: their counters come from their
+ * headers and they are active from then on. EINVAL if the free summary
+ * would need more blocks than it has (the caller checks the room before).
+ * ENOMEM leaves everything as it was.
+ *
+ * Locks: a_topo_lock (a leaf, for the table of regions), taken inside
+ * a_sum_lock by the grow; nothing else is new. The order sum, region,
+ * pending, cache locks stands.
+ */
+int	vibefs_alloc_grow(struct vibefs_alloc *a);
+
 /* For a B+ tree store (vibefs_cache_store_init): one metadata block. */
 int	vibefs_alloc_bt_alloc(void *a, vibefs_baddr_t hint,
 	    vibefs_baddr_t *addr);

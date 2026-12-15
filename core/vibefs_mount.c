@@ -30,6 +30,7 @@
 #include "vibefs_meta.h"
 #include "vibefs_mount.h"
 #include "vibefs_os.h"
+#include "vibefs_uuid.h"
 
 /* Features this driver handles; any other is refused (phase 1: none). */
 #define INCOMPAT_SUPPORTED	0ull
@@ -38,10 +39,75 @@
 /* Where the part of a label that belongs to its disk starts. */
 #define SB_DISK_PART		offsetof(struct vibefs_sb, sb_dev_uuid)
 
+/*
+ * Marks in the labels that keep a set from being mounted as it is: a
+ * recreate that did not finish (the identity of the set is in two minds),
+ * disks with different freeze marks (LUNs of different snapshots, or a
+ * copy that is not whole), and, for writing, a freeze mark (a snapshot
+ * copy: vibefsctl recreate makes it a file system of its own).
+ */
+static int
+marks_check(const struct vibefs_fs *fs, int rdonly, char *msg, size_t msglen)
+{
+	const struct vibefs_sb *first = NULL, *s;
+	uint32_t d;
+
+	for (d = 0; d < fs->fs_ndisks; d++) {
+		if (fs->fs_disks[d].fd_dev == NULL)
+			continue;
+		s = &fs->fs_disks[d].fd_sb;
+		if (!vibefs_uuid_is_nil(&s->sb_pending_fs_uuid) ||
+		    !vibefs_uuid_is_nil(&s->sb_pending_dev_uuid)) {
+			snprintf(msg, msglen, "%s: a recreate did not finish: "
+			    "run vibefsctl recreate again",
+			    fs->fs_disks[d].fd_dev->dv_name);
+			return EBUSY;
+		}
+		if (first == NULL)
+			first = s;
+		else if (vibefs_le64_get(&s->sb_freeze_id) !=
+		    vibefs_le64_get(&first->sb_freeze_id)) {
+			snprintf(msg, msglen, "%s: freeze mark differs from "
+			    "the other disks: disks of different snapshots, or "
+			    "a copy that is not whole",
+			    fs->fs_disks[d].fd_dev->dv_name);
+			return EINVAL;
+		}
+	}
+	if (first != NULL && vibefs_le64_get(&first->sb_freeze_id) != 0 &&
+	    !rdonly) {
+		snprintf(msg, msglen, "snapshot copy (frozen mark): mount "
+		    "read-only, or run vibefsctl recreate to make it a file "
+		    "system of its own");
+		return EROFS;
+	}
+	return 0;
+}
+
 void
 vibefs_mount_defaults(struct vibefs_mount_args *a)
 {
 	memset(a, 0, sizeof(*a));
+}
+
+void
+vibefs_mount_set_failed(struct vibefs_mount *m, int error)
+{
+	vibefs_mutex_lock(&m->mnt_fail_lock);
+	if (m->mnt_failed == 0)
+		m->mnt_failed = error != 0 ? error : EIO;
+	vibefs_mutex_unlock(&m->mnt_fail_lock);
+}
+
+int
+vibefs_mount_failed(struct vibefs_mount *m)
+{
+	int e;
+
+	vibefs_mutex_lock(&m->mnt_fail_lock);
+	e = m->mnt_failed;
+	vibefs_mutex_unlock(&m->mnt_fail_lock);
+	return e;
 }
 
 static void
@@ -105,6 +171,60 @@ labels_write(struct vibefs_mount *m, uint32_t state, int mounting)
 		}
 		if (error == 0)
 			error = vibefs_fs_flush(fs);
+	}
+	vibefs_os_free(s, sizeof(*s));
+	return error;
+}
+
+void
+vibefs_mount_label_lock(struct vibefs_mount *m)
+{
+	vibefs_mutex_lock(&m->mnt_label_lock);
+}
+
+void
+vibefs_mount_label_unlock(struct vibefs_mount *m)
+{
+	vibefs_mutex_unlock(&m->mnt_label_lock);
+}
+
+int
+vibefs_mount_labels_write(struct vibefs_mount *m, uint32_t state)
+{
+	return labels_write(m, state, 0);
+}
+
+int
+vibefs_mount_label_disk(struct vibefs_mount *m, uint32_t d)
+{
+	struct vibefs_fs *fs = m->mnt_fs;
+	struct vibefs_fs_disk *fd;
+	struct vibefs_sb *s;
+	int round, error = 0;
+
+	if (d >= fs->fs_ndisks || fs->fs_disks[d].fd_dev == NULL)
+		return EINVAL;
+	fd = &fs->fs_disks[d];
+	s = vibefs_os_alloc(sizeof(*s));
+	if (s == NULL)
+		return ENOMEM;
+	memcpy(s, &fs->fs_sb, SB_DISK_PART);
+	memcpy((uint8_t *)s + SB_DISK_PART,
+	    (const uint8_t *)&fd->fd_sb + SB_DISK_PART,
+	    sizeof(*s) - SB_DISK_PART);
+	/* The generation the next vibefs_mount_labels_write will use. */
+	vibefs_le64_set(&s->sb_hdr.h_version,
+	    vibefs_le64_get(&fs->fs_sb.sb_hdr.h_version) + 1);
+	s->sb_last_host = m->mnt_host;
+	memcpy(s->sb_last_hostname, m->mnt_hostname,
+	    sizeof(s->sb_last_hostname));
+	for (round = 0; round < 2 && error == 0; round++) {
+		error = vibefs_label_write(fd->fd_dev, fd->fd_part_off,
+		    round == 0 ? VIBEFS_LABEL_PRIMARY :
+		    vibefs_label_backup_pos(fd->fd_part_blocks), s,
+		    fs->fs_members, fs->fs_ndisks);
+		if (error == 0)
+			error = vibefs_dev_flush(fd->fd_dev);
 	}
 	vibefs_os_free(s, sizeof(*s));
 	return error;
@@ -270,6 +390,8 @@ mount_free(struct vibefs_mount *m)
 	vibefs_cond_destroy(&m->mnt_hb_cv);
 	vibefs_mutex_destroy(&m->mnt_hb_lock);
 	vibefs_mutex_destroy(&m->mnt_label_lock);
+	vibefs_mutex_destroy(&m->mnt_grow_lock);
+	vibefs_mutex_destroy(&m->mnt_fail_lock);
 	vibefs_os_free(m, sizeof(*m));
 }
 
@@ -316,6 +438,8 @@ vibefs_mount(struct vibefs_dev *const *devs, unsigned ndevs,
 	}
 	vibefs_mutex_init(&m->mnt_hb_lock);
 	vibefs_mutex_init(&m->mnt_label_lock);
+	vibefs_mutex_init(&m->mnt_grow_lock);
+	vibefs_mutex_init(&m->mnt_fail_lock);
 	vibefs_cond_init(&m->mnt_hb_cv);
 	m->mnt_rdonly = (flags & VIBEFS_MNT_RDONLY) != 0;
 	m->mnt_hb_interval = a->ma_heartbeat_ns != 0 ? a->ma_heartbeat_ns :
@@ -354,6 +478,9 @@ vibefs_mount(struct vibefs_dev *const *devs, unsigned ndevs,
 		    "mount only", (unsigned long long)bits);
 		goto fail;
 	}
+	error = marks_check(m->mnt_fs, m->mnt_rdonly, msg, msglen);
+	if (error != 0)
+		goto fail;
 
 	if (!m->mnt_rdonly) {
 		m->mnt_multihost = (vibefs_le64_get(&sb->sb_compat) &
@@ -517,6 +644,10 @@ vibefs_unmount(struct vibefs_mount *m)
 	uint64_t released;
 	unsigned nreaped;
 	int error = 0, tries;
+
+	/* A grow in progress finishes first. */
+	vibefs_mutex_lock(&m->mnt_grow_lock);
+	vibefs_mutex_unlock(&m->mnt_grow_lock);
 
 	if (!m->mnt_rdonly) {
 		/* The heartbeat goes on until the labels say clean. */
