@@ -35,6 +35,31 @@ a configuração do sistema. Os testes criam imagens esparsas grandes em
 ele, então aponte `TMPDIR` para um sistema de arquivos em disco, por
 exemplo `TMPDIR=$HOME/tmp make test`.
 
+### Linux (FUSE)
+
+Precisa do libfuse 3 e de `pkg-config`:
+
+    make fuse           # compila mount_vibefs em build/
+    make test-fuse      # monta de verdade, roda fsx e stress próprios
+
+### NetBSD (rump e módulo do kernel)
+
+Precisa de `/usr/src` com o `sys`. Os passos (rump, `mount_vibefs`,
+`vibefs.kmod`) e os testes como root estão em
+[os/netbsd/README.md](os/netbsd/README.md); em resumo, `make test-rump` roda
+a bateria `tests/fs/vfs` do NetBSD e `make test-kmod` carrega o módulo.
+Atenção: o módulo roda no kernel; um defeito dele pode parar a máquina.
+
+## Estado
+
+Fase 1 (nó único, sem journal): pronta. Formato, núcleo, `newfs_vibefs`,
+`vibefsdebug`, `vibefsctl`, driver FUSE e driver NetBSD (rump e kernel),
+inclusive a troca entre leitura e escrita e só leitura numa montagem. Sem
+journal, uma queda pode deixar o sistema de arquivos incoerente. Ficam para
+depois atributos estendidos e ACLs, `RENAME_EXCHANGE`, o journal (fase 2) e o
+cluster (fase 3). O que está feito, o que não está e os limites conhecidos
+estão em "Estado da fase 1" na [especificação](docs/arquitetura.md).
+
 ## Licença
 
 BSD de 2 cláusulas; veja [LICENSE](LICENSE).
