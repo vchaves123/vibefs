@@ -103,13 +103,27 @@
  * dirty.
  *
  * Locks. This layer has one lock of its own, vv_lock, that protects the
- * state, the open count and the count of puts in progress (the one that
+ * state, the open count, the count of puts in progress (the one that
  * drops the last reference still uses the mount after it; the unmount
- * waits for it with EBUSY); it is a leaf: nothing is called with it
- * held. Every other lock is taken by the layers below, in the order of
+ * waits for it with EBUSY) and the gate of the remount (below); it is a
+ * leaf: nothing is called with it held, except that a switch or an
+ * operation waits on the gate with it (the wait gives it up). Every other lock is taken by the layers below, in the order of
  * vibefs_inode.h and vibefs_dir.h. The guards run under the lock of names
  * and take the lock of one inode at a time, for a moment, to read it.
- * Operations may run in any number of threads; unmounting needs no
+ * The remount (vibefs_vfs_remount) is serialized with the operations by a
+ * gate: every operation that can touch the allocator, the writers or the
+ * mode of the mount enters it for its duration (all of them but the ones
+ * that only read the attributes of a node or its file handle), and the
+ * switch waits for the operations inside to leave and holds new ones out.
+ * The order of the locks, from the outermost, is then: the gate (vv_lock,
+ * released before anything else is taken), mnt_grow_lock, the locks of
+ * names and inodes in vibefs_dir.h and vibefs_inode.h, mnt_label_lock, the
+ * sum, region, pend and cache locks of the allocator and the cache;
+ * mnt_fail_lock, a leaf, is taken for a moment from anywhere. An operation
+ * never calls another that enters the gate, and a function it calls back
+ * (the one of vibefs_vfs_readdir) must not call one.
+ * Operations may run in any number of threads;
+ unmounting needs no
  * operation in flight and no node or open file left (EBADF/EBUSY are
  * returned for what can be seen; the OS layer drains the rest).
  */
@@ -178,6 +192,21 @@ int	vibefs_vfs_mount(struct vibefs_dev *const *devs, unsigned ndevs,
  * is freed in every case but EBUSY.
  */
 int	vibefs_vfs_unmount(struct vibefs_vfs *v, int force);
+/*
+ * Changes the mode of the mounted file system (vibefs_mount_remount, same
+ * arguments and errors; rdonly != 0: to read-only). Waits for the
+ * operations in progress, keeps new ones waiting while it works (they run
+ * afterwards, in the new mode: the ones that change something get EROFS
+ * after a switch to read-only), and leaves nodes and open files alone.
+ * Files open for writing stay open and fail with EROFS on write: refusing
+ * the switch while there are any is for the OS layer, which knows what is
+ * open and holds data of its own (page cache) to write first. An
+ * unmount asked meanwhile gets EBUSY. A switch that cannot finish leaves
+ * the file system as it was, with the errno; when it cannot even put the
+ * labels back, the file system is failed (vibefs_vfs_failed).
+ */
+int	vibefs_vfs_remount(struct vibefs_vfs *v, int rdonly, int flags,
+	    char *msg, size_t msglen);
 /* Frees everything without writing, as if the machine stopped (tests). */
 void	vibefs_vfs_drop(struct vibefs_vfs *v);
 /* The mount underneath, for tools and tests. */

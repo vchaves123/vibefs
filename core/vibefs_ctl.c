@@ -1812,7 +1812,7 @@ vibefs_mount_grow(struct vibefs_mount *m, const struct vibefs_grow_args *a,
 	struct vibefs_member *nmem = NULL;
 	struct vibefs_rmap_entry *nmap = NULL;
 	struct vibefs_crit_repair rp;
-	struct vibefs_alloc *alloc = m->mnt_alloc;
+	struct vibefs_alloc *alloc;
 	struct gsave gs;
 	uint8_t *buf = NULL;
 	char name[VIBEFS_FS_NAME_FIELD + 1];
@@ -1828,11 +1828,17 @@ vibefs_mount_grow(struct vibefs_mount *m, const struct vibefs_grow_args *a,
 	memset(&p, 0, sizeof(p));
 	if (res != NULL)
 		memset(res, 0, sizeof(*res));
-	if (m->mnt_rdonly || alloc == NULL) {
-		setmsg(msg, msglen, "the file system is mounted read-only");
-		return EROFS;
-	}
+	/*
+	 * The mode and the allocator change only in a remount, which holds
+	 * this lock: they are read after taking it.
+	 */
 	vibefs_mutex_lock(&m->mnt_grow_lock);
+	alloc = m->mnt_alloc;
+	if (vibefs_mount_rdonly(m) || alloc == NULL) {
+		setmsg(msg, msglen, "the file system is mounted read-only");
+		error = EROFS;
+		goto out;
+	}
 	/*
 	 * A disk that failed at run time leaves the file system read-only
 	 * (vibefs_vfs_fail): nothing is written to it, and the critical
@@ -2186,7 +2192,7 @@ vibefs_mount_ctl_info(struct vibefs_mount *m, struct vibefs_ctl_info *ci)
 	/* Neither of these changes while the file system is mounted. */
 	ci->ci_fs_uuid = fs->fs_sb.sb_fs_uuid;
 	name_copy(ci->ci_name, fs->fs_sb.sb_name);
-	ci->ci_rdonly = m->mnt_rdonly || vibefs_mount_failed(m) != 0;
+	ci->ci_rdonly = vibefs_mount_rdonly(m) || vibefs_mount_failed(m) != 0;
 }
 
 int

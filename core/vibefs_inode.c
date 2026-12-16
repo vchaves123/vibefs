@@ -123,6 +123,14 @@ vibefs_ictx_count(struct vibefs_ictx *ix)
 	return n;
 }
 
+void
+vibefs_ictx_set_alloc(struct vibefs_ictx *ix, struct vibefs_alloc *a)
+{
+	vibefs_mutex_lock(&ix->ix_lock);
+	ix->ix_alloc = a;
+	vibefs_mutex_unlock(&ix->ix_lock);
+}
+
 static unsigned
 ic_hash(vibefs_ino_t ino)
 {

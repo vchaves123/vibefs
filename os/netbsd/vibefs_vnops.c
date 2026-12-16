@@ -1042,20 +1042,45 @@ vibefs_open(void *v)
 		kauth_cred_t a_cred;
 	} */ *ap = v;
 	struct vnode *vp = ap->a_vp;
+	struct vibefs_nbmount *nm = VFSTOVIBEFS(vp->v_mount);
+	struct vibefs_node *vn = VTOVN(vp);
 	struct vibefs_vattr a;
+	int counted = 0, error = 0;
 
+	/*
+	 * A change to read-only has begun and is flushing what is open for
+	 * writing: nothing new is opened for writing until it ends (the
+	 * caller may try again, if the change failed). The open is counted
+	 * before the flag is read, and the change reads the count after it
+	 * sets the flag (full barriers on both sides), so an open that gets
+	 * past the flag is seen in the count: the VFS raises v_writecount
+	 * only after this returns, and vflush alone would not see it.
+	 */
+	if ((ap->a_mode & FWRITE) && vp->v_type == VREG) {
+		atomic_inc_uint(&nm->nm_wopen);
+		atomic_inc_uint(&vn->vn_wopen);
+		counted = 1;
+		membar_sync();
+		if (atomic_load_acquire(&nm->nm_remounting) != 0)
+			error = EBUSY;
+	}
 	/*
 	 * Who may open was settled by VOP_ACCESS before (and a file just
 	 * made is opened whatever its mode says); what is left is the rule
 	 * of append-only files.
 	 */
-	if (vp->v_type == VREG) {
-		vibefs_vfs_getattr(NVFS(vp), VTOVN(vp)->vn_ic, &a);
+	if (error == 0 && vp->v_type == VREG) {
+		vibefs_vfs_getattr(NVFS(vp), vn->vn_ic, &a);
 		if ((a.va_flags & (VIBEFS_UF_APPEND | VIBEFS_SF_APPEND)) &&
 		    (ap->a_mode & (FWRITE | O_APPEND)) == FWRITE)
-			return EPERM;
+			error = EPERM;
 	}
-	return 0;
+	/* A failed open is not closed: it is not counted. */
+	if (error != 0 && counted) {
+		atomic_dec_uint(&vn->vn_wopen);
+		atomic_dec_uint(&nm->nm_wopen);
+	}
+	return error;
 }
 
 static int
@@ -1066,8 +1091,19 @@ vibefs_close(void *v)
 		int a_fflag;
 		kauth_cred_t a_cred;
 	} */ *ap = v;
+	struct vnode *vp = ap->a_vp;
+	struct vibefs_node *vn = VTOVN(vp);
+	unsigned cur;
 
-	(void)ap;
+	/* The end of an open for writing (see vibefs_open). */
+	if ((ap->a_fflag & FWRITE) && vp->v_type == VREG) {
+		do {
+			cur = atomic_load_relaxed(&vn->vn_wopen);
+			if (cur == 0)
+				return 0;
+		} while (atomic_cas_uint(&vn->vn_wopen, cur, cur - 1) != cur);
+		atomic_dec_uint(&VFSTOVIBEFS(vp->v_mount)->nm_wopen);
+	}
 	return 0;
 }
 
@@ -1482,8 +1518,20 @@ vibefs_fsync(void *v)
 /*
  * Directories and links.
  */
+/*
+ * The entries are packed into a buffer of the kernel while the operation is
+ * inside the gate of the core, and moved to the caller afterwards: uiomove()
+ * can fault, and the fault can be on a mapping of a file of this very file
+ * system, whose read enters the gate again while a remount waits for this
+ * operation to leave it.
+ */
+#define VIBEFS_READDIR_BUF	32768
+
 struct vibefs_readdir_ctx {
-	struct uio	*rc_uio;
+	char		*rc_buf;
+	size_t		rc_size;	/* bytes of rc_buf */
+	size_t		rc_len;		/* bytes used */
+	off_t		rc_last;	/* cookie of the last entry packed */
 	off_t		*rc_cookies;	/* NULL: not wanted */
 	size_t		rc_maxcookies;
 	size_t		rc_ncookies;
@@ -1495,10 +1543,8 @@ static int
 vibefs_readdir_fn(void *arg, const struct vibefs_dirent_info *di)
 {
 	struct vibefs_readdir_ctx *rc = arg;
-	struct uio *uio = rc->rc_uio;
 	struct dirent *dp;
 	size_t reclen;
-	int error;
 
 	dp = kmem_zalloc(sizeof(*dp), KM_SLEEP);
 	if (di->de_namelen >= sizeof(dp->d_name)) {
@@ -1514,19 +1560,16 @@ vibefs_readdir_fn(void *arg, const struct vibefs_dirent_info *di)
 	dp->d_name[di->de_namelen] = '\0';
 	reclen = _DIRENT_SIZE(dp);
 	dp->d_reclen = (uint16_t)reclen;
-	if (reclen > (size_t)uio->uio_resid ||
+	if (reclen > rc->rc_size - rc->rc_len ||
 	    (rc->rc_cookies != NULL && rc->rc_ncookies >= rc->rc_maxcookies)) {
 		kmem_free(dp, sizeof(*dp));
 		return 1;
 	}
-	error = uiomove(dp, reclen, uio);
+	memcpy(rc->rc_buf + rc->rc_len, dp, reclen);
 	kmem_free(dp, sizeof(*dp));
-	if (error != 0) {
-		rc->rc_error = error;
-		return 1;
-	}
+	rc->rc_len += reclen;
 	/* The offset of the caller is the cookie to resume after this one. */
-	uio->uio_offset = (off_t)di->de_cookie;
+	rc->rc_last = (off_t)di->de_cookie;
 	if (rc->rc_cookies != NULL)
 		rc->rc_cookies[rc->rc_ncookies++] = (off_t)di->de_cookie;
 	rc->rc_taken++;
@@ -1550,7 +1593,7 @@ vibefs_readdir(void *v)
 	struct vibefs_readdir_ctx rc;
 	struct dirent dstd;
 	off_t *cookies = NULL;
-	size_t maxcookies = 0;
+	size_t maxcookies = 0, bufsize;
 	int eof = 0, error;
 
 	if (vp->v_type != VDIR)
@@ -1559,9 +1602,13 @@ vibefs_readdir(void *v)
 		return EINVAL;
 
 	memset(&rc, 0, sizeof(rc));
-	rc.rc_uio = uio;
+	bufsize = (size_t)uio->uio_resid;
+	if (bufsize > VIBEFS_READDIR_BUF)
+		bufsize = VIBEFS_READDIR_BUF;
+	rc.rc_size = bufsize;
+	rc.rc_buf = kmem_alloc(bufsize != 0 ? bufsize : 1, KM_SLEEP);
 	if (ap->a_cookies != NULL && ap->a_ncookies != NULL) {
-		maxcookies = (size_t)uio->uio_resid /
+		maxcookies = bufsize /
 		    _DIRENT_MINSIZE(&dstd) + 1;
 		cookies = malloc(maxcookies * sizeof(off_t), M_TEMP, M_WAITOK);
 		rc.rc_cookies = cookies;
@@ -1572,6 +1619,13 @@ vibefs_readdir(void *v)
 	    (uint64_t)uio->uio_offset, vibefs_readdir_fn, &rc, &eof);
 	if (error == 0)
 		error = rc.rc_error;
+	if (error == 0 && rc.rc_len != 0) {
+		/* Outside the gate: this can fault. */
+		error = uiomove(rc.rc_buf, rc.rc_len, uio);
+		if (error == 0)
+			uio->uio_offset = rc.rc_last;
+	}
+	kmem_free(rc.rc_buf, bufsize != 0 ? bufsize : 1);
 	/* Not even one entry fits in the buffer of the caller. */
 	if (error == 0 && rc.rc_taken == 0 && !eof)
 		error = EINVAL;
@@ -1666,6 +1720,11 @@ vibefs_reclaim(void *v)
 		(void)vibefs_vfs_close(vfs, vn->vn_wf);
 	genfs_node_destroy(vp);
 	vp->v_data = NULL;
+	/* Opens for writing that were never closed (a forced flush). */
+	while (vn->vn_wopen != 0) {
+		atomic_dec_uint(&vn->vn_wopen);
+		atomic_dec_uint(&VFSTOVIBEFS(vp->v_mount)->nm_wopen);
+	}
 	/* The last reference of a deleted file deletes it. */
 	(void)vibefs_vfs_put(vfs, vn->vn_ic);
 	mutex_destroy(&vn->vn_iolock);

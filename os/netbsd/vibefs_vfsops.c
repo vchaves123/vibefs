@@ -396,6 +396,71 @@ vibefs_copyin_paths(const struct vibefs_args *args, char **pathsp)
 	return 0;
 }
 
+/*
+ * mount -u: from read-write to read-only (IMNT_WANTRDONLY) and back
+ * (IMNT_WANTRDWR); anything else in an update changes nothing here. The
+ * VFS has the file system suspended (vfs_suspend) while this runs, but the
+ * vnode operations do not use the transaction lock, so the exclusion of
+ * writers is done here:
+ *   - to read-only: nm_remounting keeps new write opens out (vibefs_open),
+ *     vflush(WRITECLOSE) writes the pages of every regular file and gives
+ *     EBUSY if one is open for writing or was deleted while open, unless
+ *     the update is forced (FORCECLOSE: they are killed, after their pages
+ *     are written); an open still in flight (past the flag, before the VFS
+ *     raises v_writecount) is seen in nm_wopen, which gives EBUSY. The
+ *     core then writes everything, says clean and
+ *     lets go of the allocator (vibefs_vfs_remount). The VFS sets
+ *     MNT_RDONLY when this returns 0;
+ *   - to read-write: the devices are opened for writing and the core does
+ *     the checks and steps of a read-write mount (not clean: EROFS unless
+ *     forced; a file system that failed or was mounted degraded: EROFS).
+ * The vnodes stay, and so do the files the core holds for them.
+ */
+static int
+vibefs_nb_update(struct mount *mp)
+{
+	struct vibefs_nbmount *nm = VFSTOVIBEFS(mp);
+	char msg[128];
+	unsigned i;
+	int error = 0, flags;
+
+	if (nm == NULL)
+		return EIO;
+	msg[0] = '\0';
+	if (mp->mnt_iflag & IMNT_WANTRDONLY) {
+		flags = WRITECLOSE;
+		if (mp->mnt_flag & MNT_FORCE)
+			flags |= FORCECLOSE;
+		atomic_store_release(&nm->nm_remounting, 1);
+		membar_sync();
+		error = vflush(mp, NULL, flags);
+		/*
+		 * An open for writing that began before the flag and has
+		 * not yet raised v_writecount is not seen by vflush: the
+		 * count of vibefs_open is.
+		 */
+		if (error == 0 && atomic_load_acquire(&nm->nm_wopen) != 0)
+			error = EBUSY;
+		if (error == 0)
+			error = vibefs_vfs_remount(nm->nm_vfs, 1, 0, msg,
+			    sizeof(msg));
+		atomic_store_release(&nm->nm_remounting, 0);
+	} else if (mp->mnt_iflag & IMNT_WANTRDWR) {
+		if (nm->nm_degraded)
+			error = EROFS;
+		for (i = 0; error == 0 && i < nm->nm_ndevs; i++)
+			error = vibefs_nbdev_writable(mp, nm->nm_devs[i]);
+		if (error == 0)
+			error = vibefs_vfs_remount(nm->nm_vfs, 0,
+			    (mp->mnt_flag & MNT_FORCE) ? VIBEFS_MNT_FORCE : 0,
+			    msg, sizeof(msg));
+	}
+	if (error != 0 && msg[0] != '\0')
+		printf("vibefs: %s: remount: %s\n", mp->mnt_stat.f_mntonname,
+		    msg);
+	return error;
+}
+
 static int
 vibefs_nb_mount(struct mount *mp, const char *path, void *data, size_t *data_len)
 {
@@ -409,10 +474,10 @@ vibefs_nb_mount(struct mount *mp, const char *path, void *data, size_t *data_len
 	unsigned i;
 	int error, rdonly;
 
-	if (args == NULL || *data_len < sizeof(*args) ||
-	    args->va_version != VIBEFS_ARGS_VERSION)
+	if (args == NULL || *data_len < sizeof(*args))
 		return EINVAL;
 
+	/* The buffer of MNT_GETARGS is only room for the answer: no version. */
 	if (mp->mnt_flag & MNT_GETARGS) {
 		if (mp->mnt_data == NULL)
 			return EIO;
@@ -424,15 +489,11 @@ vibefs_nb_mount(struct mount *mp, const char *path, void *data, size_t *data_len
 		return 0;
 	}
 
-	if (mp->mnt_flag & MNT_UPDATE) {
-		/*
-		 * The core fixes read-only or read-write when it mounts, so
-		 * a change from one to the other needs an unmount.
-		 */
-		if (mp->mnt_iflag & (IMNT_WANTRDONLY | IMNT_WANTRDWR))
-			return EOPNOTSUPP;
-		return 0;
-	}
+	if (args->va_version != VIBEFS_ARGS_VERSION)
+		return EINVAL;
+
+	if (mp->mnt_flag & MNT_UPDATE)
+		return vibefs_nb_update(mp);
 
 	if (args->va_ndevs == 0 || args->va_ndevs > VIBEFS_ARGS_MAXDEVS ||
 	    (args->va_flags & ~(unsigned)VIBEFS_ARG_MASK) != 0 ||
@@ -453,6 +514,7 @@ vibefs_nb_mount(struct mount *mp, const char *path, void *data, size_t *data_len
 	nm = kmem_zalloc(sizeof(*nm), KM_SLEEP);
 	rw_init(&nm->nm_namelock);
 	nm->nm_mp = mp;
+	nm->nm_degraded = (args->va_flags & VIBEFS_ARG_DEGRADED) != 0;
 	nm->nm_ndevs = args->va_ndevs;
 	nm->nm_devs = kmem_zalloc(nm->nm_ndevs * sizeof(*nm->nm_devs),
 	    KM_SLEEP);
@@ -506,7 +568,7 @@ vibefs_nb_mount(struct mount *mp, const char *path, void *data, size_t *data_len
 	mp->mnt_stat.f_namemax = VIBEFS_VFS_NAME_MAX;
 	mp->mnt_fs_bshift = 12;
 	mp->mnt_dev_bshift = DEV_BSHIFT;
-	mp->mnt_iflag |= IMNT_MPSAFE;
+	mp->mnt_iflag |= IMNT_MPSAFE | IMNT_CAN_RWTORO;
 	vfs_getnewfsid(mp);
 	error = set_statvfs_info(path, UIO_USERSPACE, paths, UIO_SYSSPACE,
 	    mp->mnt_op->vfs_name, mp, curlwp);

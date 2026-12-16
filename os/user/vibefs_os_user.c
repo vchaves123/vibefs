@@ -49,6 +49,7 @@
 int vibefs_user_log_level = VIBEFS_LOG_INFO;
 void (*vibefs_user_log_hook)(int level, const char *msg);
 long vibefs_user_alloc_fail_after = -1;
+long vibefs_user_thread_fail_after = -1;
 
 /* A failing lock call is a bug in the caller: stop right there. */
 static void
@@ -199,6 +200,9 @@ vibefs_thread_create(vibefs_thread_t *t, void (*fn)(void *), void *arg,
     const char *name)
 {
 	(void)name;	/* no portable way to name a pthread */
+	if (vibefs_user_thread_fail_after >= 0 &&
+	    vibefs_user_thread_fail_after-- == 0)
+		return EAGAIN;
 	t->fn = fn;
 	t->arg = arg;
 	return pthread_create(&t->t, NULL, thread_start, t);

@@ -36,10 +36,10 @@
 #   (or in the PATH).
 #
 # The exit status is 0 if no case failed that was not expected to. The cases
-# that fail by design (the driver does not change a mount between read-write
-# and read-only: t_rwtoro) are in VFSTEST_XFAIL, a list of patterns of
-# "program:case" separated by spaces; one of them that fails counts as an
-# expected failure, and one that passes is reported (the list is stale).
+# expected to fail are in VFSTEST_XFAIL, a list of patterns of "program:case"
+# separated by spaces (empty by default: every case must pass); one of them
+# that fails counts as an expected failure, and one that passes is reported
+# (the list is stale).
 #
 
 W=${1:?usage: run_atf_vfs.sh WORKDIR [program ...]}
@@ -47,7 +47,7 @@ shift
 RUN=$W/run
 [ $# -gt 0 ] || set -- $(cd "$RUN" && ls)
 TMO=${VFSTEST_TIMEOUT:-300}
-XFAIL=${VFSTEST_XFAIL:-t_rwtoro}
+XFAIL=${VFSTEST_XFAIL-}
 pass=0; fail=0; skip=0; xfail=0; xpass=
 is_xfail() {
 	for x in $XFAIL; do

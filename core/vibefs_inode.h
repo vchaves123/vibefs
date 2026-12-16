@@ -102,6 +102,14 @@ void	vibefs_ictx_destroy(struct vibefs_ictx *ix);
 int	vibefs_ictx_flush(struct vibefs_ictx *ix);
 /* Inodes in memory. */
 unsigned vibefs_ictx_count(struct vibefs_ictx *ix);
+/*
+ * Gives the layer the allocator of a mount that became read-write, or
+ * NULL (read-only) for one that stops being it. Only for a remount
+ * (vibefs_mount_remount): no operation of this layer may run meanwhile;
+ * the nodes in memory stay, and behave as the new mode says from the
+ * next operation on.
+ */
+void	vibefs_ictx_set_alloc(struct vibefs_ictx *ix, struct vibefs_alloc *a);
 
 /*
  * An inode by number, with a reference. ENOENT: not in use (mode 0, or

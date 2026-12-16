@@ -46,6 +46,18 @@
  * labels say that a recreate (vibefsctl) was interrupted; disks with
  * different freeze marks; read-write with a freeze mark (a snapshot copy:
  * vibefsctl recreate makes it a file system of its own).
+ *
+ * Remounting. A mounted file system can change between read-write and
+ * read-only (vibefs_mount_remount), the NetBSD "mount -u". To read-only
+ * does what the unmount does short of freeing: everything is written, the
+ * blocks freed meanwhile become free, the labels say clean, and the
+ * background writers stop; the allocator is given up. To read-write does
+ * what a read-write mount does after reading the labels: it reads them
+ * again (they must be as they were when the mount read them), makes the
+ * same checks, marks them dirty and starts the allocator, the writer and
+ * the heartbeat. The nodes in memory survive both. A file system that
+ * failed at run time (vibefs_mount_set_failed) or was mounted degraded
+ * never becomes read-write again without a new mount.
  */
 
 #ifndef VIBEFS_MOUNT_H
@@ -82,7 +94,7 @@ struct vibefs_mount {
 	struct vibefs_cache *mnt_cache;
 	struct vibefs_alloc *mnt_alloc;		/* read-write only */
 	struct vibefs_ictx *mnt_ictx;		/* inodes and file data */
-	int		mnt_rdonly;
+	int		mnt_rdonly;	/* written under mnt_fail_lock only */
 	/*
 	 * The first errno of a failure the layer above reported
 	 * (vibefs_mount_set_failed); 0 if none. A leaf lock of its own.
@@ -97,6 +109,10 @@ struct vibefs_mount {
 	 * of that operation: taken before mnt_label_lock and every other lock.
 	 */
 	vibefs_mutex_t	mnt_grow_lock;
+
+	/* Read-only for good: missing disks. Set at mount, never changes. */
+	int		mnt_degraded;
+	uint32_t	mnt_gen_batch;	/* ma_gen_batch of the mount */
 
 	/* Private. */
 	vibefs_mutex_t	mnt_label_lock;
@@ -121,6 +137,12 @@ void	vibefs_mount_defaults(struct vibefs_mount_args *a);
  */
 void	vibefs_mount_set_failed(struct vibefs_mount *m, int error);
 int	vibefs_mount_failed(struct vibefs_mount *m);
+/*
+ * Is the mount read-only now (made so, or by a remount)? Safe from any
+ * thread: the flag changes only in a remount, under mnt_fail_lock, which
+ * is what this takes (a leaf).
+ */
+int	vibefs_mount_rdonly(struct vibefs_mount *m);
 
 /*
  * For vibefs_ctl: rewrite the labels of every disk (primary on all, flush,
@@ -148,6 +170,34 @@ int	vibefs_mount_label_disk(struct vibefs_mount *m, uint32_t d);
  */
 int	vibefs_mount(struct vibefs_dev *const *devs, unsigned ndevs,
 	    const struct vibefs_mount_args *a, struct vibefs_mount **mp,
+	    char *msg, size_t msglen);
+
+/*
+ * Changes the mode of a mounted file system: rdonly != 0 makes it
+ * read-only, 0 read-write. flags: VIBEFS_MNT_FORCE (as for the mount: a
+ * file system that was not unmounted cleanly, apparently in use, or with
+ * critical blocks bad in both copies). Already in the mode asked for: 0
+ * and nothing done. msg says why on a refusal.
+ *
+ * Nothing of the layers above (inodes, directories, files, the sync)
+ * may run on the mount meanwhile: vibefs_vfs_remount sees to it. The
+ * nodes in memory are kept.
+ *
+ * To read-only: EIO if something could not be written (the mount stays
+ * read-write, with the labels dirty as they were, and the writer
+ * running; if the labels cannot even be put back dirty, the mount is
+ * failed). To read-write: EROFS for a file system that failed at run time, was
+ * mounted degraded, has an ro_compat feature, is a snapshot copy (frozen
+ * mark) or was not left clean (without FORCE); EBUSY if another mount
+ * looks alive (MULTIHOST) or the labels are not what the mount read (the
+ * disks were changed under it: unmount and mount again); the errors of
+ * vibefs_mount otherwise. On any error the mount is as it was.
+ *
+ * Locks, from the outermost: mnt_grow_lock (the grow cannot run meanwhile),
+ * mnt_label_lock around each write of the labels, mnt_fail_lock for a
+ * moment to change mnt_rdonly; the rest as in an unmount or a mount.
+ */
+int	vibefs_mount_remount(struct vibefs_mount *m, int rdonly, int flags,
 	    char *msg, size_t msglen);
 
 /*

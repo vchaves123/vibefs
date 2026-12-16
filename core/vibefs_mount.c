@@ -110,6 +110,25 @@ vibefs_mount_failed(struct vibefs_mount *m)
 	return e;
 }
 
+int
+vibefs_mount_rdonly(struct vibefs_mount *m)
+{
+	int ro;
+
+	vibefs_mutex_lock(&m->mnt_fail_lock);
+	ro = m->mnt_rdonly;
+	vibefs_mutex_unlock(&m->mnt_fail_lock);
+	return ro;
+}
+
+static void
+mount_rdonly_set(struct vibefs_mount *m, int ro)
+{
+	vibefs_mutex_lock(&m->mnt_fail_lock);
+	m->mnt_rdonly = ro;
+	vibefs_mutex_unlock(&m->mnt_fail_lock);
+}
+
 static void
 text_set(uint8_t *field, size_t size, const char *s)
 {
@@ -333,6 +352,23 @@ hb_stop(struct vibefs_mount *m)
 	m->mnt_hb_running = 0;
 }
 
+/* The first beat, then the thread; may be used again after a stop. */
+static int
+mount_hb_start(struct vibefs_mount *m)
+{
+	int error;
+
+	error = hb_beat(m);
+	if (error != 0)
+		return error;
+	m->mnt_hb_stop = 0;
+	error = vibefs_thread_create(&m->mnt_hb_thread, hb_thread, m,
+	    "vibefs heartbeat");
+	if (error == 0)
+		m->mnt_hb_running = 1;
+	return error;
+}
+
 /*
  * Is another mount alive? Its counter moves at least once in two of
  * its intervals; the clocks of the two machines are never compared.
@@ -412,6 +448,93 @@ save_gen(void *arg, uint64_t counter)
 	return error;
 }
 
+/*
+ * What a read-write mount does between the checks of the labels and the
+ * cache: the checks of the state (not unmounted cleanly, another mount
+ * alive), the labels marked dirty, the heartbeat, and the repair of the
+ * critical metadata of region 0. *labeled says the labels may have been
+ * written (the caller puts them back if it fails); *unclean, that the state
+ * was not clean (the free summary is to be rebuilt). Used by the mount and
+ * by the remount to read-write; on an error the heartbeat is stopped, the
+ * labels are the caller's to restore.
+ */
+static int
+mount_rw_enter(struct vibefs_mount *m, int flags, int *uncleanp, int *labeledp,
+    char *msg, size_t msglen)
+{
+	struct vibefs_crit_repair rp;
+	const struct vibefs_sb *sb = &m->mnt_fs->fs_sb;
+	int error, alive;
+
+	*uncleanp = *labeledp = 0;
+	m->mnt_multihost = (vibefs_le64_get(&sb->sb_compat) &
+	    VIBEFS_COMPAT_MULTIHOST) != 0;
+	if (m->mnt_multihost) {
+		error = hb_locate(m);
+		if (error != 0) {
+			snprintf(msg, msglen, "heartbeat area damaged");
+			return error;
+		}
+	}
+	if (vibefs_le32_get(&sb->sb_state) != VIBEFS_SB_CLEAN &&
+	    !(flags & VIBEFS_MNT_FORCE)) {
+		if (m->mnt_multihost) {
+			error = hb_alive(m, &alive, msg, msglen);
+			if (error == 0 && alive)
+				error = EBUSY;
+			if (error != 0)
+				return error;
+		}
+		snprintf(msg, msglen, "not unmounted cleanly: mount "
+		    "read-only and run vibefsdebug check, or force");
+		return EROFS;
+	}
+	*uncleanp = vibefs_le32_get(&sb->sb_state) != VIBEFS_SB_CLEAN;
+	/* A write that fails may have gone half way: counts as written. */
+	*labeledp = 1;
+	error = labels_write(m, VIBEFS_SB_DIRTY, 1);
+	if (error != 0) {
+		snprintf(msg, msglen, "labels cannot be written (errno %d)",
+		    error);
+		return error;
+	}
+	if (m->mnt_multihost) {
+		error = mount_hb_start(m);
+		if (error != 0) {
+			snprintf(msg, msglen, "heartbeat cannot start (errno "
+			    "%d)", error);
+			return error;
+		}
+	}
+
+	/*
+	 * A copy of the critical metadata of region 0 that is bad or
+	 * older (a stop between the two writes of a block, a bad
+	 * sector) is rewritten from the good one before the cache
+	 * can write those blocks.
+	 */
+	error = vibefs_crit_repair(m->mnt_fs, &rp);
+	if (error != 0) {
+		snprintf(msg, msglen, "critical metadata: out of memory");
+		return error;
+	}
+	if (rp.rp_fixed != 0)
+		vibefs_os_log(VIBEFS_LOG_WARN, "mount: %u critical "
+		    "block(s) of region 0 had a bad or older copy, "
+		    "rewritten", rp.rp_fixed);
+	if (rp.rp_failed != 0)
+		vibefs_os_log(VIBEFS_LOG_ERR, "mount: %u critical "
+		    "block(s) of region 0 could not be rewritten "
+		    "(errno %d)", rp.rp_failed, rp.rp_error);
+	if (rp.rp_lost != 0 && !(flags & VIBEFS_MNT_FORCE)) {
+		snprintf(msg, msglen, "%u critical block(s) of region "
+		    "0 are bad in both copies: mount read-only and "
+		    "run vibefsdebug critical, or force", rp.rp_lost);
+		return EIO;
+	}
+	return 0;
+}
+
 int
 vibefs_mount(struct vibefs_dev *const *devs, unsigned ndevs,
     const struct vibefs_mount_args *a, struct vibefs_mount **mp, char *msg,
@@ -419,13 +542,12 @@ vibefs_mount(struct vibefs_dev *const *devs, unsigned ndevs,
 {
 	struct vibefs_cache_params cp;
 	struct vibefs_alloc_params ap;
-	struct vibefs_crit_repair rp;
 	struct vibefs_mount *m;
 	unsigned nreaped;
 	const struct vibefs_sb *sb;
 	char name[256];
 	uint64_t bits;
-	int flags = a->ma_flags, error, alive, labeled = 0, unclean = 0;
+	int flags = a->ma_flags, error, labeled = 0, unclean = 0;
 
 	*mp = NULL;
 	msg[0] = '\0';
@@ -442,6 +564,8 @@ vibefs_mount(struct vibefs_dev *const *devs, unsigned ndevs,
 	vibefs_mutex_init(&m->mnt_fail_lock);
 	vibefs_cond_init(&m->mnt_hb_cv);
 	m->mnt_rdonly = (flags & VIBEFS_MNT_RDONLY) != 0;
+	m->mnt_degraded = (flags & VIBEFS_MNT_DEGRADED) != 0;
+	m->mnt_gen_batch = a->ma_gen_batch;
 	m->mnt_hb_interval = a->ma_heartbeat_ns != 0 ? a->ma_heartbeat_ns :
 	    VIBEFS_HB_INTERVAL_DEF;
 	if (a->ma_host_id != NULL) {
@@ -483,78 +607,9 @@ vibefs_mount(struct vibefs_dev *const *devs, unsigned ndevs,
 		goto fail;
 
 	if (!m->mnt_rdonly) {
-		m->mnt_multihost = (vibefs_le64_get(&sb->sb_compat) &
-		    VIBEFS_COMPAT_MULTIHOST) != 0;
-		if (m->mnt_multihost) {
-			error = hb_locate(m);
-			if (error != 0) {
-				snprintf(msg, msglen, "heartbeat area "
-				    "damaged");
-				goto fail;
-			}
-		}
-		if (vibefs_le32_get(&sb->sb_state) != VIBEFS_SB_CLEAN &&
-		    !(flags & VIBEFS_MNT_FORCE)) {
-			if (m->mnt_multihost) {
-				error = hb_alive(m, &alive, msg, msglen);
-				if (error == 0 && alive)
-					error = EBUSY;
-				if (error != 0)
-					goto fail;
-			}
-			error = EROFS;
-			snprintf(msg, msglen, "not unmounted cleanly: mount "
-			    "read-only and run vibefsdebug check, or force");
+		error = mount_rw_enter(m, flags, &unclean, &labeled, msg, msglen);
+		if (error != 0)
 			goto fail;
-		}
-		unclean = vibefs_le32_get(&sb->sb_state) != VIBEFS_SB_CLEAN;
-		error = labels_write(m, VIBEFS_SB_DIRTY, 1);
-		if (error != 0) {
-			snprintf(msg, msglen, "labels cannot be written "
-			    "(errno %d)", error);
-			goto fail;
-		}
-		labeled = 1;
-		if (m->mnt_multihost) {
-			error = hb_beat(m);
-			if (error == 0)
-				error = vibefs_thread_create(&m->mnt_hb_thread,
-				    hb_thread, m, "vibefs heartbeat");
-			if (error != 0) {
-				snprintf(msg, msglen, "heartbeat cannot "
-				    "start (errno %d)", error);
-				goto fail;
-			}
-			m->mnt_hb_running = 1;
-		}
-
-		/*
-		 * A copy of the critical metadata of region 0 that is bad or
-		 * older (a stop between the two writes of a block, a bad
-		 * sector) is rewritten from the good one before the cache
-		 * can write those blocks.
-		 */
-		error = vibefs_crit_repair(m->mnt_fs, &rp);
-		if (error != 0) {
-			snprintf(msg, msglen, "critical metadata: out of "
-			    "memory");
-			goto fail;
-		}
-		if (rp.rp_fixed != 0)
-			vibefs_os_log(VIBEFS_LOG_WARN, "mount: %u critical "
-			    "block(s) of region 0 had a bad or older copy, "
-			    "rewritten", rp.rp_fixed);
-		if (rp.rp_failed != 0)
-			vibefs_os_log(VIBEFS_LOG_ERR, "mount: %u critical "
-			    "block(s) of region 0 could not be rewritten "
-			    "(errno %d)", rp.rp_failed, rp.rp_error);
-		if (rp.rp_lost != 0 && !(flags & VIBEFS_MNT_FORCE)) {
-			error = EIO;
-			snprintf(msg, msglen, "%u critical block(s) of region "
-			    "0 are bad in both copies: mount read-only and "
-			    "run vibefsdebug critical, or force", rp.rp_lost);
-			goto fail;
-		}
 	}
 
 	memset(&cp, 0, sizeof(cp));
@@ -637,13 +692,74 @@ vibefs_mount_sync(struct vibefs_mount *m)
 	return error != 0 ? error : e;
 }
 
+/*
+ * Everything to the disks, for the unmount and for the remount to
+ * read-only: the orphans (when no node is in memory, since a file
+ * deleted while open waits for the next mount otherwise), then syncs
+ * until a sync frees nothing more, then the checks that the disk is what
+ * a clean file system must be. The background writer must be stopped.
+ * On success *st is the state of the allocator, for the inode generation
+ * the labels keep.
+ */
+static int
+mount_flush_all(struct vibefs_mount *m, const char *what,
+    struct vibefs_alloc_stats *st)
+{
+	uint64_t released;
+	unsigned nreaped;
+	int error, tries;
+
+	/*
+	 * Nobody holds a file any more: what was deleted while open
+	 * is deleted now. With inodes still in memory it waits for
+	 * the next mount.
+	 */
+	if (vibefs_ictx_count(m->mnt_ictx) == 0) {
+		error = vibefs_orphans_reap(m->mnt_ictx, &nreaped);
+		if (error != 0)
+			vibefs_os_log(VIBEFS_LOG_WARN, "%s: orphan list: %u "
+			    "done, then errno %d", what, nreaped, error);
+	}
+	/*
+	 * The first sync takes to the disk what freed blocks; once it
+	 * is done they are free, and the next sync writes that. Again
+	 * while a sync still frees something (a retried release).
+	 */
+	error = vibefs_mount_sync(m);
+	for (tries = 0; error == 0 && tries < 4; tries++) {
+		vibefs_alloc_get_stats(m->mnt_alloc, st);
+		released = st->as_released;
+		error = vibefs_mount_sync(m);
+		vibefs_alloc_get_stats(m->mnt_alloc, st);
+		if (st->as_released == released)
+			break;
+	}
+	if (error == 0 && tries == 4)
+		error = EIO;	/* the last sync freed blocks again */
+	if (error == 0) {
+		/*
+		 * Blocks the allocator could not free, or a region it
+		 * left half changed: the disk is not what a clean file
+		 * system must be, so the labels stay dirty.
+		 */
+		vibefs_alloc_get_stats(m->mnt_alloc, st);
+		if (st->as_pending != 0 || st->as_lost != 0 ||
+		    st->as_damaged != 0) {
+			vibefs_os_log(VIBEFS_LOG_ERR, "%s: %llu freed blocks "
+			    "not freed, %llu leaked, %u regions damaged",
+			    what, (unsigned long long)st->as_pending,
+			    (unsigned long long)st->as_lost, st->as_damaged);
+			error = EIO;
+		}
+	}
+	return error;
+}
+
 int
 vibefs_unmount(struct vibefs_mount *m)
 {
 	struct vibefs_alloc_stats st;
-	uint64_t released;
-	unsigned nreaped;
-	int error = 0, tries;
+	int error = 0;
 
 	/* A grow in progress finishes first. */
 	vibefs_mutex_lock(&m->mnt_grow_lock);
@@ -652,53 +768,7 @@ vibefs_unmount(struct vibefs_mount *m)
 	if (!m->mnt_rdonly) {
 		/* The heartbeat goes on until the labels say clean. */
 		vibefs_cache_stop(m->mnt_cache);
-		/*
-		 * Nobody holds a file any more: what was deleted while open
-		 * is deleted now. With inodes still in memory it waits for
-		 * the next mount.
-		 */
-		if (vibefs_ictx_count(m->mnt_ictx) == 0) {
-			error = vibefs_orphans_reap(m->mnt_ictx, &nreaped);
-			if (error != 0)
-				vibefs_os_log(VIBEFS_LOG_WARN, "unmount: orphan "
-				    "list: %u done, then errno %d", nreaped,
-				    error);
-			error = 0;
-		}
-		/*
-		 * The first sync takes to the disk what freed blocks; once it
-		 * is done they are free, and the next sync writes that. Again
-		 * while a sync still frees something (a retried release).
-		 */
-		error = vibefs_mount_sync(m);
-		for (tries = 0; error == 0 && tries < 4; tries++) {
-			vibefs_alloc_get_stats(m->mnt_alloc, &st);
-			released = st.as_released;
-			error = vibefs_mount_sync(m);
-			vibefs_alloc_get_stats(m->mnt_alloc, &st);
-			if (st.as_released == released)
-				break;
-		}
-		if (error == 0 && tries == 4)
-			error = EIO;	/* the last sync freed blocks again */
-		if (error == 0) {
-			/*
-			 * Blocks the allocator could not free, or a region it
-			 * left half changed: the disk is not what a clean file
-			 * system must be, so the labels stay dirty.
-			 */
-			vibefs_alloc_get_stats(m->mnt_alloc, &st);
-			if (st.as_pending != 0 || st.as_lost != 0 ||
-			    st.as_damaged != 0) {
-				vibefs_os_log(VIBEFS_LOG_ERR, "unmount: %llu "
-				    "freed blocks not freed, %llu leaked, %u "
-				    "regions damaged",
-				    (unsigned long long)st.as_pending,
-				    (unsigned long long)st.as_lost,
-				    st.as_damaged);
-				error = EIO;
-			}
-		}
+		error = mount_flush_all(m, "unmount", &st);
 		if (error == 0) {
 			vibefs_mutex_lock(&m->mnt_label_lock);
 			vibefs_le64_set(&m->mnt_fs->fs_sb.sb_inode_gen,
@@ -712,6 +782,246 @@ vibefs_unmount(struct vibefs_mount *m)
 			    "%d); the file system stays dirty", error);
 	}
 	mount_free(m);
+	return error;
+}
+
+/*
+ * Remount.
+ */
+
+/*
+ * Are the labels on the disks what this mount read (the one in use of each
+ * disk: generation, state, mount count, freeze mark, file system)? A
+ * read-only mount does not write, so a difference means someone else did.
+ */
+static int
+mount_labels_unchanged(struct vibefs_mount *m, char *msg, size_t msglen)
+{
+	struct vibefs_fs *fs = m->mnt_fs;
+	struct vibefs_fs_disk *fd;
+	struct vibefs_sb *s;
+	uint32_t d, n;
+	int error = 0, chk;
+
+	s = vibefs_os_alloc(sizeof(*s));
+	if (s == NULL) {
+		snprintf(msg, msglen, "out of memory");
+		return ENOMEM;
+	}
+	for (d = 0; d < fs->fs_ndisks && error == 0; d++) {
+		fd = &fs->fs_disks[d];
+		if (fd->fd_dev == NULL)
+			continue;
+		error = vibefs_label_read(fd->fd_dev, fd->fd_part_off,
+		    fd->fd_label == 0 ? VIBEFS_LABEL_PRIMARY :
+		    vibefs_label_backup_pos(fd->fd_part_blocks), s, NULL, &n,
+		    &chk);
+		if (error != 0) {
+			snprintf(msg, msglen, "%s: label cannot be read "
+			    "(errno %d)", fd->fd_dev->dv_name, error);
+			break;
+		}
+		if (chk != VIBEFS_CHK_OK ||
+		    vibefs_le64_get(&s->sb_hdr.h_version) !=
+		    vibefs_le64_get(&fd->fd_sb.sb_hdr.h_version) ||
+		    vibefs_le32_get(&s->sb_state) !=
+		    vibefs_le32_get(&fd->fd_sb.sb_state) ||
+		    vibefs_le32_get(&s->sb_mount_count) !=
+		    vibefs_le32_get(&fd->fd_sb.sb_mount_count) ||
+		    vibefs_le64_get(&s->sb_freeze_id) !=
+		    vibefs_le64_get(&fd->fd_sb.sb_freeze_id) ||
+		    memcmp(&s->sb_fs_uuid, &fd->fd_sb.sb_fs_uuid,
+		    sizeof(s->sb_fs_uuid)) != 0) {
+			error = EBUSY;
+			snprintf(msg, msglen, "%s: the label is not what the "
+			    "mount read: the disk was changed under it; "
+			    "unmount and mount again", fd->fd_dev->dv_name);
+		}
+	}
+	vibefs_os_free(s, sizeof(*s));
+	return error;
+}
+
+/*
+ * To read-only. The writer stops, everything goes to the disks as in an
+ * unmount, the cache refuses writes, the labels say clean (with the
+ * generation the allocator will use next), and only then the heartbeat
+ * stops and the allocator goes. If anything fails before the labels are
+ * clean, the mount goes back to what it was: writes allowed, writer
+ * running. If the labels cannot say clean, they are written dirty again
+ * (they may be half clean), and the inode generation the superblock keeps
+ * is the old ceiling, which the allocator still counts under.
+ */
+static int
+mount_to_rdonly(struct vibefs_mount *m)
+{
+	struct vibefs_alloc_stats st;
+	struct vibefs_alloc *a;
+	uint64_t old_gen;
+	int error, e;
+
+	vibefs_cache_stop(m->mnt_cache);
+	error = mount_flush_all(m, "remount", &st);
+	old_gen = vibefs_le64_get(&m->mnt_fs->fs_sb.sb_inode_gen);
+	if (error == 0)
+		error = vibefs_cache_set_rdonly(m->mnt_cache, 1);
+	if (error == 0) {
+		vibefs_mutex_lock(&m->mnt_label_lock);
+		vibefs_le64_set(&m->mnt_fs->fs_sb.sb_inode_gen, st.as_gen_next);
+		error = labels_write(m, VIBEFS_SB_CLEAN, 0);
+		if (error != 0) {
+			vibefs_le64_set(&m->mnt_fs->fs_sb.sb_inode_gen,
+			    old_gen);
+			e = labels_write(m, VIBEFS_SB_DIRTY, 0);
+			if (e != 0) {
+				vibefs_os_log(VIBEFS_LOG_ERR, "remount: the "
+				    "labels cannot be written dirty again "
+				    "(errno %d): the file system is failed",
+				    e);
+				vibefs_mount_set_failed(m, e);
+			}
+		}
+		vibefs_mutex_unlock(&m->mnt_label_lock);
+		if (error != 0)
+			(void)vibefs_cache_set_rdonly(m->mnt_cache, 0);
+	}
+	if (error != 0) {
+		e = vibefs_cache_start(m->mnt_cache);
+		if (e != 0) {
+			vibefs_os_log(VIBEFS_LOG_ERR, "remount: the writer "
+			    "cannot start again (errno %d): the file system "
+			    "is failed", e);
+			vibefs_mount_set_failed(m, e);
+		}
+		return error;
+	}
+	hb_stop(m);
+	mount_rdonly_set(m, 1);
+	vibefs_ictx_set_alloc(m->mnt_ictx, NULL);
+	a = m->mnt_alloc;
+	m->mnt_alloc = NULL;
+	vibefs_alloc_destroy(a);
+	return 0;
+}
+
+/*
+ * To read-write: the checks and the steps of a read-write mount that
+ * follow the opening of the file system. On an error the mount is read-only
+ * as it was and the labels say what they said.
+ */
+static int
+mount_to_rdwr(struct vibefs_mount *m, int flags, char *msg, size_t msglen)
+{
+	struct vibefs_alloc_params ap;
+	struct vibefs_alloc *a;
+	const struct vibefs_sb *sb = &m->mnt_fs->fs_sb;
+	unsigned nreaped;
+	uint64_t bits;
+	int error, e, labeled, unclean = 0, ictx_set = 0;
+
+	if (m->mnt_degraded || m->mnt_fs->fs_missing != 0) {
+		snprintf(msg, msglen, "mounted with missing disks: unmount "
+		    "and mount it again with all of them");
+		return EROFS;
+	}
+	e = vibefs_mount_failed(m);
+	if (e != 0) {
+		snprintf(msg, msglen, "the file system failed (errno %d): "
+		    "unmount, run vibefsdebug check and mount it again", e);
+		return EROFS;
+	}
+	bits = vibefs_le64_get(&sb->sb_ro_compat) & ~RO_COMPAT_SUPPORTED;
+	if (bits != 0) {
+		snprintf(msg, msglen, "ro_compat features %#llx: read-only "
+		    "mount only", (unsigned long long)bits);
+		return EROFS;
+	}
+	error = marks_check(m->mnt_fs, 0, msg, msglen);
+	if (error != 0)
+		return error;
+	error = mount_labels_unchanged(m, msg, msglen);
+	if (error != 0)
+		return error;
+	error = mount_rw_enter(m, flags, &unclean, &labeled, msg, msglen);
+	if (error != 0)
+		goto fail;
+	(void)vibefs_cache_set_rdonly(m->mnt_cache, 0);
+	memset(&ap, 0, sizeof(ap));
+	ap.ap_gen_batch = m->mnt_gen_batch;
+	ap.ap_recount = unclean;
+	ap.ap_save_gen = save_gen;
+	ap.ap_arg = m;
+	error = vibefs_alloc_create(m->mnt_fs, m->mnt_cache, &ap, &a);
+	if (error != 0) {
+		snprintf(msg, msglen, "allocator cannot start (errno %d)",
+		    error);
+		goto fail;
+	}
+	m->mnt_alloc = a;
+	vibefs_ictx_set_alloc(m->mnt_ictx, a);
+	ictx_set = 1;
+	error = vibefs_cache_start(m->mnt_cache);
+	if (error != 0) {
+		snprintf(msg, msglen, "cache cannot start (errno %d)", error);
+		goto fail;
+	}
+	mount_rdonly_set(m, 0);
+	/* As the mount does: not fatal, the records stay for the next. */
+	error = vibefs_orphans_reap(m->mnt_ictx, &nreaped);
+	if (error != 0)
+		vibefs_os_log(VIBEFS_LOG_WARN, "remount: orphan list: %u "
+		    "done, then errno %d", nreaped, error);
+	return 0;
+fail:
+	if (ictx_set) {
+		vibefs_ictx_set_alloc(m->mnt_ictx, NULL);
+		vibefs_alloc_destroy(m->mnt_alloc);
+		m->mnt_alloc = NULL;
+	}
+	/*
+	 * What the allocator made dirty is a hint (the labels are dirty or
+	 * were not clean): written, then writes refused again; if that fails
+	 * the cache stays open, which only matters to whoever writes, and
+	 * nothing does while the mount is read-only.
+	 */
+	if (labeled) {
+		(void)vibefs_cache_sync(m->mnt_cache);
+		if (vibefs_cache_set_rdonly(m->mnt_cache, 1) != 0)
+			vibefs_os_log(VIBEFS_LOG_WARN, "remount: blocks are "
+			    "still dirty after a refused remount");
+		vibefs_mutex_lock(&m->mnt_label_lock);
+		e = labels_write(m, unclean ? VIBEFS_SB_DIRTY :
+		    VIBEFS_SB_CLEAN, 0);
+		vibefs_mutex_unlock(&m->mnt_label_lock);
+		if (e != 0) {
+			/* What the labels say is no longer known: mount again. */
+			vibefs_os_log(VIBEFS_LOG_ERR, "remount: the labels "
+			    "cannot be put back (errno %d): the file system "
+			    "is failed", e);
+			vibefs_mount_set_failed(m, e);
+		}
+	}
+	hb_stop(m);
+	return error;
+}
+
+int
+vibefs_mount_remount(struct vibefs_mount *m, int rdonly, int flags, char *msg,
+    size_t msglen)
+{
+	int error;
+
+	msg[0] = '\0';
+	vibefs_mutex_lock(&m->mnt_grow_lock);
+	if ((rdonly != 0) == (vibefs_mount_rdonly(m) != 0))
+		error = 0;
+	else if (rdonly)
+		error = mount_to_rdonly(m);
+	else
+		error = mount_to_rdwr(m, flags, msg, msglen);
+	vibefs_mutex_unlock(&m->mnt_grow_lock);
+	if (error != 0 && msg[0] == '\0')
+		snprintf(msg, msglen, "remount failed (errno %d)", error);
 	return error;
 }
 

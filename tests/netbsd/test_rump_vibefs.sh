@@ -426,7 +426,11 @@ ok rm "$MNT/f640tmp"
 # runs after this script. posix_fallocate is not here either: p2k does not
 # pass it on, so it cannot be reached through a puffs mount.)
 ok "$H" coherence "$MNT/coh"
-ok "$H" mapro "$MNT/mapro"
+# (mapro is only for the module of the kernel: the puffs of NetBSD keeps its
+# own times of the node and, when the file is synced, sends the modification
+# time back to the file system with setattr, which sets the change time, as
+# every setattr does. The driver is not the one that changes the times.)
+[ -n "$NATIVE" ] && ok "$H" mapro "$MNT/mapro"
 ok "$H" bigoff "$MNT/bigoff"
 ok "$H" fh "$MNT"
 # Several processes at once: names moved and linked in one directory, and
