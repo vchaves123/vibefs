@@ -90,6 +90,14 @@ void	vibefs_cache_destroy(struct vibefs_cache *c);
 /* The background writer, every cp_interval_ns. */
 int	vibefs_cache_start(struct vibefs_cache *c);
 void	vibefs_cache_stop(struct vibefs_cache *c);
+/*
+ * Switches the cache between read-write and read-only (a remount). To
+ * read-only (rdonly != 0) the writer must be stopped and no block dirty:
+ * EBUSY otherwise. To read-write it only lifts the refusal; the writer
+ * starts with vibefs_cache_start. The caller keeps every other user of
+ * the cache away while it switches.
+ */
+int	vibefs_cache_set_rdonly(struct vibefs_cache *c, int rdonly);
 
 /*
  * A block with the common header and the given magic. EBADMSG: it does

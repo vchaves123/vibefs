@@ -77,6 +77,20 @@ struct vibefs_nbmount {
 	struct vibefs_dev **nm_devs;	/* nm_ndevs open devices */
 	unsigned	nm_ndevs;
 	vibefs_ino_t	nm_rootino;
+	int		nm_degraded;	/* mounted with disks missing: read-only */
+	/*
+	 * A change to read-only is in progress (set and read with atomic
+	 * operations, no lock): files are not opened for writing meanwhile.
+	 */
+	volatile unsigned nm_remounting;
+	/*
+	 * Files open for writing, counted from vibefs_open to vibefs_close
+	 * (atomic operations): v_writecount of the VFS is raised only after
+	 * VOP_OPEN returns, so an open that is in flight does not show in
+	 * vflush(WRITECLOSE); this does. The count of a vnode that goes
+	 * without its closes (forced) is taken off at reclaim.
+	 */
+	volatile unsigned nm_wopen;
 	krwlock_t	nm_namelock;	/* names: see the top of this file */
 };
 
@@ -113,6 +127,7 @@ struct vibefs_node {
 	struct vibefs_vfile *vn_wf;
 	struct vibefs_nbold *vn_old;	/* files closed at reclaim */
 	struct lockf	*vn_lockf;
+	volatile unsigned vn_wopen;	/* opens for writing, see nm_wopen */
 };
 
 #define VTOVN(vp)	((struct vibefs_node *)(vp)->v_data)
@@ -150,6 +165,12 @@ int	vibefs_nb_fromic(struct mount *, struct vibefs_ic *, struct vnode **);
 int	vibefs_nbdev_open(struct mount *, const char *path, int rdonly,
 	    uint32_t sector_hint, struct vibefs_dev **devp);
 void	vibefs_nbdev_close(struct vibefs_dev *dev);
+/*
+ * Opens the device for writing too, if it was opened only for reading (a
+ * mount that becomes read-write); checks the right to do it as the mount
+ * does. The mode stays as it was on an error.
+ */
+int	vibefs_nbdev_writable(struct mount *, struct vibefs_dev *dev);
 /*
  * vibefs_nbdev_open marks a block device as taken by mp, atomically with
  * the test that it is free; vibefs_nbdev_close clears the mark. init and

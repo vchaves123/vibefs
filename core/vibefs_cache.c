@@ -744,6 +744,20 @@ vibefs_cache_stop(struct vibefs_cache *c)
 	c->c_running = 0;
 }
 
+int
+vibefs_cache_set_rdonly(struct vibefs_cache *c, int rdonly)
+{
+	int error = 0;
+
+	vibefs_mutex_lock(&c->c_lock);
+	if (rdonly && (c->c_running || c->c_ndirty != 0))
+		error = EBUSY;
+	else
+		c->c_rdonly = rdonly != 0;
+	vibefs_mutex_unlock(&c->c_lock);
+	return error;
+}
+
 void
 vibefs_cache_get_stats(struct vibefs_cache *c, struct vibefs_cache_stats *s)
 {

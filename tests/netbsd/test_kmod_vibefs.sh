@@ -234,11 +234,35 @@ bad modunload vibefs
 ok isloaded
 out 1 sysctl -n vfs.vibefs.mounts
 n=$((n + 1)); [ "$(cnt kmem)" -gt 0 ] || fail "a mount holds no memory"
-# A mount update that changes the mode is refused and leaves the file system
-# as it was.
-bad mount -u -o ro "$MNT"
+# A mount update from read-write to read-only and back (mount_vibefs -o update,ro and
+# -o update,rw): the data written before is there, writes are refused while it
+# is read-only, a file open for writing makes the update fail with the mount
+# unchanged, and after it is read-write again nothing was lost.
+ok sh -c "echo still > $MNT/r"
+out still cat "$MNT/r"
+ok "$MV" -o update,ro "$dev" "$MNT"
+out still cat "$MNT/r"
+bad sh -c "echo x >> $MNT/r"
+bad touch "$MNT/new"
+bad rm "$MNT/r"
+ok "$MV" -o update,ro "$dev" "$MNT"
+ok "$MV" -o update,rw "$dev" "$MNT"
+ok sh -c "echo more >> $MNT/r"
+ok touch "$MNT/new"
+ok rm "$MNT/new"
+# A writer holds the file: the switch is refused (EBUSY) and the mount stays
+# read-write.
+ok sh -c "exec 3>>$MNT/r; if $MV -o update,ro $dev $MNT; then exit 1; fi; echo held >&3; exec 3>&-"
+ok sh -c "echo after >> $MNT/r"
+# A deleted file that is still open: the same.
+ok sh -c "echo gone > $MNT/g; exec 3<$MNT/g; rm $MNT/g; if $MV -o update,ro $dev $MNT; then exit 1; fi; exec 3<&-"
+ok "$MV" -o update,ro "$dev" "$MNT"
+ok "$MV" -o update,rw "$dev" "$MNT"
+ok sh -c "echo end >> $MNT/r"
+out 5 sh -c "wc -l < $MNT/r | tr -d ' '"
 ok sh -c "echo still > $MNT/w"
 out still cat "$MNT/w"
+out 1 sysctl -n vfs.vibefs.mounts
 ok umount "$MNT"
 vnd_detach_all
 modwait mounts || fail "mounts did not go to 0"

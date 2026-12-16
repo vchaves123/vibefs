@@ -585,6 +585,30 @@ fail:
 	return error;
 }
 
+int
+vibefs_nbdev_writable(struct mount *mp, struct vibefs_dev *dev)
+{
+	struct nb_dev *nd = NBDEV(dev);
+	struct vnode *vp = nd->nd_vp;
+	int error;
+
+	if (nd->nd_mode & FWRITE)
+		return 0;
+	vn_lock(vp, LK_EXCLUSIVE | LK_RETRY);
+	error = kauth_authorize_system(curlwp->l_cred, KAUTH_SYSTEM_MOUNT,
+	    KAUTH_REQ_SYSTEM_MOUNT_DEVICE, mp, vp,
+	    KAUTH_ARG(VREAD | VWRITE));
+	if (error == 0)
+		error = VOP_OPEN(vp, FREAD | FWRITE, FSCRED);
+	if (error == 0) {
+		/* The second open holds the device; the first is given back. */
+		(void)VOP_CLOSE(vp, nd->nd_mode, NOCRED);
+		nd->nd_mode = FREAD | FWRITE;
+	}
+	VOP_UNLOCK(vp);
+	return error;
+}
+
 /* Frees dev; it was made by vibefs_nbdev_open. */
 void
 vibefs_nbdev_close(struct vibefs_dev *dev)

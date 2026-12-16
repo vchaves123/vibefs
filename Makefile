@@ -117,14 +117,14 @@ LIBS=		-pthread
 TESTS=		test_platform test_format test_crc test_siphash test_os_user \
 		test_uuid test_mkfs test_check test_btree test_cache test_mount \
 		test_alloc test_inode test_dir test_vfs test_model test_crit \
-		test_ctl test_fnode
+		test_ctl test_fnode test_remount
 TEST_PROGS=	$(BUILD)/test_platform $(BUILD)/test_format \
 		$(BUILD)/test_crc $(BUILD)/test_siphash $(BUILD)/test_os_user \
 		$(BUILD)/test_uuid $(BUILD)/test_mkfs $(BUILD)/test_check \
 		$(BUILD)/test_btree $(BUILD)/test_cache $(BUILD)/test_mount \
 		$(BUILD)/test_alloc $(BUILD)/test_inode $(BUILD)/test_dir \
 		$(BUILD)/test_vfs $(BUILD)/test_model $(BUILD)/test_crit \
-		$(BUILD)/test_ctl $(BUILD)/test_fnode
+		$(BUILD)/test_ctl $(BUILD)/test_fnode $(BUILD)/test_remount
 TEST_HDRS=	tests/vibefs_test.h tests/vibefs_testimg.h
 # Programs the shell tests use (not tests themselves).
 TEST_HELPERS=	$(BUILD)/ctl_helper
@@ -260,6 +260,12 @@ $(BUILD)/test_model: tests/test_model.c $(TEST_DEPS)
 $(BUILD)/test_crit: tests/test_crit.c $(TEST_DEPS)
 	@mkdir -p $(BUILD)
 	$(CC) $(VFS_CFLAGS) $(CFLAGS) -o $@ tests/test_crit.c $(LIB_SRCS) \
+	    $(VFS_LDFLAGS) $(LDFLAGS) $(LIBS)
+	$(SANMARK) $@
+
+$(BUILD)/test_remount: tests/test_remount.c $(TEST_DEPS)
+	@mkdir -p $(BUILD)
+	$(CC) $(VFS_CFLAGS) $(CFLAGS) -o $@ tests/test_remount.c $(LIB_SRCS) \
 	    $(VFS_LDFLAGS) $(LDFLAGS) $(LIBS)
 	$(SANMARK) $@
 

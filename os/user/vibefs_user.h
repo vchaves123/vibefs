@@ -54,6 +54,11 @@ extern void (*vibefs_user_log_hook)(int level, const char *msg);
  * with -1 (the default) vibefs_os_alloc only reads it.
  */
 extern long vibefs_user_alloc_fail_after;
+/*
+ * The same for vibefs_thread_create: after that many successful calls one
+ * returns EAGAIN, and the counter goes back to -1.
+ */
+extern long vibefs_user_thread_fail_after;
 
 /* vibefs_user_dev_open flags */
 #define VIBEFS_USER_RDONLY	0x1

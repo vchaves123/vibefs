@@ -88,8 +88,7 @@ VIBEFS_NEWFS=$PWD/build/newfs_vibefs sh tests/netbsd/run_atf_vfs.sh /tmp/vfstest
 ```
 
 Resultado na máquina de desenvolvimento (NetBSD 11.1, amd64): 516 verificações
-do primeiro; 66 dos 74 casos `vibefs_*` do segundo (os 8 que falham são os
-`t_rwtoro`, falha esperada: `run_atf_vfs.sh` os conta à parte, ver abaixo).
+do primeiro; os 74 casos `vibefs_*` do segundo, os 8 `t_rwtoro` inclusive.
 `make test-rump` roda os dois, nessa ordem.
 
 ### Módulo do kernel
@@ -126,8 +125,11 @@ zero.
 - Leitura e escrita são diretas pelo núcleo; as páginas só existem para mmap e
   exec, também no módulo do kernel. UBC completo (bmap, extents) fica fora da
   fase 1.
-- `mount -u` de leitura e escrita para só leitura (e o contrário) retorna
-  `EOPNOTSUPP`: o núcleo fixa o modo na montagem (por isso os `t_rwtoro` falham).
+- `mount -u` de leitura e escrita para só leitura (e o contrário) funciona
+  (`mount_vibefs -o update,ro`, `-o update,rw`; `IMNT_CAN_RWTORO`). Para só
+  leitura, arquivo aberto para escrita ou apagado e aberto dá `EBUSY` (como o
+  ffs); para leitura e escrita, a montagem degradada dá
+  `EROFS`. Ver "Troca de modo de uma montagem" na especificação.
 - A varredura de discos reais do `mount_vibefs` (vários discos) só foi
   exercitada por imagens em `vnd`.
 - O tempo de um nó de dispositivo ou fifo não muda com o uso.
