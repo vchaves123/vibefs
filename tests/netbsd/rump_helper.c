@@ -37,7 +37,9 @@
 #include <sys/param.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 
 #include <errno.h>
 #include <fcntl.h>
@@ -426,6 +428,46 @@ cmd_mapro(const char *path)
 	return 0;
 }
 
+/*
+ * A Unix domain socket bound to a name in the file system: bind(2) makes the
+ * name with VOP_CREATE and a type of VSOCK, so the name must be a socket
+ * (S_IFSOCK), and a connect(2) to it must reach the listening socket (a
+ * regular file in its place answers ENOTSOCK).
+ */
+static int
+cmd_sock(const char *path)
+{
+	struct sockaddr_un a;
+	struct stat st;
+	int s, c;
+
+	(void)unlink(path);
+	if ((s = socket(AF_UNIX, SOCK_STREAM, 0)) < 0)
+		die("socket: %s", strerror(errno));
+	memset(&a, 0, sizeof(a));
+	a.sun_family = AF_UNIX;
+	if (strlen(path) >= sizeof(a.sun_path))
+		die("path too long for a socket name");
+	(void)strlcpy(a.sun_path, path, sizeof(a.sun_path));
+	if (bind(s, (struct sockaddr *)&a, sizeof(a)) != 0)
+		die("bind %s: %s", path, strerror(errno));
+	if (lstat(path, &st) != 0)
+		die("lstat %s: %s", path, strerror(errno));
+	if (!S_ISSOCK(st.st_mode))
+		die("the name of a bound socket has mode %o, not a socket",
+		    (unsigned)st.st_mode);
+	if (listen(s, 1) != 0)
+		die("listen: %s", strerror(errno));
+	if ((c = socket(AF_UNIX, SOCK_STREAM, 0)) < 0)
+		die("socket: %s", strerror(errno));
+	if (connect(c, (struct sockaddr *)&a, sizeof(a)) != 0)
+		die("connect %s: %s", path, strerror(errno));
+	(void)close(c);
+	(void)close(s);
+	(void)unlink(path);
+	return 0;
+}
+
 /* File handles: getfh, then the file goes and its inode comes back. */
 static int
 cmd_fh(const char *dir)
@@ -539,6 +581,7 @@ main(int argc, char *argv[])
 		{ "bigoff", cmd_bigoff },
 		{ "fh", cmd_fh },
 		{ "mapro", cmd_mapro },
+		{ "sock", cmd_sock },
 	};
 	size_t i;
 

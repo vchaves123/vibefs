@@ -351,6 +351,7 @@ n=$((n + 1))
 sync
 ok "$T.hlp" coherence "$MNT/coh"
 ok "$T.hlp" mapro "$MNT/mapro"
+ok "$T.hlp" sock "$MNT/sock"
 ok sh -c "md5 $MNT/fsxbig $MNT/fsxlong $MNT/t1.tar > $T.md5a"
 ok umount "$MNT"
 vnd_detach_all

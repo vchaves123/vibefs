@@ -453,9 +453,18 @@ vibefs_create(void *v)
 
 	vibefs_nb_cred(cnp->cn_cred, &nc);
 	vibefs_names_enter(dvp);
-	error = vibefs_vfs_create(NVFS(dvp), &nc.nc_cred, VTOVN(dvp)->vn_ic,
-	    cnp->cn_nameptr, cnp->cn_namelen, ap->a_vap->va_mode & ALLPERMS,
-	    &ic);
+	/*
+	 * bind(2) on a Unix domain socket makes its name with VOP_CREATE and
+	 * a va_type of VSOCK: that name is a socket, not a regular file.
+	 */
+	if (ap->a_vap->va_type == VSOCK)
+		error = vibefs_vfs_mknod(NVFS(dvp), &nc.nc_cred,
+		    VTOVN(dvp)->vn_ic, cnp->cn_nameptr, cnp->cn_namelen,
+		    VIBEFS_S_IFSOCK, ap->a_vap->va_mode & ALLPERMS, 0, 0, &ic);
+	else
+		error = vibefs_vfs_create(NVFS(dvp), &nc.nc_cred,
+		    VTOVN(dvp)->vn_ic, cnp->cn_nameptr, cnp->cn_namelen,
+		    ap->a_vap->va_mode & ALLPERMS, &ic);
 	if (error != 0)
 	{
 		vibefs_names_exit(dvp);
