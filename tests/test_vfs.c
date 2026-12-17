@@ -2828,6 +2828,269 @@ test_created_open(void)
 	timg_close(&ti);
 }
 
+
+/*
+ * Multi-block data: the runs of fo_rblocks and fo_wblocks, and the 1 MiB
+ * chunk of the callers. pat() is the byte that a file holds at position p
+ * when it was written with seed; the tests keep a model in memory.
+ */
+static void
+fill_pat(uint8_t *b, uint64_t pos, size_t n, unsigned seed)
+{
+	size_t i;
+
+	for (i = 0; i < n; i++)
+		b[i] = (uint8_t)((((pos + i) * 2654435761u) >> 7) + seed +
+		    ((pos + i) >> 12));
+}
+
+/* Reads [off, off + len) in one call and compares it with the model. */
+static int
+same_as(struct vibefs_vfile *f, const uint8_t *model, uint64_t msize,
+    uint64_t off, size_t len)
+{
+	uint8_t *b = malloc(len + 1);
+	size_t got = 0, want = off >= msize ? 0 :
+	    (len > msize - off ? (size_t)(msize - off) : len);
+	int ok;
+
+	if (b == NULL)
+		exit(1);
+	memset(b, 0xee, len + 1);
+	ok = vibefs_vfs_read(V, f, (int64_t)off, b, len, &got) == 0 &&
+	    got == want && memcmp(b, model + off, want) == 0 &&
+	    b[want] == 0xee;
+	if (!ok)
+		fprintf(stderr, "same_as: off %llu len %zu got %zu want %zu\n",
+		    (unsigned long long)off, len, got, want);
+	free(b);
+	CHECK(ok);
+	return ok;
+}
+
+/*
+ * Writes and reads of every alignment, with lengths around 1 MiB (the
+ * chunk of VOP_READ/VOP_WRITE and of one core call) and 2 MiB + 4097: a
+ * partial first block, whole blocks that go out as one run, a partial last
+ * block. Then the same after a remount.
+ */
+static void
+test_runs(void)
+{
+	static const uint64_t offs[] = { 0, 1, 511, 4095, 4096, 4097, 8191 };
+	static const uint64_t lens[] = { 1, 4095, 4096, 4097, 8192, 12289,
+	    MIB - 4097, MIB - 1, MIB, MIB + 1, MIB + 4096, 2 * MIB + 4097 };
+	struct vibefs_ic *root = begin("vfs-runs", 0), *f;
+	struct vibefs_vfile *of;
+	const uint64_t cap = 4 * MIB;
+	uint8_t *model = calloc(1, cap), *w = malloc(cap);
+	uint64_t msize = 0, o, l;
+	size_t i, j, got;
+	unsigned seed = 1;
+
+	if (model == NULL || w == NULL)
+		exit(1);
+	f = mkfile(&ALICE, root, "f", 0644, NULL);
+	CHECK(Open(&ALICE, f, VIBEFS_OPEN_READ | VIBEFS_OPEN_WRITE, &of) == 0);
+	for (i = 0; i < sizeof(offs) / sizeof(offs[0]); i++) {
+		for (j = 0; j < sizeof(lens) / sizeof(lens[0]); j++) {
+			o = offs[i];
+			l = lens[j];
+			seed++;
+			fill_pat(w, o, (size_t)l, seed);
+			got = 0;
+			CHECK(vibefs_vfs_write(V, &ALICE, of, (int64_t)o, w,
+			    (size_t)l, 0, &got) == 0 && got == l);
+			memcpy(model + o, w, (size_t)l);
+			if (o + l > msize)
+				msize = o + l;
+			CHECK(At(f).va_size == msize);
+			same_as(of, model, msize, 0, (size_t)msize);
+			same_as(of, model, msize, o, (size_t)l);
+			if (l > 4096)
+				same_as(of, model, msize, o + 1, (size_t)l - 2);
+			same_as(of, model, msize, o > 0 ? o - 1 : 0,
+			    (size_t)l + 2);
+			/* Past the end: a short read, no stale bytes. */
+			same_as(of, model, msize, msize - 1, 4097);
+			same_as(of, model, msize, msize, 4096);
+		}
+	}
+	Close(of);
+	P(f);
+	P(root);
+	vunmount();
+	CHECK(vmount(0, 0) == 0);
+	root = root_node();
+	f = Look(&ALICE, root, "f");
+	CHECK(Open(&ALICE, f, VIBEFS_OPEN_READ, &of) == 0);
+	same_as(of, model, msize, 0, (size_t)msize);
+	same_as(of, model, msize, 4095, (size_t)MIB + 4098);
+	Close(of);
+	P(f);
+	free(model);
+	free(w);
+	end(root);
+}
+
+/*
+ * Holes, unwritten extents (fallocate) and written blocks side by side in
+ * one large read: a run must stop at each of them, and the zeros of the
+ * first two must not come from the disk.
+ */
+static void
+test_runs_holes(void)
+{
+	struct vibefs_ic *root = begin("vfs-runs-holes", 0), *f;
+	struct vibefs_vfile *of;
+	const uint64_t size = 3 * MIB + 4096;
+	uint8_t *model = calloc(1, size), *junk = malloc(size);
+	size_t n;
+
+	if (model == NULL || junk == NULL)
+		exit(1);
+	f = mkfile(&ALICE, root, "f", 0644, NULL);
+	CHECK(Open(&ALICE, f, VIBEFS_OPEN_READ | VIBEFS_OPEN_WRITE, &of) == 0);
+	/* Data at [0, 8 KiB) and [1 MiB, 1 MiB + 12 KiB), a hole between. */
+	fill_pat(junk, 0, 8192, 7);
+	memcpy(model, junk, 8192);
+	CHECK(vibefs_vfs_write(V, &ALICE, of, 0, junk, 8192, 0, &n) == 0 &&
+	    n == 8192);
+	fill_pat(junk, MIB, 12288, 8);
+	memcpy(model + MIB, junk, 12288);
+	CHECK(vibefs_vfs_write(V, &ALICE, of, (int64_t)MIB, junk, 12288, 0,
+	    &n) == 0 && n == 12288);
+	/* [2 MiB, 2 MiB + 256 KiB) unwritten. */
+	CHECK(vibefs_vfs_fallocate(V, of, (int64_t)(2 * MIB), 256 * 1024,
+	    0) == 0);
+	CHECK(Trunc(&ALICE, f, size) == 0);
+	same_as(of, model, size, 0, (size_t)size);
+	/* A few bytes inside the unwritten range: one block becomes written. */
+	fill_pat(junk, 2 * MIB + 5 * BS + 17, 100, 9);
+	memcpy(model + 2 * MIB + 5 * BS + 17, junk, 100);
+	CHECK(vibefs_vfs_write(V, &ALICE, of, (int64_t)(2 * MIB + 5 * BS + 17),
+	    junk, 100, 0, &n) == 0 && n == 100);
+	/* Three blocks right after the unwritten range. */
+	fill_pat(junk, 2 * MIB + 256 * 1024, 3 * BS, 10);
+	memcpy(model + 2 * MIB + 256 * 1024, junk, 3 * BS);
+	CHECK(vibefs_vfs_write(V, &ALICE, of, (int64_t)(2 * MIB + 256 * 1024),
+	    junk, 3 * BS, 0, &n) == 0 && n == 3 * BS);
+	same_as(of, model, size, 0, (size_t)size);
+	same_as(of, model, size, 4095, (size_t)size - 4097);
+	same_as(of, model, size, MIB - 5, 40000);
+	same_as(of, model, size, 2 * MIB - 1, 256 * 1024 + 2 * BS);
+	same_as(of, model, size, 2 * MIB + 5 * BS, BS);
+	/* Cut and grow again: the tail reads as zeros. */
+	CHECK(Trunc(&ALICE, f, MIB + 100) == 0);
+	CHECK(Trunc(&ALICE, f, size) == 0);
+	memset(model + MIB + 100, 0, (size_t)(size - MIB - 100));
+	same_as(of, model, size, 0, (size_t)size);
+	Close(of);
+	P(f);
+	free(model);
+	free(junk);
+	end(root);
+}
+
+/*
+ * A file that goes from region 0 into region 1 (regions are 256 MiB): an
+ * extent ends at the region, so a read across the boundary is more than one
+ * run and never a run over the edge.
+ */
+static void
+test_runs_regions(void)
+{
+	struct vibefs_ic *root, *f;
+	struct vibefs_vfile *of;
+	const uint64_t size = 270 * MIB;
+	uint8_t *b = malloc(2 * MIB + 8192), *e = malloc(2 * MIB + 8192);
+	uint64_t o;
+	size_t n;
+
+	if (b == NULL || e == NULL)
+		exit(1);
+	new_image("vfs-runs-reg", 1, 600);
+	CHECK(vmount(0, 0) == 0);
+	if (V == NULL)
+		exit(1);
+	root = root_node();
+	CHECK(Chmod(&ROOT, root, 0777) == 0);
+	f = mkfile(&ALICE, root, "big", 0644, NULL);
+	CHECK(Open(&ALICE, f, VIBEFS_OPEN_READ | VIBEFS_OPEN_WRITE, &of) == 0);
+	for (o = 0; o < size; o += MIB) {
+		fill_pat(b, o, MIB, 3);
+		CHECK(vibefs_vfs_write(V, &ALICE, of, (int64_t)o, b, MIB, 0,
+		    &n) == 0 && n == MIB);
+	}
+	/* The data of the file does not fit in region 0. */
+	CHECK(At(f).va_blocks >= size / 512);
+	for (o = 255 * MIB; o < 257 * MIB; o += 64 * 1024 + 4097) {
+		CHECK(vibefs_vfs_read(V, of, (int64_t)o, b, MIB + 4097, &n) ==
+		    0 && n == MIB + 4097);
+		fill_pat(e, o, MIB + 4097, 3);
+		CHECK(memcmp(b, e, MIB + 4097) == 0);
+	}
+	/* Overwrite across the boundary and read it back. */
+	fill_pat(e, 256 * MIB - 3 * BS - 5, 2 * MIB + 3, 4);
+	CHECK(vibefs_vfs_write(V, &ALICE, of, (int64_t)(256 * MIB - 3 * BS - 5),
+	    e, 2 * MIB + 3, 0, &n) == 0 && n == 2 * MIB + 3);
+	CHECK(vibefs_vfs_read(V, of, (int64_t)(256 * MIB - 3 * BS - 5), b,
+	    2 * MIB + 3, &n) == 0 && n == 2 * MIB + 3);
+	CHECK(memcmp(b, e, 2 * MIB + 3) == 0);
+	Close(of);
+	P(f);
+	free(b);
+	free(e);
+	end(root);
+}
+
+/*
+ * The number of requests: a read of whole blocks is a few requests, not one
+ * per block (that is the point of the runs), and a failing disk still gives
+ * EIO from the middle of a run.
+ */
+static void
+test_runs_requests(void)
+{
+	struct vibefs_ic *root = begin("vfs-runs-req", 0), *f;
+	struct vibefs_vfile *of;
+	uint8_t *b = malloc(MIB), *r = malloc(MIB);
+	size_t n;
+	unsigned rd, wr;
+
+	if (b == NULL || r == NULL)
+		exit(1);
+	f = mkfile(&ALICE, root, "f", 0644, NULL);
+	CHECK(Open(&ALICE, f, VIBEFS_OPEN_READ | VIBEFS_OPEN_WRITE, &of) == 0);
+	fill_pat(b, 0, MIB, 5);
+	wdev_trace(ti.w[0], 1);
+	CHECK(vibefs_vfs_write(V, &ALICE, of, 0, b, MIB, 0, &n) == 0 &&
+	    n == MIB);
+	wr = ti.w[0]->w_nwtrace;
+	wdev_trace(ti.w[0], 0);
+	/* 256 blocks of data: far fewer than 256 data writes (the inode and
+	 * the bitmaps are metadata and go out later, at the sync). */
+	CHECK(wr < 16);
+	settle();
+	wdev_trace(ti.w[0], 1);
+	CHECK(vibefs_vfs_read(V, of, 0, r, MIB, &n) == 0 && n == MIB);
+	rd = ti.w[0]->w_nrtrace;
+	wdev_trace(ti.w[0], 0);
+	CHECK(memcmp(b, r, MIB) == 0);
+	CHECK(rd < 16);
+	/* A read error in the middle of a run is an error, not zeros. */
+	wdev_set_read_fail(ti.w[0], 1, 0, UINT64_MAX);
+	CHECK(vibefs_vfs_read(V, of, 0, r, MIB, &n) != 0 || n < MIB);
+	wdev_set_read_fail(ti.w[0], 0, 0, 0);
+	CHECK(vibefs_vfs_read(V, of, 0, r, MIB, &n) == 0 && n == MIB &&
+	    memcmp(b, r, MIB) == 0);
+	Close(of);
+	P(f);
+	free(b);
+	free(r);
+	end(root);
+}
+
 int
 main(void)
 {
@@ -2862,5 +3125,9 @@ main(void)
 	test_seek();
 	test_rename2();
 	test_created_open();
+	test_runs();
+	test_runs_holes();
+	test_runs_regions();
+	test_runs_requests();
 	return TEST_DONE("test_vfs");
 }

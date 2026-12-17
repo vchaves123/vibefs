@@ -1063,6 +1063,109 @@ count_orphan(void *arg, const struct vibefs_orphan_info *oi)
 }
 
 /* The copies follow a real workload, and a crash in the middle of it. */
+
+/*
+ * vibefs_fs_read_run and vibefs_fs_write_run over the critical blocks of
+ * region 0 (two copies): a run that holds one must give what the block by
+ * block read gives (the good copy, when the original is damaged) and write
+ * both copies, original first, with the flushes between.
+ */
+static void
+t_runs(const struct cfg *c)
+{
+	struct vibefs_fs *fs;
+	struct vibefs_crit_blk cb;
+	struct vibefs_crit_repair rp;
+	uint8_t run[4 * BS], one[BS], c0[BS], c1[BS], old[BS], nw[BS];
+	uint32_t d0, d1, i, sz;
+	uint64_t o0, o1;
+	vibefs_baddr_t a, mid;
+	int wp, wm, fp, fm;
+
+	CHECK(open_fs(&fs) == 0);
+	CHECK(vibefs_crit_get(fs, 1, &cb) == 0);
+	CHECK(vibefs_baddr_region(cb.cb_addr) == 0 &&
+	    vibefs_baddr_block(cb.cb_addr) > 0);
+	a = cb.cb_addr - 1;		/* [a, a + 4) holds critical block 1 */
+	sz = vibefs_fs_region_size(fs, 0);
+	mid = vibefs_baddr(0, sz / 2);
+	CHECK(vibefs_crit_overlaps(fs, a, 4) == 1);
+	CHECK(vibefs_crit_overlaps(fs, cb.cb_addr, 1) == 1);
+	CHECK(vibefs_crit_overlaps(fs, a, 1) == 0 ||
+	    vibefs_crit_overlaps(fs, a, 1) == 1);
+	CHECK(vibefs_crit_overlaps(fs, mid, 4) == 0);
+
+	/* The same bytes as one block at a time. */
+	CHECK(vibefs_fs_read_run(fs, a, 4, run) == 0);
+	for (i = 0; i < 4; i++) {
+		CHECK(vibefs_fs_read(fs, a + i, one) == 0);
+		CHECK(memcmp(one, run + (size_t)i * BS, BS) == 0);
+	}
+	CHECK(vibefs_fs_read_run(fs, a, 0, run) == 0);
+	CHECK(vibefs_fs_read_run(fs, mid, 4, run) == 0);
+	for (i = 0; i < 4; i++) {
+		CHECK(vibefs_fs_read(fs, mid + i, one) == 0);
+		CHECK(memcmp(one, run + (size_t)i * BS, BS) == 0);
+	}
+
+	/* The original is damaged: the run gives the other copy. */
+	raw_both(fs, 1, c0, c1);
+	CHECK(memcmp(c0, c1, BS) == 0);
+	damage(fs, 1, 0, DM_FLIP, -1);
+	CHECK(vibefs_fs_read_run(fs, a, 4, run) == 0);
+	CHECK(memcmp(run + BS, c1, BS) == 0);
+	CHECK(vibefs_fs_read(fs, cb.cb_addr, one) == 0 &&
+	    memcmp(one, c1, BS) == 0);
+	CHECK(vibefs_crit_repair(fs, &rp) == 0 && rp.rp_fixed == 1);
+	all_ok(fs, "after the repair");
+
+	/* A write of a run with a critical block: both copies, in order. */
+	CHECK(vibefs_fs_read_run(fs, a, 4, run) == 0);
+	memcpy(old, run + BS, BS);
+	memcpy(nw, old, BS);
+	modify(fs, nw, 0x44);
+	memcpy(run + BS, nw, BS);
+	loc(fs, 1, 0, &d0, &o0);
+	loc(fs, 1, 1, &d1, &o1);
+	for (i = 0; i < (uint32_t)c->n; i++)
+		wdev_trace(ti.w[i], 1);
+	CHECK(vibefs_fs_write_run(fs, a, 4, run) == 0);
+	for (i = 0; i < (uint32_t)c->n; i++)
+		wdev_trace(ti.w[i], 0);
+	wp = ev_find(ti.w[d0], 0, o0, 0);
+	wm = ev_find(ti.w[d1], 0, o1, 0);
+	CHECK(wp >= 0 && wm >= 0);
+	if (wp >= 0 && wm >= 0) {
+		fp = ev_find(ti.w[d0], 1, 0, wp);
+		fm = ev_find(ti.w[d1], 1, 0, wm);
+		CHECK(fp >= 0 && fm >= 0);
+		if (fp >= 0 && fm >= 0) {
+			CHECK(ti.w[d0]->w_ev[wp].we_seq <
+			    ti.w[d0]->w_ev[fp].we_seq);
+			CHECK(ti.w[d0]->w_ev[fp].we_seq <
+			    ti.w[d1]->w_ev[wm].we_seq);
+			CHECK(ti.w[d1]->w_ev[wm].we_seq <
+			    ti.w[d1]->w_ev[fm].we_seq);
+		}
+	}
+	raw_both(fs, 1, c0, c1);
+	CHECK(memcmp(c0, nw, BS) == 0 && memcmp(c1, nw, BS) == 0);
+	/* The neighbours of it are what they were. */
+	CHECK(vibefs_fs_read(fs, a, one) == 0 && memcmp(one, run, BS) == 0);
+	CHECK(vibefs_fs_read(fs, a + 2, one) == 0 &&
+	    memcmp(one, run + 2 * BS, BS) == 0);
+	CHECK(vibefs_fs_write(fs, cb.cb_addr, old) == 0);
+	all_ok(fs, "after the restore");
+
+	/* A run that runs off the end of the region fails like the blocks. */
+	CHECK(vibefs_fs_read_run(fs, vibefs_baddr(0, sz - 2), 4, run) ==
+	    EINVAL);
+	CHECK(vibefs_fs_read(fs, vibefs_baddr(0, sz), one) == EINVAL);
+	CHECK(vibefs_fs_read_run(fs, vibefs_baddr(0, sz - 4), 4, run) == 0);
+	vibefs_fs_close(fs);
+	CHECK(fs_problems() == 0);
+}
+
 static void
 t_ops(const struct cfg *c)
 {
@@ -2080,6 +2183,10 @@ run_cfg(const struct cfg *c)
 
 	timg_make_ex(&ti, "crit", c->n, c->size, 0, c->dshift);
 	t_order(c);
+	timg_close(&ti);
+
+	timg_make_ex(&ti, "crit", c->n, c->size, 0, c->dshift);
+	t_runs(c);
 	timg_close(&ti);
 
 	timg_make_ex(&ti, "crit", c->n, c->size, 0, c->dshift);

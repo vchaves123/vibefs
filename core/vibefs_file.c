@@ -814,7 +814,7 @@ fo_wblocks(struct fop *fo, int fresh, vibefs_baddr_t addr, uint64_t fb,
 {
 	struct vibefs_fs *fs = fo->fo_ix->ix_fs;
 	uint64_t bs, be, cs, ce;
-	uint32_t i;
+	uint32_t i, j;
 	int error;
 
 	for (i = 0; i < n; i++) {
@@ -828,8 +828,14 @@ fo_wblocks(struct fop *fo, int fresh, vibefs_baddr_t addr, uint64_t fb,
 			memset(fo->fo_buf, 0, BSIZE);
 			error = vibefs_fs_write(fs, addr + i, fo->fo_buf);
 		} else if (cs == bs && ce == be) {
-			error = vibefs_fs_write(fs, addr + i, src + (bs -
-			    wstart));
+			/* Whole blocks that follow go out in the same request. */
+			for (j = i + 1; j < n &&
+			    ((fb + j + 1) << BSHIFT) <= wend; j++)
+				;
+			error = vibefs_fs_write_run(fs, addr + i, j - i,
+			    src + (bs - wstart));
+			if (error == 0)
+				i = j - 1;
 		} else {
 			if (fresh)
 				memset(fo->fo_buf, 0, BSIZE);
@@ -849,14 +855,19 @@ fo_wblocks(struct fop *fo, int fresh, vibefs_baddr_t addr, uint64_t fb,
 	return 0;
 }
 
-/* The bytes of [rstart, rend) from blocks fb to fb + n of a run. */
+/*
+ * The bytes of [rstart, rend) from blocks fb to fb + n of a run. The blocks
+ * that the range covers entirely, one after the other, are read in one
+ * request each; the one or two at the ends that it covers in part go
+ * through a bounce buffer.
+ */
 static int
 fo_rblocks(struct fop *fo, vibefs_baddr_t addr, uint64_t fb, uint32_t n,
     uint64_t rstart, uint64_t rend, uint8_t *dst)
 {
 	struct vibefs_fs *fs = fo->fo_ix->ix_fs;
 	uint64_t bs, be, cs, ce;
-	uint32_t i;
+	uint32_t i, j;
 	int error;
 
 	for (i = 0; i < n; i++) {
@@ -867,16 +878,22 @@ fo_rblocks(struct fop *fo, vibefs_baddr_t addr, uint64_t fb, uint32_t n,
 		if (cs >= ce)
 			continue;
 		if (cs == bs && ce == be) {
-			error = vibefs_fs_read(fs, addr + i, dst + (bs -
-			    rstart));
+			/* How many whole blocks follow, this one included. */
+			for (j = i + 1; j < n &&
+			    ((fb + j + 1) << BSHIFT) <= rend; j++)
+				;
+			error = vibefs_fs_read_run(fs, addr + i, j - i,
+			    dst + (bs - rstart));
+			if (error != 0)
+				return error;
+			i = j - 1;
 		} else {
 			error = vibefs_fs_read(fs, addr + i, fo->fo_buf);
-			if (error == 0)
-				memcpy(dst + (cs - rstart), fo->fo_buf +
-				    (cs - bs), ce - cs);
+			if (error != 0)
+				return error;
+			memcpy(dst + (cs - rstart), fo->fo_buf + (cs - bs),
+			    ce - cs);
 		}
-		if (error != 0)
-			return error;
 	}
 	return 0;
 }

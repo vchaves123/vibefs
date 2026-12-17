@@ -274,6 +274,86 @@ vibefs_fs_write_plain(struct vibefs_fs *fs, vibefs_baddr_t addr,
 	return vibefs_dev_write(dev, off, buf, VIBEFS_META_SIZE);
 }
 
+
+/*
+ * A run of n blocks from addr in one transfer. The blocks are contiguous
+ * on the disk when they are in one region; a run that crosses a region, or
+ * holds a critical block of region 0 (two copies), goes block by block.
+ */
+static int
+run_one_request(struct vibefs_fs *fs, vibefs_baddr_t addr, uint32_t n,
+    struct vibefs_dev **devp, uint64_t *offp)
+{
+	struct vibefs_dev *last;
+	uint64_t lastoff;
+	uint32_t r = vibefs_baddr_region(addr), b = vibefs_baddr_block(addr);
+	int error;
+
+	if (n == 0)
+		return EAGAIN;
+	/* Region 0 has the critical blocks, with two copies. */
+	if (r == 0 && vibefs_crit_overlaps(fs, addr, n))
+		return EAGAIN;
+	vibefs_rwlock_rdlock(&fs->fs_topo);
+	if ((uint64_t)b + n > region_size_nl(fs, r))
+		error = EAGAIN;
+	else {
+		error = locate_nl(fs, addr, devp, offp);
+		if (error == 0)
+			error = locate_nl(fs, addr + (n - 1), &last, &lastoff);
+	}
+	vibefs_rwlock_unlock(&fs->fs_topo);
+	return error;
+}
+
+int
+vibefs_fs_read_run(struct vibefs_fs *fs, vibefs_baddr_t addr, uint32_t n,
+    void *buf)
+{
+	struct vibefs_dev *dev;
+	uint64_t off;
+	uint8_t *p = buf;
+	uint32_t i;
+	int error;
+
+	error = run_one_request(fs, addr, n, &dev, &off);
+	if (error == 0)
+		return vibefs_dev_read(dev, off, buf, (size_t)n * VIBEFS_META_SIZE);
+	if (error != EAGAIN)
+		return error;
+	for (i = 0; i < n; i++) {
+		error = vibefs_fs_read(fs, addr + i, p + (size_t)i * VIBEFS_META_SIZE);
+		if (error != 0)
+			return error;
+	}
+	return 0;
+}
+
+int
+vibefs_fs_write_run(struct vibefs_fs *fs, vibefs_baddr_t addr, uint32_t n,
+    const void *buf)
+{
+	struct vibefs_dev *dev;
+	uint64_t off;
+	const uint8_t *p = buf;
+	uint32_t i;
+	int error;
+
+	error = run_one_request(fs, addr, n, &dev, &off);
+	if (error == 0)
+		return vibefs_dev_write(dev, off, buf,
+		    (size_t)n * VIBEFS_META_SIZE);
+	if (error != EAGAIN)
+		return error;
+	for (i = 0; i < n; i++) {
+		error = vibefs_fs_write(fs, addr + i,
+		    p + (size_t)i * VIBEFS_META_SIZE);
+		if (error != 0)
+			return error;
+	}
+	return 0;
+}
+
 int
 vibefs_fs_read(struct vibefs_fs *fs, vibefs_baddr_t addr, void *buf)
 {

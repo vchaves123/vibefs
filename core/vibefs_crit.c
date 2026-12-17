@@ -686,3 +686,33 @@ vibefs_crit_install(struct vibefs_fs *fs, const struct vibefs_crit *nc,
 	vibefs_rwlock_unlock(&c->cr_lock);
 	return error;
 }
+
+int
+vibefs_crit_overlaps(struct vibefs_fs *fs, vibefs_baddr_t addr, uint32_t n)
+{
+	const struct vibefs_crit *c = &fs->fs_crit;
+	unsigned k, i;
+	int hit = 0;
+
+	vibefs_rwlock_rdlock(&fs->fs_crit.cr_lock);
+	if (c->cr_on) {
+		if (c->cr_ino_addr >= addr && c->cr_ino_addr - addr < n)
+			hit = 1;
+		for (k = 0; k < VIBEFS_CRIT_NFILES && !hit; k++) {
+			const struct vibefs_crit_file *f = &c->cr_file[k];
+
+			for (i = 0; i < f->cf_next; i++) {
+				const struct vibefs_crit_ext *e = &f->cf_ext[i];
+
+				/* [addr, addr + n) and [e_addr, e_addr + e_len) */
+				if (addr < e->ce_addr + e->ce_len &&
+				    e->ce_addr < addr + n) {
+					hit = 1;
+					break;
+				}
+			}
+		}
+	}
+	vibefs_rwlock_unlock(&fs->fs_crit.cr_lock);
+	return hit;
+}

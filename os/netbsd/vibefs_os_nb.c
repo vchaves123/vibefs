@@ -369,6 +369,69 @@ vibefs_nbdev_fini(void)
 	mutex_destroy(&nbdev_lock);
 }
 
+/*
+ * A disk is read and written with buffers of its own, MAXPHYS bytes at a
+ * time and several at once, which go to the strategy routine of
+ * the disk through its vnode (as dkwedge_read does, so that a disk that goes
+ * away is waited for and refused, not used): the buffer cache of the block device
+ * cuts every transfer into pieces of the block size of the partition (2 KiB
+ * for a whole disk), one request each, and a disk that serves a few
+ * thousand requests per second then gives only a few MB/s. The cache of the
+ * device is not used at all, so it never holds a stale copy; the core
+ * caches what it reads often (the metadata), and the pages of a file are
+ * the business of the page cache. A request is done when every buffer is,
+ * and the first error is the error of the request.
+ */
+#define NBDEV_BIO_MAX	16	/* buffers in flight for one request */
+
+static int
+nbdev_bio(struct nb_dev *nd, int isread, uint64_t off, void *buf, size_t len)
+{
+	struct buf *bps[NBDEV_BIO_MAX], *bp;
+	int bns[NBDEV_BIO_MAX];
+	uint8_t *p = buf;
+	size_t n;
+	int i, nb, e, error = 0;
+
+	while (len > 0 && error == 0) {
+		nb = 0;
+		while (len > 0 && nb < NBDEV_BIO_MAX) {
+			n = len < MAXPHYS ? len : MAXPHYS;
+			bp = getiobuf(nd->nd_vp, true);
+			bp->b_flags = isread ? B_READ : B_WRITE;
+			bp->b_cflags |= BC_BUSY;
+			bp->b_bcount = bp->b_bufsize = (int)n;
+			bp->b_error = 0;
+			bp->b_resid = 0;
+			bp->b_data = p;
+			bp->b_blkno = bp->b_rawblkno = (daddr_t)(off >> DEV_BSHIFT);
+			bp->b_proc = NULL;
+			bp->b_dev = nd->nd_vp->v_rdev;
+			if (!isread) {
+				mutex_enter(nd->nd_vp->v_interlock);
+				nd->nd_vp->v_numoutput++;
+				mutex_exit(nd->nd_vp->v_interlock);
+			}
+			VOP_STRATEGY(nd->nd_vp, bp);
+			bns[nb] = (int)n;
+			bps[nb++] = bp;
+			p += n;
+			off += n;
+			len -= n;
+		}
+		for (i = 0; i < nb; i++) {
+			e = biowait(bps[i]);
+			/* A short transfer without an error: the device ends early. */
+			if (e == 0 && (bps[i]->b_resid != 0 || bps[i]->b_bcount != bns[i]))
+				e = EIO;
+			if (error == 0)
+				error = e;
+			putiobuf(bps[i]);
+		}
+	}
+	return error;
+}
+
 static int
 nbdev_rw(struct nb_dev *nd, enum uio_rw rw, uint64_t off, void *buf,
     size_t len)
@@ -377,6 +440,11 @@ nbdev_rw(struct nb_dev *nd, enum uio_rw rw, uint64_t off, void *buf,
 	size_t n, resid;
 	int error;
 
+#ifndef VIBEFS_NB_NOBIO
+	/* A disk, in whole sectors of the unit of the buffers. */
+	if (nd->nd_vp->v_type == VBLK && ((off | len) & (DEV_BSIZE - 1)) == 0)
+		return nbdev_bio(nd, rw == UIO_READ, off, buf, len);
+#endif
 	while (len > 0) {
 		n = len < NBDEV_CHUNK ? len : NBDEV_CHUNK;
 		resid = 0;

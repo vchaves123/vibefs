@@ -1145,7 +1145,7 @@ Na fase 1, uma queda sem journal pode deixar o sistema de arquivos inconsistente
 - Canal de controle do `vibefsctl` no NetBSD (ioctl no ponto de montagem) e varredura automática fora do Linux.
 - Bateria do NetBSD contra o módulo do kernel: o framework é do rump; no kernel vale o `test_kmod_vibefs.sh`.
 - `pjdfstest`, `generic/` do `xfstests` e `fsstress` ainda não foram rodados (não estão instalados nas máquinas de desenvolvimento).
-- UBC completo (`bmap`, extents) no NetBSD: leitura e escrita vão direto pelo núcleo; as páginas só servem a `mmap` e `exec`.
+- UBC completo (`bmap`, extents) no NetBSD: leitura e escrita vão direto pelo núcleo; as páginas só servem a `mmap` e `exec`. Sem cache de páginas para `read(2)`, uma leitura repetida de um arquivo de dados vai ao disco de novo (os metadados ficam no cache do núcleo). O benchmark do Enlightenment 16 (`docs/benchmark-e16.md`) mede o custo.
 
 **Limites conhecidos.**
 
@@ -1154,6 +1154,7 @@ Na fase 1, uma queda sem journal pode deixar o sistema de arquivos inconsistente
 - Um arquivo apagado e ainda aberto cujo último `close` vem com a montagem em só leitura fica como órfão no disco até a próxima montagem (ou troca) para leitura e escrita.
 - Montar a imagem inteira e um wedge `dk` da mesma imagem ao mesmo tempo não é impedido pelo driver NetBSD.
 - Os nós de dispositivo e fifo não têm o tempo atualizado com o uso.
+- No NetBSD o módulo lê e grava o disco com buffers próprios, direto na estratégia do disco, sem passar pelo buffer cache do dispositivo de bloco. Quem abrir o mesmo dispositivo de bloco com o sistema montado (`dd`, `fsck`) pode ver cópias velhas no buffer cache; não é um uso suportado.
 
 ### Fora do escopo
 

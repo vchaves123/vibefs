@@ -222,6 +222,8 @@ const char *vibefs_crit_state_str(int state);
  */
 int	vibefs_crit_read(struct vibefs_fs *fs, vibefs_baddr_t addr, void *buf,
 	    int *handled);
+/* Is any of the n blocks from addr a critical block? */
+int	vibefs_crit_overlaps(struct vibefs_fs *fs, vibefs_baddr_t addr, uint32_t n);
 int	vibefs_crit_write(struct vibefs_fs *fs, vibefs_baddr_t addr,
 	    const void *buf, int *handled);
 
