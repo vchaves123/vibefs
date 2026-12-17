@@ -3297,6 +3297,38 @@ getter(void *arg)
 	}
 }
 
+/*
+ * With no other thread, the number of a deleted file comes back for the
+ * next file, with another generation: the old file handle is stale.
+ */
+static void
+test_ino_reuse(struct vibefs_mount *m)
+{
+	struct vibefs_ic *ic, *ic2, *old = NULL;
+	struct vibefs_iattr a, a2;
+	unsigned i, back = 0;
+
+	for (i = 0; i < 8; i++) {
+		ic = mkf_ex(m, FILE_MODE, 0);
+		if (ic == NULL)
+			return;
+		vibefs_ic_getattr(ic, &a);
+		CHECK(vibefs_ic_put(ic) == 0);
+		ic2 = mkf_ex(m, FILE_MODE, 0);
+		if (ic2 == NULL)
+			return;
+		vibefs_ic_getattr(ic2, &a2);
+		if (a2.ia_ino == a.ia_ino) {
+			back++;
+			CHECK(a2.ia_gen != a.ia_gen);
+			CHECK(vibefs_ic_get_gen(m->mnt_ictx, a.ia_ino, a.ia_gen,
+			    &old) == ESTALE);
+		}
+		CHECK(vibefs_ic_put(ic2) == 0);
+	}
+	CHECK(back > 0);
+}
+
 static void
 test_get_delete_race(void)
 {
@@ -3369,8 +3401,14 @@ test_get_delete_race(void)
 	settle(m);
 	/* No block is left; inode groups may stay. */
 	CHECK(free_blocks(m) >= fb0 - 8);
-	/* The number comes back: the old file handle is stale now. */
-	CHECK(reused > 0);
+	/*
+	 * Whether a number comes back in the next round of the race depends
+	 * on who holds the last reference (a getter delays the delete), so it
+	 * is not checked there: `reused` is only counted. The reuse is tested
+	 * with no other thread, below.
+	 */
+	(void)reused;
+	test_ino_reuse(m);
 	CHECK(vibefs_unmount(m) == 0);
 	CHECK(fs_problems() == 0);
 	timg_close(&ti);
