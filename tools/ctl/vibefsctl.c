@@ -57,6 +57,9 @@
 
 #include "vibefs_ctl.h"
 #include "vibefs_ctlsock.h"
+#include "vibefs_fsread.h"
+#include "vibefs_meta.h"
+#include "vibefs_region.h"
 #include "vibefs_gpt.h"
 #include "vibefs_mkfs.h"
 #include "vibefs_user.h"
@@ -76,6 +79,7 @@ usage(void)
 	    "       " PROG " grow [-NUfp] [-S sector] [-s socket] [-a disk]... "
 	    "target ...\n"
 	    "       " PROG " recreate [-Nfp] [-n name] [-S sector] disk ...\n"
+	    "       " PROG " usage [-p] [-S sector] disk ...\n"
 	    "       " PROG " help\n");
 	exit(2);
 }
@@ -107,6 +111,12 @@ help(void)
 	    "    used. -N shows the plan and writes nothing. -U (unmounted):\n"
 	    "    go on although the labels say the file system was not\n"
 	    "    unmounted cleanly, to finish a grow that was interrupted.\n\n"
+	    "usage [-p] [-S sector] disk ...\n"
+	    "    The space used and free on each disk of the file system (every\n"
+	    "    disk is named), from the headers of the regions: exact when\n"
+	    "    unmounted, as of the last sync when mounted. Writes nothing.\n"
+	    "    -p: tab separated (disk, index, name, regions, bytes total,\n"
+	    "    used, free; then total).\n\n"
 	    "recreate [-Nfp] [-n name] [-S sector] disk ...\n"
 	    "    Gives a copy of a file system made by the storage (same\n"
 	    "    identity as the original) an identity of its own, so that\n"
@@ -804,6 +814,121 @@ cmd_recreate(int argc, char **argv)
 	return 0;
 }
 
+/* ------------------------------------------------------------------ */
+/* usage */
+
+/*
+ * The space of every disk of an unmounted (or, approximately, a mounted)
+ * file system: from the headers of the regions, which hold the number of
+ * free blocks of each. A mounted file system has changes in memory that
+ * are not in the headers yet, so its numbers are those of the last sync.
+ */
+static int
+cmd_usage(int argc, char **argv)
+{
+	struct vibefs_dev *devs[MAX_DEVS];
+	struct vibefs_fs *fs = NULL;
+	struct vibefs_region_img ri;
+	uint64_t total[MAX_DEVS], freeb[MAX_DEVS];
+	uint32_t nreg[MAX_DEVS];
+	uint64_t gtotal = 0, gfree = 0;
+	uint32_t sector = 0;
+	char msg[256];
+	unsigned i;
+	uint32_t r;
+	int c, error, chk;
+
+	optind = 1;
+	while ((c = getopt(argc, argv, "pS:")) != -1) {
+		switch (c) {
+		case 'p':
+			script = 1;
+			break;
+		case 'S':
+			if (parse_sector(optarg, &sector) != 0)
+				usage();
+			break;
+		default:
+			usage();
+		}
+	}
+	argc -= optind;
+	argv += optind;
+	if (argc == 0)
+		usage();
+	if ((unsigned)argc > MAX_DEVS)
+		fail("too many disks");
+	memset(devs, 0, sizeof(devs));
+	memset(total, 0, sizeof(total));
+	memset(freeb, 0, sizeof(freeb));
+	memset(nreg, 0, sizeof(nreg));
+	open_all(argv, (unsigned)argc, VIBEFS_USER_RDONLY, sector, devs);
+	error = vibefs_fs_open(devs, (unsigned)argc, &fs, msg, sizeof(msg));
+	if (error != 0)
+		fail("%s", msg);
+	for (r = 0; r < fs->fs_nregions; r++) {
+		const struct vibefs_rmap_entry *e = &fs->fs_rmap[r];
+		const struct vibefs_fs_disk *fd;
+		uint32_t d = vibefs_le32_get(&e->rm_dev);
+
+		if (e->rm_state != VIBEFS_REGION_ACTIVE &&
+		    e->rm_state != VIBEFS_REGION_DRAINING)
+			continue;
+		if (d >= fs->fs_ndisks)
+			fail("region %u is on a disk that is not there", r);
+		fd = &fs->fs_disks[d];
+		error = vibefs_region_img_read(&ri, fd->fd_dev,
+		    fd->fd_part_off + vibefs_le64_get(&e->rm_pos) *
+		    VIBEFS_META_SIZE, r, fs->fs_full, &fs->fs_meta, &chk);
+		if (error != 0 || chk != VIBEFS_CHK_OK)
+			fail("region %u: the header cannot be read", r);
+		total[d] += vibefs_le32_get(&e->rm_size);
+		freeb[d] += vibefs_le32_get(&ri.ri_hdr->rh_free_blocks);
+		nreg[d]++;
+		vibefs_region_img_free(&ri);
+	}
+	for (i = 0; i < fs->fs_ndisks; i++) {
+		uint64_t used = total[i] - freeb[i];
+		char t[32], u[32], f[32];
+
+		gtotal += total[i];
+		gfree += freeb[i];
+		if (script) {
+			printf("disk\t%u\t%s\t%u\t%llu\t%llu\t%llu\n", i,
+			    fs->fs_disks[i].fd_dev->dv_name, nreg[i],
+			    (unsigned long long)total[i] * VIBEFS_META_SIZE,
+			    (unsigned long long)used * VIBEFS_META_SIZE,
+			    (unsigned long long)freeb[i] * VIBEFS_META_SIZE);
+			continue;
+		}
+		human(total[i] * VIBEFS_META_SIZE, t, sizeof(t));
+		human(used * VIBEFS_META_SIZE, u, sizeof(u));
+		human(freeb[i] * VIBEFS_META_SIZE, f, sizeof(f));
+		printf("disk %u  %s  %u regions  %s: %s used (%llu%%), %s "
+		    "free\n", i, fs->fs_disks[i].fd_dev->dv_name, nreg[i], t,
+		    u, total[i] == 0 ? 0ULL : (unsigned long long)(used * 100 /
+		    total[i]), f);
+	}
+	if (script)
+		printf("total\t%llu\t%llu\t%llu\n",
+		    (unsigned long long)gtotal * VIBEFS_META_SIZE,
+		    (unsigned long long)(gtotal - gfree) * VIBEFS_META_SIZE,
+		    (unsigned long long)gfree * VIBEFS_META_SIZE);
+	else {
+		char t[32], u[32], f[32];
+
+		human(gtotal * VIBEFS_META_SIZE, t, sizeof(t));
+		human((gtotal - gfree) * VIBEFS_META_SIZE, u, sizeof(u));
+		human(gfree * VIBEFS_META_SIZE, f, sizeof(f));
+		printf("total  %s: %s used (%llu%%), %s free\n", t, u,
+		    gtotal == 0 ? 0ULL : (unsigned long long)((gtotal - gfree) *
+		    100 / gtotal), f);
+	}
+	vibefs_fs_close(fs);
+	close_all(devs, (unsigned)argc);
+	return 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -820,6 +945,8 @@ main(int argc, char **argv)
 		return cmd_scan(argc, argv);
 	if (strcmp(argv[0], "grow") == 0)
 		return cmd_grow(argc, argv);
+	if (strcmp(argv[0], "usage") == 0)
+		return cmd_usage(argc, argv);
 	if (strcmp(argv[0], "recreate") == 0)
 		return cmd_recreate(argc, argv);
 	fprintf(stderr, PROG ": unknown command: %s\n", argv[0]);
