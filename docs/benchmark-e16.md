@@ -93,6 +93,6 @@ desmontar e montar).
 - `bind(2)` de um socket Unix criava um arquivo comum em vez de um socket:
   o Python (`multiprocessing`) falhou ao empacotar. Corrigido em `aec3dce`,
   com um caso de teste novo (`sock`).
-- O formatador não aceita dispositivo, só imagem.
+- O formatador só aceitava imagem; passou a formatar disco real (fração de segundo, em vez de 6 a 7 minutos com a imagem esparsa e `dd`).
 - A E/S sequencial de arquivos grandes é o ponto a melhorar (leitura
   antecipada e pedidos maiores).
