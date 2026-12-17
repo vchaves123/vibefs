@@ -479,6 +479,11 @@ struct vibefs_ic *vibefs_vfs_file_node(struct vibefs_vfile *f);
  */
 int	vibefs_vfs_read(struct vibefs_vfs *v, struct vibefs_vfile *f,
 	    int64_t off, void *buf, size_t len, size_t *done);
+/*
+ * The access time of a read that the caller served from a cache and did
+ * not pass to vibefs_vfs_read: updated as that read would have done.
+ */
+int	vibefs_vfs_read_touch(struct vibefs_vfs *v, struct vibefs_vfile *f);
 int	vibefs_vfs_write(struct vibefs_vfs *v, const struct vibefs_cred *cr,
 	    struct vibefs_vfile *f, int64_t off, const void *buf, size_t len,
 	    unsigned ioflags, size_t *done);

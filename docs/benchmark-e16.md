@@ -96,3 +96,18 @@ desmontar e montar).
 - O formatador só aceitava imagem; passou a formatar disco real (fração de segundo, em vez de 6 a 7 minutos com a imagem esparsa e `dd`).
 - A E/S sequencial de arquivos grandes é o ponto a melhorar (leitura
   antecipada e pedidos maiores).
+
+## Otimização da E/S de arquivo grande e cache de leitura (NetBSD)
+
+Depois do benchmark acima, a E/S sequencial de arquivo grande foi corrigida em duas etapas (commit `acb0ab8` e o seguinte). Causas: o núcleo fazia um pedido ao disco por bloco de 4 KiB, e o `vn_rdwr` no dispositivo de bloco passava pelo buffer cache, que corta em 2 KiB. Agora blocos seguidos vão num pedido só, o módulo usa buffers de `MAXPHYS` direto no disco, e `read(2)` passa pelo cache de páginas (`ubc_uiomove`), com as páginas que faltam lidas em corridas.
+
+Microbenchmark, mesmo disco (FFS / Vibe FS antes / Vibe FS depois):
+
+| Teste | FFS | Antes | Depois |
+|---|---|---|---|
+| Escrever 4 GiB + sync | 74 s | 191 s | 78 s |
+| Ler 4 GiB frio | 36 s | 454 s | 39 s |
+| Ler 4 GiB quente | 4,1 s | 5,2 s | 4,2 s |
+| `cp` 4 GiB + sync | 115 s | 1041 s | 107 s |
+
+Build de `devel/cmake` (extrair, bootstrap, compilar; FFS / Vibe FS sem cache de leitura / com cache): 3079 s / 4252 s / 4036 s. O cache ajudou pouco no build: o tempo extra está em `sys` (metadados, arquivos pequenos, `exec`), não na releitura de dados. Desempenho fica para depois da fase 2 (o journal pode mudar estes caminhos).

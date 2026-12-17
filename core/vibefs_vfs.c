@@ -1406,6 +1406,17 @@ vibefs_vfs_read(struct vibefs_vfs *v, struct vibefs_vfile *f, int64_t off,
 	return error;
 }
 
+int
+vibefs_vfs_read_touch(struct vibefs_vfs *v, struct vibefs_vfile *f)
+{
+	if (!(f->vf_flags & VIBEFS_OPEN_READ))
+		return EBADF;
+	gate_enter(v);
+	atime_update(v, f->vf_ic);
+	gate_leave(v);
+	return 0;
+}
+
 /* After a write: setuid and setgid go, unless the writer is the superuser. */
 static int
 kill_priv_decide(void *arg, const struct vibefs_iattr *cur, unsigned *mask,

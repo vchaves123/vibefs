@@ -32,14 +32,15 @@
  * this file carries the VFS conventions (locking and references of vnodes,
  * the name cache, the page cache) in and out.
  *
- * Data. Reads and writes (VOP_READ, VOP_WRITE) are direct: they go through
- * the core, in chunks, with no pages of the file in between. The page
- * cache holds a file only for mmap and exec (VOP_GETPAGES reads through the
- * core, VOP_PUTPAGES, through genfs, writes through vibefs_gop_write). To
- * keep the two coherent, a direct read first writes back the dirty pages of
- * its range and a direct write also drops the pages of its range, and a
- * change of size does the same (see vibefs_pages_flush). A full UBC path
- * (extent map, bmap, strategy) is the work of the kernel module.
+ * Data. Writes (VOP_WRITE) are direct: they go through the core, in chunks,
+ * and drop the pages of their range from the page cache (before and after,
+ * see vibefs_pages_flush). Reads (VOP_READ) go through the page cache with
+ * ubc_uiomove: the missing pages of a request are read from the core first,
+ * a run at a time (vibefs_pages_ahead), so a file read twice comes from
+ * memory the second time and the disk sees large requests. VOP_GETPAGES
+ * reads through the core too (mmap, exec and the faults of ubc_uiomove);
+ * VOP_PUTPAGES, through genfs, writes through vibefs_gop_write. A full UBC
+ * write path (extent map, bmap, strategy) is not done.
  *
  * The core wants an open file for every read and write. A vnode makes one
  * for reading and one for writing when it first needs them, with the
@@ -305,6 +306,139 @@ vibefs_nb_coreread(struct vnode *vp, off_t off, void *buf, size_t len,
 	return error;
 }
 
+
+/*
+ * Page cache reads. The new (fake) pages of pgs[0..n) are filled from the
+ * core, one contiguous run at a time (one core read per run, so the disk
+ * gets large requests). NULL entries and pages that are already valid are
+ * not read. The pages are busy; the object lock is NOT held. Zeros past
+ * the end of the file.
+ */
+static int
+vibefs_pages_fillruns(struct vnode *vp, struct vm_page **pgs, int n,
+    off_t off0)
+{
+	int a = 0, b, error = 0;
+
+#define VIBEFS_PG_NEW(p) ((p) != NULL && (p) != PGO_DONTCARE && \
+	    ((p)->flags & PG_FAKE) != 0)
+	while (a < n && error == 0) {
+		vaddr_t kva;
+		size_t len, done;
+
+		if (!VIBEFS_PG_NEW(pgs[a])) {
+			a++;
+			continue;
+		}
+		for (b = a + 1; b < n && VIBEFS_PG_NEW(pgs[b]); b++)
+			;
+		len = (size_t)(b - a) << PAGE_SHIFT;
+		kva = uvm_pagermapin(&pgs[a], b - a,
+		    UVMPAGER_MAPIN_READ | UVMPAGER_MAPIN_WAITOK);
+		done = 0;
+		error = vibefs_nb_coreread(vp, off0 + ((off_t)a << PAGE_SHIFT),
+		    (void *)kva, len, &done);
+		if (error == 0 && done < len)
+			memset((char *)kva + done, 0, len - done);
+		uvm_pagermapout(kva, b - a);
+		a = b;
+	}
+#undef VIBEFS_PG_NEW
+	return error;
+}
+
+/*
+ * What a read left in the pages: the new ones are valid and clean (a page
+ * that a read brought in must not be written back: that would change the
+ * file's times), or released on an error. The object lock is held. The
+ * pages stay busy.
+ */
+static void
+vibefs_pages_done(struct vm_page **pgs, int n, int error, bool memwrite)
+{
+	int i;
+
+	for (i = 0; i < n; i++) {
+		struct vm_page *pg = pgs[i];
+
+		if (pg == NULL || pg == PGO_DONTCARE)
+			continue;
+		if (error != 0 && (pg->flags & PG_FAKE) != 0) {
+			pg->flags |= PG_RELEASED;
+			continue;
+		}
+		pg->flags &= ~PG_FAKE;
+		/* Only a write fault starts to track dirtiness. */
+		if (memwrite && uvm_pagegetdirty(pg) == UVM_PAGE_STATUS_CLEAN)
+			uvm_pagemarkdirty(pg, UVM_PAGE_STATUS_UNKNOWN);
+		uvm_pagelock(pg);
+		uvm_pageactivate(pg);
+		uvm_pageunlock(pg);
+	}
+}
+
+/*
+ * Brings the missing pages of [start, end) (page aligned, inside the file)
+ * into the page cache, in one core read per run, before a read(2) copies
+ * from them. Only a try: a page that cannot be had without waiting, or a
+ * failed read, is left to the fault that the copy makes, which reads it
+ * and reports the error.
+ */
+#define VIBEFS_NB_AHEADMAX	256	/* pages: 1 MiB */
+
+static void
+vibefs_pages_ahead(struct vnode *vp, off_t start, off_t end)
+{
+	struct uvm_object *uobj = &vp->v_uobj;
+	struct vm_page **pgs;
+	unsigned int n;
+	size_t sz;
+	int error;
+
+	if (end <= start)
+		return;
+	if ((end - start) > ((off_t)VIBEFS_NB_AHEADMAX << PAGE_SHIFT))
+		end = start + ((off_t)VIBEFS_NB_AHEADMAX << PAGE_SHIFT);
+	n = (unsigned int)((end - start) >> PAGE_SHIFT);
+	sz = n * sizeof(*pgs);
+	pgs = kmem_zalloc(sz, KM_SLEEP);
+	rw_enter(uobj->vmobjlock, RW_WRITER);
+	if (uvn_findpages(uobj, start, &n, pgs, NULL,
+	    UFP_NOWAIT | UFP_NOCACHE) == 0) {
+		rw_exit(uobj->vmobjlock);
+		kmem_free(pgs, sz);
+		return;
+	}
+	rw_exit(uobj->vmobjlock);
+	error = vibefs_pages_fillruns(vp, pgs, (int)n, start);
+	rw_enter(uobj->vmobjlock, RW_WRITER);
+	vibefs_pages_done(pgs, (int)n, error, false);
+	uvm_page_unbusy(pgs, (int)n);
+	rw_exit(uobj->vmobjlock);
+	kmem_free(pgs, sz);
+}
+
+/*
+ * The file is about to grow: the part of its last page past the end must
+ * read as zeros afterwards, and a mapping may have stored something there
+ * (no fault, it is inside the page). Only a page that is in memory matters.
+ */
+static void
+vibefs_pages_zerotail(struct vnode *vp)
+{
+	struct uvm_object *uobj = &vp->v_uobj;
+	off_t size = vp->v_size;
+	bool there;
+
+	if (size <= 0 || (size & PAGE_MASK) == 0)
+		return;
+	rw_enter(uobj->vmobjlock, RW_READER);
+	there = uvm_pagelookup(uobj, trunc_page(size)) != NULL;
+	rw_exit(uobj->vmobjlock);
+	if (there)
+		ubc_zerorange(uobj, size, round_page(size) - size,
+		    UBC_VNODE_FLAGS(vp));
+}
 /*
  * Names. The name cache is used as every other file system does; the
  * inode of a name that the core found becomes a vnode through the vnode
@@ -1012,6 +1146,8 @@ vibefs_setattr(void *v)
 		 */
 		oldsize = vp->v_size;
 		shrink = cur.va_size > sa.sa_size;
+		if (cur.va_size < sa.sa_size)
+			vibefs_pages_zerotail(vp);
 		if (shrink)
 			uvm_vnp_setsize(vp, (voff_t)sa.sa_size);
 		error = vibefs_vfs_fsetattr(NVFS(vp), &nc.nc_cred, wf, &sa);
@@ -1130,8 +1266,9 @@ vibefs_read(void *v)
 	} */ *ap = v;
 	struct vnode *vp = ap->a_vp;
 	struct uio *uio = ap->a_uio;
-	uint8_t *buf;
-	size_t bufsize, done;
+	const int advice = IO_ADV_DECODE(ap->a_ioflag);
+	const size_t want = uio->uio_resid;
+	struct vibefs_vfile *f;
 	int error = 0;
 
 	if (vp->v_type == VDIR)
@@ -1143,37 +1280,40 @@ vibefs_read(void *v)
 	if (uio->uio_resid == 0)
 		return 0;
 
-	bufsize = uio->uio_resid < VIBEFS_NB_CHUNK ? uio->uio_resid :
-	    VIBEFS_NB_CHUNK;
-	buf = kmem_alloc(bufsize, KM_SLEEP);
+	/*
+	 * Through the page cache: a page changed through a mapping is data of
+	 * the file and is found there, and a page read once is not read from
+	 * the disk again. A request is brought into the cache a chunk at a
+	 * time, in as few core reads as there are runs of missing pages.
+	 */
 	while (uio->uio_resid > 0) {
-		size_t n = uio->uio_resid < bufsize ? uio->uio_resid : bufsize;
+		off_t off = uio->uio_offset, size = vp->v_size;
+		size_t n;
 
-		/* Nothing to read at or past the largest offset. */
-		if (uio->uio_offset >= VIBEFS_NB_OFFMAX)
+		/* Nothing to read at or past the end, or the largest offset. */
+		if (off >= size || off >= VIBEFS_NB_OFFMAX)
 			break;
-		if ((uint64_t)n > (uint64_t)(VIBEFS_NB_OFFMAX - uio->uio_offset))
-			n = (size_t)(VIBEFS_NB_OFFMAX - uio->uio_offset);
-		/* A page changed through a mapping is data of the file. */
-		error = vibefs_pages_flush(vp, uio->uio_offset, (off_t)n, 0);
+		n = uio->uio_resid < VIBEFS_NB_CHUNK ? uio->uio_resid :
+		    VIBEFS_NB_CHUNK;
+		if ((uint64_t)n > (uint64_t)(size - off))
+			n = (size_t)(size - off);
+		if ((uint64_t)n > (uint64_t)(VIBEFS_NB_OFFMAX - off))
+			n = (size_t)(VIBEFS_NB_OFFMAX - off);
+		if (advice != UVM_ADV_RANDOM)
+			vibefs_pages_ahead(vp, trunc_page(off),
+			    round_page(off + (off_t)n));
+		error = ubc_uiomove(&vp->v_uobj, uio, n, advice,
+		    UBC_READ | UBC_PARTIALOK | UBC_VNODE_FLAGS(vp));
 		if (error != 0)
 			break;
-		done = 0;
-		error = vibefs_nb_coreread(vp, uio->uio_offset, buf, n, &done);
-		if (done > 0) {
-			int uerror = uiomove(buf, done, uio);
-
-			if (uerror != 0) {
-				error = uerror;
-				break;
-			}
-			/* A read that moved bytes and failed is short. */
-			error = 0;
-		}
-		if (error != 0 || done < n)
-			break;
 	}
-	kmem_free(buf, bufsize);
+	/* A read that moved bytes and then failed is short; the error shows next. */
+	if (error != 0 && uio->uio_resid < want && error != EINTR &&
+	    error != ERESTART)
+		error = 0;
+	/* Served from the cache or not, a read counts as an access (also at the end). */
+	if (error == 0 && vibefs_nb_getfile(vp, 0, &f) == 0)
+		(void)vibefs_vfs_read_touch(NVFS(vp), f);
 	return error;
 }
 
@@ -1228,6 +1368,8 @@ vibefs_write(void *v)
 			error = EFBIG;
 			break;
 		}
+		if (off > vp->v_size)
+			vibefs_pages_zerotail(vp);
 		if ((uint64_t)n > (uint64_t)(VIBEFS_NB_OFFMAX - off))
 			n = (size_t)(VIBEFS_NB_OFFMAX - off);
 		error = uiomove(buf, n, uio);
@@ -1272,7 +1414,7 @@ vibefs_write(void *v)
 }
 
 /*
- * Pages. VOP_GETPAGES reads a page through the core (the zeros past the
+ * Pages. VOP_GETPAGES reads pages through the core, a run at a time (the zeros past the
  * end are made here); the pages are written back by genfs_putpages and
  * this layer's gop_write, which never writes past the end of the file.
  */
@@ -1295,8 +1437,6 @@ vibefs_getpages(void *v)
 	off_t origoffset = ap->a_offset;
 	int orignpages = *ap->a_count;
 	const bool memwrite = (ap->a_access_type & VM_PROT_WRITE) != 0;
-	vaddr_t kva;
-	size_t done;
 	int i, error = 0, npages;
 
 	/*
@@ -1334,46 +1474,25 @@ vibefs_getpages(void *v)
 		return 0;
 	}
 	npages = orignpages;
-	uvn_findpages(uobj, origoffset, &npages, pgs, NULL, UFP_ALL);
-	rw_exit(uobj->vmobjlock);
-	kva = uvm_pagermapin(pgs, npages,
-	    UVMPAGER_MAPIN_READ | UVMPAGER_MAPIN_WAITOK);
-	for (i = 0; i < npages; i++) {
-		char *dst = (char *)kva + (i << PAGE_SHIFT);
+	/*
+	 * Never more pages than the file has (a window of the cache asks for a
+	 * whole window), and one for a random access.
+	 */
+	if ((ap->a_flags & PGO_PASTEOF) == 0 && !memwrite) {
+		int last = (int)((round_page(vp->v_size) - origoffset) >>
+		    PAGE_SHIFT);
 
-		pg = pgs[i];
-		if ((pg->flags & PG_FAKE) == 0)
-			continue;
-		done = 0;
-		error = vibefs_nb_coreread(vp, origoffset + (i << PAGE_SHIFT),
-		    dst, PAGE_SIZE, &done);
-		if (error != 0)
-			break;
-		if (done < PAGE_SIZE)
-			memset(dst + done, 0, PAGE_SIZE - done);
+		if (last < npages)
+			npages = last > 0 ? last : 1;
+		if (ap->a_advice == UVM_ADV_RANDOM)
+			npages = 1;
 	}
-	uvm_pagermapout(kva, npages);
+	uvn_findpages(uobj, origoffset, &npages, pgs, NULL, UFP_ALL);
+	*ap->a_count = npages;
+	rw_exit(uobj->vmobjlock);
+	error = vibefs_pages_fillruns(vp, pgs, npages, origoffset);
 	rw_enter(uobj->vmobjlock, RW_WRITER);
-	for (i = 0; i < npages; i++) {
-		pg = pgs[i];
-		if (error != 0 && (pg->flags & PG_FAKE) != 0) {
-			pg->flags |= PG_RELEASED;
-		} else {
-			/*
-			 * What was read is in the page now: not fake, and clean
-			 * (a page that a read fault brought in must not be
-			 * written back: that would change the file's times).
-			 * Only a write fault starts to track dirtiness.
-			 */
-			pg->flags &= ~PG_FAKE;
-			if (memwrite && uvm_pagegetdirty(pg) ==
-			    UVM_PAGE_STATUS_CLEAN)
-				uvm_pagemarkdirty(pg, UVM_PAGE_STATUS_UNKNOWN);
-			uvm_pagelock(pg);
-			uvm_pageactivate(pg);
-			uvm_pageunlock(pg);
-		}
-	}
+	vibefs_pages_done(pgs, npages, error, memwrite);
 	if (error != 0)
 		uvm_page_unbusy(pgs, npages);
 	rw_exit(uobj->vmobjlock);
@@ -1469,6 +1588,8 @@ vibefs_fallocate(void *v)
 	error = vibefs_nb_getfile(vp, 1, &wf);
 	if (error != 0)
 		return error;
+	if (ap->a_pos + ap->a_len > vp->v_size)
+		vibefs_pages_zerotail(vp);
 	error = vibefs_vfs_fallocate(NVFS(vp), wf, (int64_t)ap->a_pos,
 	    (int64_t)ap->a_len, 0);
 	if (error != 0)

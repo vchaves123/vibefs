@@ -164,6 +164,7 @@ if isloaded; then
 fi
 ok cc -O1 -Wall -Wextra -o "$T.fsx" "$D/fsx_vibefs.c"
 ok cc -O1 -Wall -o "$T.hlp" "$D/rump_helper.c"
+ok cc -O1 -Wall -o "$T.cch" "$D/cache_helper.c"
 ok "$B/newfs_vibefs" -n kmodtest -M -c 160m "$IMG"
 dmesg >"$T.dmesg0"
 
@@ -352,6 +353,9 @@ sync
 ok "$T.hlp" coherence "$MNT/coh"
 ok "$T.hlp" mapro "$MNT/mapro"
 ok "$T.hlp" sock "$MNT/sock"
+# Reads through the page cache against writes, mappings, size changes, atime.
+ok mkdir "$MNT/cache"
+ok "$T.cch" "$MNT/cache"
 ok sh -c "md5 $MNT/fsxbig $MNT/fsxlong $MNT/t1.tar > $T.md5a"
 ok umount "$MNT"
 vnd_detach_all
