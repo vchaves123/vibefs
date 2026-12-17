@@ -182,6 +182,20 @@ has 'plan'
 [ "$n0" = "$(sums "$T.n")" ] || fail "grow -N wrote the new disk"
 rc 0 $CTL scan "$T.a" "$T.b"
 has "2 of 2 disks present"
+# Usage: the space of each disk; writes nothing; a disk missing is refused.
+s1=$(sums "$T.a" "$T.b")
+rc 0 $CTL usage "$T.a" "$T.b"
+has '^disk 0 '
+has '^disk 1 '
+has '^total '
+rc 0 $CTL usage -p "$T.a" "$T.b"
+has "^disk	0	"
+has "^disk	1	"
+has "^total	"
+rc 1 $CTL usage "$T.a"
+rc 2 $CTL usage
+rc 1 $CTL usage "$T.missing"
+[ "$s1" = "$(sums "$T.a" "$T.b")" ] || fail "usage wrote"
 clean_check "$T.a" "$T.b"
 rc 0 $CTL grow -p -a "$T.n" "$T.a" "$T.b"
 has "^grown	disks_added=1"
