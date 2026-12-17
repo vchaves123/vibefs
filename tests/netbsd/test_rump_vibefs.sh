@@ -431,6 +431,7 @@ ok "$H" coherence "$MNT/coh"
 # time back to the file system with setattr, which sets the change time, as
 # every setattr does. The driver is not the one that changes the times.)
 [ -n "$NATIVE" ] && ok "$H" mapro "$MNT/mapro"
+ok "$H" sock "$MNT/sock"
 ok "$H" bigoff "$MNT/bigoff"
 ok "$H" fh "$MNT"
 # Several processes at once: names moved and linked in one directory, and
