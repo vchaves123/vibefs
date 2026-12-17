@@ -497,6 +497,10 @@ if [ -x "$CTL" ]; then
 		ok "new space is used" dd if=/dev/urandom of="$M/after" bs=1M count=200 conv=fsync 2>/dev/null
 		sum2=$(sha256sum "$M/after" | cut -d' ' -f1)
 		ok "scan of a mounted file system" "$CTL" scan "$G1" "$G2" "$G3"
+		# By the mount point: the disks are found by the labels of the disks
+		# of the machine; images are not looked for, so the three are asked for.
+		bad "usage by the mount point of image files" "$CTL" usage "$M"
+		ok "usage of the images" "$CTL" usage "$G1" "$G2" "$G3"
 		do_umount "$M"
 		check_image "$G1" "$G2" "$G3"
 		do_mount "$M" defaults "$G3" "$G1" "$G2" || fail "remount after the grow"

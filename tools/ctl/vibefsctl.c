@@ -41,6 +41,10 @@
  */
 
 #include <sys/stat.h>
+#ifndef __linux__
+#include <sys/sysctl.h>
+#include <sys/statvfs.h>
+#endif
 #include <sys/types.h>
 
 #include <ctype.h>
@@ -79,7 +83,7 @@ usage(void)
 	    "       " PROG " grow [-NUfp] [-S sector] [-s socket] [-a disk]... "
 	    "target ...\n"
 	    "       " PROG " recreate [-Nfp] [-n name] [-S sector] disk ...\n"
-	    "       " PROG " usage [-p] [-S sector] disk ...\n"
+	    "       " PROG " usage [-p] [-S sector] mountpoint | disk ...\n"
 	    "       " PROG " help\n");
 	exit(2);
 }
@@ -111,8 +115,10 @@ help(void)
 	    "    used. -N shows the plan and writes nothing. -U (unmounted):\n"
 	    "    go on although the labels say the file system was not\n"
 	    "    unmounted cleanly, to finish a grow that was interrupted.\n\n"
-	    "usage [-p] [-S sector] disk ...\n"
-	    "    The space used and free on each disk of the file system (every\n"
+	    "usage [-p] [-S sector] mountpoint | disk ...\n"
+	    "    The space used and free on each disk of the file system: give\n"
+	    "    the mount point and the disks are found by their labels, or\n"
+	    "    (unmounted) every disk of it. From the headers of the regions:\n"
 	    "    disk is named), from the headers of the regions: exact when\n"
 	    "    unmounted, as of the last sync when mounted. Writes nothing.\n"
 	    "    -p: tab separated (disk, index, name, regions, bytes total,\n"
@@ -818,6 +824,174 @@ cmd_recreate(int argc, char **argv)
 /* usage */
 
 /*
+ * The device a mounted file system was mounted from, by its mount point:
+ * the first disk, which names the others through its label. Returns 0 and
+ * the raw (character) name where there is one, or -1 with msg.
+ */
+#ifdef __linux__
+static int
+mounted_from(const char *dir, char *out, size_t n, char *msg, size_t mlen)
+{
+	FILE *f;
+	char line[8192], real[PATH_MAX], mp[PATH_MAX], src[PATH_MAX];
+	char *dash;
+	int found = 0;
+
+	if (realpath(dir, real) == NULL) {
+		snprintf(msg, mlen, "%s: %s", dir, strerror(errno));
+		return -1;
+	}
+	f = fopen("/proc/self/mountinfo", "r");
+	if (f == NULL) {
+		snprintf(msg, mlen, "/proc/self/mountinfo: %s",
+		    strerror(errno));
+		return -1;
+	}
+	/* The last entry for a mount point is the one that shows. */
+	while (fgets(line, sizeof(line), f) != NULL) {
+		if (sscanf(line, "%*s %*s %*s %*s %4095s", mp) != 1 ||
+		    strcmp(mp, real) != 0)
+			continue;
+		dash = strstr(line, " - ");
+		if (dash == NULL || sscanf(dash + 3, "%*s %4095s", src) != 1)
+			continue;
+		snprintf(out, n, "%s", src);
+		found = 1;
+	}
+	fclose(f);
+	if (!found) {
+		snprintf(msg, mlen, "%s is not a mount point", dir);
+		return -1;
+	}
+	if (out[0] != '/') {
+		snprintf(msg, mlen, "%.40s: mounted from \"%.80s\", which is not a device or an image: name the disks", dir, out);
+		return -1;
+	}
+	return 0;
+}
+#else
+static int
+mounted_from(const char *dir, char *out, size_t n, char *msg, size_t mlen)
+{
+	struct statvfs sv;
+
+	if (statvfs(dir, &sv) != 0) {
+		snprintf(msg, mlen, "%s: %s", dir, strerror(errno));
+		return -1;
+	}
+	if (strcmp(sv.f_fstypename, "vibefs") != 0) {
+		snprintf(msg, mlen, "%s is not a Vibe FS mount (it is %s)", dir,
+		    sv.f_fstypename);
+		return -1;
+	}
+	/* /dev/ld1d -> /dev/rld1d */
+	if (strncmp(sv.f_mntfromname, "/dev/", 5) == 0 &&
+	    sv.f_mntfromname[5] != 'r')
+		snprintf(out, n, "/dev/r%.*s", 1000, sv.f_mntfromname + 5);
+	else
+		snprintf(out, n, "%.*s", 1000, sv.f_mntfromname);
+	return 0;
+}
+
+/* The disks of the machine, as /dev/rNAMEp for every partition letter. */
+static void
+enumerate_bsd(char ***listp, unsigned *np)
+{
+	char names[1024], path[PATH_MAX], **list;
+	size_t len = sizeof(names);
+	char *save = NULL, *name;
+	int mib[2] = { CTL_HW, HW_DISKNAMES }, c;
+	unsigned n = 0;
+
+	list = calloc(MAX_DEVS, sizeof(*list));
+	if (list == NULL)
+		fail("out of memory");
+	if (sysctl(mib, 2, names, &len, NULL, 0) == 0) {
+		names[sizeof(names) - 1] = '\0';
+		for (name = strtok_r(names, " ", &save); name != NULL;
+		    name = strtok_r(NULL, " ", &save)) {
+			if (strncmp(name, "cd", 2) == 0 ||
+			    strncmp(name, "fd", 2) == 0)
+				continue;
+			if (strncmp(name, "dk", 2) == 0) {
+				snprintf(path, sizeof(path), "/dev/r%s", name);
+				if (n < MAX_DEVS - 1)
+					list[n++] = strdup(path);
+				continue;
+			}
+			for (c = 'a'; c <= 'p'; c++) {
+				snprintf(path, sizeof(path), "/dev/r%s%c",
+				    name, c);
+				if (n < MAX_DEVS - 1)
+					list[n++] = strdup(path);
+			}
+		}
+	}
+	*listp = list;
+	*np = n;
+}
+#endif
+
+/*
+ * The disks of the file system mounted at dir: the device it was mounted
+ * from, then the scan of every disk of the machine for the ones of the
+ * same file system. Fills names (malloc'ed) and returns how many.
+ */
+static unsigned
+disks_of_mount(const char *dir, char ***namesp)
+{
+	struct vibefs_dev **devs;
+	struct vibefs_scan sc;
+	char first[PATH_MAX], msg[256], **cand = NULL, **names;
+	unsigned ncand = 0, n, i, set, nm = 0, nopened = 1;
+	int error;
+
+	if (mounted_from(dir, first, sizeof(first), msg, sizeof(msg)) != 0)
+		fail("%s", msg);
+#ifdef __linux__
+	enumerate(&cand, &ncand);
+#else
+	enumerate_bsd(&cand, &ncand);
+#endif
+	/* The device it was mounted from stays at index 0. */
+	devs = calloc(ncand + 2, sizeof(*devs));
+	names = calloc(ncand + 2, sizeof(*names));
+	if (devs == NULL || names == NULL)
+		fail("out of memory");
+	error = vibefs_user_dev_open(first, VIBEFS_USER_RDONLY, 0, &devs[0]);
+	if (error != 0)
+		fail("%s: %s", first, strerror(error));
+	names[0] = strdup(first);
+	for (i = 0; i < ncand; i++) {
+		if (cand[i] == NULL || strcmp(cand[i], first) == 0 ||
+		    vibefs_user_dev_open(cand[i], VIBEFS_USER_RDONLY, 0,
+		    &devs[nopened]) != 0)
+			continue;
+		names[nopened++] = cand[i];
+	}
+	n = nopened;
+	error = vibefs_scan(devs, n, &sc);
+	if (error != 0)
+		fail("scan: %s", strerror(error));
+	if (sc.sc_disks[0].sd_err != 0 || sc.sc_disks[0].sd_set == UINT_MAX)
+		fail("%s: not a Vibe FS disk", first);
+	set = sc.sc_disks[0].sd_set;
+	for (i = 0; i < n; i++)
+		if (sc.sc_disks[i].sd_err == 0 && sc.sc_disks[i].sd_set == set)
+			names[nm++] = names[i];
+	if (sc.sc_sets[set].ss_present < sc.sc_sets[set].ss_nmembers)
+		fail("%s: %u of %u disks found; name the disks", dir,
+		    (unsigned)sc.sc_sets[set].ss_present,
+		    (unsigned)sc.sc_sets[set].ss_nmembers);
+	vibefs_scan_free(&sc);
+	close_all(devs, n);
+	free(devs);
+	free(cand);
+	*namesp = names;
+	return nm;
+}
+
+/*
  * The space of every disk of an unmounted (or, approximately, a mounted)
  * file system: from the headers of the regions, which hold the number of
  * free blocks of each. A mounted file system has changes in memory that
@@ -830,13 +1004,13 @@ cmd_usage(int argc, char **argv)
 	struct vibefs_fs *fs = NULL;
 	struct vibefs_region_img ri;
 	uint64_t total[MAX_DEVS], freeb[MAX_DEVS];
-	uint32_t nreg[MAX_DEVS];
+	uint32_t nreg[MAX_DEVS], skipped[MAX_DEVS];
 	uint64_t gtotal = 0, gfree = 0;
 	uint32_t sector = 0;
 	char msg[256];
 	unsigned i;
 	uint32_t r;
-	int c, error, chk;
+	int c, error, chk, try;
 
 	optind = 1;
 	while ((c = getopt(argc, argv, "pS:")) != -1) {
@@ -856,12 +1030,20 @@ cmd_usage(int argc, char **argv)
 	argv += optind;
 	if (argc == 0)
 		usage();
+	/* A mount point: its disks are found by the label of the first. */
+	if (argc == 1 && is_dir(argv[0])) {
+		char **names;
+
+		argc = (int)disks_of_mount(argv[0], &names);
+		argv = names;
+	}
 	if ((unsigned)argc > MAX_DEVS)
 		fail("too many disks");
 	memset(devs, 0, sizeof(devs));
 	memset(total, 0, sizeof(total));
 	memset(freeb, 0, sizeof(freeb));
 	memset(nreg, 0, sizeof(nreg));
+	memset(skipped, 0, sizeof(skipped));
 	open_all(argv, (unsigned)argc, VIBEFS_USER_RDONLY, sector, devs);
 	error = vibefs_fs_open(devs, (unsigned)argc, &fs, msg, sizeof(msg));
 	if (error != 0)
@@ -877,11 +1059,25 @@ cmd_usage(int argc, char **argv)
 		if (d >= fs->fs_ndisks)
 			fail("region %u is on a disk that is not there", r);
 		fd = &fs->fs_disks[d];
-		error = vibefs_region_img_read(&ri, fd->fd_dev,
-		    fd->fd_part_off + vibefs_le64_get(&e->rm_pos) *
-		    VIBEFS_META_SIZE, r, fs->fs_full, &fs->fs_meta, &chk);
-		if (error != 0 || chk != VIBEFS_CHK_OK)
-			fail("region %u: the header cannot be read", r);
+		/*
+		 * A mounted file system writes the headers while we read them:
+		 * a torn one fails its checksum. Look again; if it stays
+		 * unreadable the region is left out and said.
+		 */
+		for (try = 0; try < 20; try++) {
+			error = vibefs_region_img_read(&ri, fd->fd_dev,
+			    fd->fd_part_off + vibefs_le64_get(&e->rm_pos) *
+			    VIBEFS_META_SIZE, r, fs->fs_full, &fs->fs_meta, &chk);
+			if (error == 0 && chk == VIBEFS_CHK_OK)
+				break;
+			if (error == 0)
+				vibefs_region_img_free(&ri);
+			usleep(50000);
+		}
+		if (try == 20) {
+			skipped[d]++;
+			continue;
+		}
 		total[d] += vibefs_le32_get(&e->rm_size);
 		freeb[d] += vibefs_le32_get(&ri.ri_hdr->rh_free_blocks);
 		nreg[d]++;
@@ -894,11 +1090,12 @@ cmd_usage(int argc, char **argv)
 		gtotal += total[i];
 		gfree += freeb[i];
 		if (script) {
-			printf("disk\t%u\t%s\t%u\t%llu\t%llu\t%llu\n", i,
+			printf("disk\t%u\t%s\t%u\t%llu\t%llu\t%llu\t%u\n", i,
 			    fs->fs_disks[i].fd_dev->dv_name, nreg[i],
 			    (unsigned long long)total[i] * VIBEFS_META_SIZE,
 			    (unsigned long long)used * VIBEFS_META_SIZE,
-			    (unsigned long long)freeb[i] * VIBEFS_META_SIZE);
+			    (unsigned long long)freeb[i] * VIBEFS_META_SIZE,
+			    skipped[i]);
 			continue;
 		}
 		human(total[i] * VIBEFS_META_SIZE, t, sizeof(t));
@@ -908,6 +1105,8 @@ cmd_usage(int argc, char **argv)
 		    "free\n", i, fs->fs_disks[i].fd_dev->dv_name, nreg[i], t,
 		    u, total[i] == 0 ? 0ULL : (unsigned long long)(used * 100 /
 		    total[i]), f);
+		if (skipped[i] != 0)
+			printf("       %u region%s could not be read now (being written) and %s left out\n", skipped[i], skipped[i] == 1 ? "" : "s", skipped[i] == 1 ? "is" : "are");
 	}
 	if (script)
 		printf("total\t%llu\t%llu\t%llu\n",
