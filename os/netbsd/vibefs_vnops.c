@@ -84,7 +84,7 @@
 #include "vibefs_nb.h"
 
 /* The most a read or a write moves through the core in one call. */
-#define VIBEFS_NB_CHUNK		(64 * 1024)
+#define VIBEFS_NB_CHUNK		(1024 * 1024)
 
 #define NMOUNT(vp)	VFSTOVIBEFS((vp)->v_mount)
 #define NVFS(vp)	(NMOUNT(vp)->nm_vfs)

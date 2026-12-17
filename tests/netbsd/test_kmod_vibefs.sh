@@ -369,6 +369,57 @@ vnd_detach_all
 ok "$B/vibefsdebug" "$IMG" check
 echo "  the stress passed"
 
+# Big transfers on the disk (nbdev_bio of MAXPHYS buffers, 16 in flight; the
+# 1 MiB chunk of VOP_READ and VOP_WRITE): single write(2)/read(2) calls of
+# 1 MiB - 1, 1 MiB, 1 MiB + 1, 2 MiB + 1 and 5 MiB, a file written in pieces
+# that start in the middle of a block, and the data read back from the disk
+# after an unmount (not from the page cache).
+rm -f "$IMG"
+ok "$B/newfs_vibefs" -n kmodbig -M -c 400m "$IMG"
+dev=$(vnd_attach "$IMG") || fail "vnd"
+rdev=$(echo "$dev" | sed 's,/dev/,/dev/r,')
+# The buffer cache of the block device holds the old blocks (the mount must not
+# be fooled by them, nor the reads after the unmount).
+ok dd if="$dev" of=/dev/null bs=1m count=16
+ok "$MV" "$dev" "$MNT"
+for sz in 1048575 1048576 1048577 2097153 5242880; do
+	ok dd if=/dev/urandom of="$T.src$sz" bs=$sz count=1
+	ok dd if="$T.src$sz" of="$MNT/big$sz" bs=$sz count=1
+done
+# 3 MiB + 7 bytes written in 700001-byte pieces: starts and ends inside blocks.
+ok dd if=/dev/urandom of="$T.srcp" bs=3145735 count=1
+ok dd if="$T.srcp" of="$MNT/piece" bs=700001
+# A hole of 3 MiB in the middle of a file, and one big read over all of it.
+ok sh -c "dd if=/dev/zero bs=1 count=0 seek=3145728 of=$MNT/holey 2>/dev/null; echo end >>$MNT/holey"
+ok umount "$MNT"
+vnd_detach_all
+ok "$B/vibefsdebug" "$IMG" check
+dev=$(vnd_attach "$IMG") || fail "vnd"
+rdev=$(echo "$dev" | sed 's,/dev/,/dev/r,')
+ok "$MV" "$dev" "$MNT"
+for sz in 1048575 1048576 1048577 2097153 5242880; do
+	n=$((n + 1)); cmp "$T.src$sz" "$MNT/big$sz" || fail "big$sz differs after the remount"
+	ok dd if="$MNT/big$sz" of="$T.out$sz" bs=$sz count=1
+	n=$((n + 1)); cmp "$T.src$sz" "$T.out$sz" || fail "read(2) of $sz differs"
+	ok dd if="$MNT/big$sz" of="$T.out$sz" bs=1048577
+	n=$((n + 1)); cmp "$T.src$sz" "$T.out$sz" || fail "read(2) of 1 MiB + 1 differs on big$sz"
+done
+n=$((n + 1)); cmp "$T.srcp" "$MNT/piece" || fail "piece differs after the remount"
+out 3145732 sh -c "wc -c <$MNT/holey | tr -d ' '"
+out 3145728 sh -c "head -c 3145728 $MNT/holey | wc -c | tr -d ' '"
+out 0 sh -c "head -c 3145728 $MNT/holey | tr -d '\\000' | wc -c | tr -d ' '"
+ok umount "$MNT"
+vnd_detach_all
+# What the block device shows (cached) is what the raw one shows, after the
+# unmount: no stale copy was left in the buffer cache by the bypass.
+dev=$(vnd_attach "$IMG") || fail "vnd"
+rdev=$(echo "$dev" | sed 's,/dev/,/dev/r,')
+ok sh -c "dd if=$dev bs=1m 2>/dev/null | md5 >$T.blk; dd if=$rdev bs=1m 2>/dev/null | md5 >$T.raw"
+n=$((n + 1)); cmp "$T.blk" "$T.raw" || fail "the block device shows stale data after an unmount"
+vnd_detach_all
+ok "$B/vibefsdebug" "$IMG" check
+echo "  big transfers passed"
+
 # Out of the module: no leak, and it unloads.
 modwait mounts || fail "mounts left"
 modwait vnodes || fail "vnodes left"

@@ -133,6 +133,15 @@ void	vibefs_fs_close(struct vibefs_fs *fs);	/* devices stay open */
 int	vibefs_fs_read(struct vibefs_fs *fs, vibefs_baddr_t addr, void *buf);
 int	vibefs_fs_write(struct vibefs_fs *fs, vibefs_baddr_t addr,
 	    const void *buf);
+/*
+ * The same for n blocks from addr, in one transfer when they are in one
+ * region other than region 0 (one request to the device), else block by
+ * block. For data runs.
+ */
+int	vibefs_fs_read_run(struct vibefs_fs *fs, vibefs_baddr_t addr, uint32_t n,
+	    void *buf);
+int	vibefs_fs_write_run(struct vibefs_fs *fs, vibefs_baddr_t addr,
+	    uint32_t n, const void *buf);
 int	vibefs_fs_flush(struct vibefs_fs *fs);
 /* Empties the write cache of the disk that holds addr (region 0 included). */
 int	vibefs_fs_flush_block(struct vibefs_fs *fs, vibefs_baddr_t addr);

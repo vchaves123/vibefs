@@ -9,7 +9,7 @@ vira componente rump (`librumpfs_vibefs`, etapa 4a) e módulo do kernel
 
 | Arquivo | O que é |
 |---|---|
-| `vibefs_os_nb.c` | `core/vibefs_os.h` no kernel: memória (`kmem`), travas (`mutex`, `rwlock`, `condvar`), threads (`kthread`), tempo (`nanotime`), aleatório (`cprng`), mensagens (`printf`) e discos (`vn_rdwr` sobre o vnode do disco ou da imagem) |
+| `vibefs_os_nb.c` | `core/vibefs_os.h` no kernel: memória (`kmem`), travas (`mutex`, `rwlock`, `condvar`), threads (`kthread`), tempo (`nanotime`), aleatório (`cprng`), mensagens (`printf`) e discos (buffers de `MAXPHYS` direto para a rotina de estratégia do disco, até 16 por pedido, sem o buffer cache do dispositivo; `vn_rdwr` para imagem em arquivo) |
 | `vibefs_os_types.h` | tipos da camada de SO (mutex, rwlock, cond, thread) para o kernel |
 | `include/` | `stdint.h`, `stddef.h` e `stdarg.h` que mandam para `<sys/...>`: o núcleo é escrito contra os cabeçalhos padrão e o kernel não os tem |
 | `vibefs_nb.h` | estruturas da montagem e do nó do vnode; ordem das travas |
