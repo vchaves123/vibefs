@@ -27,13 +27,18 @@
  */
 
 /*
- * newfs_vibefs: create a Vibe FS file system on one or more image files.
+ * newfs_vibefs: create a Vibe FS file system on one or more disks or image files.
  *
- * Each image is a whole disk: it gets a GPT with a single Vibe FS
- * partition. Disks and partitions are refused in this version.
+ * Each argument is a whole disk (a block or character device, or an image
+ * file standing for one): it gets a GPT with a single Vibe FS partition.
+ * Partitions are not formatted on their own. A disk that is mounted, or
+ * holds a partition table or a file system, is refused without -f.
  */
 
 #include <sys/stat.h>
+#ifdef __NetBSD__
+#include <sys/statvfs.h>
+#endif
 
 #include <errno.h>
 #include <limits.h>
@@ -54,18 +59,18 @@ usage(void)
 {
 	fprintf(stderr,
 	    "usage: " PROG " -n name [-b data_block] [-r region] [-S sector]\n"
-	    "                    [-c size] [-u uid:gid] [-M] [-f] image ...\n"
+	    "                    [-c size] [-u uid:gid] [-M] [-f] image_or_disk ...\n"
 	    "  -n name        file system name, 1 to %d characters from\n"
 	    "                 A-Z a-z 0-9 . _ -\n"
 	    "  -b data_block  data block size, 4k to 16m (default 4k)\n"
 	    "  -r region      region size, 256m to 64g (default 1g)\n"
 	    "  -S sector      logical sector of the images, 512 or 4096\n"
-	    "                 (default 512)\n"
-	    "  -c size        create the images with this size\n"
+	    "                 (default 512; a disk gives its own)\n"
+	    "  -c size        create the images with this size (images only)\n"
 	    "  -u uid:gid     owner of the root directory (default: caller)\n"
 	    "  -M             no multihost protection (heartbeat)\n"
-	    "  -f             overwrite images that hold a partition table or\n"
-	    "                 a file system\n"
+	    "  -f             overwrite disks and images that hold a partition\n"
+	    "                 table or a file system\n"
 	    "Sizes take the suffixes k, m, g and t (powers of 1024).\n",
 	    VIBEFS_FS_NAME_MAX);
 	exit(1);
@@ -155,6 +160,57 @@ size_text(uint64_t bytes, char *buf, size_t len)
 		i++;
 	}
 	snprintf(buf, len, "%.1f %ciB", v, units[i]);
+}
+
+/* NetBSD: /dev/ld2d and /dev/rld2d are the block and raw names of one disk. */
+static int
+same_disk_name(const char *a, const char *b)
+{
+#ifdef __NetBSD__
+	const char *x = strrchr(a, '/'), *y = strrchr(b, '/');
+
+	x = x != NULL ? x + 1 : a;
+	y = y != NULL ? y + 1 : b;
+	if (*x == 'r' && x[1] != '\0')
+		x++;
+	if (*y == 'r' && y[1] != '\0')
+		y++;
+	return strcmp(x, y) == 0;
+#else
+	(void)a;
+	(void)b;
+	return 0;
+#endif
+}
+
+/*
+ * True if the disk is mounted. Linux refuses it at open (O_EXCL); on
+ * NetBSD look through the mount table for the block or raw name.
+ */
+static int
+disk_mounted(const char *path)
+{
+#ifdef __NetBSD__
+	struct statvfs *fs;
+	const char *base, *from, *f;
+	int i, n;
+
+	base = strrchr(path, '/');
+	base = base != NULL ? base + 1 : path;
+	if (*base == 'r' && base[1] != '\0')
+		base++;		/* rld2d and ld2d are the same disk */
+	n = getmntinfo(&fs, MNT_NOWAIT);
+	for (i = 0; i < n; i++) {
+		from = fs[i].f_mntfromname;
+		f = strrchr(from, '/');
+		f = f != NULL ? f + 1 : from;
+		if (strcmp(f, base) == 0)
+			return 1;
+	}
+#else
+	(void)path;
+#endif
+	return 0;
 }
 
 int
@@ -249,6 +305,13 @@ main(int argc, char **argv)
 	/* Create the images if asked to; never overwrite a file with -c. */
 	if (create != 0) {
 		for (created = 0; created < argc; created++) {
+			if (stat(argv[created], &st[0]) == 0 &&
+			    !S_ISREG(st[0].st_mode)) {
+				fprintf(stderr, PROG ": %s: -c is for image files, "
+				    "not disks\n", argv[created]);
+				error = 1;
+				goto out;
+			}
 			error = vibefs_user_image_create(argv[created], create);
 			if (error != 0) {
 				fprintf(stderr, PROG ": %s: cannot create: %s\n",
@@ -266,14 +329,24 @@ main(int argc, char **argv)
 			    strerror(errno));
 			goto out;
 		}
-		if (!S_ISREG(st[i].st_mode)) {
-			fprintf(stderr, PROG ": %s: not an image file; this "
-			    "version formats image files only\n", argv[i]);
+		if (!S_ISREG(st[i].st_mode) && !S_ISBLK(st[i].st_mode) &&
+		    !S_ISCHR(st[i].st_mode)) {
+			fprintf(stderr, PROG ": %s: not an image file or a "
+			    "disk\n", argv[i]);
+			goto out;
+		}
+		if (!S_ISREG(st[i].st_mode) && disk_mounted(argv[i])) {
+			fprintf(stderr, PROG ": %s: is mounted\n", argv[i]);
 			goto out;
 		}
 		for (j = 0; j < i; j++) {
-			if (st[j].st_dev == st[i].st_dev &&
-			    st[j].st_ino == st[i].st_ino) {
+			if (S_ISREG(st[i].st_mode) ?
+			    (S_ISREG(st[j].st_mode) &&
+			    st[j].st_dev == st[i].st_dev &&
+			    st[j].st_ino == st[i].st_ino) :
+			    (!S_ISREG(st[j].st_mode) &&
+			    (st[j].st_rdev == st[i].st_rdev ||
+			    same_disk_name(argv[j], argv[i])))) {
 				fprintf(stderr, PROG ": %s: given twice\n",
 				    argv[i]);
 				goto out;

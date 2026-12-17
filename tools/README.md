@@ -8,10 +8,15 @@ Todas são geradas em `build/` por `make`.
 ## newfs_vibefs
 
     build/newfs_vibefs -n nome [-b bloco] [-r região] [-S setor] [-c tamanho] \
-        [-u uid:gid] [-M] [-f] imagem...
+        [-u uid:gid] [-M] [-f] imagem_ou_disco...
 
-Nesta versão só aceita arquivos de imagem, cada um tratado como disco
-inteiro, com GPT próprio. Exemplo: dois discos de 2 GiB criados na hora,
+Aceita arquivos de imagem e discos (dispositivo de bloco ou de caractere),
+cada um tratado como disco inteiro, com GPT próprio. O tamanho e o setor
+de um disco vêm do sistema (`-c` só vale para imagem). Um disco montado
+(no NetBSD, também pelo nome do par bloco e bruto, `ld2d` e `rld2d`) é
+recusado; um disco com tabela de partição ou sistema de arquivos só é
+formatado com `-f`. Só grava os metadados: formatar um disco de 100 GiB
+leva uma fração de segundo. Exemplo: dois discos de 2 GiB criados na hora,
 com regiões de 256 MiB:
 
     build/newfs_vibefs -n teste -r 256m -c 2g disco0.img disco1.img

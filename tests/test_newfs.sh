@@ -102,9 +102,11 @@ has 'too small'
 absent "$T.a"
 no $NEWFS -n x "$T.missing"
 
-# Images only: no devices.
+# A device that is not a disk (here /dev/null) is refused.
 no $NEWFS -n x /dev/null
-has 'image files only'
+has '/dev/null'
+no $NEWFS -n x -c 64m /dev/null
+has 'not disks'
 
 # Create, then refuse to overwrite without -f.
 yes $NEWFS -n teste -r 256m -c 64m "$T.a"
