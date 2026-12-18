@@ -2102,12 +2102,27 @@ test_failed_io(void)
 	{
 		int e = vmount(0, 0);
 
-		/* With a journal the dirty labels are mended by replay. */
+		/*
+		 * R30 with the journal: the disk is back and the next mount
+		 * for writing needs no force, the replay mends the dirty
+		 * labels and what was confirmed stays. Without a journal the
+		 * labels are dirty and a mount for writing is refused.
+		 */
+		if (getenv("VIBEFS_TEST_JOURNAL") != NULL) {
+			CHECK(e == 0);
+			if (e == 0) {
+				root = root_node();
+				f = Look(&ROOT, root, "f");
+				CHECK(reads_as(f, "confirmed"));
+				P(f);
+				P(root);
+			}
+		} else
+			CHECK(e == EROFS);
 		if (e == 0) {
 			CHECK(vibefs_vfs_unmount(V, 0) == 0);
 			V = NULL;
-		} else
-			CHECK(e == EROFS);
+		}
 	}
 	CHECK(vmount(VIBEFS_MNT_RDONLY, 0) == 0);
 	root = root_node();

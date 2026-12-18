@@ -180,6 +180,8 @@ int	vibefs_mount_rdonly(struct vibefs_mount *m);
  * must be held around the changes to those and the call; it is held
  * for the whole of a vibefs_mount_labels_write.
  */
+int	vibefs_fs_in_use(struct vibefs_fs *fs, int *busy, char *msg,
+	    size_t msglen);
 void	vibefs_mount_label_lock(struct vibefs_mount *m);
 void	vibefs_mount_label_unlock(struct vibefs_mount *m);
 int	vibefs_mount_labels_write(struct vibefs_mount *m, uint32_t state);

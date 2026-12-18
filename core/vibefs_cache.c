@@ -988,8 +988,11 @@ vibefs_cache_wants_commit(struct vibefs_cache *c)
 	lim = c->c_maxbufs / 2;
 	if (lim > c->c_cap / 4)
 		lim = c->c_cap / 4;
-	if (lim < 16)
+	/* The floor must not be above what a quarter of the journal holds. */
+	if (lim < 16 && c->c_cap / 4 >= 16)
 		lim = 16;
+	if (lim == 0)
+		lim = 1;
 	vibefs_mutex_lock(&c->c_lock);
 	r = c->c_ndirty >= lim;
 	vibefs_mutex_unlock(&c->c_lock);
@@ -1066,6 +1069,14 @@ txn_gather(struct vibefs_cache *c, int *more)
 		dirty_remove(c, b);
 		b->b_flags |= B_WRITING;
 	}
+	/*
+	 * From here the blocks of the transaction are on their way to the
+	 * disks: a run allocated before this point is no longer "fresh"
+	 * (nothing written since it was allocated), and the allocator must
+	 * not give it back at once, with the old owner still in the images
+	 * (R09). The operations are held still, so this is exact.
+	 */
+	c->c_wepoch += n;
 	vibefs_mutex_unlock(&c->c_lock);
 	c->c_tcount = (uint32_t)n;
 	return error;

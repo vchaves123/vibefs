@@ -1552,6 +1552,15 @@ grow_plan(struct vibefs_mount *m, const struct vibefs_grow_args *a,
 	}
 	memset(p->p_disk, 0, p->p_nd_new * sizeof(*p->p_disk));
 	for (d = 0; d < p->p_nd_old; d++) {
+		/*
+		 * A disk that was taken out (vibefsctl remove) keeps its place
+		 * in the table, with no device: nothing to do for it, and the
+		 * file system can grow all the same.
+		 */
+		if (fs->fs_disks[d].fd_dev == NULL &&
+		    vibefs_le32_get(&fs->fs_members[d].m_state) ==
+		    VIBEFS_DEV_REMOVED)
+			continue;
 		if (fs->fs_disks[d].fd_dev == NULL) {
 			setmsg(msg, msglen, "disk %u is missing", d);
 			return ENXIO;
@@ -2039,6 +2048,8 @@ vibefs_mount_grow(struct vibefs_mount *m, const struct vibefs_grow_args *a,
 		}
 	}
 	for (d = 0; d < p.p_nd_new; d++) {
+		if (p.p_disk[d].gd_dev == NULL)	/* a disk that was taken out */
+			continue;
 		error = vibefs_dev_flush(p.p_disk[d].gd_dev);
 		if (error != 0) {
 			setmsg(msg, msglen, "%s: flush failed (errno %d)",
@@ -2205,6 +2216,21 @@ vibefs_mount_grow(struct vibefs_mount *m, const struct vibefs_grow_args *a,
 	vibefs_mount_label_unlock(m);
 	locked = 0;
 
+	/*
+	 * A region that got bigger: its new size must be on the disk (in the
+	 * map) before its header says it. Without a journal the cache writes
+	 * by address, and the header of region 0 would go first.
+	 */
+	for (d = 0; d < p.p_nd_old; d++)
+		if (p.p_disk[d].gd_ext)
+			break;
+	if (d < p.p_nd_old) {
+		int e7 = vibefs_mount_sync(m);
+
+		if (e7 != 0)
+			setmsg(msg, msglen, "the region map could not be "
+			    "written now (errno %d)", e7);
+	}
 	/* The allocator changes cached blocks: one transaction, not two halves. */
 	vibefs_mount_txn_enter(m);
 	/*
@@ -2359,6 +2385,15 @@ struct rmv {
 	uint8_t			*buf;		/* 4 KiB */
 	uint8_t			*avoid;		/* nr: regions that are to take a region */
 	uint8_t			*xfer;		/* RMV_XFER bytes */
+	/*
+	 * The memory of the next topology, taken before the map is written
+	 * to the disk: once it is there, the install in memory cannot fail
+	 * (a map on the disk that the memory does not follow would hand out
+	 * blocks of a region the next mount sees as given up).
+	 */
+	struct vibefs_fs_disk	*pnd;
+	struct vibefs_member	*pnm;
+	struct vibefs_rmap_entry *pnmap;
 	struct vibefs_remove_result *res;
 	char			*msg;
 	size_t			msglen;
@@ -2386,6 +2421,61 @@ rmv_mapfn(void *arg, uint32_t blk, struct vibefs_sysfile_block *sf)
 	return changed;
 }
 
+/* Takes the memory that the next rmv_install needs; 0 or ENOMEM. */
+static int
+rmv_reserve(struct rmv *v)
+{
+	uint32_t nd_n = v->fs->fs_ndisks;
+
+	if (v->pnd != NULL)
+		return 0;
+	v->pnd = vibefs_os_alloc(nd_n * sizeof(*v->pnd));
+	v->pnm = vibefs_os_alloc(nd_n * sizeof(*v->pnm));
+	v->pnmap = vibefs_os_alloc(v->nr * sizeof(*v->pnmap));
+	if (v->pnd == NULL || v->pnm == NULL || v->pnmap == NULL) {
+		if (v->pnd != NULL)
+			vibefs_os_free(v->pnd, nd_n * sizeof(*v->pnd));
+		if (v->pnm != NULL)
+			vibefs_os_free(v->pnm, nd_n * sizeof(*v->pnm));
+		if (v->pnmap != NULL)
+			vibefs_os_free(v->pnmap, v->nr * sizeof(*v->pnmap));
+		v->pnd = NULL;
+		v->pnm = NULL;
+		v->pnmap = NULL;
+		return ENOMEM;
+	}
+	return 0;
+}
+
+static void
+rmv_unreserve(struct rmv *v)
+{
+	uint32_t nd_n = v->fs->fs_ndisks;
+
+	if (v->pnd != NULL) {
+		vibefs_os_free(v->pnd, nd_n * sizeof(*v->pnd));
+		vibefs_os_free(v->pnm, nd_n * sizeof(*v->pnm));
+		vibefs_os_free(v->pnmap, v->nr * sizeof(*v->pnmap));
+		v->pnd = NULL;
+		v->pnm = NULL;
+		v->pnmap = NULL;
+	}
+}
+
+/*
+ * Holds the operations still. The lock of the labels is let go while the
+ * operations drain: one of them (a new inode generation, the first
+ * subvolume) may be waiting for it, inside its transaction, and the freeze
+ * waits for it to leave. It is taken again before anything is written.
+ */
+static void
+rmv_freeze(struct vibefs_mount *m)
+{
+	vibefs_mount_label_unlock(m);
+	vibefs_mount_freeze(m);
+	vibefs_mount_label_lock(m);
+}
+
 /* The region map on the disk (both copies) is v->map. */
 static int
 rmv_persist_map(struct rmv *v)
@@ -2409,19 +2499,18 @@ rmv_install(struct rmv *v, int drop_disk, uint32_t member_state)
 	struct vibefs_member *nmem;
 	struct vibefs_rmap_entry *nmap;
 	uint32_t nd_n = fs->fs_ndisks;
+	int error;
 
-	nd = vibefs_os_alloc(nd_n * sizeof(*nd));
-	nmem = vibefs_os_alloc(nd_n * sizeof(*nmem));
-	nmap = vibefs_os_alloc(v->nr * sizeof(*nmap));
-	if (nd == NULL || nmem == NULL || nmap == NULL) {
-		if (nd != NULL)
-			vibefs_os_free(nd, nd_n * sizeof(*nd));
-		if (nmem != NULL)
-			vibefs_os_free(nmem, nd_n * sizeof(*nmem));
-		if (nmap != NULL)
-			vibefs_os_free(nmap, v->nr * sizeof(*nmap));
-		return ENOMEM;
-	}
+	/* Normally reserved before the map went to the disk (rmv_reserve). */
+	error = rmv_reserve(v);
+	if (error != 0)
+		return error;
+	nd = v->pnd;
+	nmem = v->pnm;
+	nmap = v->pnmap;
+	v->pnd = NULL;
+	v->pnm = NULL;
+	v->pnmap = NULL;
 	memcpy(nd, fs->fs_disks, nd_n * sizeof(*nd));
 	memcpy(nmem, fs->fs_members, nd_n * sizeof(*nmem));
 	memcpy(nmap, v->map, v->nr * sizeof(*nmap));
@@ -2609,7 +2698,11 @@ found:
 	if (old_alive) {
 		int on_victim = vibefs_le32_get(&v->map[home].rm_dev) == v->disk;
 
-		/* A region of the disk that leaves is closed to the allocator. */
+		/*
+		 * A region of the disk that leaves is opened for this free only;
+		 * the whole removal runs frozen (no operation allocates in it
+		 * meanwhile), and it is closed again right after the sync.
+		 */
 		if (on_victim)
 			(void)vibefs_alloc_region_state(v->alloc, home,
 			    VIBEFS_REGION_ACTIVE);
@@ -2890,7 +2983,7 @@ vibefs_mount_remove(struct vibefs_mount *m, const struct vibefs_remove_args *a,
 		uint32_t cdev = fs->fs_crit.cr_dev;
 		int crit_in = rmv_crit_home(&v, &home) == 0 && home == s;
 
-		vibefs_mount_freeze(m);
+		rmv_freeze(m);
 		frozen = 1;
 		error = vibefs_mount_sync(m);
 		if (error == 0)
@@ -2902,6 +2995,11 @@ vibefs_mount_remove(struct vibefs_mount *m, const struct vibefs_remove_args *a,
 		if (error != 0)
 			goto thaw;
 		/* The place is given up before anything is written there. */
+		error = rmv_reserve(&v);
+		if (error != 0) {
+			setmsg(msg, msglen, "out of memory");
+			goto thaw;
+		}
 		v.map[t].rm_state = VIBEFS_REGION_RETIRED;
 		error = rmv_persist_map(&v);
 		if (error == 0)
@@ -2922,7 +3020,10 @@ vibefs_mount_remove(struct vibefs_mount *m, const struct vibefs_remove_args *a,
 		/* The region is where the copy is. */
 		v.map[s].rm_dev = old_t.rm_dev;
 		v.map[s].rm_pos = old_t.rm_pos;
-		error = rmv_install(&v, 0, 0);
+		/* Nothing was written for it yet: a failure here changes nothing. */
+		error = rmv_reserve(&v);
+		if (error == 0)
+			error = rmv_install(&v, 0, 0);
 		if (error == 0) {
 			if (s == 0) {
 				vibefs_le32_set(&fs->fs_sb.sb_region0_dev,
@@ -2993,11 +3094,16 @@ thaw:
 	}
 
 	/* 4. What is left of the disk holds nothing. */
-	vibefs_mount_freeze(m);
+	rmv_freeze(m);
 	frozen = 1;
 	error = vibefs_mount_sync(m);
 	if (error != 0)
 		goto out;
+	error = rmv_reserve(&v);
+	if (error != 0) {
+		setmsg(msg, msglen, "out of memory");
+		goto out;
+	}
 	for (r = 0; r < v.nr; r++) {
 		if (v.map[r].rm_state != VIBEFS_REGION_ACTIVE ||
 		    vibefs_le32_get(&v.map[r].rm_dev) != d)
@@ -3030,6 +3136,11 @@ thaw:
 		goto out;
 
 	/* 5. The disk leaves: device table, member list, labels. */
+	error = rmv_reserve(&v);
+	if (error != 0) {
+		setmsg(msg, msglen, "out of memory");
+		goto out;
+	}
 	da.disk = d;
 	error = sysfile_edit(fs, VIBEFS_CRIT_K_DEVS,
 	    fs->fs_crit.cr_file[VIBEFS_CRIT_DEVS].cf_nblocks, rmv_devfn, &da,
@@ -3050,6 +3161,16 @@ thaw:
 	if (error != 0) {
 		setmsg(msg, msglen, "writing the labels failed (errno %d)",
 		    error);
+		goto out;
+	}
+	/*
+	 * The device table goes to disk before the disk is erased: a stop
+	 * after the erase must not meet a table that still lists the disk.
+	 */
+	error = vibefs_mount_sync(m);
+	if (error != 0) {
+		setmsg(msg, msglen, "the device table could not be written "
+		    "(errno %d): the disk was not erased", error);
 		goto out;
 	}
 	vibefs_mount_thaw(m);
@@ -3075,6 +3196,7 @@ out:
 				(void)vibefs_alloc_region_state(alloc, r,
 				    VIBEFS_REGION_ACTIVE);
 	}
+	rmv_unreserve(&v);
 	if (locked)
 		vibefs_mount_label_unlock(m);
 	vibefs_mutex_unlock(&m->mnt_grow_lock);

@@ -991,6 +991,9 @@ subvol_kernel(const char *dir, const char *verb, const char *name, int list)
 			printf("%u\t%s\t%s\n", k->kc_sv[i].ks_id,
 			    k->kc_sv[i].ks_name, k->kc_sv[i].ks_state ==
 			    VIBEFS_SUBVOL_ACTIVE ? "active" : "deleting");
+		if (k->kc_more)
+			fprintf(stderr, PROG ": the list is cut at %u subvolumes\n",
+			    k->kc_nsv);
 	} else
 		printf("%s subvolume %u\n", create ? "made" : "removed",
 		    k->kc_id);

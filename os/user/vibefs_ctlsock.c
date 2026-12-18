@@ -43,6 +43,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "vibefs_ctlsock.h"
@@ -157,14 +158,32 @@ fd_wait(int fd, short ev, int timeout_ms)
 	}
 }
 
+static uint64_t
+now_ms(void)
+{
+	struct timespec ts;
+
+	(void)clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+}
+
+/* Reads len bytes; the whole read, not each piece, ends at deadline (ms). */
 static int
-read_full(int fd, uint8_t *buf, size_t len, int timeout_ms)
+read_full(int fd, uint8_t *buf, size_t len, uint64_t deadline)
 {
 	ssize_t n;
+	uint64_t now;
 	int error;
 
 	while (len > 0) {
-		error = fd_wait(fd, POLLIN, timeout_ms);
+		now = now_ms();
+		if (deadline == UINT64_MAX) {
+			error = fd_wait(fd, POLLIN, -1);
+		} else {
+			if (now >= deadline)
+				return ETIMEDOUT;
+			error = fd_wait(fd, POLLIN, (int)(deadline - now));
+		}
 		if (error != 0)
 			return error;
 		n = recv(fd, buf, len, 0);
@@ -230,14 +249,18 @@ frame_read(int fd, uint8_t *buf, size_t cap, size_t *lenp, int timeout_ms)
 	size_t len;
 	int error;
 
-	error = read_full(fd, hdr, sizeof(hdr), timeout_ms);
+	uint64_t deadline = timeout_ms < 0 ? UINT64_MAX :
+	    now_ms() + (uint64_t)timeout_ms;
+
+	/* One limit for the whole frame: a slow sender cannot hold the server. */
+	error = read_full(fd, hdr, sizeof(hdr), deadline);
 	if (error != 0)
 		return error;
 	len = ((size_t)hdr[0] << 24) | ((size_t)hdr[1] << 16) |
 	    ((size_t)hdr[2] << 8) | hdr[3];
 	if (len > FRAME_MAX || len + 1 > cap)
 		return EMSGSIZE;
-	error = read_full(fd, buf, len, timeout_ms);
+	error = read_full(fd, buf, len, deadline);
 	if (error != 0)
 		return error;
 	buf[len] = '\0';
@@ -563,10 +586,10 @@ sv_create(struct vibefs_ctlsrv *s, const char *name, uint32_t *idp)
 
 	if (s->cs_vfs != NULL)
 		return vibefs_vfs_subvol_create(s->cs_vfs, name, idp);
-	error = vibefs_subvol_create(s->cs_mount->mnt_ictx, name, idp);
+	/* The bit first, as in vibefs_vfs_subvol_create. */
+	error = vibefs_mount_need_ro_compat(s->cs_mount, VIBEFS_RO_COMPAT_SUBVOL);
 	if (error == 0)
-		error = vibefs_mount_need_ro_compat(s->cs_mount,
-		    VIBEFS_RO_COMPAT_SUBVOL);
+		error = vibefs_subvol_create(s->cs_mount->mnt_ictx, name, idp);
 	return error;
 }
 
@@ -582,7 +605,7 @@ sv_list(struct vibefs_ctlsrv *s,
 static int
 sv_delete(struct vibefs_ctlsrv *s, const char *name, uint32_t *idp)
 {
-	uint32_t id;
+	uint32_t id = 0;
 	int error;
 
 	if (s->cs_vfs != NULL) {

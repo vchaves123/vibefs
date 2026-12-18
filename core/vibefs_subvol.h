@@ -91,6 +91,22 @@ int	vibefs_subvol_list(struct vibefs_ictx *ix,
 int	vibefs_subvol_delete(struct vibefs_ictx *ix, uint32_t id);
 
 /*
+ * The same, for a caller that holds a transaction open around each
+ * operation (the journal: one that is too long does not fit it). Each step
+ * of the work (one entry of a tree) runs between sh_enter and sh_leave;
+ * the tree can be of any size.
+ */
+struct vibefs_subvol_hooks {
+	void	(*sh_enter)(void *arg);
+	void	(*sh_leave)(void *arg);
+	void	*sh_arg;
+};
+int	vibefs_subvol_delete_h(struct vibefs_ictx *ix, uint32_t id,
+	    const struct vibefs_subvol_hooks *h);
+int	vibefs_subvol_purge_h(struct vibefs_ictx *ix,
+	    const struct vibefs_subvol_hooks *h);
+
+/*
  * Sets the state of a subvolume record (VIBEFS_SUBVOL_ACTIVE or _DELETING).
  * Used by vibefs_subvol_delete, and by the tests to stage a removal that a
  * stop interrupted. ENOENT if there is no such subvolume.

@@ -847,7 +847,7 @@ vibefs_kctl_remove(struct vibefs_nbmount *nm, struct vibefs_kctl *k)
 	struct vibefs_ctl_info ci;
 	const char *name;
 	uint32_t d;
-	int found = 0;
+	int found = 0, error;
 
 	if ((k->kc_flags & ~(unsigned)VIBEFS_REMOVE_DRYRUN) != 0)
 		return EINVAL;
@@ -887,8 +887,39 @@ vibefs_kctl_remove(struct vibefs_nbmount *nm, struct vibefs_kctl *k)
 		    "file system");
 		return ENOENT;
 	}
-	return vibefs_mount_remove(m, &ra, &k->kc_remove, k->kc_msg,
+	error = vibefs_mount_remove(m, &ra, &k->kc_remove, k->kc_msg,
 	    sizeof(k->kc_msg));
+	/*
+	 * A disk that left the file system is not held open any longer (it
+	 * can be taken away, and a new disk can use its name).
+	 */
+	if (error == 0 && k->kc_remove.rr_done) {
+		struct vibefs_dev **nd2;
+		unsigned j = 0, i2;
+
+		nd2 = kmem_zalloc(nm->nm_ndevs * sizeof(*nd2), KM_SLEEP);
+		for (i2 = 0; i2 < nm->nm_ndevs; i2++) {
+			if (nm->nm_devs[i2] != NULL &&
+			    !vibefs_mount_has_dev(m, nm->nm_devs[i2]))
+				vibefs_dev_close(nm->nm_devs[i2]);
+			else
+				nd2[j++] = nm->nm_devs[i2];
+		}
+		if (j == nm->nm_ndevs) {
+			kmem_free(nd2, nm->nm_ndevs * sizeof(*nd2));
+		} else {
+			struct vibefs_dev **nd3 = kmem_zalloc(j * sizeof(*nd3),
+			    KM_SLEEP);
+
+			memcpy(nd3, nd2, j * sizeof(*nd3));
+			kmem_free(nd2, nm->nm_ndevs * sizeof(*nd2));
+			kmem_free(nm->nm_devs, nm->nm_ndevs *
+			    sizeof(*nm->nm_devs));
+			nm->nm_devs = nd3;
+			nm->nm_ndevs = j;
+		}
+	}
+	return error;
 }
 
 struct vibefs_kctl_svarg {
@@ -918,7 +949,7 @@ static int
 vibefs_kctl_subvol(struct vibefs_nbmount *nm, struct vibefs_kctl *k)
 {
 	struct vibefs_kctl_svarg sa;
-	uint32_t id;
+	uint32_t id = 0;
 	int error;
 
 	k->kc_name[sizeof(k->kc_name) - 1] = '\0';
@@ -935,8 +966,9 @@ vibefs_kctl_subvol(struct vibefs_nbmount *nm, struct vibefs_kctl *k)
 		error = vibefs_vfs_subvol_find(nm->nm_vfs, k->kc_name, &id);
 		if (error == 0)
 			error = vibefs_vfs_subvol_delete(nm->nm_vfs, id);
-		k->kc_id = id;
-		if (error != 0)
+		if (error == 0)
+			k->kc_id = id;
+		else
 			snprintf(k->kc_msg, sizeof(k->kc_msg), "the subvolume "
 			    "was not removed");
 		return error;
@@ -946,8 +978,11 @@ vibefs_kctl_subvol(struct vibefs_nbmount *nm, struct vibefs_kctl *k)
 		k->kc_nsv = 0;
 		error = vibefs_vfs_subvol_list(nm->nm_vfs, vibefs_kctl_svfn,
 		    &sa);
-		if (sa.sa_full)
-			return EMSGSIZE;
+		/* More than fit: the first ones are given, and it is said. */
+		if (sa.sa_full) {
+			k->kc_more = 1;
+			return 0;
+		}
 		return error;
 	}
 }

@@ -221,6 +221,18 @@ vibefs_fsck(struct vibefs_dev *const *devs, unsigned ndevs,
 		return error;
 	dirty = vibefs_le32_get(&fs->fs_sb.sb_state) != VIBEFS_SB_CLEAN;
 	res->fr_dirty_labels = dirty;
+	if (!a->fa_nowrite) {
+		/* Writing under a mount that is alive would wreck it. */
+		int busy;
+
+		error = vibefs_fs_in_use(fs, &busy, msg, msglen);
+		if (error == 0 && busy)
+			error = EBUSY;
+		if (error != 0) {
+			vibefs_fs_close(fs);
+			return error;
+		}
+	}
 	error = vibefs_journal_open(fs, &j);
 	if (error == 0) {
 		error = vibefs_journal_pending(j, &pending, &seq, &count);
@@ -280,7 +292,18 @@ vibefs_fsck(struct vibefs_dev *const *devs, unsigned ndevs,
 		if (error != 0)
 			goto out;
 		res->fr_mounted = 1;
-		error = apply_fixes(m, &fl, res, msg, msglen);
+		/*
+		 * The link counts come from a walk of the directories from the
+		 * roots. With problems that no repair covers (a directory that
+		 * cannot be read or reached) the walk misses names, and a count
+		 * taken from it would be lower than the truth: the repairs
+		 * wait until those are dealt with.
+		 */
+		res->fr_structural = co.co_structural;
+		if (co.co_structural == 0)
+			error = apply_fixes(m, &fl, res, msg, msglen);
+		else
+			error = 0;
 		if (error == 0)
 			error = vibefs_mount_sync(m);
 		n = (unsigned)vibefs_unmount(m);

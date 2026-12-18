@@ -1584,3 +1584,10 @@ O log é a extensão do inode de sistema que a entrada 0 da tabela de logs apont
 | 56 | reservado | 8 |
 
 Blocos: o 0 é o superbloco (`VJSB`). A transação de sequência `s = última + 1` ocupa, a partir do bloco 1: `nd` blocos de descritores (`VJTX`; a partir do offset 64, até 504 endereços de bloco `u64` cada; `nd = ceil(n / 504)`), as `n` imagens e o bloco de commit (`VJCM`), cujo `jh_chain` é o CRC32C (semente do `meta_uuid`, invertido no fim) dos descritores e das imagens. A transação só vale se o superbloco está íntegro, os descritores e o commit têm a sequência `s`, `n` e `nd` coerentes, e a cadeia confere. Replay: grava as imagens nos endereços, flush e grava no superbloco a sequência `s`.
+
+### Limites conhecidos (fase 2)
+
+- **Journal pequeno.** Uma transação (um `sync`) cabe inteira no log. Com um journal de poucos blocos (o `mkfs` aceita 64 no mínimo) o cache antecipa o commit ao passar de um quarto da capacidade, mas um conjunto de blocos sujos maior que o log divide a transação em duas; a atomicidade passa a valer por parte, e a montagem avisa. Os tamanhos de journal que o `newfs` escolhe por omissão não chegam perto disso.
+- **Remoção de disco.** Uma região que está sendo esvaziada não recebe blocos novos, mas aceita as liberações que chegam (a região só fecha de verdade quando é aposentada). Os discos que saíram continuam na tabela de dispositivos, sem dispositivo; `grow` pula esses membros.
+- **fsck_vibefs.** Com problemas estruturais (diretório que não se lê ou não se alcança) os contadores de link e o `lost+found` não são refeitos: eles vêm de uma varredura a partir das raízes, e uma varredura incompleta daria contagens menores que a verdade. A ferramenta avisa e deixa o namespace como está. Recusa disco montado (NetBSD) e sistema cujo heartbeat se mexe.
+- **Subvolume apagado.** A remoção anda uma entrada por vez, cada uma em sua transação e em seu portão, e sem limite de profundidade; um registro cuja raiz aponta para um inode que não é a raiz dele só perde o registro.

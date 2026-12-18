@@ -73,6 +73,7 @@ struct vibefs_kctl {
 	char		kc_msg[VIBEFS_KCTL_MSG];
 	uint32_t	kc_id;		/* SVCREATE, SVDELETE */
 	uint32_t	kc_nsv;		/* SVLIST: entries of kc_sv */
+	uint32_t	kc_more;	/* SVLIST: there are more than fit */
 	struct vibefs_grow_result	kc_grow;
 	struct vibefs_remove_result	kc_remove;
 	struct vibefs_kctl_sv		kc_sv[VIBEFS_KCTL_SVMAX];

@@ -412,6 +412,39 @@ out:
 	return error;
 }
 
+/*
+ * Is a mount of this file system alive somewhere (the heartbeat of a
+ * multi-host one moves)? For the tools that write without mounting. A file
+ * system without the heartbeat tells nothing: *busy stays 0.
+ */
+int
+vibefs_fs_in_use(struct vibefs_fs *fs, int *busy, char *msg, size_t msglen)
+{
+	struct vibefs_mount *m;
+	int error;
+
+	*busy = 0;
+	if ((vibefs_le64_get(&fs->fs_sb.sb_compat) & VIBEFS_COMPAT_MULTIHOST) == 0)
+		return 0;
+	m = vibefs_os_alloc(sizeof(*m));
+	if (m == NULL)
+		return ENOMEM;
+	memset(m, 0, sizeof(*m));
+	vibefs_mutex_init(&m->mnt_hb_lock);
+	vibefs_cond_init(&m->mnt_hb_cv);
+	m->mnt_fs = fs;
+	m->mnt_hb_interval = VIBEFS_HB_INTERVAL_DEF;
+	error = hb_locate(m);
+	if (error != 0)
+		snprintf(msg, msglen, "heartbeat area damaged");
+	else
+		error = hb_alive(m, busy, msg, msglen);
+	vibefs_cond_destroy(&m->mnt_hb_cv);
+	vibefs_mutex_destroy(&m->mnt_hb_lock);
+	vibefs_os_free(m, sizeof(*m));
+	return error;
+}
+
 static void
 mount_free(struct vibefs_mount *m)
 {

@@ -67,6 +67,10 @@ struct vibefs_fsck_result {
 	unsigned	fr_lost_found;		/* inodes reconnected */
 	int		fr_dirty_labels;	/* the labels said unclean */
 	int		fr_mounted;		/* the mount cycle ran */
+	unsigned	fr_structural;		/* problems no repair covers: the namespace
+					   repairs were not applied (they count the
+					   links by walking from the roots, and what
+					   cannot be walked would be counted as gone) */
 };
 
 /*
