@@ -269,11 +269,16 @@ vibefs_nb_corewrite(struct vnode *vp, struct vibefs_cred *cr, off_t off,
 		error = vibefs_vfs_write(NVFS(vp), cr, f, (int64_t)off, p, n,
 		    ioflags, &done);
 		*donep += done;
-		if (error != 0 || done < n)
+		/*
+		 * The core takes a short write for success when it moved some
+		 * bytes (the error shows on the next call): ask again for the
+		 * rest, which says why it stopped (ENOSPC on a full disk).
+		 */
+		if (error != 0 || done == 0)
 			break;
-		p += n;
-		off += (off_t)n;
-		len -= n;
+		p += done;
+		off += (off_t)done;
+		len -= done;
 	}
 	return error;
 }
@@ -1405,8 +1410,14 @@ vibefs_write(void *v)
 			break;
 	}
 	kmem_free(buf, bufsize);
-	/* Fewer bytes than asked are a short write; the error shows next. */
-	if (total > 0)
+	/*
+	 * Fewer bytes than asked are a short write; the error shows next. Not
+	 * when the disk is full: there the error goes now, with the bytes that
+	 * were moved kept, as FFS does, because the programs of this system
+	 * (cp(1) among them) take a short write for an error and report an errno
+	 * that is not the one of the write.
+	 */
+	if (total > 0 && error != ENOSPC)
 		error = 0;
 	if (error == 0 && total > 0 && (ioflag & (IO_SYNC | IO_DSYNC)))
 		error = vibefs_vfs_sync(NVFS(vp));
