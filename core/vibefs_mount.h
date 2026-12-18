@@ -87,6 +87,7 @@ struct vibefs_mount_args {
 	const uint8_t	*ma_host_id;		/* 16 bytes */
 	const char	*ma_host_name;
 	uint32_t	ma_gen_batch;		/* 0: VIBEFS_ALLOC_GEN_BATCH */
+	int		ma_no_reserve;		/* tests: no reserve of blocks for removals */
 };
 
 struct vibefs_mount {
@@ -113,6 +114,7 @@ struct vibefs_mount {
 	/* Read-only for good: missing disks. Set at mount, never changes. */
 	int		mnt_degraded;
 	uint32_t	mnt_gen_batch;	/* ma_gen_batch of the mount */
+	int		mnt_no_reserve;	/* ma_no_reserve of the mount */
 
 	/* Private. */
 	vibefs_mutex_t	mnt_label_lock;

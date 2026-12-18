@@ -256,6 +256,7 @@ Não são críticos, e portanto não têm cópia: o resumo de espaço livre (é 
 - Diretório novo vai para a região com mais espaço livre.
 - Arquivos e seus inodes ficam na região do diretório pai, nos mesmos grupos de inodes, para manter tudo próximo.
 - Na fase 3, cada servidor aloca nas regiões que possui.
+- **Reserva.** O alocador guarda uma reserva que dado de arquivo nunca usa: 1/256 das regiões ativas, entre 1 MiB e 1 GiB e no máximo 1/8 do total (calculada na montagem e de novo quando o disco cresce; não está no formato). Num sistema de arquivos que grava a árvore nova antes de soltar a antiga, apagar um arquivo, truncar e o reparo do `fsck_vibefs` (fase 2) precisam de blocos livres justamente quando o disco está cheio. Os metadados podem usar a reserva; criar nome ou inode (`create`, `mkdir`, `mknod`, `symlink`, `link`) devolve `ENOSPC` quando só ela resta, para uma sequência de criações não comê-la. `statvfs`: `bfree` é o livre de verdade e `bavail` é `bfree` menos a reserva (zero num disco cheio), como o `minfree` do FFS. Os testes que contam cada bloco montam com `ma_no_reserve`.
 
 ### Alocador
 
@@ -782,7 +783,7 @@ DIO sem a trava exclusiva de escrita do inode: várias threads gravam em trechos
 
 **Erros.** Tudo o que sai da camada passa por `vibefs_vfs_errno`: `ENXIO` (disco que não está lá), `ENODEV` e `EBADMSG` (metadado danificado) viram `EIO`, para o SO nunca ver um errno que as chamadas do POSIX não têm; os demais seguem como são (`ENOSPC`, `ESTALE` etc.).
 
-**Espaço (`vibefs_vfs_statvfs`).** Unidade de 4 KiB (`frsize`); `bsize` é o bloco de dados. `blocks` é a soma das regiões ativas; `bfree` e `bavail` são os livres do alocador mais os que esperam o próximo `sync` (que o alocador devolve quando precisa), limitados a `blocks`. Não há número fixo de inodes (nascem sob demanda, R05): `files`, `ffree` e `favail` são os inodes livres dos grupos que existem mais o que os blocos livres ainda comportariam, e nada é contado como usado. `fsid` são os 8 primeiros bytes do UUID dos metadados. Montagem só leitura lê os cabeçalhos das regiões pelo cache. O estado só leitura aparece como `VIBEFS_VS_RDONLY`.
+**Espaço (`vibefs_vfs_statvfs`).** Unidade de 4 KiB (`frsize`); `bsize` é o bloco de dados. `blocks` é a soma das regiões ativas; `bfree` é o livre do alocador mais os blocos que esperam o próximo `sync` (que o alocador devolve quando precisa), limitado a `blocks`; `bavail` é `bfree` menos a reserva do alocador (ver "Política do alocador"), ou 0. Não há número fixo de inodes (nascem sob demanda, R05): `files`, `ffree` e `favail` são os inodes livres dos grupos que existem mais o que os blocos livres ainda comportariam, e nada é contado como usado. `fsid` são os 8 primeiros bytes do UUID dos metadados. Montagem só leitura lê os cabeçalhos das regiões pelo cache. O estado só leitura aparece como `VIBEFS_VS_RDONLY`.
 
 **Disco que sai (R30).**
 

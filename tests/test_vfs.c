@@ -1555,13 +1555,16 @@ test_statvfs(void)
 	vibefs_vfs_statvfs(V, &s0);
 	CHECK(s0.vs_frsize == 4096 && s0.vs_bsize == 4096);
 	CHECK(s0.vs_blocks > 0 && s0.vs_bfree <= s0.vs_blocks);
-	CHECK(s0.vs_bfree > 60000 && s0.vs_bavail == s0.vs_bfree);
+	CHECK(s0.vs_bfree > 60000);
 	CHECK(s0.vs_files > 0 && s0.vs_ffree == s0.vs_files &&
 	    s0.vs_favail == s0.vs_ffree);
 	CHECK(s0.vs_namemax == 255 && s0.vs_flag == 0);
 	CHECK(s0.vs_fsid != 0);
 	vibefs_alloc_get_stats(vibefs_vfs_mount_of(V)->mnt_alloc, &st);
 	CHECK(s0.vs_bfree == st.as_free_blocks + st.as_pending);
+	/* Available is what is free, less the reserve that data cannot take. */
+	CHECK(st.as_reserve == vibefs_alloc_reserve_for(s0.vs_blocks) &&
+	    st.as_reserve > 0 && s0.vs_bavail == s0.vs_bfree - st.as_reserve);
 	CHECK(s0.vs_ffree >= st.as_free_inodes);
 	/* The inodes are the free ones plus those new groups could hold. */
 	CHECK(s0.vs_bfree == st.as_free_blocks + st.as_pending);
@@ -1584,7 +1587,7 @@ test_statvfs(void)
 		CHECK(nact > 0);
 		vibefs_vfs_statvfs(V, &s1);
 		CHECK(s1.vs_blocks == nact && s1.vs_bfree == nact &&
-		    s1.vs_bavail == nact);
+		    s1.vs_bavail == 0);
 		for (r = 0; r < fs->fs_nregions && r < 64; r++)
 			vibefs_le32_set(&fs->fs_rmap[r].rm_size, sizes[r]);
 	}
