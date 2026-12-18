@@ -82,9 +82,9 @@ sums() {
 cleanup
 
 # One disk of 64 MiB; two disks; one with 4096-byte sectors.
-rc 0 $NEWFS -n one -r 256m -c 64m "$T.a"
-rc 0 $NEWFS -n two -r 256m -c 300m "$T.b" "$T.c"
-rc 0 $NEWFS -n four -S 4096 -r 256m -c 300m "$T.d"
+rc 0 $NEWFS -n one -r 256m -c 64m -j 0 "$T.a"
+rc 0 $NEWFS -n two -r 256m -c 300m -j 0 "$T.b" "$T.c"
+rc 0 $NEWFS -n four -S 4096 -r 256m -c 300m -j 0 "$T.d"
 sums >"$T.sum1"
 
 # Usage.

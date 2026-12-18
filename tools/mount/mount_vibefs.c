@@ -79,6 +79,7 @@ struct opts {
 	int		o_vflags;	/* VIBEFS_VFS_* */
 	uint64_t	o_cache;	/* bytes, 0: default */
 	uint32_t	o_subvol;
+	char		*o_subvol_name;	/* subvol=NAME instead of a number */
 	uint32_t	o_sector;
 	unsigned	o_threads;
 	double		o_attr_to, o_entry_to;
@@ -127,7 +128,7 @@ usage(void)
 	    "  allow_root          let root use the mount\n"
 	    "  foreground, debug   as -f and -d\n"
 	    "  cache=MiB           metadata cache size\n"
-	    "  subvol=N            subvolume to mount\n"
+	    "  subvol=N|NAME       subvolume to mount (number or name)\n"
 	    "  sector=N            logical sector of image files\n"
 	    "  attr_timeout=S, entry_timeout=S   kernel cache of attributes\n"
 	    "                      and names, in seconds (1)\n"
@@ -338,9 +339,16 @@ parse_option(struct opts *o, char *s)
 			die("bad value for cache: %s", val);
 		o->o_cache = v << 20;
 	} else if (strcmp(s, "subvol") == 0) {
-		if (parse_u64(val, UINT32_MAX, &v) != 0)
+		free(o->o_subvol_name);
+		o->o_subvol_name = NULL;
+		if (parse_u64(val, UINT32_MAX, &v) == 0)
+			o->o_subvol = (uint32_t)v;
+		else if (val[0] != '\0' && strlen(val) <= 64 &&
+		    strspn(val, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+		    "0123456789._-") == strlen(val))
+			o->o_subvol_name = strdup(val);
+		else
 			die("bad value for subvol: %s", val);
-		o->o_subvol = (uint32_t)v;
 	} else if (strcmp(s, "sector") == 0) {
 		if (parse_u64(val, 65536, &v) != 0 || v == 0)
 			die("bad value for sector: %s", val);
@@ -589,6 +597,7 @@ main(int argc, char **argv)
 	memset(&va, 0, sizeof(va));
 	va.va_flags = o.o_vflags;
 	va.va_subvol = o.o_subvol;
+	va.va_subvol_name = o.o_subvol_name;
 	error = vibefs_vfs_mount(devs, ndevs, &ma, &va, &G.s_vfs, msg,
 	    sizeof(msg));
 	if (error != 0)
@@ -668,6 +677,8 @@ main(int argc, char **argv)
 	if (!o.o_noctl) {
 		error = vibefs_ctlsrv_start(&ctl, vibefs_vfs_mount_of(G.s_vfs),
 		    mntpath, o.o_ctl, o.o_sector, msg, sizeof(msg));
+		if (error == 0)
+			vibefs_ctlsrv_set_vfs(ctl, G.s_vfs);
 		if (error != 0 && o.o_ctl != NULL) {
 			(void)pthread_kill(sigt, SIGUSR2);
 			(void)pthread_join(sigt, NULL);

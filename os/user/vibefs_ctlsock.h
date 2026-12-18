@@ -47,7 +47,17 @@
  *   request:  "INFO"
  *             "USAGE"                the space of each disk, as the
  *                                    kernel counts it for df
-*             "GROW" flags path...   flags is a decimal VIBEFS_GROW_DRYRUN
+ *             "SVCREATE" name        make a subvolume (reply: OK id)
+ *             "SVDELETE" name        remove it, all of it (reply: OK id)
+ *             "SVLIST"               reply: OK n, then for each id name root
+ *                                    state (1 active, 2 deleting)
+ *             "REMOVE" flags disk    flags is VIBEFS_REMOVE_DRYRUN or 0; disk is
+ *                                    a path of a device of the file system, or
+ *                                    #N for the disk of that number; the reply
+ *                                    is regions_moved regions_copied
+ *                                    regions_retired crit_moved bytes done
+ *                                    wiped (vibefs_remove_result)
+ *             "GROW" flags path...   flags is a decimal VIBEFS_GROW_DRYRUN
  *                                    and VIBEFS_GROW_FORCE mask (the other
  *                                    bits are refused); the paths are of
  *                                    new disks, absolute, and no path asks
@@ -84,6 +94,7 @@
 
 #include "vibefs_ctl.h"
 #include "vibefs_mount.h"
+#include "vibefs_subvol.h"
 #include "vibefs_vfs.h"
 
 /* Disks one daemon takes in all (a test builds with a smaller number). */
@@ -117,6 +128,12 @@ int	vibefs_ctlsrv_start(struct vibefs_ctlsrv **sp, struct vibefs_mount *m,
 /* Stops serving (a request in progress finishes) and removes the socket. */
 void	vibefs_ctlsrv_stop(struct vibefs_ctlsrv *s);
 
+/*
+ * Lets the daemon answer SVCREATE, SVDELETE and SVLIST on this mount (the
+ * vfs of it). Without it those verbs give ENOTSUP.
+ */
+void	vibefs_ctlsrv_set_vfs(struct vibefs_ctlsrv *s, struct vibefs_vfs *v);
+
 /* After the file system was unmounted: closes the devices it opened. */
 void	vibefs_ctlsrv_destroy(struct vibefs_ctlsrv *s);
 
@@ -134,5 +151,15 @@ int	vibefs_ctlsock_usage(const char *sockpath, struct vibefs_vusage *u,
 int	vibefs_ctlsock_grow(const char *sockpath, const char *const *paths,
 	    unsigned npaths, int flags, struct vibefs_grow_result *res,
 	    char *msg, size_t msglen);
+/* verb is "SVCREATE" or "SVDELETE"; *idp is the number of the subvolume */
+struct vibefs_subvol_info;
+int	vibefs_ctlsock_subvol(const char *sockpath, const char *verb,
+	    const char *name, uint32_t *idp, char *msg, size_t msglen);
+int	vibefs_ctlsock_subvol_list(const char *sockpath,
+	    struct vibefs_subvol_info *out, unsigned cap, unsigned *np, char *msg,
+	    size_t msglen);
+/* disk: a path of one of its devices, or #N for the disk of that number */
+int	vibefs_ctlsock_remove(const char *sockpath, const char *disk, int flags,
+	    struct vibefs_remove_result *res, char *msg, size_t msglen);
 
 #endif /* !VIBEFS_CTLSOCK_H */

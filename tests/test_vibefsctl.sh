@@ -302,7 +302,7 @@ serve_kill() {
 	return 0
 }
 
-$NEWFS -n mnt -c 64m "$T.m1" "$T.m2" >/dev/null 2>&1 || fail "newfs"
+$NEWFS -n mnt -c 64m -j 0 "$T.m1" "$T.m2" >/dev/null 2>&1 || fail "newfs"
 sizefile "$T.nd" 100
 head -c 1048576 /dev/urandom >"$T.mj"
 sizefile "$T.mj" 100
@@ -339,6 +339,52 @@ serve_start "$T.sock" -r "$T.m1" "$T.m2" "$T.nd" "$T.mj"
 rc 1 $CTL grow -s "$T.sock"
 has 'mnt is mounted read-only'
 serve_stop
+# Taking a disk out of a mounted file system (the daemon does it), and
+# the same unmounted; the disk that left carries nothing of the file system.
+$NEWFS -n rm -c 64m "$T.r1" "$T.r2" "$T.r3" >/dev/null 2>&1 || fail "newfs"
+serve_start "$T.sock" "$T.r1" "$T.r2" "$T.r3"
+rc 2 $CTL remove -s "$T.sock"
+rc 1 $CTL remove -s "$T.sock" "$T.notadisk"
+r20=$(sums "$T.r2")
+rc 0 $CTL remove -N -s "$T.sock" "$T.r2"
+has 'plan'
+[ "$r20" = "$(sums "$T.r2")" ] || fail "remove -N wrote the disk"
+rc 0 $CTL remove -p -s "$T.sock" "$T.r2"
+has "^removed	regions_moved="
+rc 1 $CTL remove -s "$T.sock" "$T.r2"
+serve_stop
+clean_check "$T.r1" "$T.r3"
+rc 0 $CTL scan -p "$T.r1" "$T.r3"
+hasnt "[	,]missing"
+rc 0 $CTL scan -p "$T.r2"
+hasnt "^fs"
+rc 0 $CTL remove -N -r "$T.r3" "$T.r1" "$T.r3"
+has 'plan'
+rc 0 $CTL remove -r "$T.r3" "$T.r1" "$T.r3"
+has 'removed'
+clean_check "$T.r1"
+# Subvolumes, through the daemon.
+$NEWFS -n sv -c 64m "$T.s1" >/dev/null 2>&1 || fail "newfs"
+serve_start "$T.sock" "$T.s1"
+rc 0 $CTL subvol -s "$T.sock" list
+has "^0	root	active"
+rc 0 $CTL subvol -s "$T.sock" create alpha
+has "made subvolume 1"
+rc 0 $CTL subvol -s "$T.sock" create beta
+has "made subvolume 2"
+rc 1 $CTL subvol -s "$T.sock" create alpha
+rc 1 $CTL subvol -s "$T.sock" create "a b"
+rc 0 $CTL subvol -s "$T.sock" list
+has "^1	alpha	active"
+has "^2	beta	active"
+rc 0 $CTL subvol -s "$T.sock" delete alpha
+has "removed subvolume 1"
+rc 1 $CTL subvol -s "$T.sock" delete alpha
+rc 0 $CTL subvol -s "$T.sock" list
+hasnt "alpha"
+rc 2 $CTL subvol -s "$T.sock" bogus x
+serve_stop
+clean_check "$T.s1"
 # Disks of other generations: one of them is an old copy.
 cp "$T.m1" "$T.m1.old"
 serve_start "$T.sock" "$T.m1" "$T.m2" "$T.nd" "$T.mj"

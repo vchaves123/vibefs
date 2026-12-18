@@ -30,7 +30,7 @@ Todos foram confirmados, exceto o R10, adiado. "Formato desde a 1" significa que
 | R07 | Capacidade | Vários discos, de tamanhos diferentes, num mesmo sistema de arquivos | 1 | Confirmado |
 | R08 | Integridade | Checksum CRC32C em todos os metadados, detectando blocos corrompidos, trocados ou de outro sistema de arquivos | 1 | Confirmado |
 | R09 | Integridade | Uma queda nunca deixa um bloco usado por dois arquivos nem um arquivo apontando para lixo | 2 (com o journal); a liberação adiada de blocos já vale na 1 | Confirmado |
-| R10 | Integridade | `fsck` que verifica e repara | Depois | Adiado |
+| R10 | Integridade | `fsck` que verifica e repara | 2 | Feito (journal, bitmaps e contadores, contagem de links, `lost+found`; ver `fsck_vibefs`) |
 | R11 | Semântica | POSIX completo: permissões, links físicos e simbólicos, dispositivos, FIFOs, sockets, `rename` atômico, arquivo apagado ainda aberto | 1 | Confirmado |
 | R12 | Semântica | Arquivos esparsos e pré-alocação (`posix_fallocate`) sem gravar zeros | 1 | Confirmado |
 | R13 | Semântica | Nomes POSIX: até 255 bytes, qualquer byte exceto `/` e NUL, comparação byte a byte. Compatibilidade com Windows fica a cargo do Samba | 1 | Confirmado |
@@ -484,6 +484,7 @@ Sem cópia-na-escrita nem snapshots, um subvolume é uma árvore de diretórios 
 - **Montagem:** `mount -t vibefs -o subvol=home /dev/wd1 /home`. Cada montagem tem seu `st_dev`, então `find -xdev`, `du -x` e rsync tratam cada subvolume como um sistema de arquivos separado.
 - **Remoção** de um subvolume inteiro acontece em segundo plano, em transações pequenas, retomada depois de uma queda.
 - **Flag `SUBVOL`** (ro\_compat): driver antigo só monta como somente leitura.
+- **Como está implementado (fase 2).** `core/vibefs_subvol.c`. Criar: acha o próximo ID (maior + 1), faz a raiz (diretório com `i_parent` igual a si mesmo, `nlink` 2, `i_subvol` = ID), insere o registro na tabela e liga `RO_COMPAT_SUBVOL` nos rótulos (`vibefs_mount_need_ro_compat`); nome de 1 a 64 bytes em `[A-Za-z0-9._-]`, `EEXIST` se já existe (também "root"). Apagar: marca o registro `DELETING` (some de `find` e de `vibefs_dir_root`, que só abre subvolume ativo), esvazia a árvore com as operações comuns da camada de nomes (uma transação por entrada, sem recursão: pilha explícita de diretórios), depois zera o `nlink` da raiz (o inode sai quando a última referência cai) e apaga o registro. Uma queda no meio deixa uma árvore só menor e o registro `DELETING`; a próxima montagem para leitura e escrita termina o serviço (`vibefs_subvol_purge`, chamado em `vibefs_vfs_mount`). O subvolume montado não pode ser apagado (`EBUSY`) nem o 0 (`EINVAL`). Os IDs não são reaproveitados enquanto houver um maior. Pelo canal de controle: verbos `SVCREATE`, `SVDELETE`, `SVLIST`; `vibefsctl subvol create|delete|list MONTAGEM [nome]`; `mount_vibefs -o subvol=NOME|N` (FUSE; o driver nativo do NetBSD ainda recebe só o número, que o `list` mostra). `test_subvol` cobre criar, listar, `EXDEV`, apagar com árvore grande, espaço devolvido, retomada de remoção interrompida, com e sem journal.
 - **Fase 3:** subvolumes são a forma natural de dividir o trabalho entre servidores; cada um pode ter preferência de regiões.
 
 ### Escopo da primeira implementação (fase 2)
@@ -564,6 +565,14 @@ Ficam para depois, registrados aqui para não se perder: acrescentar ou retirar 
 . **O disco que saiu é limpo** (decisão de 18/12/2026): depois de tirado da lista de membros nos rótulos dos que ficam, a ferramenta apaga nele os rótulos (primário e reserva) e o GPT protetor, com flush, para nenhuma ferramenta nem pessoa achar que há uma partição ou um sistema de arquivos ali. A ordem importa: primeiro os discos que ficam deixam de listá-lo, só então ele é apagado; se cair no meio, a operação continua na montagem seguinte e termina a limpeza.
 
 Cada passo é uma sequência de transações pequenas, com o progresso gravado no mapa de regiões; depois de uma queda, a operação continua. O passo 4 é o caro; o tipo de região (só metadados ou só dados), quando existir, concentra os inodes em poucas regiões e torna esse passo raro.
+
+**Como está implementado (fase 2).** `vibefs_mount_remove` (`core/vibefs_ctl.c`), `vibefsctl remove [-Np] [-s socket] MONTAGEM disco` (montado, pelo daemon) e `vibefsctl remove -r disco DISCO...` (desmontado). O disco é dado pelo caminho de um dos dispositivos ou por `#N`.
+
+- Sem relocação de arquivos: a unidade que se move é a **região inteira** (passo 4 acima, o único passo que existe). O inode e o bloco guardam o número da região, então mover a região inteira, byte a byte, não muda nenhum endereço. Extents e árvores B+ não são tocados.
+- Passos, todos sob `mnt_grow_lock`: (1) as regiões do disco passam a "esvaziando" no alocador (em memória) e um `sync`; (2) plano: toda região do disco que sai com conteúdo (a região 0 sempre; qualquer uma com bloco usado ou grupo de inodes) precisa de uma **vaga**, que é uma região vazia, do mesmo tamanho ou maior, de outro disco, que não seja a da segunda cópia dos metadados críticos; sem vaga suficiente, `ENOSPC` com a mensagem "os dados estão espalhados por regiões demais", antes de gravar qualquer coisa; (3) a segunda cópia dos metadados críticos (R31), se estiver no disco que sai, vai para outra região (outro disco que não o da região 0, se houver); (4) para cada região com conteúdo, sob `vibefs_mount_freeze` (as operações esperam, as que estavam em curso terminam): `sync`, a região doadora é **aposentada** (estado `RETIRED`, número morto) e o mapa gravado, só então os blocos em uso da região são copiados para o lugar da doadora, flush, o mapa passa a apontar o lugar novo (e, se for a região 0, o superbloco: `sb_region0_dev/pos`, que fica na parte de cada disco), e a região volta ao alocador; (5) as regiões que ficaram vazias no disco que sai são aposentadas; (6) a entrada do disco na tabela de dispositivos e na lista de membros passa a `REMOVED` e os rótulos dos que ficam são regravados; (7) rótulos (primário e reserva) e GPT do disco que saiu são zerados, com flush.
+- **O número do disco não muda**: o disco removido continua na lista de membros como `REMOVED` e `sb_ndisks` não diminui; assim os índices dos outros discos, gravados em rótulos, mapa de regiões e no superbloco, ficam como estão. `vibefs_fs_open` não considera ausente um membro `REMOVED`, `vibefs_scan` não o lista, `vibefs_check` confere só que a tabela de dispositivos diz o mesmo e que nenhuma região ativa mora nele. Região `RETIRED` não tem blocos, não entra na soma nem na conferência de espaço.
+- **Consequência e limite:** a vaga tem de ser uma região **vazia**. O cenário do pedido (100 GiB + 100 GiB, tira o primeiro) funciona quando o disco que fica tem regiões vazias em número igual ao das regiões não vazias do que sai; um sistema de arquivos cujos dados estão espalhados em todas as regiões de todos os discos não pode perder um disco sem mover arquivos, e isso não existe (seria preciso reescrever extents e árvores B+ e aposentar blocos de inode, que têm número fixo). `-N` mostra o plano e, na recusa, não escreve nada.
+- Quedas: cada gravação deixa um sistema de arquivos que monta e confere, exceto a janela entre gravar o mapa de regiões e regravar os rótulos quando a **região 0** muda de lugar (as duas cópias do mapa e os rótulos precisam concordar sobre onde está a região 0); uma queda ali pode deixar a montagem recusada até que `vibefsdebug` e uma nova rodada do comando consertem. A região doadora já aposentada não volta (o número dela morreu; o espaço físico fica sem uso). Repetir o comando termina o que faltou.
 
 ### Autossuficiência e importação (R25)
 
@@ -920,7 +929,7 @@ A camada de SO do NetBSD (`vibefs_os_nb.c`), as `vfsops` (`vibefs_vfsops.c`) e a
 | `rump_vibefs` | NetBSD: o mesmo núcleo em espaço de usuário por p2k/puffs, para imagens em arquivo ou discos, com vários discos (`os/netbsd/rump_vibefs/`) |
 | `vibefsctl` | Fase 1 (`tools/ctl/`): `scan`, `grow` (disco novo e disco que cresceu, montado ou não), `recreate`, `help`. Código de saída 0 ok, 1 falhou ou recusado, 2 uso; `-p` em todos dá saída para script. Fase 2 e depois: remover e diminuir disco, adicionar disco a um cluster, subvolumes, cluster e nós, freeze e thaw |
 | `vibefsdebug` | Inspecionar o formato e conferir o sistema de arquivos inteiro, sem gravar nada (só `critical -r` grava, e só as cópias dos metadados críticos) |
-| `fsck_vibefs` | Verificar e reparar (adiado) |
+| `fsck_vibefs` | Fase 2 (`tools/fsck/`): `fsck_vibefs [-n] [-S setor] disco...`, com o sistema desmontado. Aplica a transação pendente do journal; reescreve o mapa de bits e os contadores de uma região quando o resto lê sem problema (blocos marcados e sem dono são devolvidos; blocos em uso e marcados livres são marcados); monta uma vez com `FORCE` e `RECOUNT` (segunda cópia dos metadados críticos, lista de órfãos, resumo de livres, rótulos limpos), e nessa montagem corrige a contagem de links e põe o que está em uso e sem nome em `/lost+found` do subvolume (`#inode`). Confere de novo no fim. `-n` só confere. Saída 0 nada errado, 3 consertado, 1 sobraram problemas, 2 erro de uso ou E/S. O que ele não conserta (nó de árvore com checksum ruim, extents que se cruzam, entrada de diretório para inode livre, diretório sem caminho) é dito e fica |
 | vibefsd | Daemon de gerência do cluster (fase 3): membros, quórum, eleição do mestre, cercamento |
 
 O `vibefsdebug` segue estas regras:
@@ -1167,7 +1176,7 @@ Na fase 1, uma queda sem journal pode deixar o sistema de arquivos inconsistente
 **Fora da fase 1 (registrado, não feito).**
 
 - Atributos estendidos e ACLs (R15), `RENAME_EXCHANGE`, `copy_file_range` próprio, `ioctl` e `chattr` (flags `FS_IOC_*`), travas feitas pelo daemon. Furar buraco, zerar e colapsar (`VOP_FDISCARD` no NetBSD, `FALLOC_FL_PUNCH_HOLE` e afins no FUSE) são da fase 2, junto com o TRIM.
-- Journal e `fsck_vibefs` (R10): fase 2. Uma queda sem journal pode deixar metadados incoerentes; `vibefsdebug check` diz quais.
+- Journal e `fsck_vibefs` (R10): feitos na fase 2 (ver "Estado da fase 2"). Um sistema de arquivos da fase 1, sem journal, pode ficar incoerente numa queda; `fsck_vibefs` conserta o que está listado acima.
 - Canal de controle do `vibefsctl` no NetBSD (ioctl no ponto de montagem) e varredura automática fora do Linux.
 - Bateria do NetBSD contra o módulo do kernel: o framework é do rump; no kernel vale o `test_kmod_vibefs.sh`.
 - `pjdfstest`, `generic/` do `xfstests` e `fsstress` ainda não foram rodados (não estão instalados nas máquinas de desenvolvimento).
@@ -1182,6 +1191,18 @@ Na fase 1, uma queda sem journal pode deixar o sistema de arquivos inconsistente
 - Os nós de dispositivo e fifo não têm o tempo atualizado com o uso.
 - No NetBSD o módulo lê e grava o disco com buffers próprios, direto na estratégia do disco, sem passar pelo buffer cache do dispositivo de bloco. Quem abrir o mesmo dispositivo de bloco com o sistema montado (`dd`, `fsck`) pode ver cópias velhas no buffer cache; não é um uso suportado.
 
+### Estado da fase 2
+
+Em andamento. A ordem combinada: journal, `fsck_vibefs`, diminuir e remover disco montado (com o que falta do crescer), subvolumes; depois, sem data: TRIM, furar buraco, congelamento.
+
+**Pronto.**
+
+- Journal físico de refazer (R09, R30): ver "Como está implementado (fase 2)" e A.17; `newfs_vibefs -j`, `vibefsdebug journal [-r]`. Testado com cortes de escrita em cada ponto do commit, do checkpoint e do superbloco do journal, com imagem do log danificada, e com a suíte inteira rodando em imagens com journal (`VIBEFS_TEST_JOURNAL=1`).
+- `fsck_vibefs` (R10), como descrito na tabela de ferramentas; `test_fsck` cobre contagem de links, arquivo sem nome, bitmap com vazamento e bloco livre marcado, transação pendente, `-n`.
+- Remover disco montado (parte do R01): `vibefs_mount_remove`, `vibefsctl remove` (montado, pelo canal do daemon, e desmontado), freeze/thaw das operações para copiar uma região. Ver "Diminuir ou remover um disco (montado)". `test_shrink` cobre remover o disco 0 e o 1, com e sem journal, 2 e 3 discos, uma região por disco, recusa por falta de vaga (nada muda), plano `-N`; o disco que sai fica sem rótulo e sem GPT e o sistema segue montado e depois remonta só com os que ficam.
+- Subvolumes (R24): criar, listar, apagar (em segundo plano, retomado na montagem), montar por nome ou número (FUSE). Ver "Subvolumes".
+- Correção no driver FUSE: `readdirplus` não faz mais consultas dentro da travessia do diretório (entrava na porta de novo e travava contra o commit do journal).
+
 ### Fora do escopo
 
 - Cópia-na-escrita de tudo, ao estilo btrfs ou ZFS; clones graváveis; compressão; criptografia.
@@ -1191,7 +1212,6 @@ Na fase 1, uma queda sem journal pode deixar o sistema de arquivos inconsistente
 
 ### Adiados, com espaço já previsto
 
-- `fsck_vibefs` (R10).
 - Atributos estendidos e ACLs (R15).
 - Sub-blocos para arquivos pequenos com bloco de dados grande.
 - Tipo de região (só metadados ou só dados), permitindo metadados em SSD.

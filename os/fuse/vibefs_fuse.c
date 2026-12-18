@@ -1041,6 +1041,14 @@ op_opendir(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi)
  * below 2^63), so a directory is read from where the kernel left it, with
  * no state in the handle, and stays right when entries come and go.
  */
+struct rd_ent {
+	uint64_t	e_cookie;
+	uint64_t	e_ino;
+	unsigned	e_type;
+	unsigned	e_namelen;
+	char		e_name[VIBEFS_NAME_MAX + 1];
+};
+
 struct rd {
 	struct vibefs_fuse *rd_vx;
 	fuse_req_t	rd_req;
@@ -1053,6 +1061,14 @@ struct rd {
 	uint64_t	*rd_ids;
 	size_t		rd_nids, rd_idcap;
 	int		rd_error;
+	/*
+	 * readdirplus: the entries are only noted while the layer walks the
+	 * directory (inside its gate), and looked up afterwards: a lookup
+	 * inside the walk would enter the gate again, and wait for a commit
+	 * of the journal that waits for the walk.
+	 */
+	struct rd_ent	*rd_ent;
+	size_t		rd_nent, rd_entcap;
 };
 
 static int
@@ -1078,15 +1094,10 @@ static int
 rd_fn(void *arg, const struct vibefs_dirent_info *di)
 {
 	struct rd *r = arg;
-	struct vibefs_fuse *vx = r->rd_vx;
-	struct vibefs_ic *ic = NULL;
-	struct vibefs_vattr va;
 	struct fuse_entry_param e;
 	char name[VIBEFS_NAME_MAX + 1];
 	struct stat st;
 	size_t sz;
-	uint64_t id;
-	int special;
 
 	memcpy(name, di->de_name, di->de_namelen);
 	name[di->de_namelen] = '\0';
@@ -1110,6 +1121,49 @@ rd_fn(void *arg, const struct vibefs_dirent_info *di)
 	    (off_t)di->de_cookie);
 	if (r->rd_used + sz > r->rd_cap)
 		return 1;
+	r->rd_used += sz;
+	{
+		struct rd_ent *pe;
+
+		if (r->rd_nent == r->rd_entcap) {
+			size_t cap = r->rd_entcap == 0 ? 16 : r->rd_entcap * 2;
+
+			pe = realloc(r->rd_ent, cap * sizeof(*pe));
+			if (pe == NULL) {
+				r->rd_error = ENOMEM;
+				return 1;
+			}
+			r->rd_ent = pe;
+			r->rd_entcap = cap;
+		}
+		pe = &r->rd_ent[r->rd_nent++];
+		pe->e_cookie = di->de_cookie;
+		pe->e_ino = di->de_ino;
+		pe->e_type = di->de_type;
+		pe->e_namelen = di->de_namelen;
+		memcpy(pe->e_name, name, di->de_namelen + 1);
+	}
+	return 0;
+}
+
+/* The second half of an entry of readdirplus, outside the walk. */
+static void
+rd_plus_entry(struct rd *r, const struct rd_ent *pe)
+{
+	struct vibefs_fuse *vx = r->rd_vx;
+	struct vibefs_ic *ic = NULL;
+	struct vibefs_vattr va;
+	struct fuse_entry_param e;
+	const char *name = pe->e_name;
+	struct stat st;
+	uint64_t id;
+	int special;
+
+	memset(&st, 0, sizeof(st));
+	st.st_ino = (ino_t)pe->e_ino;
+	st.st_mode = (mode_t)(pe->e_type << 12);
+	memset(&e, 0, sizeof(e));
+	e.attr = st;
 	/*
 	 * Each entry that fits is looked up for the caller (search
 	 * permission on the directory included) and counted; one that
@@ -1117,10 +1171,10 @@ rd_fn(void *arg, const struct vibefs_dirent_info *di)
 	 * "no information" and asks about later. "." and ".." are no
 	 * lookups.
 	 */
-	special = (di->de_namelen == 1 && name[0] == '.') ||
-	    (di->de_namelen == 2 && name[0] == '.' && name[1] == '.');
+	special = (pe->e_namelen == 1 && name[0] == '.') ||
+	    (pe->e_namelen == 2 && name[0] == '.' && name[1] == '.');
 	if (!special && vibefs_vfs_lookup(vx->vx_vfs, r->rd_cred, r->rd_dir,
-	    name, di->de_namelen, &ic) == 0) {
+	    name, pe->e_namelen, &ic) == 0) {
 		vibefs_vfs_getattr(vx->vx_vfs, ic, &va);
 		if (vibefs_ftab_adopt(vx->vx_ftab, ic, NULL, &id) == 0) {
 			if (rd_note(r, id) != 0)
@@ -1130,8 +1184,7 @@ rd_fn(void *arg, const struct vibefs_dirent_info *di)
 		}
 	}
 	r->rd_used += fuse_add_direntry_plus(r->rd_req, r->rd_buf + r->rd_used,
-	    r->rd_cap - r->rd_used, name, &e, (off_t)di->de_cookie);
-	return 0;
+	    r->rd_cap - r->rd_used, name, &e, (off_t)pe->e_cookie);
 }
 
 static void
@@ -1168,6 +1221,13 @@ do_readdir(fuse_req_t req, size_t size, off_t off, struct fuse_file_info *fi,
 	r.rd_plus = plus;
 	error = vibefs_vfs_readdir(vx->vx_vfs, &q.rq_cred, r.rd_dir,
 	    (uint64_t)off, rd_fn, &r, &eof);
+	if (plus) {
+		r.rd_used = 0;
+		for (i = 0; i < r.rd_nent; i++)
+			rd_plus_entry(&r, &r.rd_ent[i]);
+		if (error == 0 && r.rd_error != 0)
+			error = r.rd_error;
+	}
 	rq_done(&q);
 	/* The first entry did not fit: asking again would loop for ever. */
 	if (r.rd_used == 0 && error == 0 && !eof)
@@ -1177,6 +1237,7 @@ do_readdir(fuse_req_t req, size_t size, off_t off, struct fuse_file_info *fi,
 	else if (fuse_reply_buf(req, r.rd_buf, r.rd_used) != 0)
 		for (i = 0; i < r.rd_nids; i++)
 			vibefs_ftab_forget(vx->vx_ftab, r.rd_ids[i], 1);
+	free(r.rd_ent);
 	free(r.rd_ids);
 	free(r.rd_buf);
 }

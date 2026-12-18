@@ -34,7 +34,7 @@
 
 /* Features this driver handles; any other is refused (the journal). */
 #define INCOMPAT_SUPPORTED	VIBEFS_INCOMPAT_LOG
-#define RO_COMPAT_SUPPORTED	0ull
+#define RO_COMPAT_SUPPORTED	VIBEFS_RO_COMPAT_SUBVOL
 
 /* Where the part of a label that belongs to its disk starts. */
 #define SB_DISK_PART		offsetof(struct vibefs_sb, sb_dev_uuid)
@@ -482,19 +482,42 @@ txn_resume(void *arg)
 	vibefs_mutex_unlock(&m->mnt_txn_lock);
 }
 
+/*
+ * Holds every operation of the file system (the ones that go through the
+ * gate of the VFS layer): returns when none is running, and none starts
+ * until vibefs_mount_thaw. A sync still works while frozen (it is not an
+ * operation). One freezer at a time (the caller holds mnt_grow_lock).
+ */
+void
+vibefs_mount_freeze(struct vibefs_mount *m)
+{
+	vibefs_mutex_lock(&m->mnt_txn_lock);
+	m->mnt_frozen = 1;
+	while (m->mnt_txn_ops != 0)
+		vibefs_cond_wait(&m->mnt_txn_cv, &m->mnt_txn_lock);
+	vibefs_mutex_unlock(&m->mnt_txn_lock);
+}
+
+void
+vibefs_mount_thaw(struct vibefs_mount *m)
+{
+	vibefs_mutex_lock(&m->mnt_txn_lock);
+	m->mnt_frozen = 0;
+	vibefs_cond_broadcast(&m->mnt_txn_cv);
+	vibefs_mutex_unlock(&m->mnt_txn_lock);
+}
+
 void
 vibefs_mount_txn_enter(struct vibefs_mount *m)
 {
-	if (m->mnt_journal == NULL)
-		return;
 	/* Too much uncommitted, or freed blocks that are needed: commit. */
-	if (!vibefs_mount_rdonly(m) &&
+	if (m->mnt_journal != NULL && !vibefs_mount_rdonly(m) &&
 	    (vibefs_cache_wants_commit(m->mnt_cache) ||
 	    (m->mnt_alloc != NULL &&
 	    vibefs_alloc_wants_commit(m->mnt_alloc))))
 		(void)vibefs_mount_sync(m);
 	vibefs_mutex_lock(&m->mnt_txn_lock);
-	while (m->mnt_txn_quiescing)
+	while (m->mnt_txn_quiescing || m->mnt_frozen)
 		vibefs_cond_wait(&m->mnt_txn_cv, &m->mnt_txn_lock);
 	m->mnt_txn_ops++;
 	vibefs_mutex_unlock(&m->mnt_txn_lock);
@@ -503,10 +526,8 @@ vibefs_mount_txn_enter(struct vibefs_mount *m)
 void
 vibefs_mount_txn_leave(struct vibefs_mount *m)
 {
-	if (m->mnt_journal == NULL)
-		return;
 	vibefs_mutex_lock(&m->mnt_txn_lock);
-	if (--m->mnt_txn_ops == 0 && m->mnt_txn_quiescing)
+	if (--m->mnt_txn_ops == 0 && (m->mnt_txn_quiescing || m->mnt_frozen))
 		vibefs_cond_broadcast(&m->mnt_txn_cv);
 	vibefs_mutex_unlock(&m->mnt_txn_lock);
 }
@@ -750,7 +771,7 @@ vibefs_mount(struct vibefs_dev *const *devs, unsigned ndevs,
 		/* After an unclean stop the free summary is rebuilt. */
 		memset(&ap, 0, sizeof(ap));
 		ap.ap_gen_batch = a->ma_gen_batch;
-		ap.ap_recount = unclean;
+		ap.ap_recount = unclean || (a->ma_flags & VIBEFS_MNT_RECOUNT);
 		ap.ap_reserve = !m->mnt_no_reserve;
 		ap.ap_save_gen = save_gen;
 		ap.ap_arg = m;
@@ -1074,7 +1095,7 @@ mount_to_rdwr(struct vibefs_mount *m, int flags, char *msg, size_t msglen)
 	(void)vibefs_cache_set_rdonly(m->mnt_cache, 0);
 	memset(&ap, 0, sizeof(ap));
 	ap.ap_gen_batch = m->mnt_gen_batch;
-	ap.ap_recount = unclean;
+	ap.ap_recount = unclean || (flags & VIBEFS_MNT_RECOUNT);
 	ap.ap_reserve = !m->mnt_no_reserve;
 	ap.ap_save_gen = save_gen;
 	ap.ap_arg = m;
@@ -1159,4 +1180,28 @@ vibefs_mount_drop(struct vibefs_mount *m)
 		vibefs_cache_stop(m->mnt_cache);
 	hb_stop(m);
 	mount_free(m);
+}
+
+int
+vibefs_mount_need_ro_compat(struct vibefs_mount *m, uint64_t bit)
+{
+	struct vibefs_fs *fs = m->mnt_fs;
+	uint64_t cur;
+	uint32_t d;
+	int error;
+
+	if (vibefs_mount_rdonly(m))
+		return EROFS;
+	vibefs_mount_label_lock(m);
+	cur = vibefs_le64_get(&fs->fs_sb.sb_ro_compat);
+	if ((cur & bit) != 0) {
+		vibefs_mount_label_unlock(m);
+		return 0;
+	}
+	vibefs_le64_set(&fs->fs_sb.sb_ro_compat, cur | bit);
+	for (d = 0; d < fs->fs_ndisks; d++)
+		vibefs_le64_set(&fs->fs_disks[d].fd_sb.sb_ro_compat, cur | bit);
+	error = vibefs_mount_labels_write(m, VIBEFS_SB_DIRTY);
+	vibefs_mount_label_unlock(m);
+	return error;
 }

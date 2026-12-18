@@ -552,6 +552,7 @@ vibefs_nb_mount(struct mount *mp, const char *path, void *data, size_t *data_len
 	else if (!(mp->mnt_flag & MNT_RELATIME))
 		va.va_flags |= VIBEFS_VFS_STRICTATIME;
 	va.va_subvol = args->va_subvol;
+	va.va_subvol_name = NULL;
 
 	msg[0] = '\0';
 	error = vibefs_vfs_mount(nm->nm_devs, nm->nm_ndevs, &ma, &va,

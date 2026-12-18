@@ -94,7 +94,8 @@ CORE_HDRS=	core/vibefs_endian.h core/vibefs_format.h core/vibefs_crc.h \
 		core/vibefs_fsread.h core/vibefs_check.h core/vibefs_cache.h \
 		core/vibefs_mount.h core/vibefs_alloc.h core/vibefs_inode.h \
 		core/vibefs_inode_priv.h core/vibefs_dir.h core/vibefs_vfs.h \
-		core/vibefs_crit.h core/vibefs_ctl.h core/vibefs_journal.h
+		core/vibefs_crit.h core/vibefs_ctl.h core/vibefs_journal.h core/vibefs_fsck.h \
+		core/vibefs_subvol.h
 CORE_SRCS=	core/vibefs_crc.c core/vibefs_siphash.c core/vibefs_uuid.c \
 		core/vibefs_meta.c core/vibefs_gpt.c core/vibefs_label.c \
 		core/vibefs_region.c core/vibefs_mkfs.c core/vibefs_btree.c \
@@ -102,7 +103,7 @@ CORE_SRCS=	core/vibefs_crc.c core/vibefs_siphash.c core/vibefs_uuid.c \
 		core/vibefs_cache.c core/vibefs_mount.c core/vibefs_alloc.c \
 		core/vibefs_inode.c core/vibefs_file.c core/vibefs_dir.c \
 		core/vibefs_vfs.c core/vibefs_crit.c core/vibefs_ctl.c \
-		core/vibefs_journal.c
+		core/vibefs_journal.c core/vibefs_fsck.c core/vibefs_subvol.c
 OSUSER_HDRS=	os/user/vibefs_os_types.h os/user/vibefs_user.h \
 		os/user/vibefs_ctlsock.h
 OSUSER_SRCS=	os/user/vibefs_os_user.c os/user/vibefs_user_dev.c \
@@ -118,7 +119,7 @@ LIBS=		-pthread
 TESTS=		test_platform test_format test_crc test_siphash test_os_user \
 		test_uuid test_mkfs test_check test_btree test_cache test_mount \
 		test_alloc test_inode test_dir test_vfs test_model test_crit \
-		test_ctl test_fnode test_remount test_journal
+		test_ctl test_fnode test_remount test_journal test_fsck test_shrink test_subvol
 TEST_PROGS=	$(BUILD)/test_platform $(BUILD)/test_format \
 		$(BUILD)/test_crc $(BUILD)/test_siphash $(BUILD)/test_os_user \
 		$(BUILD)/test_uuid $(BUILD)/test_mkfs $(BUILD)/test_check \
@@ -126,7 +127,7 @@ TEST_PROGS=	$(BUILD)/test_platform $(BUILD)/test_format \
 		$(BUILD)/test_alloc $(BUILD)/test_inode $(BUILD)/test_dir \
 		$(BUILD)/test_vfs $(BUILD)/test_model $(BUILD)/test_crit \
 		$(BUILD)/test_ctl $(BUILD)/test_fnode $(BUILD)/test_remount \
-		$(BUILD)/test_journal
+		$(BUILD)/test_journal $(BUILD)/test_fsck $(BUILD)/test_shrink $(BUILD)/test_subvol
 TEST_HDRS=	tests/vibefs_test.h tests/vibefs_testimg.h
 # Programs the shell tests use (not tests themselves).
 TEST_HELPERS=	$(BUILD)/ctl_helper
@@ -141,7 +142,7 @@ FNODE_HDRS=	os/fuse/vibefs_fnode.h
 FNODE_SRCS=	os/fuse/vibefs_fnode.c
 
 # Tools, one directory each in tools/.
-TOOL_PROGS=	$(BUILD)/newfs_vibefs $(BUILD)/vibefsdebug $(BUILD)/vibefsctl
+TOOL_PROGS=	$(BUILD)/newfs_vibefs $(BUILD)/vibefsdebug $(BUILD)/vibefsctl $(BUILD)/fsck_vibefs
 
 all: $(TOOL_PROGS) $(TEST_PROGS) $(TEST_HELPERS)
 
@@ -160,6 +161,12 @@ $(BUILD)/vibefsdebug: tools/debug/vibefsdebug.c $(LIB_HDRS) $(LIB_SRCS)
 $(BUILD)/vibefsctl: tools/ctl/vibefsctl.c $(LIB_HDRS) $(LIB_SRCS)
 	@mkdir -p $(BUILD)
 	$(CC) $(VFS_CFLAGS) $(CFLAGS) -o $@ tools/ctl/vibefsctl.c \
+	    $(LIB_SRCS) $(VFS_LDFLAGS) $(LDFLAGS) $(LIBS)
+	$(SANMARK) $@
+
+$(BUILD)/fsck_vibefs: tools/fsck/fsck_vibefs.c $(LIB_HDRS) $(LIB_SRCS)
+	@mkdir -p $(BUILD)
+	$(CC) $(VFS_CFLAGS) $(CFLAGS) -o $@ tools/fsck/fsck_vibefs.c \
 	    $(LIB_SRCS) $(VFS_LDFLAGS) $(LDFLAGS) $(LIBS)
 	$(SANMARK) $@
 
@@ -274,6 +281,24 @@ $(BUILD)/test_remount: tests/test_remount.c $(TEST_DEPS)
 $(BUILD)/test_journal: tests/test_journal.c $(TEST_DEPS)
 	@mkdir -p $(BUILD)
 	$(CC) $(VFS_CFLAGS) $(CFLAGS) -o $@ tests/test_journal.c $(LIB_SRCS) \
+	    $(VFS_LDFLAGS) $(LDFLAGS) $(LIBS)
+	$(SANMARK) $@
+
+$(BUILD)/test_fsck: tests/test_fsck.c $(TEST_DEPS)
+	@mkdir -p $(BUILD)
+	$(CC) $(VFS_CFLAGS) $(CFLAGS) -o $@ tests/test_fsck.c $(LIB_SRCS) \
+	    $(VFS_LDFLAGS) $(LDFLAGS) $(LIBS)
+	$(SANMARK) $@
+
+$(BUILD)/test_shrink: tests/test_shrink.c $(TEST_DEPS)
+	@mkdir -p $(BUILD)
+	$(CC) $(VFS_CFLAGS) $(CFLAGS) -o $@ tests/test_shrink.c $(LIB_SRCS) \
+	    $(VFS_LDFLAGS) $(LDFLAGS) $(LIBS)
+	$(SANMARK) $@
+
+$(BUILD)/test_subvol: tests/test_subvol.c $(TEST_DEPS)
+	@mkdir -p $(BUILD)
+	$(CC) $(VFS_CFLAGS) $(CFLAGS) -o $@ tests/test_subvol.c $(LIB_SRCS) \
 	    $(VFS_LDFLAGS) $(LDFLAGS) $(LIBS)
 	$(SANMARK) $@
 

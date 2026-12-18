@@ -756,7 +756,7 @@ set_frozen(struct vibefs_sb *sb)
 static void
 set_rocompat(struct vibefs_sb *sb)
 {
-	vibefs_le64_set(&sb->sb_ro_compat, 1);
+	vibefs_le64_set(&sb->sb_ro_compat, VIBEFS_RO_COMPAT_XATTR);
 }
 
 static void

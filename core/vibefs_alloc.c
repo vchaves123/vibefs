@@ -66,6 +66,7 @@ struct areg {
 	int		r_valid;	/* the counters below are known */
 	int		r_sumdirty;	/* summary entry to write */
 	int		r_hdrdirty;	/* header still to write (it failed) */
+	int		r_extpend;	/* header smaller than the map says */
 	uint32_t	r_free, r_ifree, r_largest;
 	vibefs_baddr_t	r_igroot;
 	uint32_t	r_igcursor;	/* a group that had free inodes */
@@ -341,6 +342,8 @@ static int	region_alloc(struct vibefs_alloc *, struct areg *, uint32_t,
 		    uint32_t, uint32_t, uint32_t, int, uint32_t *, uint32_t *);
 static void	free_locked(struct vibefs_alloc *, struct areg *, uint32_t,
 		    uint32_t, uint32_t);
+static int	bits_change(struct vibefs_alloc *, struct areg *, uint32_t, uint32_t,
+		    uint32_t, int, uint32_t *);
 
 static int
 ig_alloc(void *arg, vibefs_baddr_t hint, vibefs_baddr_t *addr)
@@ -419,6 +422,38 @@ ig_count(void *arg, uint64_t key, const uint8_t *rec, unsigned size)
 }
 
 /*
+ * A region whose entry in the region map is bigger than its header says
+ * (a grow that stopped after writing the map, or an extension in progress):
+ * the bits of the new tail go free and the header takes the size. Region
+ * lock held, scratch made, g->r_size the new size, hsize the old one;
+ * g->r_hb holds the new header afterwards. Starting again is safe.
+ */
+static int
+region_extend_finish(struct vibefs_alloc *a, struct areg *g, uint32_t r,
+    uint32_t hsize)
+{
+	struct vibefs_region_hdr *rh = (struct vibefs_region_hdr *)(void *)
+	    g->r_hb;
+	uint32_t changed, delta = g->r_size - hsize;
+	int error;
+
+	error = bits_change(a, g, r, hsize, delta, 0, &changed);
+	if (error != 0)
+		return error;
+	error = vibefs_cache_read(a->a_cache, vibefs_baddr(r, 0),
+	    VIBEFS_MAGIC_REGION, g->r_hb);
+	if (error != 0)
+		return error;
+	vibefs_le32_set(&rh->rh_size, g->r_size);
+	/* What the header counted of the tail as used, if anything, stays so. */
+	vibefs_le32_set(&rh->rh_free_blocks,
+	    vibefs_le32_get(&rh->rh_free_blocks) + changed);
+	if (vibefs_le32_get(&rh->rh_largest_free) < changed)
+		vibefs_le32_set(&rh->rh_largest_free, changed);
+	return vibefs_cache_write(a->a_cache, vibefs_baddr(r, 0), g->r_hb);
+}
+
+/*
  * First use of a region: the header against the bitmap and the inode
  * groups. What disagrees is corrected from the bitmap and the groups.
  */
@@ -447,6 +482,17 @@ region_load(struct vibefs_alloc *a, struct areg *g, uint32_t r)
 	rh = (const struct vibefs_region_hdr *)(const void *)g->r_hb;
 	error = vibefs_cache_read(a->a_cache, vibefs_baddr(r, 0),
 	    VIBEFS_MAGIC_REGION, g->r_hb);
+	if (error == 0 && vibefs_le32_get(&rh->rh_size) < g->r_size &&
+	    vibefs_le32_get(&rh->rh_region) == r &&
+	    vibefs_le32_get(&rh->rh_bitmap_blocks) == a->a_nbm &&
+	    rh->rh_state == VIBEFS_REGION_ACTIVE) {
+		/* The map says it is bigger: the extension is finished. */
+		vibefs_os_log(VIBEFS_LOG_WARN, "region %u: finishing its "
+		    "extension (header size %u, map size %u)", r,
+		    vibefs_le32_get(&rh->rh_size), g->r_size);
+		error = region_extend_finish(a, g, r,
+		    vibefs_le32_get(&rh->rh_size));
+	}
 	if (error == 0 && (vibefs_le32_get(&rh->rh_region) != r ||
 	    vibefs_le32_get(&rh->rh_size) != g->r_size ||
 	    vibefs_le32_get(&rh->rh_bitmap_blocks) != a->a_nbm ||
@@ -1852,6 +1898,14 @@ from_header(struct vibefs_alloc *a, struct areg *g, uint32_t r)
 	error = vibefs_cache_read(a->a_cache, vibefs_baddr(r, 0),
 	    VIBEFS_MAGIC_REGION, buf);
 	rh = (const struct vibefs_region_hdr *)(const void *)buf;
+	if (error == 0 && vibefs_le32_get(&rh->rh_region) == r &&
+	    vibefs_le32_get(&rh->rh_size) < g->r_size) {
+		/* An extension to finish: region_load does it, on first use. */
+		g->r_extpend = 1;
+		g->r_valid = 0;
+		g->r_sumdirty = 1;
+		return 0;
+	}
 	if (error == 0 && (vibefs_le32_get(&rh->rh_region) != r ||
 	    vibefs_le32_get(&rh->rh_size) != g->r_size))
 		error = EBADMSG;
@@ -2022,6 +2076,25 @@ vibefs_alloc_create(struct vibefs_fs *fs, struct vibefs_cache *c,
 		vibefs_alloc_destroy(a);
 		return error;
 	}
+	/*
+	 * An extension that a stop interrupted (the map says a region is
+	 * bigger than its header; summary_load saw it): finished now, not at
+	 * the first use of the region.
+	 */
+	{
+		uint32_t xr;
+
+		for (xr = 0; xr < a->a_nreg; xr++) {
+			struct areg *g = a->a_reg[xr];
+
+			if (!g->r_extpend)
+				continue;
+			g->r_extpend = 0;
+			vibefs_mutex_lock(&g->r_lock);
+			(void)region_load(a, g, xr);
+			vibefs_mutex_unlock(&g->r_lock);
+		}
+	}
 	reserve_set(a);
 	vibefs_cache_set_synced(c, synced, a);
 	*ap = a;
@@ -2170,4 +2243,100 @@ out:
 	if (tab != NULL)
 		vibefs_os_free(tab, n * sizeof(*tab));
 	return error;
+}
+
+/*
+ * A region gets bigger (its disk grew): the map of regions of the file
+ * system already says newsize. The tail bits go free, the header takes the
+ * size and the counters grow. EINVAL if it is not growing; ENOSPC if the
+ * region cannot be used. Part of a grow; the caller is in a transaction.
+ */
+int
+vibefs_alloc_region_extend(struct vibefs_alloc *a, uint32_t r,
+    uint32_t newsize)
+{
+	struct areg *g;
+	uint32_t old, delta;
+	int error;
+
+	vibefs_mutex_lock(&a->a_sum_lock);
+	g = areg_at(a, r);
+	if (g == NULL) {
+		error = EINVAL;
+		goto out;
+	}
+	vibefs_mutex_lock(&g->r_lock);
+	error = region_load(a, g, r);
+	if (error != 0 || g->r_size >= newsize) {
+		/* Loaded with the new size already: the finish did it. */
+		if (error == 0 && g->r_size != newsize)
+			error = EINVAL;
+		vibefs_mutex_unlock(&g->r_lock);
+		goto out;
+	}
+	old = g->r_size;
+	delta = newsize - old;
+	g->r_size = newsize;
+	error = region_extend_finish(a, g, r, old);
+	if (error != 0)
+		g->r_size = old;
+	else {
+		g->r_free += delta;
+		if (g->r_largest < delta)
+			g->r_largest = delta;
+		g->r_sumdirty = 1;
+	}
+	vibefs_mutex_unlock(&g->r_lock);
+	if (error == 0)
+		reserve_set(a);
+out:
+	vibefs_mutex_unlock(&a->a_sum_lock);
+	return error;
+}
+
+/*
+ * Removing a disk (vibefs_ctl.h): a region that is being emptied of its
+ * place takes no new blocks, one that is retired is gone for good.
+ */
+int
+vibefs_alloc_region_state(struct vibefs_alloc *a, uint32_t r, int state)
+{
+	struct areg *g = areg_at(a, r);
+
+	if (g == NULL)
+		return ENOENT;
+	vibefs_mutex_lock(&a->a_sum_lock);
+	vibefs_mutex_lock(&g->r_lock);
+	g->r_active = state == VIBEFS_REGION_ACTIVE && g->r_size != 0 &&
+	    !g->r_bad;
+	if (state == VIBEFS_REGION_RETIRED) {
+		g->r_valid = 0;
+		g->r_hdrdirty = 0;
+		g->r_free = g->r_ifree = g->r_largest = 0;
+	}
+	g->r_sumdirty = 1;
+	vibefs_mutex_unlock(&g->r_lock);
+	reserve_set(a);
+	vibefs_mutex_unlock(&a->a_sum_lock);
+	return 0;
+}
+
+int
+vibefs_alloc_region_empty(struct vibefs_alloc *a, uint32_t r, uint32_t extra)
+{
+	struct areg *g = areg_at(a, r);
+	int empty;
+
+	if (g == NULL)
+		return 0;
+	vibefs_mutex_lock(&a->a_sum_lock);
+	vibefs_mutex_lock(&g->r_lock);
+	if (!g->r_bad && !g->r_valid && g->r_size != 0)
+		(void)from_header(a, g, r);
+	/* Only the header and the bitmap are used: no inode group either. */
+	empty = !g->r_bad && g->r_valid && g->r_size != 0 &&
+	    g->r_free + extra == g->r_size - 1 - a->a_nbm;
+	vibefs_mutex_unlock(&g->r_lock);
+	vibefs_mutex_unlock(&a->a_sum_lock);
+	return empty;
 }

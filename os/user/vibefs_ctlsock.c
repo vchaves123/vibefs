@@ -50,6 +50,7 @@
 #include "vibefs_uuid.h"
 #include "vibefs_user.h"
 #include "vibefs_vfs.h"
+#include "vibefs_subvol.h"
 
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL	0
@@ -295,6 +296,7 @@ appf(uint8_t *buf, size_t cap, size_t *len, const char *fmt, ...)
 
 struct vibefs_ctlsrv {
 	struct vibefs_mount *cs_mount;
+	struct vibefs_vfs *cs_vfs;		/* NULL: no subvolume verbs */
 	char		cs_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
 	int		cs_lfd;
 	int		cs_wake[2];
@@ -455,6 +457,210 @@ srv_grow(struct vibefs_ctlsrv *s, int fd, char **f, int nf)
 	(void)frame_write(fd, buf, len);
 }
 
+/* The disk the request names: a path of a device that is a member, or #N. */
+static int
+find_disk(struct vibefs_ctlsrv *s, const char *what, uint32_t *idx)
+{
+	struct vibefs_ctl_info ci;
+	unsigned long long v;
+	uint32_t d;
+	const char *nm;
+
+	vibefs_mount_ctl_info(s->cs_mount, &ci);
+	if (what[0] == '#') {
+		if (parse_u(what + 1, UINT32_MAX, &v) != 0)
+			return EINVAL;
+		if (vibefs_mount_disk_name(s->cs_mount, (uint32_t)v) == NULL)
+			return ENOENT;
+		*idx = (uint32_t)v;
+		return 0;
+	}
+	for (d = 0; d < ci.ci_ndisks; d++) {
+		nm = vibefs_mount_disk_name(s->cs_mount, d);
+		if (nm != NULL && (strcmp(nm, what) == 0 || same_file(nm, what))) {
+			*idx = d;
+			return 0;
+		}
+	}
+	return ENOENT;
+}
+
+static void
+srv_remove(struct vibefs_ctlsrv *s, int fd, char **f, int nf)
+{
+	struct vibefs_remove_args ra;
+	struct vibefs_remove_result rr;
+	uint8_t buf[512];
+	char msg[512];
+	unsigned long long flags;
+	size_t len = 0;
+	int error;
+
+	msg[0] = '\0';
+	if (nf != 3 || parse_u(f[1], VIBEFS_REMOVE_DRYRUN, &flags) != 0) {
+		(void)send_err(fd, EINVAL, "bad request");
+		return;
+	}
+	memset(&ra, 0, sizeof(ra));
+	ra.ra_flags = (int)flags;
+	error = find_disk(s, f[2], &ra.ra_disk);
+	if (error != 0) {
+		(void)send_err(fd, error, "not a disk of this file system");
+		return;
+	}
+	memset(&rr, 0, sizeof(rr));
+	error = vibefs_mount_remove(s->cs_mount, &ra, &rr, msg, sizeof(msg));
+	if (error != 0) {
+		(void)send_err(fd, error, msg);
+		return;
+	}
+	if (app(buf, sizeof(buf), &len, "OK") != 0 ||
+	    appf(buf, sizeof(buf), &len, "%u", rr.rr_regions_moved) != 0 ||
+	    appf(buf, sizeof(buf), &len, "%u", rr.rr_regions_copied) != 0 ||
+	    appf(buf, sizeof(buf), &len, "%u", rr.rr_regions_retired) != 0 ||
+	    appf(buf, sizeof(buf), &len, "%u", rr.rr_crit_moved) != 0 ||
+	    appf(buf, sizeof(buf), &len, "%llu", (unsigned long long)rr.rr_bytes) != 0 ||
+	    appf(buf, sizeof(buf), &len, "%d", rr.rr_done) != 0 ||
+	    appf(buf, sizeof(buf), &len, "%d", rr.rr_wiped) != 0) {
+		(void)send_err(fd, EMSGSIZE, "reply too long");
+		return;
+	}
+	(void)frame_write(fd, buf, len);
+}
+
+struct svlist_arg {
+	uint8_t		*buf;
+	size_t		cap, len;
+	unsigned	n;
+	int		full;
+};
+
+static int
+svlist_fn(void *arg, const struct vibefs_subvol_info *si)
+{
+	struct svlist_arg *a = arg;
+
+	if (appf(a->buf, a->cap, &a->len, "%u", si->si_id) != 0 ||
+	    app(a->buf, a->cap, &a->len, si->si_name) != 0 ||
+	    appf(a->buf, a->cap, &a->len, "%llu", (unsigned long long)si->si_root) != 0 ||
+	    appf(a->buf, a->cap, &a->len, "%d", si->si_state) != 0) {
+		a->full = 1;
+		return 1;
+	}
+	a->n++;
+	return 0;
+}
+
+/*
+ * The subvolume operations, through the vfs when the daemon gave it (the
+ * gate of a remount, and the subvolume that is mounted cannot go), else
+ * straight on the mount.
+ */
+static int
+sv_create(struct vibefs_ctlsrv *s, const char *name, uint32_t *idp)
+{
+	int error;
+
+	if (s->cs_vfs != NULL)
+		return vibefs_vfs_subvol_create(s->cs_vfs, name, idp);
+	error = vibefs_subvol_create(s->cs_mount->mnt_ictx, name, idp);
+	if (error == 0)
+		error = vibefs_mount_need_ro_compat(s->cs_mount,
+		    VIBEFS_RO_COMPAT_SUBVOL);
+	return error;
+}
+
+static int
+sv_list(struct vibefs_ctlsrv *s,
+    int (*fn)(void *, const struct vibefs_subvol_info *), void *arg)
+{
+	if (s->cs_vfs != NULL)
+		return vibefs_vfs_subvol_list(s->cs_vfs, fn, arg);
+	return vibefs_subvol_list(s->cs_mount->mnt_ictx, fn, arg);
+}
+
+static int
+sv_delete(struct vibefs_ctlsrv *s, const char *name, uint32_t *idp)
+{
+	uint32_t id;
+	int error;
+
+	if (s->cs_vfs != NULL) {
+		error = vibefs_vfs_subvol_find(s->cs_vfs, name, &id);
+		*idp = id;
+		if (error == 0)
+			error = vibefs_vfs_subvol_delete(s->cs_vfs, id);
+		return error;
+	}
+	error = vibefs_subvol_find(s->cs_mount->mnt_ictx, name, &id);
+	*idp = id;
+	if (error == 0)
+		error = vibefs_subvol_delete(s->cs_mount->mnt_ictx, id);
+	return error;
+}
+
+/* SVCREATE name, SVDELETE name, SVLIST. */
+static void
+srv_subvol(struct vibefs_ctlsrv *s, int fd, char **f, int nf)
+{
+	uint8_t buf[FRAME_MAX];
+	struct svlist_arg sa;
+	size_t len = 0, cnt_at;
+	uint32_t id = 0;
+	int error = 0;
+
+	if (strcmp(f[0], "SVLIST") == 0) {
+		if (nf != 1) {
+			(void)send_err(fd, EINVAL, "bad request");
+			return;
+		}
+		/* "OK", the count (patched below), then four fields each. */
+		if (app(buf, sizeof(buf), &len, "OK") != 0 ||
+		    app(buf, sizeof(buf), &len, "00000000") != 0) {
+			(void)send_err(fd, EMSGSIZE, "reply too long");
+			return;
+		}
+		cnt_at = len - 9;
+		sa.buf = buf;
+		sa.cap = sizeof(buf);
+		sa.len = len;
+		sa.n = 0;
+		sa.full = 0;
+		error = sv_list(s, svlist_fn, &sa);
+		if (sa.full) {
+			(void)send_err(fd, EMSGSIZE, "too many subvolumes");
+			return;
+		}
+		if (error != 0) {
+			(void)send_err(fd, error, "the subvolume table cannot be read");
+			return;
+		}
+		snprintf((char *)buf + cnt_at, 9, "%08u", sa.n);
+		(void)frame_write(fd, buf, sa.len);
+		return;
+	}
+	if (nf != 2) {
+		(void)send_err(fd, EINVAL, "bad request");
+		return;
+	}
+	if (strcmp(f[0], "SVCREATE") == 0) {
+		error = sv_create(s, f[1], &id);
+	} else {
+		error = sv_delete(s, f[1], &id);
+	}
+	if (error != 0) {
+		(void)send_err(fd, error, strcmp(f[0], "SVCREATE") == 0 ?
+		    "the subvolume was not made" : "the subvolume was not removed");
+		return;
+	}
+	if (app(buf, sizeof(buf), &len, "OK") != 0 ||
+	    appf(buf, sizeof(buf), &len, "%u", id) != 0) {
+		(void)send_err(fd, EMSGSIZE, "reply too long");
+		return;
+	}
+	(void)frame_write(fd, buf, len);
+}
+
 static void
 srv_info(struct vibefs_ctlsrv *s, int fd)
 {
@@ -545,6 +751,11 @@ srv_conn(struct vibefs_ctlsrv *s, int fd)
 		srv_usage(s, fd);
 	else if (strcmp(f[0], "GROW") == 0)
 		srv_grow(s, fd, f, nf);
+	else if (strcmp(f[0], "REMOVE") == 0)
+		srv_remove(s, fd, f, nf);
+	else if (strcmp(f[0], "SVCREATE") == 0 || strcmp(f[0], "SVDELETE") == 0 ||
+	    strcmp(f[0], "SVLIST") == 0)
+		srv_subvol(s, fd, f, nf);
 	else
 		(void)send_err(fd, EPROTO, "unknown request");
 }
@@ -599,6 +810,12 @@ sock_alive(const char *path)
 	r = connect(fd, (struct sockaddr *)&sa, sizeof(sa));
 	(void)close(fd);
 	return r == 0;
+}
+
+void
+vibefs_ctlsrv_set_vfs(struct vibefs_ctlsrv *s, struct vibefs_vfs *v)
+{
+	s->cs_vfs = v;
 }
 
 int
@@ -873,6 +1090,127 @@ vibefs_ctlsock_grow(const char *sockpath, const char *const *paths,
 bad:
 	setmsg(msg, msglen, "%s: malformed answer", sockpath);
 	return EPROTO;
+}
+
+int
+vibefs_ctlsock_remove(const char *sockpath, const char *disk, int flags,
+    struct vibefs_remove_result *res, char *msg, size_t msglen)
+{
+	uint8_t req[FRAME_MAX], buf[1024];
+	char *f[16];
+	unsigned long long v[7];
+	size_t len = 0;
+	unsigned i;
+	int nf, error;
+
+	if (app(req, sizeof(req), &len, "REMOVE") != 0 ||
+	    appf(req, sizeof(req), &len, "%d", flags) != 0 ||
+	    app(req, sizeof(req), &len, disk) != 0) {
+		setmsg(msg, msglen, "name too long");
+		return EMSGSIZE;
+	}
+	error = client_call(sockpath, req, len, buf, sizeof(buf), f, 16, &nf, msg,
+	    msglen);
+	if (error != 0)
+		return error;
+	if (nf != 8)
+		goto bad;
+	for (i = 0; i < 7; i++)
+		if (parse_u(f[1 + i], UINT64_MAX, &v[i]) != 0)
+			goto bad;
+	memset(res, 0, sizeof(*res));
+	res->rr_regions_moved = (uint32_t)v[0];
+	res->rr_regions_copied = (uint32_t)v[1];
+	res->rr_regions_retired = (uint32_t)v[2];
+	res->rr_crit_moved = (uint32_t)v[3];
+	res->rr_bytes = v[4];
+	res->rr_done = (int)v[5];
+	res->rr_wiped = (int)v[6];
+	return 0;
+bad:
+	setmsg(msg, msglen, "%s: malformed answer", sockpath);
+	return EPROTO;
+}
+
+int
+vibefs_ctlsock_subvol(const char *sockpath, const char *verb, const char *name,
+    uint32_t *idp, char *msg, size_t msglen)
+{
+	uint8_t req[FRAME_MAX], buf[256];
+	char *f[4];
+	unsigned long long v;
+	size_t len = 0;
+	int nf, error;
+
+	if (app(req, sizeof(req), &len, verb) != 0 ||
+	    app(req, sizeof(req), &len, name) != 0) {
+		setmsg(msg, msglen, "name too long");
+		return EMSGSIZE;
+	}
+	error = client_call(sockpath, req, len, buf, sizeof(buf), f, 4, &nf, msg,
+	    msglen);
+	if (error != 0)
+		return error;
+	if (nf != 2 || parse_u(f[1], UINT32_MAX, &v) != 0) {
+		setmsg(msg, msglen, "%s: malformed answer", sockpath);
+		return EPROTO;
+	}
+	if (idp != NULL)
+		*idp = (uint32_t)v;
+	return 0;
+}
+
+int
+vibefs_ctlsock_subvol_list(const char *sockpath, struct vibefs_subvol_info *out,
+    unsigned cap, unsigned *np, char *msg, size_t msglen)
+{
+	uint8_t req[16], *buf;
+	char **f;
+	unsigned long long v[3];
+	unsigned i, n;
+	size_t len = 0;
+	int nf, error;
+
+	if (app(req, sizeof(req), &len, "SVLIST") != 0)
+		return EMSGSIZE;
+	buf = malloc(FRAME_MAX + 1);
+	f = malloc((2 + 4 * (size_t)cap) * sizeof(*f));
+	if (buf == NULL || f == NULL) {
+		free(buf);
+		free(f);
+		return ENOMEM;
+	}
+	error = client_call(sockpath, req, len, buf, FRAME_MAX + 1, f,
+	    (int)(2 + 4 * cap), &nf, msg, msglen);
+	if (error != 0)
+		goto out;
+	if (nf < 2 || parse_u(f[1], UINT32_MAX, &v[0]) != 0 ||
+	    nf != 2 + 4 * (int)v[0] || v[0] > cap)
+		goto bad;
+	n = (unsigned)v[0];
+	for (i = 0; i < n; i++) {
+		char **g = f + 2 + 4 * i;
+
+		if (parse_u(g[0], UINT32_MAX, &v[0]) != 0 ||
+		    parse_u(g[2], UINT64_MAX, &v[1]) != 0 ||
+		    parse_u(g[3], 255, &v[2]) != 0 ||
+		    strlen(g[1]) > VIBEFS_SUBVOL_NAME_MAX)
+			goto bad;
+		memset(&out[i], 0, sizeof(out[i]));
+		out[i].si_id = (uint32_t)v[0];
+		snprintf(out[i].si_name, sizeof(out[i].si_name), "%s", g[1]);
+		out[i].si_root = v[1];
+		out[i].si_state = (int)v[2];
+	}
+	*np = n;
+	goto out;
+bad:
+	setmsg(msg, msglen, "%s: malformed answer", sockpath);
+	error = EPROTO;
+out:
+	free(buf);
+	free(f);
+	return error;
 }
 
 int
