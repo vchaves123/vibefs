@@ -164,10 +164,36 @@ gate_enter(struct vibefs_vfs *v)
 		vibefs_cond_wait(&v->vv_gate_cv, &v->vv_lock);
 	v->vv_ops++;
 	vibefs_mutex_unlock(&v->vv_lock);
+	/* Held still while the journal takes a transaction. */
+	vibefs_mount_txn_enter(v->vv_mnt);
 }
 
 static void
 gate_leave(struct vibefs_vfs *v)
+{
+	vibefs_mount_txn_leave(v->vv_mnt);
+	vibefs_mutex_lock(&v->vv_lock);
+	if (--v->vv_ops == 0 && v->vv_switching)
+		vibefs_cond_broadcast(&v->vv_gate_cv);
+	vibefs_mutex_unlock(&v->vv_lock);
+}
+
+/*
+ * The gate of a sync: it commits the journal, which waits for the operations
+ * between enter and leave of the transaction gate, so it must not be one.
+ */
+static void
+gate_enter_sync(struct vibefs_vfs *v)
+{
+	vibefs_mutex_lock(&v->vv_lock);
+	while (v->vv_switching)
+		vibefs_cond_wait(&v->vv_gate_cv, &v->vv_lock);
+	v->vv_ops++;
+	vibefs_mutex_unlock(&v->vv_lock);
+}
+
+static void
+gate_leave_sync(struct vibefs_vfs *v)
 {
 	vibefs_mutex_lock(&v->vv_lock);
 	if (--v->vv_ops == 0 && v->vv_switching)
@@ -1575,9 +1601,9 @@ vibefs_vfs_sync(struct vibefs_vfs *v)
 {
 	int error;
 
-	gate_enter(v);
+	gate_enter_sync(v);
 	error = op_sync(v);
-	gate_leave(v);
+	gate_leave_sync(v);
 	return error;
 }
 

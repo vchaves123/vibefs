@@ -56,7 +56,15 @@ struct vibefs_mkfs_params {
 	uint32_t	mp_gid;
 	int		mp_multihost;		/* COMPAT_MULTIHOST */
 	uint32_t	mp_hb_slots;		/* heartbeat slots */
+		uint64_t	mp_journal_blocks;	/* 4 KiB blocks of the journal */
 };
+
+/*
+ * mp_journal_blocks: 0 makes a file system without journal (what
+ * vibefs_mkfs_defaults gives, so that the tests that count blocks keep
+ * their numbers); this value, the size vibefs_mkfs_journal_default gives.
+ */
+#define VIBEFS_MKFS_JOURNAL_DEFAULT	UINT64_MAX
 
 /* Up to this many heartbeat slots at newfs. */
 #define VIBEFS_MKFS_HB_SLOTS_MAX	4096
@@ -80,7 +88,14 @@ struct vibefs_mkfs_result {
 	uint64_t	mr_total_blocks;	/* 4 KiB blocks in all regions */
 	uint64_t	mr_free_blocks;
 	vibefs_ino_t	mr_root;		/* root of subvolume 0 */
+	uint64_t	mr_journal_blocks;	/* 0 = none */
 };
+
+/*
+ * The default journal for a file system of total_blocks (4 KiB blocks):
+ * 0.1%, from 32 MiB to 1 GiB.
+ */
+uint64_t vibefs_mkfs_journal_default(uint64_t total_blocks);
 
 void	vibefs_mkfs_defaults(struct vibefs_mkfs_params *p);
 

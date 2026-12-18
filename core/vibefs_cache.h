@@ -47,8 +47,11 @@
  *
  * Dirty blocks go to the disk, in address order, on vibefs_cache_sync,
  * from the background writer every interval, and one by one, oldest
- * first, when the cache is full of them. Phase 1 has no journal: no
- * block waits for anything before it may go.
+ * first, when the cache is full of them. Without a journal no block waits
+ * for anything before it may go. With one (cp_journal) nothing is written
+ * to its place except by a transaction: a sync is one transaction, the
+ * images are logged and committed, then written in place; a full cache of
+ * dirty blocks grows instead (see docs/arquitetura.md, A.17).
  */
 
 #ifndef VIBEFS_CACHE_H
@@ -64,12 +67,23 @@
 #define VIBEFS_CACHE_BLOCKS_MIN		16
 #define VIBEFS_CACHE_INTERVAL_DEF	(5ull * 1000000000u)	/* ns */
 
+struct vibefs_journal;
 struct vibefs_cache;
 
 struct vibefs_cache_params {
 	uint64_t	cp_bytes;	/* room; 0 = VIBEFS_CACHE_BYTES_DEF */
 	uint64_t	cp_interval_ns;	/* writer; 0 = VIBEFS_CACHE_INTERVAL_DEF */
 	int		cp_rdonly;	/* writes fail with EROFS */
+	/*
+	 * The journal (NULL: none). With one, metadata goes to the disk only
+	 * through transactions; cp_quiesce stops the operations that change
+	 * metadata and waits until none is half done, cp_resume lets them go
+	 * (both may be NULL when nothing changes the cache concurrently).
+	 */
+	struct vibefs_journal *cp_journal;
+	void		(*cp_quiesce)(void *arg);
+	void		(*cp_resume)(void *arg);
+	void		*cp_arg;
 };
 
 struct vibefs_cache_stats {
@@ -107,6 +121,14 @@ int	vibefs_cache_read(struct vibefs_cache *c, vibefs_baddr_t addr,
 	    uint32_t magic, void *buf);
 int	vibefs_cache_write(struct vibefs_cache *c, vibefs_baddr_t addr,
 	    const void *buf);
+
+/*
+ * With a journal: has the cache so much dirty that a commit should come
+ * before another operation starts? 0 without a journal.
+ */
+int	vibefs_cache_wants_commit(struct vibefs_cache *c);
+/* Does the cache write through a journal? */
+int	vibefs_cache_has_journal(const struct vibefs_cache *c);
 
 /* One inode. EBADMSG: it does not pass its checks on the disk. */
 int	vibefs_cache_read_inode(struct vibefs_cache *c, vibefs_ino_t ino,

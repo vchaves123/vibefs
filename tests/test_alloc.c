@@ -2686,6 +2686,9 @@ test_sumfields(void)
 int
 main(void)
 {
+	/* These tests count blocks and writes of an unjournaled file system, or
+	 * need a dirty one to be refused: test_journal covers the journal. */
+	ti_journal_blocks = 0;
 	test_deferred();
 	test_sync_partial();
 	test_load_eio();

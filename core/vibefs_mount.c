@@ -32,8 +32,8 @@
 #include "vibefs_os.h"
 #include "vibefs_uuid.h"
 
-/* Features this driver handles; any other is refused (phase 1: none). */
-#define INCOMPAT_SUPPORTED	0ull
+/* Features this driver handles; any other is refused (the journal). */
+#define INCOMPAT_SUPPORTED	VIBEFS_INCOMPAT_LOG
 #define RO_COMPAT_SUPPORTED	0ull
 
 /* Where the part of a label that belongs to its disk starts. */
@@ -421,6 +421,8 @@ mount_free(struct vibefs_mount *m)
 		vibefs_alloc_destroy(m->mnt_alloc);
 	if (m->mnt_cache != NULL)
 		vibefs_cache_destroy(m->mnt_cache);
+	if (m->mnt_journal != NULL)
+		vibefs_journal_close(m->mnt_journal);
 	if (m->mnt_fs != NULL)
 		vibefs_fs_close(m->mnt_fs);
 	vibefs_cond_destroy(&m->mnt_hb_cv);
@@ -428,6 +430,8 @@ mount_free(struct vibefs_mount *m)
 	vibefs_mutex_destroy(&m->mnt_label_lock);
 	vibefs_mutex_destroy(&m->mnt_grow_lock);
 	vibefs_mutex_destroy(&m->mnt_fail_lock);
+	vibefs_cond_destroy(&m->mnt_txn_cv);
+	vibefs_mutex_destroy(&m->mnt_txn_lock);
 	vibefs_os_free(m, sizeof(*m));
 }
 
@@ -449,6 +453,101 @@ save_gen(void *arg, uint64_t counter)
 }
 
 /*
+ * The journal. The cache takes a transaction (its dirty blocks) only
+ * when no operation that changes metadata is between enter and leave:
+ * quiesce waits for them and holds new ones back, resume lets them go.
+ */
+static void
+txn_quiesce(void *arg)
+{
+	struct vibefs_mount *m = arg;
+
+	vibefs_mutex_lock(&m->mnt_txn_lock);
+	while (m->mnt_txn_quiescing)
+		vibefs_cond_wait(&m->mnt_txn_cv, &m->mnt_txn_lock);
+	m->mnt_txn_quiescing = 1;
+	while (m->mnt_txn_ops != 0)
+		vibefs_cond_wait(&m->mnt_txn_cv, &m->mnt_txn_lock);
+	vibefs_mutex_unlock(&m->mnt_txn_lock);
+}
+
+static void
+txn_resume(void *arg)
+{
+	struct vibefs_mount *m = arg;
+
+	vibefs_mutex_lock(&m->mnt_txn_lock);
+	m->mnt_txn_quiescing = 0;
+	vibefs_cond_broadcast(&m->mnt_txn_cv);
+	vibefs_mutex_unlock(&m->mnt_txn_lock);
+}
+
+void
+vibefs_mount_txn_enter(struct vibefs_mount *m)
+{
+	if (m->mnt_journal == NULL)
+		return;
+	/* Too much uncommitted, or freed blocks that are needed: commit. */
+	if (!vibefs_mount_rdonly(m) &&
+	    (vibefs_cache_wants_commit(m->mnt_cache) ||
+	    (m->mnt_alloc != NULL &&
+	    vibefs_alloc_wants_commit(m->mnt_alloc))))
+		(void)vibefs_mount_sync(m);
+	vibefs_mutex_lock(&m->mnt_txn_lock);
+	while (m->mnt_txn_quiescing)
+		vibefs_cond_wait(&m->mnt_txn_cv, &m->mnt_txn_lock);
+	m->mnt_txn_ops++;
+	vibefs_mutex_unlock(&m->mnt_txn_lock);
+}
+
+void
+vibefs_mount_txn_leave(struct vibefs_mount *m)
+{
+	if (m->mnt_journal == NULL)
+		return;
+	vibefs_mutex_lock(&m->mnt_txn_lock);
+	if (--m->mnt_txn_ops == 0 && m->mnt_txn_quiescing)
+		vibefs_cond_broadcast(&m->mnt_txn_cv);
+	vibefs_mutex_unlock(&m->mnt_txn_lock);
+}
+
+/*
+ * Opens the journal, if the file system has one. A read-only mount does
+ * not replay: with a transaction committed and not applied it says so.
+ */
+static int
+mount_journal_open(struct vibefs_mount *m, char *msg, size_t msglen)
+{
+	uint64_t seq;
+	uint32_t count;
+	int error, pending;
+
+	error = vibefs_journal_open(m->mnt_fs, &m->mnt_journal);
+	if (error == ENOENT)
+		return 0;
+	if (error != 0) {
+		snprintf(msg, msglen, "the journal is damaged (errno %d): "
+		    "run vibefsdebug check", error);
+		return error;
+	}
+	if (!m->mnt_rdonly)
+		return 0;
+	error = vibefs_journal_pending(m->mnt_journal, &pending, &seq, &count);
+	if (error != 0) {
+		snprintf(msg, msglen, "the journal cannot be read (errno %d)",
+		    error);
+		return error;
+	}
+	if (pending) {
+		snprintf(msg, msglen, "the journal has a committed "
+		    "transaction of %u blocks that is not yet in place: mount "
+		    "read-write once, or run vibefsdebug replay", count);
+		return EBUSY;
+	}
+	return 0;
+}
+
+/*
  * What a read-write mount does between the checks of the labels and the
  * cache: the checks of the state (not unmounted cleanly, another mount
  * alive), the labels marked dirty, the heartbeat, and the repair of the
@@ -464,6 +563,7 @@ mount_rw_enter(struct vibefs_mount *m, int flags, int *uncleanp, int *labeledp,
 {
 	struct vibefs_crit_repair rp;
 	const struct vibefs_sb *sb = &m->mnt_fs->fs_sb;
+	uint32_t replayed = 0;
 	int error, alive;
 
 	*uncleanp = *labeledp = 0;
@@ -485,9 +585,12 @@ mount_rw_enter(struct vibefs_mount *m, int flags, int *uncleanp, int *labeledp,
 			if (error != 0)
 				return error;
 		}
-		snprintf(msg, msglen, "not unmounted cleanly: mount "
-		    "read-only and run vibefsdebug check, or force");
-		return EROFS;
+		if (m->mnt_journal == NULL) {
+			snprintf(msg, msglen, "not unmounted cleanly: mount "
+			    "read-only and run vibefsdebug check, or force");
+			return EROFS;
+		}
+		/* With a journal: the replay below puts it right. */
 	}
 	*uncleanp = vibefs_le32_get(&sb->sb_state) != VIBEFS_SB_CLEAN;
 	/* A write that fails may have gone half way: counts as written. */
@@ -532,6 +635,18 @@ mount_rw_enter(struct vibefs_mount *m, int flags, int *uncleanp, int *labeledp,
 		    "run vibefsdebug critical, or force", rp.rp_lost);
 		return EIO;
 	}
+	if (m->mnt_journal != NULL) {
+		error = vibefs_journal_replay(m->mnt_journal, &replayed);
+		if (error != 0) {
+			snprintf(msg, msglen, "the journal cannot be replayed "
+			    "(errno %d)", error);
+			return error;
+		}
+		if (replayed != 0)
+			vibefs_os_log(VIBEFS_LOG_WARN, "mount: journal "
+			    "replayed: %u blocks", replayed);
+		m->mnt_replayed = replayed;
+	}
 	return 0;
 }
 
@@ -562,6 +677,8 @@ vibefs_mount(struct vibefs_dev *const *devs, unsigned ndevs,
 	vibefs_mutex_init(&m->mnt_label_lock);
 	vibefs_mutex_init(&m->mnt_grow_lock);
 	vibefs_mutex_init(&m->mnt_fail_lock);
+	vibefs_mutex_init(&m->mnt_txn_lock);
+	vibefs_cond_init(&m->mnt_txn_cv);
 	vibefs_cond_init(&m->mnt_hb_cv);
 	m->mnt_rdonly = (flags & VIBEFS_MNT_RDONLY) != 0;
 	m->mnt_degraded = (flags & VIBEFS_MNT_DEGRADED) != 0;
@@ -606,6 +723,9 @@ vibefs_mount(struct vibefs_dev *const *devs, unsigned ndevs,
 	error = marks_check(m->mnt_fs, m->mnt_rdonly, msg, msglen);
 	if (error != 0)
 		goto fail;
+	error = mount_journal_open(m, msg, msglen);
+	if (error != 0)
+		goto fail;
 
 	if (!m->mnt_rdonly) {
 		error = mount_rw_enter(m, flags, &unclean, &labeled, msg, msglen);
@@ -617,6 +737,10 @@ vibefs_mount(struct vibefs_dev *const *devs, unsigned ndevs,
 	cp.cp_bytes = a->ma_cache_bytes;
 	cp.cp_interval_ns = a->ma_writeback_ns;
 	cp.cp_rdonly = m->mnt_rdonly;
+	cp.cp_journal = m->mnt_journal;
+	cp.cp_quiesce = txn_quiesce;
+	cp.cp_resume = txn_resume;
+	cp.cp_arg = m;
 	error = vibefs_cache_create(m->mnt_fs, &cp, &m->mnt_cache);
 	if (error != 0) {
 		snprintf(msg, msglen, "cache cannot start (errno %d)", error);

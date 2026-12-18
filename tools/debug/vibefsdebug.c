@@ -47,6 +47,7 @@
 #include "vibefs_check.h"
 #include "vibefs_fsread.h"
 #include "vibefs_gpt.h"
+#include "vibefs_journal.h"
 #include "vibefs_label.h"
 #include "vibefs_meta.h"
 #include "vibefs_region.h"
@@ -67,7 +68,7 @@
 
 static const char *const commands[] = {
 	"summary", "gpt", "label", "regions", "region", "inode", "block",
-	"igroups", "subvols", "devices", "heartbeat", "dir", "check", "critical", NULL
+	"igroups", "subvols", "devices", "heartbeat", "dir", "check", "critical", "journal", NULL
 };
 
 static void
@@ -94,6 +95,9 @@ usage(void)
 	    "                   region 0 (-r: rewrite the one that lost from\n"
 	    "                   the good one; the file system must not be\n"
 	    "                   mounted)\n"
+	    "  journal [-r]     the journal: size, last transaction, and whether\n"
+	    "                   one is committed but not in place (-r: apply\n"
+	    "                   it; the file system must not be mounted)\n"
 	    "  -S sector        logical sector of the images, 512 or 4096\n"
 	    "                   (default 512)\n"
 	    "gpt and label take any of the images; the other commands need\n"
@@ -1360,6 +1364,55 @@ crit_list(struct vibefs_fs *fs, unsigned *nbad, unsigned *nlost)
  * shown again. Exit status: EX_PROBLEMS if a block is still not ok.
  */
 static int
+cmd_journal(struct vibefs_fs *fs, int replay)
+{
+	struct vibefs_journal *j;
+	uint64_t seq;
+	uint32_t count;
+	int error, pending;
+
+	error = vibefs_journal_open(fs, &j);
+	if (error == ENOENT) {
+		printf("journal: none\n");
+		return EX_OK;
+	}
+	if (error != 0) {
+		printf("problem: the journal cannot be opened: %s\n",
+		    strerror(error));
+		return EX_PROBLEMS;
+	}
+	printf("journal: %llu blocks (%u images a transaction), last "
+	    "transaction applied %llu\n", (unsigned long long)
+	    vibefs_journal_size(j), vibefs_journal_capacity(j),
+	    (unsigned long long)vibefs_journal_last(j));
+	error = vibefs_journal_pending(j, &pending, &seq, &count);
+	if (error != 0) {
+		printf("problem: the log cannot be read: %s\n", strerror(error));
+		vibefs_journal_close(j);
+		return EX_PROBLEMS;
+	}
+	if (!pending) {
+		printf("pending: none\n");
+		vibefs_journal_close(j);
+		return EX_OK;
+	}
+	printf("pending: transaction %llu, %u blocks, committed and not in "
+	    "place\n", (unsigned long long)seq, count);
+	if (!replay) {
+		vibefs_journal_close(j);
+		return EX_PROBLEMS;
+	}
+	error = vibefs_journal_replay(j, &count);
+	vibefs_journal_close(j);
+	if (error != 0) {
+		fprintf(stderr, PROG ": replay: %s\n", strerror(error));
+		return EX_FAIL;
+	}
+	printf("replayed: %u blocks\n", count);
+	return EX_OK;
+}
+
+static int
 cmd_critical(struct vibefs_fs *fs, int repair)
 {
 	struct vibefs_crit_repair rp;
@@ -1451,7 +1504,7 @@ main(int argc, char **argv)
 		if (nargs > 1 || (nargs == 1 && strcmp(args[0], "-b") != 0))
 			usage();
 		flag = nargs == 1;
-	} else if (strcmp(cmd, "critical") == 0) {
+	} else if (strcmp(cmd, "critical") == 0 || strcmp(cmd, "journal") == 0) {
 		if (nargs > 1 || (nargs == 1 && strcmp(args[0], "-r") != 0))
 			usage();
 		flag = nargs == 1;
@@ -1492,7 +1545,8 @@ main(int argc, char **argv)
 	}
 	for (nopen = 0; nopen < nimg; nopen++) {
 		error = vibefs_user_dev_open(argv[i + nopen],
-		    strcmp(cmd, "critical") == 0 && flag ? 0 :
+		    (strcmp(cmd, "critical") == 0 || strcmp(cmd, "journal") == 0) &&
+		    flag ? 0 :
 		    VIBEFS_USER_RDONLY, sector, &devs[nopen]);
 		if (error != 0) {
 			fprintf(stderr, PROG ": %s: %s\n", argv[i + nopen],
@@ -1551,6 +1605,8 @@ main(int argc, char **argv)
 		rc = cmd_dir(fs, addr);
 	else if (strcmp(cmd, "critical") == 0)
 		rc = cmd_critical(fs, flag);
+	else if (strcmp(cmd, "journal") == 0)
+		rc = cmd_journal(fs, flag);
 	else
 		rc = cmd_check(fs);
 out:

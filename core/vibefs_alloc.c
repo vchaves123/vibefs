@@ -1196,6 +1196,26 @@ vibefs_alloc_room(struct vibefs_alloc *a)
 	return pending > 0;
 }
 
+/*
+ * With a journal an operation cannot sync (it would commit itself half
+ * done), so blocks that wait for a commit are asked for before the next
+ * operation starts: are some pending while little is left?
+ */
+int
+vibefs_alloc_wants_commit(struct vibefs_alloc *a)
+{
+	uint64_t pending;
+
+	if (a->a_reserve_on == 0)
+		return 0;
+	if (data_room(a, 256) >= 256)
+		return 0;
+	vibefs_mutex_lock(&a->a_pend_lock);
+	pending = a->a_pending;
+	vibefs_mutex_unlock(&a->a_pend_lock);
+	return pending > 0;
+}
+
 int
 vibefs_alloc_blocks(struct vibefs_alloc *a, vibefs_baddr_t goal,
     uint32_t want, uint32_t min, int kind, vibefs_baddr_t *addr,
@@ -1221,6 +1241,9 @@ vibefs_alloc_blocks(struct vibefs_alloc *a, vibefs_baddr_t goal,
 			pending = a->a_pending;
 			vibefs_mutex_unlock(&a->a_pend_lock);
 			if (pending == 0)
+				break;
+			/* An operation cannot commit: see vibefs_alloc_wants_commit. */
+			if (vibefs_cache_has_journal(a->a_cache))
 				break;
 			(void)vibefs_cache_sync(a->a_cache);
 			if (tried != NULL)

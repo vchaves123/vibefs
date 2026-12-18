@@ -49,6 +49,13 @@
 #include "vibefs_os.h"
 #include "vibefs_user.h"
 
+/*
+ * The journal of the next images, in 4 KiB blocks: 0 none, -1 (the default)
+ * what VIBEFS_TEST_JOURNAL says: unset, none; set, 2048 blocks, so that the
+ * whole suite can run on journaled file systems.
+ */
+static long ti_journal_blocks = -1;
+
 #define TI_MAXDISKS	3
 #define TI_MIB		(1ull << 20)
 
@@ -459,6 +466,8 @@ timg_make_ex(struct timg *t, const char *tag, int n, uint64_t size,
 	p.mp_region_shift = 28;
 	p.mp_data_shift = dshift;
 	p.mp_multihost = multihost;
+	p.mp_journal_blocks = ti_journal_blocks >= 0 ? (uint64_t)ti_journal_blocks :
+	    getenv("VIBEFS_TEST_JOURNAL") != NULL ? 2048 : 0;
 	error = vibefs_mkfs(&p, t->dev, (unsigned)n, &res, msg, sizeof(msg));
 	CHECK(error == 0);
 	if (error != 0) {

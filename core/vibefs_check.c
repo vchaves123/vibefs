@@ -52,6 +52,7 @@
 #include "vibefs_crc.h"
 #include "vibefs_crit.h"
 #include "vibefs_gpt.h"
+#include "vibefs_journal.h"
 #include "vibefs_label.h"
 #include "vibefs_meta.h"
 #include "vibefs_region.h"
@@ -1028,7 +1029,7 @@ extents(struct ck *k, const struct vibefs_inode *ino, vibefs_ino_t num,
  * Pass 4: system files.
  */
 
-enum { SYS_VECTOR, SYS_TREE, SYS_HEARTBEAT };
+enum { SYS_VECTOR, SYS_TREE, SYS_HEARTBEAT, SYS_JOURNAL };
 
 static const struct sysfile {
 	const char	*name;
@@ -1059,6 +1060,8 @@ static const struct sysfile {
 	  VIBEFS_NODES_PER_BLOCK },
 	{ "heartbeat area", offsetof(struct vibefs_sb, sb_heartbeat),
 	  SYS_HEARTBEAT, VIBEFS_T_NONE, 0, 0 },
+	/* Its inode is the one entry 0 of the log table names, not a field. */
+	{ "journal", 0, SYS_JOURNAL, VIBEFS_T_NONE, 0, 0 },
 };
 
 #define NSYSFILES	(sizeof(sysfiles) / sizeof(sysfiles[0]))
@@ -1380,6 +1383,94 @@ sys_bad(void *arg, vibefs_baddr_t addr, int chk, const char *why)
 	return 0;
 }
 
+/*
+ * The journal: with the LOG feature, entry 0 of the log table names a
+ * system inode that is one extent in region 0, as long as the table says,
+ * with a valid journal superblock; no transaction waits to be applied.
+ */
+static void
+check_journal(struct ck *k, const struct sysfile *sf)
+{
+	struct vibefs_journal *j;
+	struct vibefs_sysfile_block *tab;
+	struct vibefs_inode ino;
+	struct used *u;
+	vibefs_baddr_t addr;
+	vibefs_ino_t num;
+	uint64_t size, blocks;
+	uint32_t count;
+	uint64_t seq;
+	int error, chk, pending;
+
+	if (!(vibefs_le64_get(&k->fs->fs_sb.sb_incompat) & VIBEFS_INCOMPAT_LOG))
+		return;
+	error = vibefs_journal_open(k->fs, &j);
+	if (error != 0) {
+		problem(k, "%s: cannot be opened (errno %d)", sf->name, error);
+		return;
+	}
+	/* The inode, from entry 0 of the log table. */
+	tab = (struct vibefs_sysfile_block *)k->blk;
+	error = vibefs_fs_read_inode(k->fs, vibefs_le64_get(
+	    &k->fs->fs_sb.sb_logs), &ino, &chk);
+	if (error == 0 && chk == VIBEFS_CHK_OK)
+		error = vibefs_fs_bmap(k->fs, &ino, 0, &addr, NULL);
+	if (error == 0)
+		error = vibefs_fs_read(k->fs, addr, tab);
+	if (error != 0 || chk != VIBEFS_CHK_OK) {
+		vibefs_journal_close(j);
+		return;		/* the log table reports itself */
+	}
+	num = vibefs_le64_get(&tab->sf_u.log[0].l_ino);
+	size = vibefs_le64_get(&tab->sf_u.log[0].l_size);
+	if (vibefs_journal_size(j) != size)
+		problem(k, "%s: superblock and table disagree on the size",
+		    sf->name);
+	u = used_find(k, num);
+	if (u == NULL) {
+		problem(k, "%s: inode " INO_FMT " is not in use in any inode "
+		    "group", sf->name, INO(num));
+		vibefs_journal_close(j);
+		return;
+	}
+	if (u->u_flags & U_SYSTEM)
+		problem(k, "%s: inode " INO_FMT " is also another system "
+		    "file", sf->name, INO(num));
+	u->u_flags |= U_SYSTEM;
+	error = vibefs_fs_read_inode(k->fs, num, &ino, &chk);
+	if (error == 0 && chk == VIBEFS_CHK_OK) {
+		inode_common(k, &ino, num);
+		if (vibefs_le16_get(&ino.i_mode) != (VIBEFS_S_IFREG | 0600) ||
+		    vibefs_le32_get(&ino.i_nlink) != 1 ||
+		    vibefs_le32_get(&ino.i_subvol) != 0 ||
+		    vibefs_le32_get(&ino.i_iflags) != VIBEFS_IF_SYSTEM ||
+		    vibefs_le32_get(&ino.i_flags) != 0)
+			problem(k, "%s: inode " INO_FMT ": not a proper system "
+			    "inode", sf->name, INO(num));
+		if (ino.i_format != VIBEFS_IFMT_EXTENTS)
+			problem(k, "%s: data format %u, expected extents",
+			    sf->name, ino.i_format);
+		else {
+			blocks = extents(k, &ino, num, 1, sf->name);
+			if (blocks != vibefs_le64_get(&ino.i_blocks) ||
+			    blocks != size ||
+			    vibefs_le64_get(&ino.i_size) != size *
+			    VIBEFS_META_SIZE)
+				problem(k, "%s: the inode does not hold "
+				    "exactly %llu blocks", sf->name,
+				    (unsigned long long)size);
+		}
+	}
+	error = vibefs_journal_pending(j, &pending, &seq, &count);
+	if (error != 0)
+		problem(k, "%s: cannot be read (errno %d)", sf->name, error);
+	else if (pending)
+		problem(k, "%s: transaction %llu (%u blocks) is committed but "
+		    "not in place: mount read-write to replay it", sf->name,
+		    (unsigned long long)seq, count);
+	vibefs_journal_close(j);
+}
+
 static void
 check_sysfile(struct ck *k, const struct sysfile *sf)
 {
@@ -1392,6 +1483,10 @@ check_sysfile(struct ck *k, const struct sysfile *sf)
 	uint64_t size, blocks, need = 1;
 	int error, chk;
 
+	if (sf->kind == SYS_JOURNAL) {
+		check_journal(k, sf);
+		return;
+	}
 	num = vibefs_le64_get((const vibefs_le64_t *)((const uint8_t *)
 	    &k->fs->fs_sb + sf->off));
 	if (num == 0) {
