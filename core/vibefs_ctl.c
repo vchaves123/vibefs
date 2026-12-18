@@ -2527,6 +2527,8 @@ rmv_install(struct rmv *v, int drop_disk, uint32_t member_state)
 	return 0;
 }
 
+void (*vibefs_ctl_copy_hook)(struct vibefs_mount *m);
+
 /* Copies the blocks of region r that are in use to another place. */
 static int
 rmv_copy(struct rmv *v, uint32_t r, const struct vibefs_rmap_entry *from,
@@ -2806,7 +2808,7 @@ vibefs_mount_remove(struct vibefs_mount *m, const struct vibefs_remove_args *a,
 	struct vibefs_dev *gone = NULL;
 	uint64_t gone_off = 0, gone_blocks = 0;
 	uint32_t r, i, j, nneed = 0, ndon = 0, d = a->ra_disk, nact = 0;
-	int error = 0, locked = 0, frozen = 0, drained = 0;
+	int error = 0, locked = 0, frozen = 0, drained = 0, held = 0;
 	int crit_on_victim = 0;
 	uint32_t crit_region = 0;
 
@@ -3010,6 +3012,23 @@ vibefs_mount_remove(struct vibefs_mount *m, const struct vibefs_remove_args *a,
 		}
 		(void)vibefs_alloc_region_state(alloc, t, VIBEFS_REGION_RETIRED);
 		res->rr_regions_retired++;
+		/*
+		 * What the map says now is on the disk before the copy, and the
+		 * writer is kept out while the region is copied and the topology
+		 * switched. Otherwise it could commit (the journal and the map are
+		 * in region 0) with the body in the old place and the commit
+		 * record in the new one, or checkpoint a block into the place that
+		 * was just read.
+		 */
+		error = vibefs_mount_sync(m);
+		if (error != 0) {
+			setmsg(msg, msglen, "region map: errno %d", error);
+			goto thaw;
+		}
+		vibefs_cache_hold(m->mnt_cache);
+		held = 1;
+		if (vibefs_ctl_copy_hook != NULL)
+			vibefs_ctl_copy_hook(m);
 		error = rmv_copy(&v, s, &old_s, vibefs_le32_get(&old_t.rm_dev),
 		    vibefs_le64_get(&old_t.rm_pos));
 		if (error != 0) {
@@ -3042,6 +3061,9 @@ vibefs_mount_remove(struct vibefs_mount *m, const struct vibefs_remove_args *a,
 					    fs->fs_r0_pos);
 				}
 			}
+			/* The topology is switched: the writer may come back. */
+			vibefs_cache_release(m->mnt_cache);
+			held = 0;
 			error = rmv_persist_map(&v);
 		}
 		if (error != 0) {
@@ -3087,6 +3109,10 @@ vibefs_mount_remove(struct vibefs_mount *m, const struct vibefs_remove_args *a,
 		/* It is on a disk that stays: the allocator may use it again. */
 		(void)vibefs_alloc_region_state(alloc, s, VIBEFS_REGION_ACTIVE);
 thaw:
+		if (held) {
+			vibefs_cache_release(m->mnt_cache);
+			held = 0;
+		}
 		vibefs_mount_thaw(m);
 		frozen = 0;
 		if (error != 0)

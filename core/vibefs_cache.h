@@ -159,6 +159,16 @@ void	vibefs_cache_forget(struct vibefs_cache *c, vibefs_baddr_t addr);
  * the function may use the cache but must not sync.
  */
 int	vibefs_cache_sync(struct vibefs_cache *c);
+
+/*
+ * Keeps the writer, and every other sync, out: vibefs_cache_hold takes the
+ * flush lock until vibefs_cache_release. The caller must have no dirty
+ * block it needs on the disk (a sync before), must not sync while it
+ * holds, and holds only briefly (a copy of a region, the switch of the
+ * topology: what the writer would put in the old place meanwhile).
+ */
+void	vibefs_cache_hold(struct vibefs_cache *c);
+void	vibefs_cache_release(struct vibefs_cache *c);
 void	vibefs_cache_set_synced(struct vibefs_cache *c,
 	    void (*fn)(void *arg, uint64_t seq), void *arg);
 /* How many syncs have started. */
