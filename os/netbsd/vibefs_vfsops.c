@@ -59,6 +59,7 @@
 #include <miscfs/specfs/specdev.h>
 
 #include "vibefs_nb.h"
+#include "vibefs_kctl.h"
 
 MODULE(MODULE_CLASS_VFS, vibefs, NULL);
 
@@ -363,6 +364,7 @@ vibefs_nbmount_free(struct vibefs_nbmount *nm)
 			vibefs_dev_close(nm->nm_devs[i]);
 	}
 	kmem_free(nm->nm_devs, nm->nm_ndevs * sizeof(*nm->nm_devs));
+	mutex_destroy(&nm->nm_ctllock);
 	rw_destroy(&nm->nm_namelock);
 	kmem_free(nm, sizeof(*nm));
 }
@@ -452,8 +454,10 @@ vibefs_nb_update(struct mount *mp)
 	} else if (mp->mnt_iflag & IMNT_WANTRDWR) {
 		if (nm->nm_degraded)
 			error = EROFS;
+		mutex_enter(&nm->nm_ctllock);
 		for (i = 0; error == 0 && i < nm->nm_ndevs; i++)
 			error = vibefs_nbdev_writable(mp, nm->nm_devs[i]);
+		mutex_exit(&nm->nm_ctllock);
 		if (error == 0)
 			error = vibefs_vfs_remount(nm->nm_vfs, 0,
 			    (mp->mnt_flag & MNT_FORCE) ? VIBEFS_MNT_FORCE : 0,
@@ -517,6 +521,8 @@ vibefs_nb_mount(struct mount *mp, const char *path, void *data, size_t *data_len
 
 	nm = kmem_zalloc(sizeof(*nm), KM_SLEEP);
 	rw_init(&nm->nm_namelock);
+	mutex_init(&nm->nm_ctllock, MUTEX_DEFAULT, IPL_NONE);
+	nm->nm_sector = args->va_sector;
 	nm->nm_mp = mp;
 	nm->nm_degraded = (args->va_flags & VIBEFS_ARG_DEGRADED) != 0;
 	nm->nm_ndevs = args->va_ndevs;
@@ -552,7 +558,9 @@ vibefs_nb_mount(struct mount *mp, const char *path, void *data, size_t *data_len
 	else if (!(mp->mnt_flag & MNT_RELATIME))
 		va.va_flags |= VIBEFS_VFS_STRICTATIME;
 	va.va_subvol = args->va_subvol;
-	va.va_subvol_name = NULL;
+	args->va_subvol_name[sizeof(args->va_subvol_name) - 1] = '\0';
+	va.va_subvol_name = args->va_subvol_name[0] != '\0' ?
+	    args->va_subvol_name : NULL;
 
 	msg[0] = '\0';
 	error = vibefs_vfs_mount(nm->nm_devs, nm->nm_ndevs, &ma, &va,
@@ -725,6 +733,290 @@ vibefs_sysctl_usage(SYSCTLFN_ARGS)
 	return error;
 }
 
+/*
+ * vfs.vibefs.ctl: the control channel of a native mount (vibefs_kctl.h):
+ * grow, remove a disk, subvolumes. The mount is found by its fsid, as in
+ * vfs.vibefs.usage, and is busy (cannot be unmounted) while this runs.
+ * Everything that changes the file system wants the privilege to update
+ * the mount; the list of subvolumes does not.
+ */
+
+/* Are the two paths the same device (or the same file)? */
+static int
+vibefs_kctl_same(const char *a, const char *b)
+{
+	struct vnode *va, *vb;
+	int same = 0;
+
+	if (strcmp(a, b) == 0)
+		return 1;
+	if (namei_simple_kernel(a, NSM_FOLLOW_NOEMULROOT, &va) != 0)
+		return 0;
+	if (namei_simple_kernel(b, NSM_FOLLOW_NOEMULROOT, &vb) == 0) {
+		if (va == vb)
+			same = 1;
+		else if ((va->v_type == VBLK || va->v_type == VCHR) &&
+		    va->v_type == vb->v_type && va->v_rdev == vb->v_rdev)
+			same = 1;
+		vrele(vb);
+	}
+	vrele(va);
+	return same;
+}
+
+static int
+vibefs_kctl_grow(struct vibefs_nbmount *nm, struct vibefs_kctl *k)
+{
+	struct vibefs_mount *m = vibefs_vfs_mount_of(nm->nm_vfs);
+	struct vibefs_grow_args ga;
+	struct vibefs_dev **nd, **devs;
+	unsigned n = k->kc_npaths, i, j, nopen = 0, keep = 0;
+	int error = 0;
+
+	if (n > VIBEFS_KCTL_PATHS ||
+	    (k->kc_flags & ~(unsigned)(VIBEFS_GROW_DRYRUN |
+	    VIBEFS_GROW_FORCE)) != 0)
+		return EINVAL;
+	for (i = 0; i < n; i++) {
+		k->kc_path[i][VIBEFS_KCTL_PATHLEN - 1] = '\0';
+		if (k->kc_path[i][0] != '/') {
+			snprintf(k->kc_msg, sizeof(k->kc_msg), "the path of a "
+			    "disk must be absolute");
+			return EINVAL;
+		}
+		for (j = 0; j < i; j++)
+			if (vibefs_kctl_same(k->kc_path[i], k->kc_path[j])) {
+				snprintf(k->kc_msg, sizeof(k->kc_msg), "a disk "
+				    "is given twice");
+				return EEXIST;
+			}
+	}
+	/* No new disk is fine: a disk that got bigger is looked for. */
+	nd = n != 0 ? kmem_zalloc(n * sizeof(*nd), KM_SLEEP) : NULL;
+	for (i = 0; i < n && error == 0; i++) {
+		error = vibefs_nbdev_open(nm->nm_mp, k->kc_path[i], 0,
+		    nm->nm_sector, &nd[nopen]);
+		if (error != 0)
+			snprintf(k->kc_msg, sizeof(k->kc_msg), "%s: error %d",
+			    k->kc_path[i], error);
+		else
+			nopen++;
+	}
+	if (error == 0) {
+		memset(&ga, 0, sizeof(ga));
+		ga.ga_new = nd;
+		ga.ga_nnew = n;
+		ga.ga_flags = (int)k->kc_flags;
+		error = vibefs_mount_grow(m, &ga, &k->kc_grow, k->kc_msg,
+		    sizeof(k->kc_msg));
+	}
+	/* The file system keeps the devices it took, and only those. */
+	for (i = 0; i < nopen; i++)
+		if (vibefs_mount_has_dev(m, nd[i]))
+			keep++;
+	if (keep != 0) {
+		devs = kmem_zalloc((nm->nm_ndevs + keep) * sizeof(*devs),
+		    KM_SLEEP);
+		memcpy(devs, nm->nm_devs, nm->nm_ndevs * sizeof(*devs));
+		j = nm->nm_ndevs;
+	} else {
+		devs = NULL;
+		j = 0;
+	}
+	for (i = 0; i < nopen; i++) {
+		if (devs != NULL && vibefs_mount_has_dev(m, nd[i]))
+			devs[j++] = nd[i];
+		else
+			vibefs_dev_close(nd[i]);
+	}
+	if (devs != NULL) {
+		kmem_free(nm->nm_devs, nm->nm_ndevs * sizeof(*nm->nm_devs));
+		nm->nm_devs = devs;
+		nm->nm_ndevs = j;
+	}
+	if (nd != NULL)
+		kmem_free(nd, n * sizeof(*nd));
+	return error;
+}
+
+static int
+vibefs_kctl_remove(struct vibefs_nbmount *nm, struct vibefs_kctl *k)
+{
+	struct vibefs_mount *m = vibefs_vfs_mount_of(nm->nm_vfs);
+	struct vibefs_remove_args ra;
+	struct vibefs_ctl_info ci;
+	const char *name;
+	uint32_t d;
+	int found = 0;
+
+	if ((k->kc_flags & ~(unsigned)VIBEFS_REMOVE_DRYRUN) != 0)
+		return EINVAL;
+	k->kc_path[0][VIBEFS_KCTL_PATHLEN - 1] = '\0';
+	memset(&ra, 0, sizeof(ra));
+	ra.ra_flags = (int)k->kc_flags;
+	vibefs_mount_ctl_info(m, &ci);
+	if (k->kc_path[0][0] == '#') {
+		const char *p = k->kc_path[0] + 1;
+		uint64_t v = 0;
+
+		if (*p == '\0')
+			return EINVAL;
+		for (; *p >= '0' && *p <= '9'; p++) {
+			v = v * 10 + (uint64_t)(*p - '0');
+			if (v > UINT32_MAX)
+				return EINVAL;
+		}
+		if (*p != '\0')
+			return EINVAL;
+		if (vibefs_mount_disk_name(m, (uint32_t)v) != NULL) {
+			ra.ra_disk = (uint32_t)v;
+			found = 1;
+		}
+	} else {
+		for (d = 0; d < ci.ci_ndisks && !found; d++) {
+			name = vibefs_mount_disk_name(m, d);
+			if (name != NULL &&
+			    vibefs_kctl_same(name, k->kc_path[0])) {
+				ra.ra_disk = d;
+				found = 1;
+			}
+		}
+	}
+	if (!found) {
+		snprintf(k->kc_msg, sizeof(k->kc_msg), "not a disk of this "
+		    "file system");
+		return ENOENT;
+	}
+	return vibefs_mount_remove(m, &ra, &k->kc_remove, k->kc_msg,
+	    sizeof(k->kc_msg));
+}
+
+struct vibefs_kctl_svarg {
+	struct vibefs_kctl *sa_k;
+	int sa_full;
+};
+
+static int
+vibefs_kctl_svfn(void *arg, const struct vibefs_subvol_info *si)
+{
+	struct vibefs_kctl_svarg *sa = arg;
+	struct vibefs_kctl *k = sa->sa_k;
+
+	if (k->kc_nsv >= VIBEFS_KCTL_SVMAX) {
+		sa->sa_full = 1;
+		return 1;
+	}
+	k->kc_sv[k->kc_nsv].ks_id = si->si_id;
+	k->kc_sv[k->kc_nsv].ks_state = si->si_state;
+	strlcpy(k->kc_sv[k->kc_nsv].ks_name, si->si_name,
+	    sizeof(k->kc_sv[k->kc_nsv].ks_name));
+	k->kc_nsv++;
+	return 0;
+}
+
+static int
+vibefs_kctl_subvol(struct vibefs_nbmount *nm, struct vibefs_kctl *k)
+{
+	struct vibefs_kctl_svarg sa;
+	uint32_t id;
+	int error;
+
+	k->kc_name[sizeof(k->kc_name) - 1] = '\0';
+	switch (k->kc_verb) {
+	case VIBEFS_KCTL_SVCREATE:
+		error = vibefs_vfs_subvol_create(nm->nm_vfs, k->kc_name, &id);
+		if (error == 0)
+			k->kc_id = id;
+		else
+			snprintf(k->kc_msg, sizeof(k->kc_msg), "the subvolume "
+			    "was not made");
+		return error;
+	case VIBEFS_KCTL_SVDELETE:
+		error = vibefs_vfs_subvol_find(nm->nm_vfs, k->kc_name, &id);
+		if (error == 0)
+			error = vibefs_vfs_subvol_delete(nm->nm_vfs, id);
+		k->kc_id = id;
+		if (error != 0)
+			snprintf(k->kc_msg, sizeof(k->kc_msg), "the subvolume "
+			    "was not removed");
+		return error;
+	default:
+		sa.sa_k = k;
+		sa.sa_full = 0;
+		k->kc_nsv = 0;
+		error = vibefs_vfs_subvol_list(nm->nm_vfs, vibefs_kctl_svfn,
+		    &sa);
+		if (sa.sa_full)
+			return EMSGSIZE;
+		return error;
+	}
+}
+
+static int
+vibefs_sysctl_ctl(SYSCTLFN_ARGS)
+{
+	mount_iterator_t *iter;
+	struct mount *mp;
+	struct vibefs_kctl *k;
+	struct vibefs_nbmount *nm;
+	int error;
+
+	if (newp == NULL || newlen != sizeof(*k) || oldp == NULL ||
+	    *oldlenp != sizeof(*k))
+		return EINVAL;
+	k = kmem_zalloc(sizeof(*k), KM_SLEEP);
+	error = sysctl_copyin(l, newp, k, sizeof(*k));
+	if (error != 0)
+		goto out;
+	error = ENOENT;
+	mountlist_iterator_init(&iter);
+	while ((mp = mountlist_iterator_next(iter)) != NULL) {
+		if (mp->mnt_stat.f_fsidx.__fsid_val[0] != k->kc_fsid[0] ||
+		    mp->mnt_stat.f_fsidx.__fsid_val[1] != k->kc_fsid[1])
+			continue;
+		if (mp->mnt_op != &vibefs_vfsops || VFSTOVIBEFS(mp) == NULL) {
+			error = EINVAL;
+			break;
+		}
+		nm = VFSTOVIBEFS(mp);
+		error = 0;
+		if (k->kc_verb != VIBEFS_KCTL_SVLIST)
+			error = kauth_authorize_system(l->l_cred,
+			    KAUTH_SYSTEM_MOUNT, KAUTH_REQ_SYSTEM_MOUNT_UPDATE,
+			    mp, NULL, NULL);
+		if (error != 0)
+			break;
+		k->kc_msg[0] = '\0';
+		mutex_enter(&nm->nm_ctllock);
+		switch (k->kc_verb) {
+		case VIBEFS_KCTL_GROW:
+			k->kc_error = vibefs_kctl_grow(nm, k);
+			break;
+		case VIBEFS_KCTL_REMOVE:
+			k->kc_error = vibefs_kctl_remove(nm, k);
+			break;
+		case VIBEFS_KCTL_SVCREATE:
+		case VIBEFS_KCTL_SVDELETE:
+		case VIBEFS_KCTL_SVLIST:
+			k->kc_error = vibefs_kctl_subvol(nm, k);
+			break;
+		default:
+			error = EINVAL;
+			break;
+		}
+		mutex_exit(&nm->nm_ctllock);
+		break;
+	}
+	mountlist_iterator_destroy(iter);
+	if (error == 0) {
+			error = sysctl_copyout(l, k, oldp, sizeof(*k));
+		*oldlenp = sizeof(*k);
+	}
+out:
+	kmem_free(k, sizeof(*k));
+	return error;
+}
+
 /* vfs.vibefs: read-only counters, for the tests and for whoever debugs. */
 static void
 vibefs_sysctl_setup(void)
@@ -753,6 +1045,12 @@ vibefs_sysctl_setup(void)
 	    CTLTYPE_STRUCT, "usage",
 	    SYSCTL_DESCR("Space by disk of a file system (write its fsid)"),
 	    vibefs_sysctl_usage, 0, NULL, sizeof(struct vibefs_vusage),
+	    CTL_CREATE, CTL_EOL);
+	(void)sysctl_createv(&vibefs_sysctllog, 0, &node, NULL,
+	    CTLFLAG_PERMANENT | CTLFLAG_READWRITE | CTLFLAG_ANYWRITE,
+	    CTLTYPE_STRUCT, "ctl",
+	    SYSCTL_DESCR("Grow, remove a disk, subvolumes of a file system"),
+	    vibefs_sysctl_ctl, 0, NULL, sizeof(struct vibefs_kctl),
 	    CTL_CREATE, CTL_EOL);
 }
 

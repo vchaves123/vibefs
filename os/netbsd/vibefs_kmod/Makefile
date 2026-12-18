@@ -3,7 +3,8 @@
 #	Built with bsd.kmodule.mk against the kernel sources of NetBSD 11
 #	(NETBSDSRCDIR, /usr/src by default), out of the source tree: see
 #	os/netbsd/README.md. The sources are the same as the rump
-#	component's (librumpfs_vibefs); vibefs_ctl.c is for user space only.
+#	component's (librumpfs_vibefs); vibefs_ctl.c (grow and remove) is
+#	also here, for vfs.vibefs.ctl.
 
 VIBEFS=		${.CURDIR}/../../..
 
@@ -22,7 +23,8 @@ WARNS?=		3
 .PATH:		${VIBEFS}/os/netbsd ${VIBEFS}/core
 
 KMOD=		vibefs
-SRCS=		vibefs_vfsops.c vibefs_vnops.c vibefs_os_nb.c ${VIBEFS_CORE_SRCS}
+SRCS=		vibefs_vfsops.c vibefs_vnops.c vibefs_os_nb.c ${VIBEFS_CORE_SRCS} \
+		vibefs_ctl.c
 
 # The shims of <stdint.h>, <stddef.h> and <stdarg.h> come first: the core
 # is written against the standard headers.

@@ -71,6 +71,9 @@
 #include "vibefs_user.h"
 #include "vibefs_vfs.h"
 #include "vibefs_uuid.h"
+#ifdef __NetBSD__
+#include "vibefs_kctl.h"
+#endif
 
 #define PROG		"vibefsctl"
 #define MAX_DEVS	1024
@@ -638,6 +641,122 @@ is_dir(const char *p)
 	return stat(p, &st) == 0 && S_ISDIR(st.st_mode);
 }
 
+/*
+ * The channel to a file system that is mounted: the control socket of its
+ * daemon, or, on NetBSD, for a native mount that has no socket, the
+ * sysctl vfs.vibefs.ctl of the module. chan_kernel says it is the second.
+ */
+static int
+chan_kernel(const char *dir, char *sock, size_t cap)
+{
+#ifdef __NetBSD__
+	struct stat st;
+	struct statvfs sv;
+
+	if (vibefs_ctlsock_path(dir, 0, sock, cap) == 0 &&
+	    stat(sock, &st) == 0)
+		return 0;
+	return statvfs(dir, &sv) == 0 &&
+	    strcmp(sv.f_fstypename, "vibefs") == 0;
+#else
+	(void)dir;
+	(void)sock;
+	(void)cap;
+	return 0;
+#endif
+}
+
+#ifdef __NetBSD__
+/* One request to the module: 0, or the errno (msg has the reason). */
+static int
+kctl_call(const char *dir, struct vibefs_kctl *k, char *msg, size_t msglen)
+{
+	struct statvfs sv;
+	struct vibefs_kctl *out;
+	int mib[CTL_MAXNAME];
+	size_t miblen = CTL_MAXNAME, len = sizeof(*k);
+	int error;
+
+	if (statvfs(dir, &sv) != 0) {
+		snprintf(msg, msglen, "%s: %s", dir, strerror(errno));
+		return errno;
+	}
+	if (sysctlnametomib("vfs.vibefs.ctl", mib, &miblen) != 0) {
+		snprintf(msg, msglen, "the module has no control channel "
+		    "(vfs.vibefs.ctl): it is older than vibefsctl");
+		return ENOTSUP;
+	}
+	out = malloc(sizeof(*out));
+	if (out == NULL) {
+		snprintf(msg, msglen, "out of memory");
+		return ENOMEM;
+	}
+	k->kc_fsid[0] = (uint32_t)sv.f_fsidx.__fsid_val[0];
+	k->kc_fsid[1] = (uint32_t)sv.f_fsidx.__fsid_val[1];
+	if (sysctl(mib, (u_int)miblen, out, &len, k, sizeof(*k)) != 0) {
+		error = errno;
+		snprintf(msg, msglen, "vfs.vibefs.ctl: %s", strerror(error));
+		free(out);
+		return error;
+	}
+	if (len != sizeof(*out)) {
+		snprintf(msg, msglen, "vfs.vibefs.ctl: the module and "
+		    "vibefsctl do not match");
+		free(out);
+		return EPROTO;
+	}
+	*k = *out;
+	free(out);
+	error = k->kc_error;
+	if (error != 0)
+		snprintf(msg, msglen, "%s", k->kc_msg[0] != 0 ? k->kc_msg :
+		    strerror(error));
+	return error;
+}
+
+static int
+grow_kernel(const char *dir, char **add, unsigned nadd, int flags, int dry)
+{
+	struct vibefs_kctl *k;
+	char msg[512], real[PATH_MAX];
+	unsigned i;
+	int error;
+
+	if (nadd > VIBEFS_KCTL_PATHS)
+		fail("too many disks");
+	k = calloc(1, sizeof(*k));
+	if (k == NULL)
+		fail("out of memory");
+	for (i = 0; i < nadd; i++) {
+		if (realpath(add[i], real) == NULL)
+			fail("%s: %s", add[i], strerror(errno));
+		if (strlen(real) >= VIBEFS_KCTL_PATHLEN)
+			fail("%s: the path is too long", add[i]);
+		strlcpy(k->kc_path[i], real, sizeof(k->kc_path[i]));
+	}
+	if ((flags & VIBEFS_GROW_UNCLEAN) != 0)
+		fail("-U is for an unmounted file system");
+	k->kc_verb = VIBEFS_KCTL_GROW;
+	k->kc_flags = (uint32_t)(flags & (VIBEFS_GROW_DRYRUN |
+	    VIBEFS_GROW_FORCE));
+	k->kc_npaths = nadd;
+	error = kctl_call(dir, k, msg, sizeof(msg));
+	if (error != 0)
+		fail("%s (errno %d)", msg, error);
+	grow_print(&k->kc_grow, dry);
+	free(k);
+	return 0;
+}
+#else
+static int
+grow_kernel(const char *dir, char **add, unsigned nadd, int flags, int dry)
+{
+	(void)dir; (void)add; (void)nadd; (void)flags; (void)dry;
+	fail("no kernel channel on this system");
+	return 1;
+}
+#endif
+
 static int
 cmd_grow(int argc, char **argv)
 {
@@ -698,6 +817,8 @@ cmd_grow(int argc, char **argv)
 			fail("-U is for an unmounted file system");
 		if (sockpath != NULL && argc != 0)
 			fail("with -s, no target is given");
+		if (sockpath == NULL && chan_kernel(argv[0], sock, sizeof(sock)))
+			return grow_kernel(argv[0], add, nadd, flags, dry);
 		if (sockpath == NULL) {
 			error = vibefs_ctlsock_path(argv[0], 0, sock,
 			    sizeof(sock));
@@ -803,6 +924,89 @@ remove_print(const struct vibefs_remove_result *r, int dry)
 		    r->rr_wiped ? "; the disk was erased" : "");
 }
 
+#ifdef __NetBSD__
+static int
+remove_kernel(const char *dir, const char *what, int dry)
+{
+	struct vibefs_kctl *k;
+	char msg[512], real[PATH_MAX];
+	int error;
+
+	k = calloc(1, sizeof(*k));
+	if (k == NULL)
+		fail("out of memory");
+	if (what[0] != '#') {
+		if (realpath(what, real) == NULL)
+			fail("%s: %s", what, strerror(errno));
+		what = real;
+	}
+	if (strlen(what) >= VIBEFS_KCTL_PATHLEN)
+		fail("%s: the path is too long", what);
+	strlcpy(k->kc_path[0], what, sizeof(k->kc_path[0]));
+	k->kc_verb = VIBEFS_KCTL_REMOVE;
+	k->kc_flags = dry ? VIBEFS_REMOVE_DRYRUN : 0;
+	error = kctl_call(dir, k, msg, sizeof(msg));
+	if (error != 0)
+		fail("%s (errno %d)", msg, error);
+	remove_print(&k->kc_remove, dry);
+	free(k);
+	return 0;
+}
+#else
+static int
+remove_kernel(const char *dir, const char *what, int dry)
+{
+	(void)dir; (void)what; (void)dry;
+	fail("no kernel channel on this system");
+	return 1;
+}
+#endif
+
+#ifdef __NetBSD__
+static int
+subvol_kernel(const char *dir, const char *verb, const char *name, int list)
+{
+	struct vibefs_kctl *k;
+	char msg[512];
+	unsigned i;
+	int error, create = strcmp(verb, "create") == 0;
+
+	k = calloc(1, sizeof(*k));
+	if (k == NULL)
+		fail("out of memory");
+	if (list) {
+		k->kc_verb = VIBEFS_KCTL_SVLIST;
+	} else {
+		if (strlen(name) >= sizeof(k->kc_name))
+			fail("the name is too long");
+		strlcpy(k->kc_name, name, sizeof(k->kc_name));
+		k->kc_verb = create ? VIBEFS_KCTL_SVCREATE :
+		    VIBEFS_KCTL_SVDELETE;
+	}
+	error = kctl_call(dir, k, msg, sizeof(msg));
+	if (error != 0)
+		fail("%s (errno %d)", msg, error);
+	if (list) {
+		for (i = 0; i < k->kc_nsv; i++)
+			printf("%u\t%s\t%s\n", k->kc_sv[i].ks_id,
+			    k->kc_sv[i].ks_name, k->kc_sv[i].ks_state ==
+			    VIBEFS_SUBVOL_ACTIVE ? "active" : "deleting");
+	} else
+		printf("%s subvolume %u\n", create ? "made" : "removed",
+		    k->kc_id);
+	free(k);
+	return 0;
+}
+#else
+static int
+subvol_kernel(const char *dir, const char *verb, const char *name, int list)
+{
+	(void)dir; (void)verb; (void)name; (void)list;
+	fail("no kernel channel on this system");
+	return 1;
+}
+#endif
+
 static int
 cmd_subvol(int argc, char **argv)
 {
@@ -831,6 +1035,8 @@ cmd_subvol(int argc, char **argv)
 	if (list ? argc != (sockpath != NULL ? 1 : 2) :
 	    argc != (sockpath != NULL ? 2 : 3))
 		usage();
+	if (sockpath == NULL && chan_kernel(argv[1], sock, sizeof(sock)))
+		return subvol_kernel(argv[1], verb, argv[argc - 1], list);
 	if (sockpath == NULL) {
 		error = vibefs_ctlsock_path(argv[1], 0, sock, sizeof(sock));
 		if (error != 0)
@@ -908,6 +1114,8 @@ cmd_remove(int argc, char **argv)
 		if (sockpath != NULL ? argc != 1 : argc != 2)
 			usage();
 		what = argv[argc - 1];
+		if (sockpath == NULL && chan_kernel(argv[0], sock, sizeof(sock)))
+			return remove_kernel(argv[0], what, dry);
 		if (sockpath == NULL) {
 			error = vibefs_ctlsock_path(argv[0], 0, sock, sizeof(sock));
 			if (error != 0)

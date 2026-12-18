@@ -3,7 +3,8 @@
 #	Built with the rump Makefiles of the NetBSD source tree (see
 #	os/netbsd/README.md): the same sources are the kernel module
 #	in os/netbsd/vibefs_kmod. The core is the portable one in ../../../core;
-#	vibefs_ctl.c (scan, grow, recreate) is for user space only.
+#	vibefs_ctl.c (grow and remove) is here too: vfsops.c has the
+#	channel vfs.vibefs.ctl. Scan and recreate are for user space (VIBEFS_KERNEL).
 
 VIBEFS=		${.CURDIR}/../../..
 
@@ -18,7 +19,8 @@ RUMPTOP?=	${NETBSDSRCDIR}/sys/rump
 
 LIB=		rumpfs_vibefs
 
-SRCS=		vibefs_vfsops.c vibefs_vnops.c vibefs_os_nb.c ${VIBEFS_CORE_SRCS}
+SRCS=		vibefs_vfsops.c vibefs_vnops.c vibefs_os_nb.c ${VIBEFS_CORE_SRCS} \
+		vibefs_ctl.c
 
 # The shims of <stdint.h>, <stddef.h> and <stdarg.h> come first: the core
 # is written against the standard headers.

@@ -65,6 +65,7 @@
 #include "vibefs_user.h"
 #endif
 
+#define SUBVOL_NAME_MAX	64	/* VIBEFS_SUBVOL_NAME_MAX of the core */
 #define ALTF_DEGRADED	VIBEFS_ARG_DEGRADED
 #define ALTF_FORCE	VIBEFS_ARG_FORCE
 #define ALTF_SYSVGROUPS	VIBEFS_ARG_SYSVGROUPS
@@ -96,7 +97,7 @@ usage(void)
 	(void)fprintf(stderr, "usage: %s [-o options] device [device ...] "
 	    "node\n", getprogname());
 	(void)fprintf(stderr, "options: ro, noatime, relatime, degraded, "
-	    "force, sysvgroups, noscan,\n\tdev=PATH, cache=MiB, subvol=N, "
+	    "force, sysvgroups, noscan,\n\tdev=PATH, cache=MiB, subvol=N|NAME, "
 	    "sector=N, and those of mount(8)\n");
 	exit(1);
 }
@@ -163,8 +164,18 @@ parse_options(const char *list, struct vibefs_args *args, int *mntflags,
 			adddev(eq);
 		else if (strcmp(tok, "cache") == 0)
 			args->va_cache_mib = number(tok, eq, 1ul << 20);
-		else if (strcmp(tok, "subvol") == 0)
-			args->va_subvol = number(tok, eq, UINT32_MAX);
+		else if (strcmp(tok, "subvol") == 0) {
+			/* A number, or the name of the subvolume. */
+			if (*eq >= '0' && *eq <= '9') {
+				args->va_subvol = number(tok, eq, UINT32_MAX);
+			} else if (strlen(eq) >= 1 &&
+			    strlen(eq) <= SUBVOL_NAME_MAX) {
+				strlcpy(args->va_subvol_name, eq,
+				    sizeof(args->va_subvol_name));
+			} else
+				errx(1, "subvol: a number or a name of up to "
+				    "%d bytes", SUBVOL_NAME_MAX);
+		}
 		else if (strcmp(tok, "sector") == 0)
 			args->va_sector = number(tok, eq, 65536);
 		else

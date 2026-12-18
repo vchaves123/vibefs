@@ -49,7 +49,7 @@
 #define MOUNT_VIBEFS	"vibefs"
 #endif
 
-#define VIBEFS_ARGS_VERSION	1
+#define VIBEFS_ARGS_VERSION	2
 
 /* Most disks in one mount (what the kernel takes in one call). */
 #define VIBEFS_ARGS_MAXDEVS	64
@@ -74,6 +74,8 @@ struct vibefs_args {
 	uint32_t	va_cache_mib;	/* metadata cache, MiB; 0: default */
 	uint32_t	va_sector;	/* logical sector of image files; 0: 512
 				   (disks say their own) */
+	char		va_subvol_name[72];	/* the subvolume by name (up to 64
+				   bytes); empty: va_subvol decides */
 };
 
 #endif /* !_FS_VIBEFS_VIBEFS_ARGS_H_ */
