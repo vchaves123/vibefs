@@ -63,6 +63,7 @@ struct vibefs_vfs {
 	unsigned	vv_busy;	/* puts in progress; see release() */
 	/* The gate of a remount (see gate_enter): operations inside, switch. */
 	vibefs_cond_t	vv_gate_cv;
+	struct vibefs_subvol_hooks vv_svhooks;	/* a gate for each step */
 	unsigned	vv_ops;
 	int		vv_switching;
 };
@@ -177,6 +178,18 @@ gate_leave(struct vibefs_vfs *v)
 	if (--v->vv_ops == 0 && v->vv_switching)
 		vibefs_cond_broadcast(&v->vv_gate_cv);
 	vibefs_mutex_unlock(&v->vv_lock);
+}
+
+static void
+sv_gate_enter(void *arg)
+{
+	gate_enter(arg);
+}
+
+static void
+sv_gate_leave(void *arg)
+{
+	gate_leave(arg);
 }
 
 /*
@@ -348,6 +361,9 @@ vibefs_vfs_mount(struct vibefs_dev *const *devs, unsigned ndevs,
 	}
 	vibefs_mutex_init(&v->vv_lock);
 	vibefs_cond_init(&v->vv_gate_cv);
+	v->vv_svhooks.sh_enter = sv_gate_enter;
+	v->vv_svhooks.sh_leave = sv_gate_leave;
+	v->vv_svhooks.sh_arg = v;
 	error = vibefs_dir_root(v->vv_ix, v->vv_subvol, &root);
 	if (error != 0) {
 		snprintf(msg, msglen, "subvolume %u cannot be opened (errno "
@@ -361,7 +377,7 @@ vibefs_vfs_mount(struct vibefs_dev *const *devs, unsigned ndevs,
 	(void)vibefs_ic_put(root);
 	/* A removal of a subvolume that a stop interrupted goes on. */
 	if (!vibefs_mount_rdonly(m)) {
-		error = vibefs_subvol_purge(v->vv_ix);
+		error = vibefs_subvol_purge_h(v->vv_ix, &v->vv_svhooks);
 		if (error != 0)
 			vibefs_os_log(VIBEFS_LOG_WARN, "subvolume removal "
 			    "did not finish (errno %d)", error);
@@ -1855,10 +1871,14 @@ vibefs_vfs_subvol_create(struct vibefs_vfs *v, const char *name, uint32_t *idp)
 	int error;
 
 	gate_enter(v);
-	error = vibefs_subvol_create(v->vv_ix, name, idp);
+	/*
+	 * The bit first: if a stop comes between the two, a file system with a
+	 * subvolume that does not say so (an older driver would then mount it
+	 * for writing and could link across subvolumes) is the worse case.
+	 */
+	error = vibefs_mount_need_ro_compat(v->vv_mnt, VIBEFS_RO_COMPAT_SUBVOL);
 	if (error == 0)
-		error = vibefs_mount_need_ro_compat(v->vv_mnt,
-		    VIBEFS_RO_COMPAT_SUBVOL);
+		error = vibefs_subvol_create(v->vv_ix, name, idp);
 	gate_leave(v);
 	return vibefs_vfs_errno(error);
 }
@@ -1870,9 +1890,8 @@ vibefs_vfs_subvol_delete(struct vibefs_vfs *v, uint32_t id)
 
 	if (id == v->vv_subvol)
 		return EBUSY;
-	gate_enter(v);
-	error = vibefs_subvol_delete(v->vv_ix, id);
-	gate_leave(v);
+	/* One gate for each step, not one for the whole removal. */
+	error = vibefs_subvol_delete_h(v->vv_ix, id, &v->vv_svhooks);
 	return vibefs_vfs_errno(error);
 }
 

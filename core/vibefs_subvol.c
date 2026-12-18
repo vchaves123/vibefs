@@ -444,115 +444,158 @@ first_fn(void *arg, const struct vibefs_dirent_info *di)
 	return 1;
 }
 
-/* A directory being emptied, and the name it has in the one above. */
-struct sframe {
-	struct vibefs_ic *dir;
-	unsigned	namelen;
-	char		name[VIBEFS_NAME_MAX + 1];
-};
+/* The caller's way of holding a transaction open, when it has one. */
+static void
+hk_enter(const struct vibefs_subvol_hooks *h)
+{
+	if (h != NULL && h->sh_enter != NULL)
+		h->sh_enter(h->sh_arg);
+}
 
-#define SV_MAXDEPTH	4096
+static void
+hk_leave(const struct vibefs_subvol_hooks *h)
+{
+	if (h != NULL && h->sh_leave != NULL)
+		h->sh_leave(h->sh_arg);
+}
+
+/*
+ * One step of emptying the tree below root. The walk is at the directory
+ * *curp: its first entry is a file, which goes; or a directory that is
+ * empty, which goes; or a directory with something in it, where the walk
+ * goes down. A directory with nothing left sends the walk up through the
+ * parent number of its inode: there is no stack, so no limit to the depth.
+ * *done is set when root has nothing left. root is held by the caller;
+ * every other directory the walk is at is held by *curp.
+ */
+static int
+empty_step(struct vibefs_ictx *ix, struct vibefs_ic *root,
+    struct vibefs_ic **curp, struct firstent *fe, struct firstent *ce,
+    int *done)
+{
+	struct vibefs_ic *cur = *curp, *child, *up;
+	struct vibefs_iattr ia;
+	int error, eof = 0;
+
+	memset(fe, 0, sizeof(*fe));
+	error = vibefs_dir_read(cur, 0, first_fn, fe, &eof);
+	if (error != 0 && !(error == 1 && fe->found))
+		return error;
+	if (!fe->found) {
+		if (cur == root) {
+			*done = 1;
+			return 0;
+		}
+		vibefs_ic_getattr(cur, &ia);
+		if (ia.ia_parent == vibefs_ic_ino(cur))
+			return EIO;
+		error = vibefs_ic_get(ix, ia.ia_parent, &up);
+		if (error != 0)
+			return error;
+		(void)vibefs_ic_put(cur);
+		if (up == root) {
+			(void)vibefs_ic_put(up);
+			*curp = root;
+		} else {
+			*curp = up;
+		}
+		return 0;
+	}
+	if (fe->type != VIBEFS_DT_DIR)
+		return vibefs_dir_unlink(cur, fe->name, fe->namelen);
+	error = vibefs_dir_lookup(cur, fe->name, fe->namelen, &child);
+	if (error != 0)
+		return error;
+	memset(ce, 0, sizeof(*ce));
+	eof = 0;
+	error = vibefs_dir_read(child, 0, first_fn, ce, &eof);
+	if (error != 0 && !(error == 1 && ce->found)) {
+		(void)vibefs_ic_put(child);
+		return error;
+	}
+	if (!ce->found) {
+		/* An empty directory: it goes. */
+		(void)vibefs_ic_put(child);
+		return vibefs_dir_rmdir(cur, fe->name, fe->namelen);
+	}
+	/* Down. */
+	if (cur != root)
+		(void)vibefs_ic_put(cur);
+	*curp = child;
+	return 0;
+}
 
 /* Takes everything out of the tree below root, but not root. */
 static int
-empty_tree(struct vibefs_ic *root)
+empty_tree(struct vibefs_ictx *ix, struct vibefs_ic *root,
+    const struct vibefs_subvol_hooks *h)
 {
-	struct sframe *st;
-	struct firstent *fe;
-	struct vibefs_ic *child;
-	size_t cap = 16, sp = 0, i;
-	int error = 0, eof;
+	struct firstent *fe, *ce;
+	struct vibefs_ic *cur = root;
+	int error = 0, done = 0;
 
-	st = vibefs_os_alloc(cap * sizeof(*st));
 	fe = vibefs_os_alloc(sizeof(*fe));
-	if (st == NULL || fe == NULL) {
-		if (st != NULL)
-			vibefs_os_free(st, cap * sizeof(*st));
+	ce = vibefs_os_alloc(sizeof(*ce));
+	if (fe == NULL || ce == NULL) {
 		if (fe != NULL)
 			vibefs_os_free(fe, sizeof(*fe));
+		if (ce != NULL)
+			vibefs_os_free(ce, sizeof(*ce));
 		return ENOMEM;
 	}
-	vibefs_ic_ref(root);
-	st[0].dir = root;
-	st[0].namelen = 0;
-	for (;;) {
-		struct sframe *top = &st[sp];
-
-		memset(fe, 0, sizeof(*fe));
-		eof = 0;
-		error = vibefs_dir_read(top->dir, 0, first_fn, fe, &eof);
-		if (error != 0 && !(error == 1 && fe->found))
-			break;
-		error = 0;
-		if (!fe->found) {
-			if (sp == 0)
-				break;
-			/* Empty: it goes, and the one above goes on. */
-			error = vibefs_dir_rmdir(st[sp - 1].dir, top->name,
-			    top->namelen);
-			(void)vibefs_ic_put(top->dir);
-			sp--;
-			if (error != 0)
-				break;
-			continue;
-		}
-		if (fe->type == VIBEFS_DT_DIR) {
-			if (sp + 1 >= SV_MAXDEPTH) {
-				error = ENAMETOOLONG;
-				break;
-			}
-			error = vibefs_dir_lookup(top->dir, fe->name,
-			    fe->namelen, &child);
-			if (error != 0)
-				break;
-			if (sp + 1 == cap) {
-				struct sframe *nst;
-
-				nst = vibefs_os_alloc(cap * 2 * sizeof(*st));
-				if (nst == NULL) {
-					(void)vibefs_ic_put(child);
-					error = ENOMEM;
-					break;
-				}
-				memcpy(nst, st, (sp + 1) * sizeof(*st));
-				vibefs_os_free(st, cap * sizeof(*st));
-				st = nst;
-				cap *= 2;
-				top = &st[sp];
-			}
-			sp++;
-			st[sp].dir = child;
-			st[sp].namelen = fe->namelen;
-			memcpy(st[sp].name, fe->name, fe->namelen);
-			st[sp].name[fe->namelen] = '\0';
-		} else {
-			error = vibefs_dir_unlink(top->dir, fe->name,
-			    fe->namelen);
-			if (error != 0)
-				break;
-		}
+	/* One transaction for each step: the tree can be of any size. */
+	while (!done && error == 0) {
+		hk_enter(h);
+		error = empty_step(ix, root, &cur, fe, ce, &done);
+		hk_leave(h);
 	}
-	for (i = 0; i <= sp; i++)
-		(void)vibefs_ic_put(st[i].dir);
-	vibefs_os_free(st, cap * sizeof(*st));
+	if (cur != root)
+		(void)vibefs_ic_put(cur);
 	vibefs_os_free(fe, sizeof(*fe));
+	vibefs_os_free(ce, sizeof(*ce));
 	return error;
+}
+
+/*
+ * The inode that a record names as its root is the root of that subvolume:
+ * a directory of it, whose parent is itself. Anything else (a record that a
+ * flaw of the disk points at the wrong inode) is not emptied.
+ */
+static int
+is_root_of(struct vibefs_ic *ic, const struct vibefs_subvol_info *si)
+{
+	struct vibefs_iattr ia;
+
+	vibefs_ic_getattr(ic, &ia);
+	return (ia.ia_mode & 0170000) == 0040000 && ia.ia_subvol == si->si_id &&
+	    ia.ia_parent == si->si_root;
 }
 
 /* Everything of a subvolume that is "deleting": its tree, root and record. */
 static int
-purge_one(struct vibefs_ictx *ix, const struct vibefs_subvol_info *si)
+purge_one(struct vibefs_ictx *ix, const struct vibefs_subvol_info *si,
+    const struct vibefs_subvol_hooks *h)
 {
 	struct vibefs_ic *root;
 	struct vibefs_iattr ia;
-	int error;
+	int error, ok;
 
+	hk_enter(h);
 	error = vibefs_ic_get(ix, si->si_root, &root);
-	if (error == 0) {
-		error = empty_tree(root);
+	ok = error == 0 && is_root_of(root, si);
+	hk_leave(h);
+	if (error == 0 && !ok) {
+		(void)vibefs_ic_put(root);
+		vibefs_os_log(VIBEFS_LOG_WARN, "subvolume %u: inode %llu is "
+		    "not its root; the record goes, the inode stays",
+		    (unsigned)si->si_id, (unsigned long long)si->si_root);
+	} else if (error == 0) {
+		error = empty_tree(ix, root, h);
 		if (error == 0) {
 			memset(&ia, 0, sizeof(ia));
+			hk_enter(h);
 			error = vibefs_ic_setattr(root, VIBEFS_IA_NLINK, &ia);
+			hk_leave(h);
 		}
 		(void)vibefs_ic_put(root);
 		if (error != 0)
@@ -561,11 +604,15 @@ purge_one(struct vibefs_ictx *ix, const struct vibefs_subvol_info *si)
 		return error;
 	}
 	/* A root that is gone already (a crash after it) is all right. */
-	return sv_record_change(ix, si->si_id, 0, 1);
+	hk_enter(h);
+	error = sv_record_change(ix, si->si_id, 0, 1);
+	hk_leave(h);
+	return error;
 }
 
 int
-vibefs_subvol_purge(struct vibefs_ictx *ix)
+vibefs_subvol_purge_h(struct vibefs_ictx *ix,
+    const struct vibefs_subvol_hooks *h)
 {
 	struct svsnap s;
 	size_t i;
@@ -573,12 +620,14 @@ vibefs_subvol_purge(struct vibefs_ictx *ix)
 
 	if (ix->ix_alloc == NULL)
 		return 0;
+	hk_enter(h);
 	e = snapshot(ix, &s);
+	hk_leave(h);
 	if (e != 0)
 		return e;
 	for (i = 0; i < s.n; i++)
 		if (s.a[i].si_state == VIBEFS_SUBVOL_DELETING) {
-			e = purge_one(ix, &s.a[i]);
+			e = purge_one(ix, &s.a[i], h);
 			if (e != 0 && error == 0)
 				error = e;
 		}
@@ -587,7 +636,14 @@ vibefs_subvol_purge(struct vibefs_ictx *ix)
 }
 
 int
-vibefs_subvol_delete(struct vibefs_ictx *ix, uint32_t id)
+vibefs_subvol_purge(struct vibefs_ictx *ix)
+{
+	return vibefs_subvol_purge_h(ix, NULL);
+}
+
+int
+vibefs_subvol_delete_h(struct vibefs_ictx *ix, uint32_t id,
+    const struct vibefs_subvol_hooks *h)
 {
 	struct svsnap s;
 	size_t i;
@@ -598,7 +654,9 @@ vibefs_subvol_delete(struct vibefs_ictx *ix, uint32_t id)
 		return EROFS;
 	if (id == VIBEFS_SUBVOL_ROOT_ID)
 		return EINVAL;
+	hk_enter(h);
 	error = snapshot(ix, &s);
+	hk_leave(h);
 	if (error != 0)
 		return error;
 	for (i = 0; i < s.n; i++)
@@ -610,11 +668,19 @@ vibefs_subvol_delete(struct vibefs_ictx *ix, uint32_t id)
 	if (!found)
 		return ENOENT;
 	if (si.si_state == VIBEFS_SUBVOL_ACTIVE) {
+		hk_enter(h);
 		error = sv_record_change(ix, id, VIBEFS_SUBVOL_DELETING, 0);
+		hk_leave(h);
 		if (error != 0)
 			return error;
 	}
-	return purge_one(ix, &si);
+	return purge_one(ix, &si, h);
+}
+
+int
+vibefs_subvol_delete(struct vibefs_ictx *ix, uint32_t id)
+{
+	return vibefs_subvol_delete_h(ix, id, NULL);
 }
 
 int

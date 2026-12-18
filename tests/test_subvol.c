@@ -283,6 +283,31 @@ test_all(const char *tag, uint64_t jblocks)
 	CHECK(vibefs_vfs_subvol_create(V, "alpha", &id) == 0 && id == 3);
 	vumount();
 
+	/* A chain of directories deeper than any fixed limit of the walk. */
+	CHECK(vmount(0) == 0);
+	CHECK(vibefs_vfs_subvol_create(V, "deep", &id) == 0);
+	vumount();
+	CHECK(vmount(id) == 0);
+	{
+		struct vibefs_ic *t = NULL, *c = NULL;
+		int i;
+
+		CHECK(vibefs_vfs_root(V, &t) == 0);
+		for (i = 0; i < 5000; i++) {
+			CHECK(vibefs_vfs_mkdir(V, &ROOT, t, "d", 1, 0755, &c) == 0);
+			CHECK(vibefs_vfs_put(V, t) == 0);
+			t = c;
+		}
+		CHECK(vibefs_vfs_put(V, t) == 0);
+	}
+	CHECK(vibefs_vfs_sync(V) == 0);
+	vumount();
+	CHECK(vmount(0) == 0);
+	CHECK(vibefs_vfs_subvol_delete(V, id) == 0);
+	CHECK(vibefs_vfs_sync(V) == 0);
+	vumount();
+	CHECK(problems() == 0);
+
 	/* A removal that a stop interrupted: marked, tree still there. */
 	CHECK(vmount(3) == 0);
 	populate(3, 10);

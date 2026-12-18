@@ -414,6 +414,31 @@ ok umount "$MNT"
 vnd_detach_all
 modwait kmem || fail "the core kept $(cnt kmem) bytes after the control tests"
 rm -f "$IMG" "$T.b" "$T.blob" "$T.blob2" "$T.blob3"
+
+# A grow after a removal: the table keeps the place of the disk that left,
+# and a third disk goes in all the same.
+ok "$B/newfs_vibefs" -n kctl2 -M -r 256m -c 160m "$IMG"
+ok dd if=/dev/zero of="$T.b" bs=1m count=1 seek=699
+ok dd if=/dev/zero of="$T.c" bs=1m count=1 seek=699
+deva=$(vnd_attach "$IMG") || fail "vnd"
+devb=$(vnd_attach "$T.b") || fail "vnd"
+devc=$(vnd_attach "$T.c") || fail "vnd"
+ok "$MV" "$deva" "$MNT"
+ok dd if=/dev/urandom of="$MNT/blob" bs=1m count=20
+ok cp "$MNT/blob" "$T.blob"
+ok sync
+ok "$B/vibefsctl" grow -a "$devb" "$MNT"
+ok "$B/vibefsctl" remove "$MNT" "$deva"
+ok "$B/vibefsctl" grow -a "$devc" "$MNT"
+ok cmp "$MNT/blob" "$T.blob"
+ok dd if=/dev/urandom of="$MNT/blob2" bs=1m count=30
+ok cp "$MNT/blob2" "$T.blob2"
+ok sync
+ok cmp "$MNT/blob2" "$T.blob2"
+ok umount "$MNT"
+vnd_detach_all
+modwait kmem || fail "the core kept $(cnt kmem) bytes after the grow that followed a removal"
+rm -f "$IMG" "$T.b" "$T.c" "$T.blob" "$T.blob2"
 echo "  the control channel of the module (grow, remove, subvolumes) passed"
 
 # The operations of test_rump_vibefs.sh, on the native mount.

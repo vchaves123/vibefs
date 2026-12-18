@@ -468,7 +468,13 @@ region_load(struct vibefs_alloc *a, struct areg *g, uint32_t r)
 	uint32_t idx, i, end, nfree = 0, run = 0, best = 0, ifree = 0, n;
 	int error;
 
-	if (g->r_bad || !g->r_active)
+	/*
+	 * A region that takes no new blocks (being emptied: removal of its
+	 * disk) still takes the ones that come back, once it is loaded: the
+	 * frees of the commit before, and of the operations that go on.
+	 * Allocating in it is refused by the callers that allocate.
+	 */
+	if (g->r_bad || (!g->r_active && !g->r_loaded))
 		return ENOSPC;
 	if (g->r_loaded) {
 		if (g->r_hdrdirty)
@@ -841,6 +847,8 @@ region_alloc(struct vibefs_alloc *a, struct areg *g, uint32_t r,
 	error = region_load(a, g, r);
 	if (error != 0)
 		return error;
+	if (!g->r_active)
+		return ENOSPC;
 	if (g->r_free < min)
 		return ENOSPC;
 	memset(&s, 0, sizeof(s));
@@ -1540,6 +1548,10 @@ inode_in(struct vibefs_alloc *a, uint32_t r, uint32_t nearb,
 	error = region_load(a, g, r);
 	if (error != 0)
 		goto out;
+	if (!g->r_active) {
+		error = ENOSPC;
+		goto out;
+	}
 	ig_tree(a, r, &s, &t);
 	tree = 1;
 	if (g->r_ifree == 0) {
@@ -2307,6 +2319,10 @@ vibefs_alloc_region_state(struct vibefs_alloc *a, uint32_t r, int state)
 		return ENOENT;
 	vibefs_mutex_lock(&a->a_sum_lock);
 	vibefs_mutex_lock(&g->r_lock);
+	/* Loaded before it closes: the frees that come later need it. */
+	if (state != VIBEFS_REGION_ACTIVE && state != VIBEFS_REGION_RETIRED &&
+	    g->r_active && !g->r_loaded)
+		(void)region_load(a, g, r);
 	g->r_active = state == VIBEFS_REGION_ACTIVE && g->r_size != 0 &&
 	    !g->r_bad;
 	if (state == VIBEFS_REGION_RETIRED) {

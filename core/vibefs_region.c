@@ -166,11 +166,19 @@ vibefs_region_img_write(const struct vibefs_region_img *ri,
 {
 	int error;
 
-	error = vibefs_dev_write(dev, off, ri->ri_hdr, sizeof(*ri->ri_hdr));
+	/*
+	 * The bitmap first, the header (which says what the bitmap holds)
+	 * after it, with the first on the disk before: a stop in between
+	 * leaves a header that is older than the bitmap, which the next mount
+	 * corrects from the bitmap, and not the other way round.
+	 */
+	error = vibefs_dev_write(dev, off + VIBEFS_META_SIZE, ri->ri_bm,
+	    (size_t)ri->ri_nbm * sizeof(*ri->ri_bm));
+	if (error == 0)
+		error = vibefs_dev_flush(dev);
 	if (error != 0)
 		return error;
-	return vibefs_dev_write(dev, off + VIBEFS_META_SIZE, ri->ri_bm,
-	    (size_t)ri->ri_nbm * sizeof(*ri->ri_bm));
+	return vibefs_dev_write(dev, off, ri->ri_hdr, sizeof(*ri->ri_hdr));
 }
 
 /* Checks a region read from disk; VIBEFS_CHK_* */
