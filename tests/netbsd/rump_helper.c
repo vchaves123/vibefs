@@ -308,6 +308,43 @@ cmd_fill(const char *path)
 	return 0;
 }
 
+/*
+ * A file filled until the disk says no, on a native mount: a write that
+ * cannot take all the bytes must fail with ENOSPC, not return a short count
+ * (cp(1) and others read a short write as an error and print a stale errno).
+ */
+static int
+cmd_fillstrict(const char *path)
+{
+	static unsigned char buf[1 << 20];
+	uint64_t total = 0;
+	ssize_t r;
+	int fd;
+
+	fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+	if (fd < 0)
+		die("open %s: %s", path, strerror(errno));
+	memset(buf, 'f', sizeof(buf));
+	for (;;) {
+		r = write(fd, buf, sizeof(buf));
+		if (r < 0)
+			break;
+		if ((size_t)r != sizeof(buf))
+			die("a write of %zu bytes returned %zd at the end of "
+			    "the disk: it must fail with ENOSPC", sizeof(buf), r);
+		total += (uint64_t)r;
+		if (total > ((uint64_t)1 << 40))
+			die("wrote a terabyte on a small file system");
+	}
+	if (errno != ENOSPC)
+		die("the write that failed gave errno %d (%s)", errno,
+		    strerror(errno));
+	if (total < (uint64_t)8 << 20)
+		die("only %ju bytes before ENOSPC", (uintmax_t)total);
+	(void)close(fd);
+	return 0;
+}
+
 /* Sizes and offsets near 2^63: nothing may overflow or hang. */
 static int
 cmd_bigoff(const char *path)
@@ -578,6 +615,7 @@ main(int argc, char *argv[])
 		{ "dirty", cmd_dirty },
 		{ "dirtycheck", cmd_dirtycheck },
 		{ "fill", cmd_fill },
+		{ "fillstrict", cmd_fillstrict },
 		{ "bigoff", cmd_bigoff },
 		{ "fh", cmd_fh },
 		{ "mapro", cmd_mapro },
