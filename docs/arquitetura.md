@@ -543,7 +543,7 @@ Caso típico de storage externo: a LUN passa de 10 TB para 15 TB com o sistema d
 1. Ampliar a LUN no storage, e o sistema operacional reconhecer o tamanho novo do disco (rescan no Linux; no NetBSD 11, a conferir). Uma imagem em arquivo cresce com `truncate`.
 2. Rodar `vibefsctl grow /mnt` (ou com os discos, desmontado), **sem** `-a`: ele relê o tamanho de cada disco membro (`d_refresh` da camada de dispositivos; o tamanho nunca diminui) e, para os que cresceram:
    1. move a cópia de reserva do GPT para o novo fim do disco e aumenta a entrada da partição, e zera a cópia de reserva velha;
-   2. estende a última região do disco, se ela era menor que as outras (esta versão não estende região; só acrescenta regiões no espaço novo; o resto fica para a fase 2);
+   2. estende a última região do disco, se ela era menor que as outras (fase 2): o mapa de regiões ganha o tamanho novo e o alocador solta os bits do trecho novo e atualiza o cabeçalho; uma parada entre as duas coisas é terminada na próxima montagem (`from_header` marca a região, `vibefs_alloc_create` a carrega);
    3. cria as regiões novas, gravando só cabeçalho e mapa de bits de cada uma (cerca de 40 KiB por região; 5 TB com regiões de 1 GiB são uns 200 MB de escrita), sem zerar a área de dados;
    4. atualiza mapa de regiões, tabela de dispositivos e lista de membros nos rótulos de todos os discos, na ordem acima;
    5. grava o rótulo de reserva no novo fim da partição, para que uma varredura nunca encontre um rótulo velho.
@@ -553,7 +553,7 @@ A segurança vem da ordem das escritas, na seção acima. Uma queda no meio deix
 
 ### O que o `vibefsctl` da fase 1 não faz
 
-Ficam para depois, registrados aqui para não se perder: acrescentar ou retirar disco de um sistema de arquivos em cluster; remover ou diminuir disco (fase 2, a seção seguinte); subvolumes; `freeze` e `thaw` (fase 2); `--single-node` do `recreate` e tudo do cluster (fase 3); estender a última região de um disco que cresceu (só se acrescentam regiões no espaço novo); avisar o kernel do tamanho novo da partição (`BLKPG`); o canal de controle do NetBSD (ioctl no ponto de montagem); `scan` automático de discos fora do Linux.
+Ficam para depois, registrados aqui para não se perder: acrescentar ou retirar disco de um sistema de arquivos em cluster; remover ou diminuir disco (fase 2, a seção seguinte); subvolumes; `freeze` e `thaw` (fase 2); `--single-node` do `recreate` e tudo do cluster (fase 3); avisar o kernel do tamanho novo da partição (`BLKPG`); o canal de controle do NetBSD (ioctl no ponto de montagem); `scan` automático de discos fora do Linux.
 
 ### Diminuir ou remover um disco (montado)
 
