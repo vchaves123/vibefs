@@ -1688,6 +1688,17 @@ test_space(void)
 	CHECK(s1.vs_bfree < s0.vs_bfree / 10);
 	/* The reserve is left: free to the file system, not available to data. */
 	CHECK(s1.vs_bavail == 0 && s1.vs_bfree > 0);
+	{
+		struct vibefs_vusage us;
+		unsigned k;
+
+		/* Usage says the same as df: nothing available, on every disk. */
+		CHECK(vibefs_mount_usage(vibefs_vfs_mount_of(V), &us) == 0);
+		CHECK(us.u_avail == 0 && us.u_free == s1.vs_bfree &&
+		    us.u_total == s1.vs_blocks);
+		for (k = 0; k < us.u_ndisks; k++)
+			CHECK(us.u_disk[k].ud_avail == 0);
+	}
 	/* Everything that needs a block says ENOSPC; nothing else. */
 	for (i = 0; i < 3000; i++) {
 		char name[16];

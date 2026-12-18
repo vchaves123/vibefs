@@ -1667,3 +1667,134 @@ vibefs_vfs_statvfs(struct vibefs_vfs *v, struct vibefs_vstat *s)
 	op_statvfs(v, s);
 	gate_leave(v);
 }
+
+/*
+ * From u_total, u_free and the total and free of each disk (ud_total,
+ * ud_free), and the reserve: u_avail, and the available blocks of each
+ * disk, with the reserve taken in proportion to what each has free, so
+ * that the disks add up to u_avail.
+ */
+void
+vibefs_usage_split(struct vibefs_vusage *u, uint64_t reserve)
+{
+	uint64_t sumfree = 0, rem, left, take;
+	uint32_t d;
+
+	if (u->u_free > u->u_total)
+		u->u_free = u->u_total;
+	u->u_avail = u->u_free > reserve ? u->u_free - reserve : 0;
+	for (d = 0; d < u->u_ndisks; d++) {
+		if (u->u_disk[d].ud_free > u->u_disk[d].ud_total)
+			u->u_disk[d].ud_free = u->u_disk[d].ud_total;
+		sumfree += u->u_disk[d].ud_free;
+	}
+	rem = sumfree > u->u_avail ? sumfree - u->u_avail : 0;
+	left = rem;
+	for (d = 0; d < u->u_ndisks && sumfree > 0; d++) {
+		/* rem is the reserve, 2^18 blocks at most, unless all goes. */
+		take = rem >= sumfree ? u->u_disk[d].ud_free :
+		    rem * u->u_disk[d].ud_free / sumfree;
+		u->u_disk[d].ud_avail = u->u_disk[d].ud_free - take;
+		left -= take > left ? left : take;
+	}
+	for (d = 0; d < u->u_ndisks && left > 0; d++) {
+		take = u->u_disk[d].ud_avail < left ? u->u_disk[d].ud_avail :
+		    left;
+		u->u_disk[d].ud_avail -= take;
+		left -= take;
+	}
+}
+
+/*
+ * Space by disk (vibefsctl usage). Runs with the grow lock, which a
+ * remount and a grow also hold while they change the allocator, the
+ * mode and the tables of disks and regions, so all of those are steady
+ * here. The totals are those of op_statvfs, computed the same way, so
+ * that usage and df agree; the lines of the disks come from the regions.
+ */
+int
+vibefs_mount_usage(struct vibefs_mount *m, struct vibefs_vusage *u)
+{
+	struct vibefs_fs *fs = m->mnt_fs;
+	struct vibefs_alloc_stats st;
+	struct vibefs_region_hdr *rh = NULL;
+	uint64_t *freev;
+	uint32_t *rdev, *rsize;
+	uint8_t *rstate;
+	uint64_t total = 0, fb = 0, reserve = 0;
+	uint32_t nreg, nd, r, d;
+	int error = 0;
+
+	memset(u, 0, sizeof(*u));
+	vibefs_mutex_lock(&m->mnt_grow_lock);
+	nreg = fs->fs_nregions;
+	nd = fs->fs_ndisks;
+	if (nd > VIBEFS_VUSAGE_DISKS) {
+		error = EFBIG;
+		goto out;
+	}
+	freev = vibefs_os_alloc((size_t)(nreg + 1) * (sizeof(*freev) +
+	    2 * sizeof(*rdev) + 1));
+	if (freev == NULL) {
+		error = ENOMEM;
+		goto out;
+	}
+	rdev = (uint32_t *)(void *)(freev + nreg + 1);
+	rsize = rdev + nreg + 1;
+	rstate = (uint8_t *)(rsize + nreg + 1);
+	vibefs_rwlock_rdlock(&fs->fs_topo);
+	for (d = 0; d < nd; d++) {
+		const struct vibefs_dev *dev = fs->fs_disks[d].fd_dev;
+
+		snprintf(u->u_disk[d].ud_name, sizeof(u->u_disk[d].ud_name),
+		    "%s", dev != NULL ? dev->dv_name : "(missing)");
+	}
+	for (r = 0; r < nreg; r++) {
+		rdev[r] = vibefs_le32_get(&fs->fs_rmap[r].rm_dev);
+		rsize[r] = vibefs_le32_get(&fs->fs_rmap[r].rm_size);
+		rstate[r] = fs->fs_rmap[r].rm_state;
+	}
+	vibefs_rwlock_unlock(&fs->fs_topo);
+	u->u_ndisks = nd;
+	for (r = 0; r < nreg; r++) {
+		if (rstate[r] != VIBEFS_REGION_ACTIVE || rdev[r] >= nd)
+			continue;
+		u->u_disk[rdev[r]].ud_regions++;
+		u->u_disk[rdev[r]].ud_total += rsize[r];
+		total += rsize[r];
+	}
+	if (m->mnt_alloc != NULL) {
+		vibefs_alloc_region_free(m->mnt_alloc, nreg, freev);
+		vibefs_alloc_get_stats(m->mnt_alloc, &st);
+		fb = st.as_free_blocks;
+		fb = st.as_pending > UINT64_MAX - fb ? UINT64_MAX :
+		    fb + st.as_pending;
+		reserve = st.as_reserve;
+	} else {
+		memset(freev, 0, (size_t)nreg * sizeof(*freev));
+		rh = vibefs_os_alloc(sizeof(*rh));
+		for (r = 0; rh != NULL && r < nreg; r++) {
+			if (rstate[r] != VIBEFS_REGION_ACTIVE ||
+			    vibefs_cache_read(m->mnt_cache, vibefs_baddr(r, 0),
+			    VIBEFS_MAGIC_REGION, rh) != 0)
+				continue;
+			freev[r] = vibefs_le32_get(&rh->rh_free_blocks);
+			fb += freev[r];
+		}
+		if (rh != NULL)
+			vibefs_os_free(rh, sizeof(*rh));
+	}
+	if (fb > total)
+		fb = total;
+	u->u_total = total;
+	u->u_free = fb;
+	for (r = 0; r < nreg; r++)
+		if (rstate[r] == VIBEFS_REGION_ACTIVE && rdev[r] < nd)
+			u->u_disk[rdev[r]].ud_free += freev[r];
+	vibefs_usage_split(u, reserve);
+	vibefs_os_free(freev, (size_t)(nreg + 1) * (sizeof(*freev) +
+	    2 * sizeof(*rdev) + 1));
+out:
+	vibefs_mutex_unlock(&m->mnt_grow_lock);
+	return error;
+}

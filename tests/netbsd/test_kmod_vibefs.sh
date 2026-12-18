@@ -303,10 +303,26 @@ ok "$B/vibefsdebug" "$IMG" check
 # system that is left checks clean.
 ok "$B/newfs_vibefs" -n fullk -M -c 24m "$T.full"
 dev=$(vnd_attach "$T.full") || fail "vnd"
+# vibefsctl usage asks the kernel (vfs.vibefs.usage): it says what df says,
+# and 0 on a full disk (the reserve is never counted as available).
+usage_avail_kib() {
+	"$B/vibefsctl" usage -p "$MNT" | awk '$1 == "total" { print int($4 / 1024) }'
+}
+df_avail_kib() {
+	df -k "$MNT" | awk 'NR == 2 { print $4 }'
+}
 ok "$MV" "$dev" "$MNT"
+out "$(df_avail_kib)" usage_avail_kib
+[ "$(df_avail_kib)" -gt 1000 ] || fail "a new file system has no space: $(df_avail_kib)"
 ok "$T.hlp" fillstrict "$MNT/fill"
+out 0 df_avail_kib
+out 0 usage_avail_kib
+ok "$B/vibefsctl" usage "$MNT"
 # Removing the file of a full disk works: the reserve is for the new tree.
 ok rm -f "$MNT/fill"
+ok sync
+out "$(df_avail_kib)" usage_avail_kib
+[ "$(df_avail_kib)" -gt 0 ] || fail "nothing available after the removal"
 ok dd if=/dev/zero of="$T.big" bs=1m count=40
 n=$((n + 1))
 if cp "$T.big" "$MNT/big" >"$T.out" 2>&1; then

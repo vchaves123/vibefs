@@ -1571,6 +1571,24 @@ test_statvfs(void)
 	CHECK(s0.vs_ffree == st.as_free_inodes + (s0.vs_bfree /
 	    VIBEFS_INODE_GROUP_BLOCKS) * VIBEFS_INODE_GROUP);
 	CHECK(s0.vs_ffree > st.as_free_inodes + 1000);
+	/* Usage by disk says what df says, and the disks add up to it. */
+	{
+		struct vibefs_vusage us;
+		uint64_t t = 0, fr = 0, av = 0;
+		unsigned k;
+
+		CHECK(vibefs_mount_usage(vibefs_vfs_mount_of(V), &us) == 0);
+		CHECK(us.u_total == s0.vs_blocks && us.u_free == s0.vs_bfree &&
+		    us.u_avail == s0.vs_bavail && us.u_ndisks >= 1);
+		for (k = 0; k < us.u_ndisks; k++) {
+			t += us.u_disk[k].ud_total;
+			fr += us.u_disk[k].ud_free;
+			av += us.u_disk[k].ud_avail;
+			CHECK(us.u_disk[k].ud_name[0] != 0 &&
+			    us.u_disk[k].ud_avail <= us.u_disk[k].ud_free);
+		}
+		CHECK(t == us.u_total && fr == us.u_free && av == us.u_avail);
+	}
 	/* Free space is never more than the space. */
 	{
 		struct vibefs_fs *fs = vibefs_vfs_mount_of(V)->mnt_fs;
