@@ -193,6 +193,11 @@ has "^disk	0	"
 has "^disk	1	"
 has "^total	"
 rc 1 $CTL usage "$T.a"
+# A file system of one disk: that disk is enough (its label lists the members).
+$NEWFS -n solo -c 64m "$T.s" >/dev/null 2>&1 || fail "newfs solo"
+rc 0 $CTL usage "$T.s"
+has '^total '
+rm -f "$T.s"
 rc 2 $CTL usage
 rc 1 $CTL usage "$T.missing"
 [ "$s1" = "$(sums "$T.a" "$T.b")" ] || fail "usage wrote"

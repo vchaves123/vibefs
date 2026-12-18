@@ -123,9 +123,10 @@ help(void)
 	    "    daemon of the mount; -s names its control socket), so the numbers\n"
 	    "    are the ones of df: the total at the foot is what df shows, and a\n"
 	    "    full disk is 0 available (the reserve that only a removal or a\n"
-	    "    repair may use is not counted). Unmounted (name every disk of it):\n"
-	    "    read from the headers of the regions, with the same reserve taken\n"
-	    "    off. Writes nothing. -p: tab separated (disk, index, name,\n"
+	    "    repair may use is not counted). Unmounted (name the disks, or just\n"
+	    "    one of them: its label lists the others, which are looked for on the\n"
+	    "    disks of the machine): read from the headers of the regions, with\n"
+	    "    the same reserve taken off. Writes nothing. -p: tab separated (disk, index, name,\n"
 	    "    regions, bytes total, used, available, regions left out; then\n"
 	    "    total, used, available).\n\n"
 	    "recreate [-Nfp] [-n name] [-S sector] disk ...\n"
@@ -942,17 +943,46 @@ enumerate_bsd(char ***listp, unsigned *np)
  * from, then the scan of every disk of the machine for the ones of the
  * same file system. Fills names (malloc'ed) and returns how many.
  */
+/*
+ * The disks of the file system that disk first belongs to: its label names
+ * the members (by identity, not by path), so the other disks are found by
+ * the scan of the machine. A file system whose label says it has one disk
+ * (or whose members are all in first) needs no scan. what names the thing
+ * the user gave, for the messages.
+ */
 static unsigned
-disks_of_mount(const char *dir, char ***namesp)
+disks_of_first(const char *first, const char *what, char ***namesp)
 {
 	struct vibefs_dev **devs;
 	struct vibefs_scan sc;
-	char first[PATH_MAX], msg[256], **cand = NULL, **names;
+	char **cand = NULL, **names;
 	unsigned ncand = 0, n, i, set, nm = 0, nopened = 1;
 	int error;
 
-	if (mounted_from(dir, first, sizeof(first), msg, sizeof(msg)) != 0)
-		fail("%s", msg);
+	{
+		struct vibefs_dev *d0 = NULL;
+
+		error = vibefs_user_dev_open(first, VIBEFS_USER_RDONLY, 0, &d0);
+		if (error != 0)
+			fail("%s: %s", first, strerror(error));
+		error = vibefs_scan(&d0, 1, &sc);
+		if (error != 0)
+			fail("scan: %s", strerror(error));
+		if (sc.sc_disks[0].sd_err != 0 || sc.sc_disks[0].sd_set == UINT_MAX)
+			fail("%s: not a Vibe FS disk", first);
+		set = sc.sc_disks[0].sd_set;
+		if (sc.sc_sets[set].ss_present >= sc.sc_sets[set].ss_nmembers) {
+			vibefs_scan_free(&sc);
+			close_all(&d0, 1);
+			names = calloc(2, sizeof(*names));
+			if (names == NULL || (names[0] = strdup(first)) == NULL)
+				fail("out of memory");
+			*namesp = names;
+			return 1;
+		}
+		vibefs_scan_free(&sc);
+		close_all(&d0, 1);
+	}
 #ifdef __linux__
 	enumerate(&cand, &ncand);
 #else
@@ -985,7 +1015,7 @@ disks_of_mount(const char *dir, char ***namesp)
 		if (sc.sc_disks[i].sd_err == 0 && sc.sc_disks[i].sd_set == set)
 			names[nm++] = names[i];
 	if (sc.sc_sets[set].ss_present < sc.sc_sets[set].ss_nmembers)
-		fail("%s: %u of %u disks found; name the disks", dir,
+		fail("%s: %u of %u disks found; name the disks", what,
 		    (unsigned)sc.sc_sets[set].ss_present,
 		    (unsigned)sc.sc_sets[set].ss_nmembers);
 	vibefs_scan_free(&sc);
@@ -994,6 +1024,17 @@ disks_of_mount(const char *dir, char ***namesp)
 	free(cand);
 	*namesp = names;
 	return nm;
+}
+
+/* The disks of the file system mounted at dir (the device it came from). */
+static unsigned
+disks_of_mount(const char *dir, char ***namesp)
+{
+	char first[PATH_MAX], msg[256];
+
+	if (mounted_from(dir, first, sizeof(first), msg, sizeof(msg)) != 0)
+		fail("%s", msg);
+	return disks_of_first(first, dir, namesp);
 }
 
 /*
@@ -1171,6 +1212,13 @@ cmd_usage(int argc, char **argv)
 		char **names;
 
 		argc = (int)disks_of_mount(argv[0], &names);
+		argv = names;
+	}
+	/* One disk of several: its label lists the members; the rest are found. */
+	else if (argc == 1) {
+		char **names;
+
+		argc = (int)disks_of_first(argv[0], argv[0], &names);
 		argv = names;
 	}
 	if ((unsigned)argc > MAX_DEVS)
