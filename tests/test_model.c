@@ -1686,6 +1686,8 @@ test_space(void)
 	CHECK(nf > 10 && nf < SP_MAXF);
 	vibefs_vfs_statvfs(V, &s1);
 	CHECK(s1.vs_bfree < s0.vs_bfree / 10);
+	/* The reserve is left: free to the file system, not available to data. */
+	CHECK(s1.vs_bavail == 0 && s1.vs_bfree > 0);
 	/* Everything that needs a block says ENOSPC; nothing else. */
 	for (i = 0; i < 3000; i++) {
 		char name[16];
@@ -1715,6 +1717,9 @@ test_space(void)
 		CHECK(e == ENOSPC && f == NULL);
 		break;
 	}
+	/* Names and inodes did not eat the reserve: a removal can still run. */
+	vibefs_vfs_statvfs(V, &s2);
+	CHECK(s2.vs_bfree + 64 >= vibefs_alloc_reserve_for(s0.vs_blocks));
 	/* The files already there are whole. */
 	for (i = 0; i < nf; i++) {
 		char name[16];

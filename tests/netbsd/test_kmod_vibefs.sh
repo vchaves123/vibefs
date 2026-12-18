@@ -305,16 +305,15 @@ ok "$B/newfs_vibefs" -n fullk -M -c 24m "$T.full"
 dev=$(vnd_attach "$T.full") || fail "vnd"
 ok "$MV" "$dev" "$MNT"
 ok "$T.hlp" fillstrict "$MNT/fill"
-# Removing the file of a full disk may say ENOSPC (the new tree is written
-# before the old one is dropped): tried, not required.
-rm -f "$MNT/fill" >/dev/null 2>&1
+# Removing the file of a full disk works: the reserve is for the new tree.
+ok rm -f "$MNT/fill"
 ok dd if=/dev/zero of="$T.big" bs=1m count=40
 n=$((n + 1))
 if cp "$T.big" "$MNT/big" >"$T.out" 2>&1; then
 	fail "a copy of 40 MiB on a disk of 24 MiB worked"
 fi
 grep -q "No space left on device" "$T.out" || fail "cp on a full disk said: $(cat "$T.out")"
-rm -f "$MNT/big" >/dev/null 2>&1
+ok rm -f "$MNT/big"
 ok umount "$MNT"
 vnd_detach_all
 modwait kmem || fail "the core kept $(cnt kmem) bytes after the full disk"

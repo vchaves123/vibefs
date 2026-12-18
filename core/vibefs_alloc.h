@@ -79,6 +79,7 @@ struct vibefs_alloc;
 struct vibefs_alloc_params {
 	uint32_t	ap_gen_batch;	/* 0: VIBEFS_ALLOC_GEN_BATCH */
 	int		ap_recount;	/* unclean: rebuild the free summary */
+	int		ap_reserve;	/* keep a reserve that file data cannot take */
 	/* Writes the labels with this inode generation counter. */
 	int		(*ap_save_gen)(void *arg, uint64_t counter);
 	void		*ap_arg;
@@ -87,6 +88,7 @@ struct vibefs_alloc_params {
 struct vibefs_alloc_stats {
 	uint64_t	as_free_blocks;	/* in active regions */
 	uint64_t	as_free_inodes;	/* in existing inode groups */
+	uint64_t	as_reserve;	/* blocks that file data cannot take */
 	uint64_t	as_pending;	/* freed blocks waiting for a sync */
 	uint64_t	as_released;	/* blocks freed by syncs, in all */
 	uint64_t	as_lost;	/* blocks that could not be freed (leaked) */
@@ -109,6 +111,16 @@ void	vibefs_alloc_destroy(struct vibefs_alloc *a);
 int	vibefs_alloc_blocks(struct vibefs_alloc *a, vibefs_baddr_t goal,
 	    uint32_t want, uint32_t min, int kind, vibefs_baddr_t *addr,
 	    uint32_t *got);
+/*
+ * The reserve (ap_reserve): file data never takes the last blocks, so
+ * that what frees space (a removal) or repairs the file system can still
+ * write its new tree on a full disk. Metadata may use it. For operations
+ * that add names or inodes: false when only the reserve is left.
+ */
+int	vibefs_alloc_room(struct vibefs_alloc *a);
+/* The reserve of a file system with that many 4 KiB blocks in regions. */
+uint64_t vibefs_alloc_reserve_for(uint64_t total_blocks);
+
 /*
  * Metadata blocks are dropped from the cache. A run that cannot have
  * been allocated (header or bitmap blocks, past the region, data not in

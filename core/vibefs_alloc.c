@@ -122,6 +122,13 @@ struct vibefs_alloc {
 	struct fresh	a_fresh[NFRESH];
 	unsigned	a_nfresh, a_freshpos;
 	uint64_t	a_fresh_epoch;
+	/*
+	 * Blocks that file data cannot take (0: none), so that removing a
+	 * file, and a repair, can still write the new tree on a full disk.
+	 * Set once at creation and again by a grow; read without a lock.
+	 */
+	int		a_reserve_on;
+	uint64_t	a_reserve;
 };
 
 /* Region r, NULL if there is no such region. */
@@ -1110,6 +1117,85 @@ in_region(struct vibefs_alloc *a, uint32_t r)
 	return g != NULL && g->r_active;
 }
 
+/*
+ * The size of the reserve: 1/256 of the active regions, between 1 MiB and
+ * 1 GiB, and never more than 1/8 of them (a small disk keeps a small
+ * reserve). Enough for the new tree of a removal or of a repair of the
+ * file system, which are written before the old one is dropped.
+ */
+uint64_t
+vibefs_alloc_reserve_for(uint64_t total_blocks)
+{
+	uint64_t r = total_blocks / 256;
+
+	if (r < 256)
+		r = 256;
+	if (r > 262144)
+		r = 262144;
+	if (r > total_blocks / 8)
+		r = total_blocks / 8;
+	return r;
+}
+
+static void
+reserve_set(struct vibefs_alloc *a)
+{
+	uint64_t total = 0;
+	uint32_t r, n = areg_count(a);
+	struct areg *g;
+
+	for (r = 0; r < n; r++) {
+		g = areg_at(a, r);
+		if (g->r_active)
+			total += g->r_size;
+	}
+	a->a_reserve = a->a_reserve_on != 0 ?
+	    vibefs_alloc_reserve_for(total) : 0;
+}
+
+/*
+ * The reserve: how many blocks file data may still take, at most need,
+ * with the reserve kept. A region whose counters are not known yet is
+ * counted as having room (the check fails open, never shut). Stops adding
+ * as soon as the answer is clear, so the common case reads one region.
+ */
+static uint64_t
+data_room(struct vibefs_alloc *a, uint64_t need)
+{
+	struct areg *g;
+	uint64_t sum = 0, goal = a->a_reserve + need;
+	uint32_t r, n = areg_count(a);
+
+	for (r = 0; r < n && sum < goal; r++) {
+		g = areg_at(a, r);
+		vibefs_mutex_lock(&g->r_lock);
+		if (g->r_active && !g->r_bad) {
+			if (!g->r_valid)
+				sum = goal;
+			else
+				sum += g->r_free;
+		}
+		vibefs_mutex_unlock(&g->r_lock);
+	}
+	return sum > a->a_reserve ? sum - a->a_reserve : 0;
+}
+
+int
+vibefs_alloc_room(struct vibefs_alloc *a)
+{
+	uint64_t pending;
+
+	if (a->a_reserve_on == 0)
+		return 1;
+	if (data_room(a, 1) > 0)
+		return 1;
+	/* Freed blocks waiting for a sync count: the next sync gives them. */
+	vibefs_mutex_lock(&a->a_pend_lock);
+	pending = a->a_pending;
+	vibefs_mutex_unlock(&a->a_pend_lock);
+	return pending > 0;
+}
+
 int
 vibefs_alloc_blocks(struct vibefs_alloc *a, vibefs_baddr_t goal,
     uint32_t want, uint32_t min, int kind, vibefs_baddr_t *addr,
@@ -1119,9 +1205,9 @@ vibefs_alloc_blocks(struct vibefs_alloc *a, vibefs_baddr_t goal,
 	uint8_t *tried = NULL;
 	uint32_t nreg = areg_count(a);
 	size_t tsize = (nreg + 7) / 8;
-	uint32_t r, start, n;
+	uint32_t r = NONE, start, n, w;
 	int error = ENOSPC, round, hard = 0;
-	uint64_t pending;
+	uint64_t pending, room;
 
 	if (min == 0 || min > want || want > a->a_fs->fs_full ||
 	    (kind != VIBEFS_ALLOC_META && kind != VIBEFS_ALLOC_DATA) ||
@@ -1140,6 +1226,18 @@ vibefs_alloc_blocks(struct vibefs_alloc *a, vibefs_baddr_t goal,
 			if (tried != NULL)
 				memset(tried, 0, tsize);
 		}
+		w = want;
+		if (kind == VIBEFS_ALLOC_DATA && a->a_reserve_on != 0) {
+			/* File data leaves the reserve alone. */
+			room = data_room(a, want);
+			if (room < want)
+				w = (uint32_t)(room / a->a_dpb * a->a_dpb);
+			if (w < min) {
+				error = ENOSPC;
+				r = NONE;
+				continue;
+			}
+		}
 		r = goal != 0 && vibefs_baddr_region(goal) < nreg &&
 		    in_region(a, vibefs_baddr_region(goal)) ?
 		    vibefs_baddr_region(goal) : best_region(a, min, 0, NULL, nreg);
@@ -1147,7 +1245,7 @@ vibefs_alloc_blocks(struct vibefs_alloc *a, vibefs_baddr_t goal,
 			g = areg_at(a, r);
 			vibefs_mutex_lock(&g->r_lock);
 			error = region_alloc(a, g, r, vibefs_baddr_region(goal)
-			    == r ? vibefs_baddr_block(goal) : 0, want, min, kind,
+			    == r ? vibefs_baddr_block(goal) : 0, w, min, kind,
 			    &start, &n);
 			vibefs_mutex_unlock(&g->r_lock);
 			if (error == 0)
@@ -1870,6 +1968,7 @@ vibefs_alloc_create(struct vibefs_fs *fs, struct vibefs_cache *c,
 	a->a_save_gen = p->ap_save_gen;
 	a->a_arg = p->ap_arg;
 	a->a_fresh_epoch = UINT64_MAX;
+	a->a_reserve_on = p->ap_reserve;
 	vibefs_mutex_init(&a->a_topo_lock);
 	vibefs_mutex_init(&a->a_sum_lock);
 	vibefs_mutex_init(&a->a_gen_lock);
@@ -1900,6 +1999,7 @@ vibefs_alloc_create(struct vibefs_fs *fs, struct vibefs_cache *c,
 		vibefs_alloc_destroy(a);
 		return error;
 	}
+	reserve_set(a);
 	vibefs_cache_set_synced(c, synced, a);
 	*ap = a;
 	return 0;
@@ -1950,6 +2050,7 @@ vibefs_alloc_get_stats(struct vibefs_alloc *a, struct vibefs_alloc_stats *s)
 		vibefs_mutex_unlock(&g->r_lock);
 	}
 	vibefs_mutex_lock(&a->a_pend_lock);
+	s->as_reserve = a->a_reserve;
 	s->as_pending = a->a_pending;
 	s->as_released = a->a_released;
 	s->as_lost = a->a_lost;
@@ -2011,6 +2112,7 @@ vibefs_alloc_grow(struct vibefs_alloc *a)
 		(void)from_header(a, g, r);
 		vibefs_mutex_unlock(&g->r_lock);
 	}
+	reserve_set(a);
 out:
 	vibefs_mutex_unlock(&a->a_sum_lock);
 	if (tab != NULL)

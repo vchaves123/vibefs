@@ -131,6 +131,19 @@ check_writable(struct vibefs_vfs *v)
 }
 
 /*
+ * ENOSPC for an operation that adds a name or an inode when only the
+ * reserve is left (see vibefs_alloc_room): what removes things must still
+ * be able to run, and it needs the reserve for its new tree.
+ */
+static int
+room_check(struct vibefs_vfs *v)
+{
+	struct vibefs_alloc *a = v->vv_mnt->mnt_alloc;
+
+	return a != NULL && !vibefs_alloc_room(a) ? ENOSPC : 0;
+}
+
+/*
  * The gate of a remount. Every operation that can reach the allocator,
  * the writer or the mode of the mount (everything that reads or writes
  * file data, names or attributes, puts a node, syncs or asks for space)
@@ -883,6 +896,9 @@ make_ng(struct vibefs_vfs *v, const struct vibefs_cred *cr,
 		return error;
 	if (da.ia_flags & IMMUTABLE)
 		return EPERM;
+	error = room_check(v);
+	if (error != 0)
+		return error;
 	if ((type == VIBEFS_S_IFCHR || type == VIBEFS_S_IFBLK) &&
 	    !cr->vc_super)
 		return EPERM;
@@ -1022,6 +1038,9 @@ op_link(struct vibefs_vfs *v, const struct vibefs_cred *cr,
 		return error;
 	if (da.ia_flags & IMMUTABLE)
 		return EPERM;
+	error = room_check(v);
+	if (error != 0)
+		return error;
 	vibefs_ic_getattr(target, &ta);
 	if (type_of(&ta) == VIBEFS_S_IFDIR ||
 	    (ta.ia_flags & (IMMUTABLE | APPENDONLY)))
@@ -1602,7 +1621,7 @@ op_statvfs(struct vibefs_vfs *v, struct vibefs_vstat *s)
 {
 	struct vibefs_fs *fs = v->vv_mnt->mnt_fs;
 	struct vibefs_alloc_stats st;
-	uint64_t total = 0, fb = 0, fi = 0, room;
+	uint64_t total = 0, fb = 0, fi = 0, room, reserve = 0;
 	uint32_t r, size;
 	uint8_t state;
 
@@ -1617,6 +1636,7 @@ op_statvfs(struct vibefs_vfs *v, struct vibefs_vstat *s)
 		fb = st.as_pending > UINT64_MAX - fb ? UINT64_MAX :
 		    fb + st.as_pending;
 		fi = st.as_free_inodes;
+		reserve = st.as_reserve;
 	} else
 		stat_from_headers(v, &fb, &fi);
 	if (fb > total)
@@ -1630,7 +1650,7 @@ op_statvfs(struct vibefs_vfs *v, struct vibefs_vstat *s)
 	s->vs_frsize = BLK;
 	s->vs_blocks = total;
 	s->vs_bfree = fb;
-	s->vs_bavail = fb;
+	s->vs_bavail = fb > reserve ? fb - reserve : 0;
 	s->vs_files = fi;
 	s->vs_ffree = fi;
 	s->vs_favail = fi;

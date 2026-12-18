@@ -520,15 +520,14 @@ ok cmp "$T.s2" "$MNT/s2"
 out second cat "$MNT/second"
 umountfs
 ok "$B/vibefsdebug" "$IMG" check
-# A small disk filled to the end: the writes fail, and the file system that
-# is left checks clean. (Removing the file of a disk that is full may say
-# ENOSPC, as it does in any file system that writes the new tree before it
-# drops the old one; it is tried, not required.)
+# A small disk filled to the end: the writes fail, removing the file still
+# works (the reserve is for the new tree), and the file system that is left
+# checks clean.
 ok "$B/newfs_vibefs" -n full -M -c 24m "$T.full"
 vmount "$T.full" >"$T.out" 2>&1 || fail "mount of the small image"
 n=$((n + 1))
 ok "$H" fill "$MNT/fill"
-rm -f "$MNT/fill" >/dev/null 2>&1
+ok rm -f "$MNT/fill"
 umountfs "$T.full"
 ok "$B/vibefsdebug" "$T.full" check
 # Groups of System V: the group of a new file is its creator's.

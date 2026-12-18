@@ -83,6 +83,7 @@ mnt_on(struct timg *t, int flags, uint64_t cache_bytes,
 	vibefs_mount_defaults(&a);
 	a.ma_flags = flags;
 	a.ma_cache_bytes = cache_bytes;
+	a.ma_no_reserve = 1;	/* the tests below count every block */
 	a.ma_writeback_ns = 3600000 * MS;
 	a.ma_host_id = host;
 	a.ma_host_name = "host-a";

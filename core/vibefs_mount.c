@@ -566,6 +566,7 @@ vibefs_mount(struct vibefs_dev *const *devs, unsigned ndevs,
 	m->mnt_rdonly = (flags & VIBEFS_MNT_RDONLY) != 0;
 	m->mnt_degraded = (flags & VIBEFS_MNT_DEGRADED) != 0;
 	m->mnt_gen_batch = a->ma_gen_batch;
+	m->mnt_no_reserve = a->ma_no_reserve;
 	m->mnt_hb_interval = a->ma_heartbeat_ns != 0 ? a->ma_heartbeat_ns :
 	    VIBEFS_HB_INTERVAL_DEF;
 	if (a->ma_host_id != NULL) {
@@ -626,6 +627,7 @@ vibefs_mount(struct vibefs_dev *const *devs, unsigned ndevs,
 		memset(&ap, 0, sizeof(ap));
 		ap.ap_gen_batch = a->ma_gen_batch;
 		ap.ap_recount = unclean;
+		ap.ap_reserve = !m->mnt_no_reserve;
 		ap.ap_save_gen = save_gen;
 		ap.ap_arg = m;
 		error = vibefs_alloc_create(m->mnt_fs, m->mnt_cache, &ap,
@@ -949,6 +951,7 @@ mount_to_rdwr(struct vibefs_mount *m, int flags, char *msg, size_t msglen)
 	memset(&ap, 0, sizeof(ap));
 	ap.ap_gen_batch = m->mnt_gen_batch;
 	ap.ap_recount = unclean;
+	ap.ap_reserve = !m->mnt_no_reserve;
 	ap.ap_save_gen = save_gen;
 	ap.ap_arg = m;
 	error = vibefs_alloc_create(m->mnt_fs, m->mnt_cache, &ap, &a);
