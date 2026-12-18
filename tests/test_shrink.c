@@ -35,11 +35,14 @@
  */
 
 #include <errno.h>
+#include <pthread.h>
+#include <unistd.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "vibefs_cache.h"
 #include "vibefs_check.h"
 #include "vibefs_ctl.h"
 #include "vibefs_dir.h"
@@ -62,7 +65,41 @@ static const struct vibefs_cred ROOT = { 0, 0, NULL, 0, 1 };
 
 static struct timg ti;
 static char msg[256];
+/* The interval of the background writer; the long one keeps it away. */
+static uint64_t wb_ms = 3600000;
 static struct vibefs_vfs *V;
+
+/*
+ * While a region is copied the writer must be kept out: the hook starts a sync
+ * of the cache (what the writer does) and the sync must not get through
+ * until the removal lets go.
+ */
+static volatile int hk_done;
+static int hk_calls;
+static pthread_t hk_thr[32];
+
+static void *
+hk_sync(void *arg)
+{
+	(void)vibefs_cache_sync(((struct vibefs_mount *)arg)->mnt_cache);
+	hk_done = 1;
+	return NULL;
+}
+
+static void
+copy_hook(struct vibefs_mount *m)
+{
+	if (hk_calls >= 32)
+		return;
+	hk_done = 0;
+	if (pthread_create(&hk_thr[hk_calls], NULL, hk_sync, m) != 0) {
+		CHECK(0);
+		return;
+	}
+	hk_calls++;
+	usleep(200 * 1000);
+	CHECK(!hk_done);	/* the sync waits for the removal */
+}
 
 static int
 vmount(struct vibefs_dev *const *devs, unsigned n)
@@ -71,7 +108,7 @@ vmount(struct vibefs_dev *const *devs, unsigned n)
 	struct vibefs_vfs_args va;
 
 	vibefs_mount_defaults(&a);
-	a.ma_writeback_ns = 3600000 * MS;
+	a.ma_writeback_ns = wb_ms * MS;
 	a.ma_host_id = host;
 	a.ma_host_name = "host-s";
 	memset(&va, 0, sizeof(va));
@@ -259,7 +296,14 @@ run(const char *tag, int ndisks, uint32_t victim, uint64_t jblocks, uint64_t mib
 	CHECK(read_set());
 
 	ra.ra_flags = 0;
+	hk_calls = 0;
+	vibefs_ctl_copy_hook = copy_hook;
 	CHECK(vibefs_mount_remove(m, &ra, &rr, msg, sizeof(msg)) == 0);
+	vibefs_ctl_copy_hook = NULL;
+	while (hk_calls > 0)
+		(void)pthread_join(hk_thr[--hk_calls], NULL);
+	/* The regions that moved each had the sync held back. */
+	CHECK(rr.rr_regions_copied == 0 || hk_done);
 	if (rr.rr_done == 0)
 		fprintf(stderr, "remove: %s\n", msg);
 	CHECK(rr.rr_done && rr.rr_wiped);
@@ -386,6 +430,17 @@ main(void)
 	run("shrink-d0j", 2, 0, 2048, 1200);
 	run("shrink-d1j", 2, 1, 2048, 1200);
 	run("shrink-3d1", 3, 1, 0, 1200);
+	/*
+	 * The writer awake the whole time (a millisecond), with the disk that
+	 * holds region 0 and the journal leaving: its commits and the copy of
+	 * the region must not meet.
+	 */
+	wb_ms = 1;
+	run("shrink-d0w", 2, 0, 0, 1200);
+	run("shrink-d0jw", 2, 0, 2048, 1200);
+	run("shrink-d0jw2", 2, 0, 2048, 1200);
+	run("shrink-d0jw3", 2, 0, 128, 1200);
+	wb_ms = 3600000;
 	test_small();
 	return TEST_DONE("test_shrink");
 }

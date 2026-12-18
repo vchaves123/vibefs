@@ -745,6 +745,18 @@ vibefs_cache_write_epoch(struct vibefs_cache *c)
 	return e;
 }
 
+void
+vibefs_cache_hold(struct vibefs_cache *c)
+{
+	vibefs_mutex_lock(&c->c_flush);
+}
+
+void
+vibefs_cache_release(struct vibefs_cache *c)
+{
+	vibefs_mutex_unlock(&c->c_flush);
+}
+
 static void
 writer(void *arg)
 {

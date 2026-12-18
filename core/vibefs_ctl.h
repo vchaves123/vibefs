@@ -222,6 +222,12 @@ int	vibefs_grow_offline(struct vibefs_dev *const *devs, unsigned ndevs,
  */
 int	vibefs_mount_has_dev(struct vibefs_mount *m, const struct vibefs_dev *dev);
 
+/*
+ * For the tests: called while a removal holds the writer out (a region is
+ * about to be copied). NULL otherwise.
+ */
+extern void (*vibefs_ctl_copy_hook)(struct vibefs_mount *m);
+
 /* The name of the device of disk d, NULL if d is not a disk that is there. */
 const char *vibefs_mount_disk_name(struct vibefs_mount *m, uint32_t d);
 
