@@ -561,7 +561,7 @@ Ficam para depois, registrados aqui para não se perder: acrescentar ou retirar 
 3. Região que ficou vazia é retirada, e o número lógico dela morre.
 4. Região que ainda tem grupos de inodes é movida inteira para uma vaga física em outro disco, e o mapa é atualizado. O número lógico continua o mesmo, então nenhum número de inode muda.
 5. Se faltar vaga, uma região sem inodes num disco que fica é esvaziada antes e cede a vaga.
-6. Se a região 0 estiver no disco que sai, ela também se move, e a nova posição é gravada nos rótulos dos discos que ficam.
+. **O disco que saiu é limpo** (decisão de 18/12/2026): depois de tirado da lista de membros nos rótulos dos que ficam, a ferramenta apaga nele os rótulos (primário e reserva) e o GPT protetor, com flush, para nenhuma ferramenta nem pessoa achar que há uma partição ou um sistema de arquivos ali. A ordem importa: primeiro os discos que ficam deixam de listá-lo, só então ele é apagado; se cair no meio, a operação continua na montagem seguinte e termina a limpeza.
 
 Cada passo é uma sequência de transações pequenas, com o progresso gravado no mapa de regiões; depois de uma queda, a operação continua. O passo 4 é o caro; o tipo de região (só metadados ou só dados), quando existir, concentra os inodes em poucas regiões e torna esse passo raro.
 
