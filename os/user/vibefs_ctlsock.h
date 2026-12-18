@@ -45,13 +45,18 @@
  * frame: a 32-bit length (big endian, at most 64 KiB) and that many bytes,
  * which are NUL-terminated fields.
  *   request:  "INFO"
- *             "GROW" flags path...   flags is a decimal VIBEFS_GROW_DRYRUN
+ *             "USAGE"                the space of each disk, as the
+ *                                    kernel counts it for df
+*             "GROW" flags path...   flags is a decimal VIBEFS_GROW_DRYRUN
  *                                    and VIBEFS_GROW_FORCE mask (the other
  *                                    bits are refused); the paths are of
  *                                    new disks, absolute, and no path asks
  *                                    to look again at the disks that are
  *                                    already members (a LUN that grew)
  *   reply:    "OK" fields...         INFO: fs_uuid name ndisks nregions
+ *                                    USAGE: total free avail ndisks, then
+ *                                    per disk name regions total free avail
+ *                                    (blocks of 4 KiB);
  *                                    rdonly; GROW: disks_added disks_grown
  *                                    regions_added blocks_added capped
  *                                    strip_moved nregions ndisks
@@ -79,6 +84,7 @@
 
 #include "vibefs_ctl.h"
 #include "vibefs_mount.h"
+#include "vibefs_vfs.h"
 
 /* Disks one daemon takes in all (a test builds with a smaller number). */
 #ifndef VIBEFS_CTL_MAXDEVS
@@ -122,6 +128,8 @@ void	vibefs_ctlsrv_destroy(struct vibefs_ctlsrv *s);
  * EPROTO: an answer that makes no sense). msg says why.
  */
 int	vibefs_ctlsock_info(const char *sockpath, struct vibefs_ctl_info *ci,
+	    char *msg, size_t msglen);
+int	vibefs_ctlsock_usage(const char *sockpath, struct vibefs_vusage *u,
 	    char *msg, size_t msglen);
 int	vibefs_ctlsock_grow(const char *sockpath, const char *const *paths,
 	    unsigned npaths, int flags, struct vibefs_grow_result *res,

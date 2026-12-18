@@ -1376,6 +1376,24 @@ t_ctlsock(void)
 	CHECK(strcmp(ci.ci_name, "test") == 0 && ci.ci_ndisks == 1 &&
 	    ci.ci_nregions == 1 && !ci.ci_rdonly);
 
+	/* The space of the disks, as the mount itself counts it. */
+	{
+		struct vibefs_vusage ua, ub;
+
+		CHECK(vibefs_ctlsock_usage(sock, &ua, msg, sizeof(msg)) == 0);
+		CHECK(vibefs_mount_usage(m, &ub) == 0);
+		CHECK(ua.u_ndisks == 1 && ua.u_ndisks == ub.u_ndisks &&
+		    ua.u_total == ub.u_total && ua.u_free == ub.u_free &&
+		    ua.u_avail == ub.u_avail && ua.u_total > 0 &&
+		    strcmp(ua.u_disk[0].ud_name, ub.u_disk[0].ud_name) == 0 &&
+		    ua.u_disk[0].ud_regions == 1 &&
+		    ua.u_disk[0].ud_total == ub.u_disk[0].ud_total &&
+		    ua.u_disk[0].ud_free == ub.u_disk[0].ud_free &&
+		    ua.u_disk[0].ud_avail == ub.u_disk[0].ud_avail);
+	}
+	CHECK(raw_call(sock, (const uint8_t *)"USAGE\0x\0", 8, rep,
+	    sizeof(rep)) > 0 && strncmp(rep, "ERR", 3) == 0);
+
 	/* Malformed requests are answered, not obeyed. */
 	CHECK(raw_call(sock, (const uint8_t *)"BOGUS", 6, rep,
 	    sizeof(rep)) > 0 && strncmp(rep, "ERR", 3) == 0);

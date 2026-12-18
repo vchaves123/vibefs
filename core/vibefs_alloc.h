@@ -118,6 +118,13 @@ int	vibefs_alloc_blocks(struct vibefs_alloc *a, vibefs_baddr_t goal,
  * that add names or inodes: false when only the reserve is left.
  */
 int	vibefs_alloc_room(struct vibefs_alloc *a);
+/*
+ * The free blocks of each region 0..nreg-1, counting what waits for the
+ * next sync (what statvfs counts, region by region). A region that is not
+ * in use, or is damaged, or whose counters are not known has 0.
+ */
+void	vibefs_alloc_region_free(struct vibefs_alloc *a, uint32_t nreg,
+	    uint64_t *freev);
 /* The reserve of a file system with that many 4 KiB blocks in regions. */
 uint64_t vibefs_alloc_reserve_for(uint64_t total_blocks);
 

@@ -529,4 +529,35 @@ struct vibefs_vstat {
 
 void	vibefs_vfs_statvfs(struct vibefs_vfs *v, struct vibefs_vstat *s);
 
+/*
+ * Space by disk, for vibefsctl usage, in blocks of 4 KiB. The totals are
+ * what statvfs says: u_total is vs_blocks, u_free is vs_bfree and u_avail
+ * is vs_bavail, so a full disk shows 0 available, and the reserve that
+ * only a removal or a repair may use is never counted as available. Each
+ * disk has its regions that are in use, their size, the free blocks (as
+ * statvfs counts them) and the available ones: the reserve is taken from
+ * the disks in proportion to what each has free, so that the disks add up
+ * to u_avail. Used is total less free (what df calls used).
+ */
+#define VIBEFS_VUSAGE_DISKS	64
+
+struct vibefs_vusage_disk {
+	char		ud_name[64];	/* as the disk was opened */
+	uint32_t	ud_regions;
+	uint64_t	ud_total, ud_free, ud_avail;
+};
+
+struct vibefs_vusage {
+	uint32_t	u_ndisks;	/* entries of u_disk in use */
+	uint64_t	u_total, u_free, u_avail;
+	struct vibefs_vusage_disk u_disk[VIBEFS_VUSAGE_DISKS];
+};
+
+/* Fills u_avail and ud_avail (see above) from the rest, and the reserve. */
+void	vibefs_usage_split(struct vibefs_vusage *u, uint64_t reserve);
+
+struct vibefs_mount;
+/* 0, EFBIG (more disks than VIBEFS_VUSAGE_DISKS), or ENOMEM. */
+int	vibefs_mount_usage(struct vibefs_mount *m, struct vibefs_vusage *u);
+
 #endif /* !VIBEFS_VFS_H */

@@ -2034,6 +2034,35 @@ vibefs_alloc_destroy(struct vibefs_alloc *a)
 }
 
 void
+vibefs_alloc_region_free(struct vibefs_alloc *a, uint32_t nreg,
+    uint64_t *freev)
+{
+	struct areg *g;
+	struct pend *p;
+	uint32_t r, n = areg_count(a);
+	size_t i;
+
+	for (r = 0; r < nreg; r++) {
+		freev[r] = 0;
+		if (r >= n)
+			continue;
+		g = areg_at(a, r);
+		vibefs_mutex_lock(&g->r_lock);
+		if (g->r_active && !g->r_bad && g->r_valid)
+			freev[r] = g->r_free;
+		vibefs_mutex_unlock(&g->r_lock);
+	}
+	vibefs_mutex_lock(&a->a_pend_lock);
+	for (i = 0; i < a->a_npend; i++) {
+		p = &a->a_pend[i];
+		r = vibefs_baddr_region(p->p_addr);
+		if (r < nreg)
+			freev[r] += p->p_n;
+	}
+	vibefs_mutex_unlock(&a->a_pend_lock);
+}
+
+void
 vibefs_alloc_get_stats(struct vibefs_alloc *a, struct vibefs_alloc_stats *s)
 {
 	struct areg *g;

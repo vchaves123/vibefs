@@ -292,7 +292,11 @@ vibefs_statvfs(struct mount *mp, struct statvfs *sbp)
 	sbp->f_blocks = s.vs_blocks;
 	sbp->f_bfree = s.vs_bfree;
 	sbp->f_bavail = s.vs_bavail;
-	sbp->f_bresvd = 0;
+	/*
+	 * The reserve for removals and repairs: df(1) takes it off the free
+	 * blocks (bfree - bresvd), so a full disk shows 0 available.
+	 */
+	sbp->f_bresvd = s.vs_bfree - s.vs_bavail;
 	sbp->f_files = s.vs_files;
 	sbp->f_ffree = s.vs_ffree;
 	sbp->f_favail = s.vs_favail;
@@ -668,6 +672,58 @@ struct vfsops vibefs_vfsops = {
 	.vfs_opv_descs = vibefs_vnodeopv_descs,
 };
 
+/*
+ * vfs.vibefs.usage: the space of each disk of a mounted file system, for
+ * vibefsctl usage. The caller writes the fsid of the mount (the f_fsidx
+ * of statvfs(2)) and reads a struct vibefs_vusage, which is what df says
+ * (the reserve is not counted as available), so that usage and df agree
+ * and the numbers come from the allocator, not from the disks. No secret
+ * in it: df shows the same totals.
+ */
+static int
+vibefs_sysctl_usage(SYSCTLFN_ARGS)
+{
+	mount_iterator_t *iter;
+	struct mount *mp;
+	struct vibefs_vusage *u;
+	fsid_t fsid;
+	size_t len;
+	int error;
+
+	if (newp == NULL || newlen != sizeof(fsid))
+		return EINVAL;
+	error = sysctl_copyin(l, newp, &fsid, sizeof(fsid));
+	if (error != 0)
+		return error;
+	u = kmem_zalloc(sizeof(*u), KM_SLEEP);
+	error = ENOENT;
+	mountlist_iterator_init(&iter);
+	while ((mp = mountlist_iterator_next(iter)) != NULL) {
+		if (mp->mnt_stat.f_fsidx.__fsid_val[0] != fsid.__fsid_val[0] ||
+		    mp->mnt_stat.f_fsidx.__fsid_val[1] != fsid.__fsid_val[1])
+			continue;
+		/* The mount is busy until the next one is asked for. */
+		if (mp->mnt_op != &vibefs_vfsops || VFSTOVIBEFS(mp) == NULL)
+			error = EINVAL;
+		else
+			error = vibefs_mount_usage(vibefs_vfs_mount_of(
+			    VFSTOVIBEFS(mp)->nm_vfs), u);
+		break;
+	}
+	mountlist_iterator_destroy(iter);
+	if (error == 0) {
+		len = sizeof(*u);
+		if (oldp != NULL) {
+			if (*oldlenp < len)
+				len = *oldlenp;
+			error = sysctl_copyout(l, u, oldp, len);
+		}
+		*oldlenp = len;
+	}
+	kmem_free(u, sizeof(*u));
+	return error;
+}
+
 /* vfs.vibefs: read-only counters, for the tests and for whoever debugs. */
 static void
 vibefs_sysctl_setup(void)
@@ -691,6 +747,12 @@ vibefs_sysctl_setup(void)
 	    CTLFLAG_PERMANENT | CTLFLAG_READONLY, CTLTYPE_QUAD, "kmem",
 	    SYSCTL_DESCR("Bytes of kernel memory held by the core"), NULL, 0,
 	    __UNVOLATILE(&vibefs_nb_kmem), 0, CTL_CREATE, CTL_EOL);
+	(void)sysctl_createv(&vibefs_sysctllog, 0, &node, NULL,
+	    CTLFLAG_PERMANENT | CTLFLAG_READWRITE | CTLFLAG_ANYWRITE,
+	    CTLTYPE_STRUCT, "usage",
+	    SYSCTL_DESCR("Space by disk of a file system (write its fsid)"),
+	    vibefs_sysctl_usage, 0, NULL, sizeof(struct vibefs_vusage),
+	    CTL_CREATE, CTL_EOL);
 }
 
 static int

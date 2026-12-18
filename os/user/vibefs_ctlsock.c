@@ -49,6 +49,7 @@
 #include "vibefs_os.h"
 #include "vibefs_uuid.h"
 #include "vibefs_user.h"
+#include "vibefs_vfs.h"
 
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL	0
@@ -477,6 +478,48 @@ srv_info(struct vibefs_ctlsrv *s, int fd)
 }
 
 static void
+srv_usage(struct vibefs_ctlsrv *s, int fd)
+{
+	uint8_t buf[16384];
+	struct vibefs_vusage *u;
+	size_t len = 0;
+	unsigned d;
+	int error;
+
+	u = malloc(sizeof(*u));
+	if (u == NULL) {
+		(void)send_err(fd, ENOMEM, "out of memory");
+		return;
+	}
+	error = vibefs_mount_usage(s->cs_mount, u);
+	if (error != 0) {
+		(void)send_err(fd, error, "the space cannot be counted");
+		free(u);
+		return;
+	}
+	/* Names never hold a NUL or a newline of their own: fields are NUL-ended. */
+	if (app(buf, sizeof(buf), &len, "OK") != 0 ||
+	    appf(buf, sizeof(buf), &len, "%llu", (unsigned long long)u->u_total) != 0 ||
+	    appf(buf, sizeof(buf), &len, "%llu", (unsigned long long)u->u_free) != 0 ||
+	    appf(buf, sizeof(buf), &len, "%llu", (unsigned long long)u->u_avail) != 0 ||
+	    appf(buf, sizeof(buf), &len, "%u", u->u_ndisks) != 0)
+		goto big;
+	for (d = 0; d < u->u_ndisks; d++)
+		if (app(buf, sizeof(buf), &len, u->u_disk[d].ud_name) != 0 ||
+		    appf(buf, sizeof(buf), &len, "%u", u->u_disk[d].ud_regions) != 0 ||
+		    appf(buf, sizeof(buf), &len, "%llu", (unsigned long long)u->u_disk[d].ud_total) != 0 ||
+		    appf(buf, sizeof(buf), &len, "%llu", (unsigned long long)u->u_disk[d].ud_free) != 0 ||
+		    appf(buf, sizeof(buf), &len, "%llu", (unsigned long long)u->u_disk[d].ud_avail) != 0)
+			goto big;
+	free(u);
+	(void)frame_write(fd, buf, len);
+	return;
+big:
+	free(u);
+	(void)send_err(fd, EMSGSIZE, "reply too long");
+}
+
+static void
 srv_conn(struct vibefs_ctlsrv *s, int fd)
 {
 	static const char eproto[] = "malformed request";
@@ -498,6 +541,8 @@ srv_conn(struct vibefs_ctlsrv *s, int fd)
 	}
 	if (strcmp(f[0], "INFO") == 0 && nf == 1)
 		srv_info(s, fd);
+	else if (strcmp(f[0], "USAGE") == 0 && nf == 1)
+		srv_usage(s, fd);
 	else if (strcmp(f[0], "GROW") == 0)
 		srv_grow(s, fd, f, nf);
 	else
@@ -691,7 +736,8 @@ vibefs_ctlsrv_destroy(struct vibefs_ctlsrv *s)
 /* One request, one reply; *f are the fields of the reply, in buf. */
 static int
 client_call(const char *sockpath, const uint8_t *req, size_t reqlen,
-    uint8_t *buf, size_t cap, char **f, int *nf, char *msg, size_t msglen)
+    uint8_t *buf, size_t cap, char **f, unsigned maxf, int *nf, char *msg,
+    size_t msglen)
 {
 	struct sockaddr_un sa;
 	size_t len;
@@ -725,7 +771,7 @@ client_call(const char *sockpath, const uint8_t *req, size_t reqlen,
 		setmsg(msg, msglen, "%s: %s", sockpath, strerror(error));
 		return error;
 	}
-	*nf = frame_fields(buf, len, f, 16);
+	*nf = frame_fields(buf, len, f, maxf);
 	if (*nf < 1) {
 		setmsg(msg, msglen, "%s: malformed answer", sockpath);
 		return EPROTO;
@@ -760,7 +806,7 @@ vibefs_ctlsock_info(const char *sockpath, struct vibefs_ctl_info *ci,
 
 	if (app(req, sizeof(req), &len, "INFO") != 0)
 		return EMSGSIZE;
-	error = client_call(sockpath, req, len, buf, sizeof(buf), f, &nf, msg,
+	error = client_call(sockpath, req, len, buf, sizeof(buf), f, 16, &nf, msg,
 	    msglen);
 	if (error != 0)
 		return error;
@@ -802,7 +848,7 @@ vibefs_ctlsock_grow(const char *sockpath, const char *const *paths,
 			setmsg(msg, msglen, "path too long");
 			return ENAMETOOLONG;
 		}
-	error = client_call(sockpath, req, len, buf, sizeof(buf), f, &nf, msg,
+	error = client_call(sockpath, req, len, buf, sizeof(buf), f, 16, &nf, msg,
 	    msglen);
 	if (error != 0)
 		return error;
@@ -823,6 +869,57 @@ vibefs_ctlsock_grow(const char *sockpath, const char *const *paths,
 	res->gr_strip_moved = (int)v[5];
 	res->gr_nregions = (uint32_t)v[6];
 	res->gr_ndisks = (uint32_t)v[7];
+	return 0;
+bad:
+	setmsg(msg, msglen, "%s: malformed answer", sockpath);
+	return EPROTO;
+}
+
+int
+vibefs_ctlsock_usage(const char *sockpath, struct vibefs_vusage *u, char *msg,
+    size_t msglen)
+{
+	uint8_t buf[16384];
+	char *f[5 + 5 * VIBEFS_VUSAGE_DISKS];
+	uint8_t req[16];
+	unsigned long long v[4];
+	size_t len = 0;
+	unsigned d, i;
+	int nf, error;
+
+	if (app(req, sizeof(req), &len, "USAGE") != 0)
+		return EMSGSIZE;
+	error = client_call(sockpath, req, len, buf, sizeof(buf), f,
+	    sizeof(f) / sizeof(f[0]), &nf, msg, msglen);
+	if (error != 0)
+		return error;
+	if (nf < 5 || parse_u(f[1], UINT64_MAX, &v[0]) != 0 ||
+	    parse_u(f[2], UINT64_MAX, &v[1]) != 0 ||
+	    parse_u(f[3], UINT64_MAX, &v[2]) != 0 ||
+	    parse_u(f[4], VIBEFS_VUSAGE_DISKS, &v[3]) != 0 ||
+	    nf != 5 + 5 * (int)v[3])
+		goto bad;
+	memset(u, 0, sizeof(*u));
+	u->u_total = v[0];
+	u->u_free = v[1];
+	u->u_avail = v[2];
+	u->u_ndisks = (uint32_t)v[3];
+	for (d = 0; d < u->u_ndisks; d++) {
+		char **g = f + 5 + 5 * d;
+		unsigned long long r;
+
+		if (strlen(g[0]) >= sizeof(u->u_disk[d].ud_name) ||
+		    parse_u(g[1], UINT32_MAX, &r) != 0)
+			goto bad;
+		for (i = 0; i < 3; i++)
+			if (parse_u(g[2 + i], UINT64_MAX, &v[i]) != 0)
+				goto bad;
+		strcpy(u->u_disk[d].ud_name, g[0]);
+		u->u_disk[d].ud_regions = (uint32_t)r;
+		u->u_disk[d].ud_total = v[0];
+		u->u_disk[d].ud_free = v[1];
+		u->u_disk[d].ud_avail = v[2];
+	}
 	return 0;
 bad:
 	setmsg(msg, msglen, "%s: malformed answer", sockpath);

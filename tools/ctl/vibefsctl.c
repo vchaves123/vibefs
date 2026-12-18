@@ -59,6 +59,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "vibefs_alloc.h"
 #include "vibefs_ctl.h"
 #include "vibefs_ctlsock.h"
 #include "vibefs_fsread.h"
@@ -67,6 +68,7 @@
 #include "vibefs_gpt.h"
 #include "vibefs_mkfs.h"
 #include "vibefs_user.h"
+#include "vibefs_vfs.h"
 #include "vibefs_uuid.h"
 
 #define PROG		"vibefsctl"
@@ -83,7 +85,7 @@ usage(void)
 	    "       " PROG " grow [-NUfp] [-S sector] [-s socket] [-a disk]... "
 	    "target ...\n"
 	    "       " PROG " recreate [-Nfp] [-n name] [-S sector] disk ...\n"
-	    "       " PROG " usage [-p] [-S sector] mountpoint | disk ...\n"
+	    "       " PROG " usage [-p] [-S sector] [-s socket] mountpoint | disk ...\n"
 	    "       " PROG " help\n");
 	exit(2);
 }
@@ -115,14 +117,17 @@ help(void)
 	    "    used. -N shows the plan and writes nothing. -U (unmounted):\n"
 	    "    go on although the labels say the file system was not\n"
 	    "    unmounted cleanly, to finish a grow that was interrupted.\n\n"
-	    "usage [-p] [-S sector] mountpoint | disk ...\n"
-	    "    The space used and free on each disk of the file system: give\n"
-	    "    the mount point and the disks are found by their labels, or\n"
-	    "    (unmounted) every disk of it. From the headers of the regions:\n"
-	    "    disk is named), from the headers of the regions: exact when\n"
-	    "    unmounted, as of the last sync when mounted. Writes nothing.\n"
-	    "    -p: tab separated (disk, index, name, regions, bytes total,\n"
-	    "    used, free; then total).\n\n"
+	    "usage [-p] [-S sector] [-s socket] mountpoint | disk ...\n"
+	    "    The space used and available on each disk of the file system.\n"
+	    "    Mounted (give the mount point): asked of the kernel (or of the\n"
+	    "    daemon of the mount; -s names its control socket), so the numbers\n"
+	    "    are the ones of df: the total at the foot is what df shows, and a\n"
+	    "    full disk is 0 available (the reserve that only a removal or a\n"
+	    "    repair may use is not counted). Unmounted (name every disk of it):\n"
+	    "    read from the headers of the regions, with the same reserve taken\n"
+	    "    off. Writes nothing. -p: tab separated (disk, index, name,\n"
+	    "    regions, bytes total, used, available, regions left out; then\n"
+	    "    total, used, available).\n\n"
 	    "recreate [-Nfp] [-n name] [-S sector] disk ...\n"
 	    "    Gives a copy of a file system made by the storage (same\n"
 	    "    identity as the original) an identity of its own, so that\n"
@@ -992,10 +997,122 @@ disks_of_mount(const char *dir, char ***namesp)
 }
 
 /*
- * The space of every disk of an unmounted (or, approximately, a mounted)
- * file system: from the headers of the regions, which hold the number of
- * free blocks of each. A mounted file system has changes in memory that
- * are not in the headers yet, so its numbers are those of the last sync.
+ * What the kernel (or the daemon of the mount) counts, the numbers df
+ * shows: through the control socket of the daemon (every system with
+ * mount_vibefs as a daemon), and through vfs.vibefs.usage of the module
+ * (NetBSD native mount). Returns 0, ENOTSUP when this mount has no such
+ * channel (the caller then reads the disks), or the error of the channel.
+ */
+static int
+usage_kernel(const char *dir, const char *sockpath, struct vibefs_vusage *u,
+    char *msg, size_t msglen)
+{
+	char sock[PATH_MAX];
+	int error;
+
+	(void)signal(SIGPIPE, SIG_IGN);
+	if (sockpath == NULL) {
+		error = vibefs_ctlsock_path(dir, 0, sock, sizeof(sock));
+		if (error == 0) {
+			struct stat st;
+
+			if (stat(sock, &st) == 0)
+				sockpath = sock;
+		}
+	}
+	if (sockpath != NULL)
+		return vibefs_ctlsock_usage(sockpath, u, msg, msglen);
+#ifdef __NetBSD__
+	{
+		struct statvfs sv;
+		int mib[CTL_MAXNAME];
+		size_t miblen = CTL_MAXNAME, len = sizeof(*u);
+
+		if (statvfs(dir, &sv) != 0 ||
+		    strcmp(sv.f_fstypename, "vibefs") != 0 ||
+		    sysctlnametomib("vfs.vibefs.usage", mib, &miblen) != 0)
+			return ENOTSUP;
+		if (sysctl(mib, (u_int)miblen, u, &len, &sv.f_fsidx,
+		    sizeof(sv.f_fsidx)) != 0) {
+			error = errno;
+			snprintf(msg, msglen, "vfs.vibefs.usage: %s",
+			    strerror(error));
+			return error == ENOENT ? ENOTSUP : error;
+		}
+		if (len != sizeof(*u) || u->u_ndisks > VIBEFS_VUSAGE_DISKS) {
+			snprintf(msg, msglen, "vfs.vibefs.usage: the module "
+			    "and vibefsctl do not match");
+			return EPROTO;
+		}
+		return 0;
+	}
+#else
+	(void)msg;
+	(void)msglen;
+	return ENOTSUP;
+#endif
+}
+
+/* The percentage df gives: used of what can be used, rounded up. */
+static unsigned long long
+pct(uint64_t used, uint64_t avail)
+{
+	uint64_t t = used + avail;
+
+	return t == 0 ? 0ULL : (unsigned long long)((used * 100 + t - 1) / t);
+}
+
+static void
+usage_print(const struct vibefs_vusage *u, const uint32_t *skipped)
+{
+	unsigned i;
+	char t[32], us[32], f[32];
+	uint64_t used;
+
+	for (i = 0; i < u->u_ndisks; i++) {
+		const struct vibefs_vusage_disk *d = &u->u_disk[i];
+		uint32_t sk = skipped != NULL ? skipped[i] : 0;
+
+		used = d->ud_total - d->ud_free;
+		if (script) {
+			printf("disk\t%u\t%s\t%u\t%llu\t%llu\t%llu\t%u\n", i,
+			    d->ud_name, d->ud_regions,
+			    (unsigned long long)d->ud_total * VIBEFS_META_SIZE,
+			    (unsigned long long)used * VIBEFS_META_SIZE,
+			    (unsigned long long)d->ud_avail * VIBEFS_META_SIZE,
+			    sk);
+			continue;
+		}
+		human(d->ud_total * VIBEFS_META_SIZE, t, sizeof(t));
+		human(used * VIBEFS_META_SIZE, us, sizeof(us));
+		human(d->ud_avail * VIBEFS_META_SIZE, f, sizeof(f));
+		printf("disk %u  %s  %u regions  %s: %s used (%llu%%), %s "
+		    "available\n", i, d->ud_name, d->ud_regions, t, us,
+		    pct(used, d->ud_avail), f);
+		if (sk != 0)
+			printf("       %u region%s could not be read now (being written) and %s left out\n", sk, sk == 1 ? "" : "s", sk == 1 ? "is" : "are");
+	}
+	used = u->u_total - u->u_free;
+	if (script)
+		printf("total\t%llu\t%llu\t%llu\n",
+		    (unsigned long long)u->u_total * VIBEFS_META_SIZE,
+		    (unsigned long long)used * VIBEFS_META_SIZE,
+		    (unsigned long long)u->u_avail * VIBEFS_META_SIZE);
+	else {
+		human(u->u_total * VIBEFS_META_SIZE, t, sizeof(t));
+		human(used * VIBEFS_META_SIZE, us, sizeof(us));
+		human(u->u_avail * VIBEFS_META_SIZE, f, sizeof(f));
+		printf("total  %s: %s used (%llu%%), %s available\n", t, us,
+		    pct(used, u->u_avail), f);
+	}
+}
+
+/*
+ * vibefsctl usage mountpoint | disk ...
+ * A mounted file system is asked: the numbers are those of df. The disks
+ * are read when the file system is not mounted (exact), or when a mount has
+ * no channel (a puffs mount of NetBSD): then the numbers are those of the
+ * headers of the last sync.
  */
 static int
 cmd_usage(int argc, char **argv)
@@ -1003,20 +1120,22 @@ cmd_usage(int argc, char **argv)
 	struct vibefs_dev *devs[MAX_DEVS];
 	struct vibefs_fs *fs = NULL;
 	struct vibefs_region_img ri;
-	uint64_t total[MAX_DEVS], freeb[MAX_DEVS];
-	uint32_t nreg[MAX_DEVS], skipped[MAX_DEVS];
-	uint64_t gtotal = 0, gfree = 0;
+	struct vibefs_vusage *u;
+	uint32_t skipped[MAX_DEVS];
+	const char *sockpath = NULL;
 	uint32_t sector = 0;
 	char msg[256];
-	unsigned i;
 	uint32_t r;
 	int c, error, chk, try;
 
 	optind = 1;
-	while ((c = getopt(argc, argv, "pS:")) != -1) {
+	while ((c = getopt(argc, argv, "ps:S:")) != -1) {
 		switch (c) {
 		case 'p':
 			script = 1;
+			break;
+		case 's':
+			sockpath = optarg;
 			break;
 		case 'S':
 			if (parse_sector(optarg, &sector) != 0)
@@ -1028,9 +1147,26 @@ cmd_usage(int argc, char **argv)
 	}
 	argc -= optind;
 	argv += optind;
+	u = calloc(1, sizeof(*u));
+	if (u == NULL)
+		fail("out of memory");
+	memset(skipped, 0, sizeof(skipped));
+	if (sockpath != NULL && argc > 1)
+		usage();
+	if (sockpath != NULL || (argc == 1 && is_dir(argv[0]))) {
+		error = usage_kernel(argc == 1 ? argv[0] : ".", sockpath, u,
+		    msg, sizeof(msg));
+		if (error == 0) {
+			usage_print(u, NULL);
+			free(u);
+			return 0;
+		}
+		if (error != ENOTSUP)
+			fail("%s (errno %d)", msg, error);
+	}
 	if (argc == 0)
 		usage();
-	/* A mount point: its disks are found by the label of the first. */
+	/* A mount point with no channel: its disks are found by the labels. */
 	if (argc == 1 && is_dir(argv[0])) {
 		char **names;
 
@@ -1040,21 +1176,23 @@ cmd_usage(int argc, char **argv)
 	if ((unsigned)argc > MAX_DEVS)
 		fail("too many disks");
 	memset(devs, 0, sizeof(devs));
-	memset(total, 0, sizeof(total));
-	memset(freeb, 0, sizeof(freeb));
-	memset(nreg, 0, sizeof(nreg));
-	memset(skipped, 0, sizeof(skipped));
 	open_all(argv, (unsigned)argc, VIBEFS_USER_RDONLY, sector, devs);
 	error = vibefs_fs_open(devs, (unsigned)argc, &fs, msg, sizeof(msg));
 	if (error != 0)
 		fail("%s", msg);
+	if (fs->fs_ndisks > VIBEFS_VUSAGE_DISKS)
+		fail("too many disks");
+	u->u_ndisks = fs->fs_ndisks;
+	for (c = 0; c < (int)fs->fs_ndisks; c++)
+		snprintf(u->u_disk[c].ud_name, sizeof(u->u_disk[c].ud_name),
+		    "%s", fs->fs_disks[c].fd_dev != NULL ?
+		    fs->fs_disks[c].fd_dev->dv_name : "(missing)");
 	for (r = 0; r < fs->fs_nregions; r++) {
 		const struct vibefs_rmap_entry *e = &fs->fs_rmap[r];
 		const struct vibefs_fs_disk *fd;
 		uint32_t d = vibefs_le32_get(&e->rm_dev);
 
-		if (e->rm_state != VIBEFS_REGION_ACTIVE &&
-		    e->rm_state != VIBEFS_REGION_DRAINING)
+		if (e->rm_state != VIBEFS_REGION_ACTIVE)
 			continue;
 		if (d >= fs->fs_ndisks)
 			fail("region %u is on a disk that is not there", r);
@@ -1078,51 +1216,19 @@ cmd_usage(int argc, char **argv)
 			skipped[d]++;
 			continue;
 		}
-		total[d] += vibefs_le32_get(&e->rm_size);
-		freeb[d] += vibefs_le32_get(&ri.ri_hdr->rh_free_blocks);
-		nreg[d]++;
+		u->u_disk[d].ud_regions++;
+		u->u_disk[d].ud_total += vibefs_le32_get(&e->rm_size);
+		u->u_disk[d].ud_free += vibefs_le32_get(&ri.ri_hdr->rh_free_blocks);
 		vibefs_region_img_free(&ri);
 	}
-	for (i = 0; i < fs->fs_ndisks; i++) {
-		uint64_t used = total[i] - freeb[i];
-		char t[32], u[32], f[32];
-
-		gtotal += total[i];
-		gfree += freeb[i];
-		if (script) {
-			printf("disk\t%u\t%s\t%u\t%llu\t%llu\t%llu\t%u\n", i,
-			    fs->fs_disks[i].fd_dev->dv_name, nreg[i],
-			    (unsigned long long)total[i] * VIBEFS_META_SIZE,
-			    (unsigned long long)used * VIBEFS_META_SIZE,
-			    (unsigned long long)freeb[i] * VIBEFS_META_SIZE,
-			    skipped[i]);
-			continue;
-		}
-		human(total[i] * VIBEFS_META_SIZE, t, sizeof(t));
-		human(used * VIBEFS_META_SIZE, u, sizeof(u));
-		human(freeb[i] * VIBEFS_META_SIZE, f, sizeof(f));
-		printf("disk %u  %s  %u regions  %s: %s used (%llu%%), %s "
-		    "free\n", i, fs->fs_disks[i].fd_dev->dv_name, nreg[i], t,
-		    u, total[i] == 0 ? 0ULL : (unsigned long long)(used * 100 /
-		    total[i]), f);
-		if (skipped[i] != 0)
-			printf("       %u region%s could not be read now (being written) and %s left out\n", skipped[i], skipped[i] == 1 ? "" : "s", skipped[i] == 1 ? "is" : "are");
+	for (c = 0; c < (int)u->u_ndisks; c++) {
+		u->u_total += u->u_disk[c].ud_total;
+		u->u_free += u->u_disk[c].ud_free;
 	}
-	if (script)
-		printf("total\t%llu\t%llu\t%llu\n",
-		    (unsigned long long)gtotal * VIBEFS_META_SIZE,
-		    (unsigned long long)(gtotal - gfree) * VIBEFS_META_SIZE,
-		    (unsigned long long)gfree * VIBEFS_META_SIZE);
-	else {
-		char t[32], u[32], f[32];
-
-		human(gtotal * VIBEFS_META_SIZE, t, sizeof(t));
-		human((gtotal - gfree) * VIBEFS_META_SIZE, u, sizeof(u));
-		human(gfree * VIBEFS_META_SIZE, f, sizeof(f));
-		printf("total  %s: %s used (%llu%%), %s free\n", t, u,
-		    gtotal == 0 ? 0ULL : (unsigned long long)((gtotal - gfree) *
-		    100 / gtotal), f);
-	}
+	/* The same reserve a mount keeps: it is not available either. */
+	vibefs_usage_split(u, vibefs_alloc_reserve_for(u->u_total));
+	usage_print(u, skipped);
+	free(u);
 	vibefs_fs_close(fs);
 	close_all(devs, (unsigned)argc);
 	return 0;
