@@ -27,7 +27,7 @@
  */
 
 /*
- * Mounting and unmounting (phase 1: one node, no journal).
+ * Mounting and unmounting (one node).
  *
  * A read-write mount marks the labels of every disk dirty (state,
  * generation, mount count and time, this machine) before any metadata
@@ -38,9 +38,8 @@
  * then marks the labels clean. Labels are written primary on every disk,
  * caches emptied, then backup, so one of the two is always whole.
  *
- * Refused: another format version or any incompat feature (phase 1
- * supports none); read-write with an ro_compat feature; read-write
- * after an unclean stop, unless forced; read-write while the heartbeat
+ * Refused: another format version or any incompat feature other than the journal (LOG); read-write with an ro_compat feature; read-write
+ * after an unclean stop, unless forced or the journal replays it; read-write while the heartbeat
  * of another mount still moves (MULTIHOST, dirty labels), unless
  * forced; a missing disk, unless degraded, which is read-only; a set whose
  * labels say that a recreate (vibefsctl) was interrupted; disks with
@@ -70,6 +69,7 @@
 #include "vibefs_format.h"
 #include "vibefs_fsread.h"
 #include "vibefs_inode.h"
+#include "vibefs_journal.h"
 #include "vibefs_os.h"
 
 #define VIBEFS_MNT_RDONLY	0x1
@@ -116,6 +116,19 @@ struct vibefs_mount {
 	uint32_t	mnt_gen_batch;	/* ma_gen_batch of the mount */
 	int		mnt_no_reserve;	/* ma_no_reserve of the mount */
 
+	/*
+	 * The journal, if the file system has one, and the gate that holds the
+	 * operations still while a transaction is taken (mnt_txn_lock is a
+	 * leaf). An operation that changes metadata is between txn_enter and
+	 * txn_leave.
+	 */
+	struct vibefs_journal *mnt_journal;
+	vibefs_mutex_t	mnt_txn_lock;
+	vibefs_cond_t	mnt_txn_cv;
+	unsigned	mnt_txn_ops;
+	int		mnt_txn_quiescing;
+	uint32_t	mnt_replayed;	/* blocks the journal replay wrote */
+
 	/* Private. */
 	vibefs_mutex_t	mnt_label_lock;
 	vibefs_uuid_t	mnt_host;
@@ -131,6 +144,16 @@ struct vibefs_mount {
 };
 
 void	vibefs_mount_defaults(struct vibefs_mount_args *a);
+
+/*
+ * Operations that change metadata run between these (the VFS gate does
+ * it): a commit of the journal waits for them to leave and holds new ones
+ * back for the instant it takes the dirty blocks. Before entering, if the
+ * cache has so much uncommitted that it should commit, the caller's enter
+ * does it. A thread between enter and leave must not sync.
+ */
+void	vibefs_mount_txn_enter(struct vibefs_mount *m);
+void	vibefs_mount_txn_leave(struct vibefs_mount *m);
 
 /*
  * Records that the file system failed at run time (a disk went away: the

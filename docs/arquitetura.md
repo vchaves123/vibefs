@@ -640,6 +640,20 @@ Truncar um arquivo enorme, apagar um subvolume ou esvaziar uma região viram seq
 3. Processa a lista de órfãos.
 4. Retoma as operações longas interrompidas.
 
+### Como está implementado (fase 2)
+
+O que o código faz hoje, e onde se afasta do desenho acima (o desenho geral segue valendo; o que muda é que a primeira implementação é mais simples e igualmente segura):
+
+- **Uma transação é um `sync`.** O `sync` (do usuário, da thread de gravação a cada 5 s, do `fsync`, da desmontagem) segura as operações que mudam metadados, copia todos os blocos de metadados sujos (as *imagens*, já seladas), solta as operações, grava as imagens no log, confirma (commit), grava as imagens nos lugares delas e avisa o log. Nenhum bloco de metadados vai ao lugar definitivo senão por uma transação; o cache cresce em vez de gravar um bloco sujo para abrir espaço (até 4 vezes o tamanho; as operações pedem um commit quando o sujo passa da metade).
+- **Operação atômica.** As operações do VFS (`vibefs_vfs_*`) ficam entre `vibefs_mount_txn_enter` e `vibefs_mount_txn_leave` (no portão da camada de operações). O commit espera todas saírem e segura as novas só pelo tempo de copiar as imagens. Assim uma transação nunca tem metade de uma operação. O `sync` em si não conta como operação (senão esperaria por si mesmo).
+- **Só uma transação no log.** A seguinte só começa depois que o superbloco do journal diz que a anterior está no lugar. O log não precisa de início e fim circulares, a regra da versão não é necessária (as imagens são blocos inteiros e repetir um replay é inofensivo) e a recuperação lê no máximo uma transação. O `RECOVER` não é usado: uma queda deixa os rótulos sujos, e um sistema com `LOG` sujo é montado sem `-f`, com replay.
+- **Ordem.** Antes de gravar o log, flush dos discos (os dados dos arquivos, gravados direto, já estão no disco: modo ordenado). Commit: descritores, imagens e bloco de commit, depois flush. Checkpoint: imagens nos lugares (os blocos críticos da região 0 seguem a ordem do R31), flush, superbloco do journal, flush. Os blocos liberados só voltam ao alocador depois disso (R09). Os blocos da transação ficam fixos no cache (não são despejados) até o checkpoint terminar.
+- **Falta de espaço.** Uma operação não pode dar `sync`. Por isso o alocador, com o disco quase cheio e blocos pendentes, pede um commit antes de a próxima operação começar (`vibefs_alloc_wants_commit`).
+- **Log menor que o sujo.** Se há mais blocos sujos que o log comporta, o commit é partido em vários (um aviso no log do sistema); só nesse caso uma operação pode ficar dividida entre duas transações. Com o tamanho padrão (32 MiB, 8.000 blocos) não acontece.
+- **Montagem só leitura** não faz replay (não grava): se há transação confirmada e fora do lugar, recusa com `EBUSY` e a mensagem diz para montar uma vez para escrita ou rodar `vibefsdebug journal -r`. `vibefsdebug check` aponta a transação pendente.
+- **Sem journal.** Um sistema feito sem journal (`newfs_vibefs -j 0`, ou da fase 1) funciona como antes: o bit `LOG` não está ligado e nada disto vale.
+- **`newfs_vibefs -j tamanho`** (padrão 0,1%, de 32 MiB a 1 GiB; `0`, sem journal). O log é um inode de sistema (slot 9 do primeiro grupo da região 0) com uma só extensão em região 0, logo depois da área de batimento; a entrada 0 da tabela de logs aponta para ele.
+
 ## Integração com sistemas operacionais
 
 ### Arquitetura do código
@@ -1529,3 +1543,23 @@ Segue o UEFI: MBR protetor com uma partição do tipo `0xEE`; cabeçalho primár
 ### A.16 Região 0 depois do `newfs` (informativo)
 
 Bloco 0, cabeçalho; blocos 1 em diante, mapa de bits; em seguida, um grupo de 64 inodes com os inodes de sistema e o diretório raiz do subvolume 0; depois, os dados dos arquivos de sistema. Nos últimos blocos da última região do último disco, a segunda cópia dos metadados críticos (bloco de inodes de sistema, mapa de regiões, tabela de dispositivos), marcada em uso no mapa de bits dessa região. As posições não são fixas: tudo é encontrado pelas raízes do superbloco e pela tabela de subvolumes.
+
+
+### A.17 Journal
+
+O log é a extensão do inode de sistema que a entrada 0 da tabela de logs aponta (`l_ino`; `l_size` blocos de 4 KiB). Os campos `l_ckpt_pos`, `l_ckpt_seq` e `l_slot` da entrada ficam em zero (o estado vive no superbloco do journal). Todo bloco do log começa com este cabeçalho de 64 bytes e tem checksum próprio (CRC32C como em A.1, campo `jh_crc` no offset 4, semente do `meta_uuid`):
+
+| Offset | Campo | Tipo |
+| --- | --- | --- |
+| 0 | magic | u32 |
+| 4 | checksum | u32 |
+| 8 | sequência (superbloco: última transação aplicada) | u64 |
+| 16 | número de imagens | u32 |
+| 20 | número de blocos de descritores | u32 |
+| 24 | tamanho do log em blocos (superbloco) | u64 |
+| 32 | checksum da cadeia (bloco de commit) | u32 |
+| 36 | versão (superbloco: 1) | u32 |
+| 40 | `meta_uuid` | 16 |
+| 56 | reservado | 8 |
+
+Blocos: o 0 é o superbloco (`VJSB`). A transação de sequência `s = última + 1` ocupa, a partir do bloco 1: `nd` blocos de descritores (`VJTX`; a partir do offset 64, até 504 endereços de bloco `u64` cada; `nd = ceil(n / 504)`), as `n` imagens e o bloco de commit (`VJCM`), cujo `jh_chain` é o CRC32C (semente do `meta_uuid`, invertido no fim) dos descritores e das imagens. A transação só vale se o superbloco está íntegro, os descritores e o commit têm a sequência `s`, `n` e `nd` coerentes, e a cadeia confere. Replay: grava as imagens nos endereços, flush e grava no superbloco a sequência `s`.

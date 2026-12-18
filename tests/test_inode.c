@@ -3852,6 +3852,9 @@ test_hold(void)
 int
 main(void)
 {
+	/* These tests count blocks and writes of an unjournaled file system, or
+	 * need a dirty one to be refused: test_journal covers the journal. */
+	ti_journal_blocks = 0;
 	test_basic();
 	test_get_errors();
 	test_get_impossible();

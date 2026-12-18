@@ -1877,7 +1877,9 @@ vibefs_mount_grow(struct vibefs_mount *m, const struct vibefs_grow_args *a,
 			 * taken now: the same command is how it is retried.
 			 */
 			if ((a->ga_flags & VIBEFS_GROW_DRYRUN) == 0) {
+				vibefs_mount_txn_enter(m);
 				error = vibefs_alloc_grow(alloc);
+				vibefs_mount_txn_leave(m);
 				if (error != 0)
 					setmsg(msg, msglen, "the allocator "
 					    "could not take the new regions "
@@ -2117,6 +2119,8 @@ vibefs_mount_grow(struct vibefs_mount *m, const struct vibefs_grow_args *a,
 	vibefs_mount_label_unlock(m);
 	locked = 0;
 
+	/* The allocator changes cached blocks: one transaction, not two halves. */
+	vibefs_mount_txn_enter(m);
 	/*
 	 * 8. The old copy is freed, and the allocator takes the new regions.
 	 * The free comes first so that it is not lost if the allocator runs
@@ -2136,6 +2140,7 @@ vibefs_mount_grow(struct vibefs_mount *m, const struct vibefs_grow_args *a,
 		setmsg(msg, msglen, "the allocator could not take the new "
 		    "regions (errno %d): give the grow command again with no new disks, or they are "
 		    "used after the next mount", error);
+	vibefs_mount_txn_leave(m);
 out:
 	if (undo) {
 		/* A step after the topology failed: the file system as it was. */

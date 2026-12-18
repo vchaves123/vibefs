@@ -94,14 +94,15 @@ CORE_HDRS=	core/vibefs_endian.h core/vibefs_format.h core/vibefs_crc.h \
 		core/vibefs_fsread.h core/vibefs_check.h core/vibefs_cache.h \
 		core/vibefs_mount.h core/vibefs_alloc.h core/vibefs_inode.h \
 		core/vibefs_inode_priv.h core/vibefs_dir.h core/vibefs_vfs.h \
-		core/vibefs_crit.h core/vibefs_ctl.h
+		core/vibefs_crit.h core/vibefs_ctl.h core/vibefs_journal.h
 CORE_SRCS=	core/vibefs_crc.c core/vibefs_siphash.c core/vibefs_uuid.c \
 		core/vibefs_meta.c core/vibefs_gpt.c core/vibefs_label.c \
 		core/vibefs_region.c core/vibefs_mkfs.c core/vibefs_btree.c \
 		core/vibefs_btwrite.c core/vibefs_fsread.c core/vibefs_check.c \
 		core/vibefs_cache.c core/vibefs_mount.c core/vibefs_alloc.c \
 		core/vibefs_inode.c core/vibefs_file.c core/vibefs_dir.c \
-		core/vibefs_vfs.c core/vibefs_crit.c core/vibefs_ctl.c
+		core/vibefs_vfs.c core/vibefs_crit.c core/vibefs_ctl.c \
+		core/vibefs_journal.c
 OSUSER_HDRS=	os/user/vibefs_os_types.h os/user/vibefs_user.h \
 		os/user/vibefs_ctlsock.h
 OSUSER_SRCS=	os/user/vibefs_os_user.c os/user/vibefs_user_dev.c \
@@ -117,14 +118,15 @@ LIBS=		-pthread
 TESTS=		test_platform test_format test_crc test_siphash test_os_user \
 		test_uuid test_mkfs test_check test_btree test_cache test_mount \
 		test_alloc test_inode test_dir test_vfs test_model test_crit \
-		test_ctl test_fnode test_remount
+		test_ctl test_fnode test_remount test_journal
 TEST_PROGS=	$(BUILD)/test_platform $(BUILD)/test_format \
 		$(BUILD)/test_crc $(BUILD)/test_siphash $(BUILD)/test_os_user \
 		$(BUILD)/test_uuid $(BUILD)/test_mkfs $(BUILD)/test_check \
 		$(BUILD)/test_btree $(BUILD)/test_cache $(BUILD)/test_mount \
 		$(BUILD)/test_alloc $(BUILD)/test_inode $(BUILD)/test_dir \
 		$(BUILD)/test_vfs $(BUILD)/test_model $(BUILD)/test_crit \
-		$(BUILD)/test_ctl $(BUILD)/test_fnode $(BUILD)/test_remount
+		$(BUILD)/test_ctl $(BUILD)/test_fnode $(BUILD)/test_remount \
+		$(BUILD)/test_journal
 TEST_HDRS=	tests/vibefs_test.h tests/vibefs_testimg.h
 # Programs the shell tests use (not tests themselves).
 TEST_HELPERS=	$(BUILD)/ctl_helper
@@ -266,6 +268,12 @@ $(BUILD)/test_crit: tests/test_crit.c $(TEST_DEPS)
 $(BUILD)/test_remount: tests/test_remount.c $(TEST_DEPS)
 	@mkdir -p $(BUILD)
 	$(CC) $(VFS_CFLAGS) $(CFLAGS) -o $@ tests/test_remount.c $(LIB_SRCS) \
+	    $(VFS_LDFLAGS) $(LDFLAGS) $(LIBS)
+	$(SANMARK) $@
+
+$(BUILD)/test_journal: tests/test_journal.c $(TEST_DEPS)
+	@mkdir -p $(BUILD)
+	$(CC) $(VFS_CFLAGS) $(CFLAGS) -o $@ tests/test_journal.c $(LIB_SRCS) \
 	    $(VFS_LDFLAGS) $(LDFLAGS) $(LIBS)
 	$(SANMARK) $@
 

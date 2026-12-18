@@ -118,6 +118,7 @@ int	vibefs_alloc_blocks(struct vibefs_alloc *a, vibefs_baddr_t goal,
  * that add names or inodes: false when only the reserve is left.
  */
 int	vibefs_alloc_room(struct vibefs_alloc *a);
+int	vibefs_alloc_wants_commit(struct vibefs_alloc *a);
 /*
  * The free blocks of each region 0..nreg-1, counting what waits for the
  * next sync (what statvfs counts, region by region). A region that is not

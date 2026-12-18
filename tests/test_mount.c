@@ -356,7 +356,7 @@ test_crash(void)
 static void
 set_incompat(struct vibefs_sb *sb)
 {
-	vibefs_le64_set(&sb->sb_incompat, VIBEFS_INCOMPAT_LOG);
+	vibefs_le64_set(&sb->sb_incompat, VIBEFS_INCOMPAT_CLUSTER);
 }
 
 static void
@@ -579,6 +579,9 @@ test_disks(void)
 int
 main(void)
 {
+	/* These tests count blocks and writes of an unjournaled file system, or
+	 * need a dirty one to be refused: test_journal covers the journal. */
+	ti_journal_blocks = 0;
 	timg_make(&ti, "test-mount", 1, 64 * TI_MIB, 1);
 	test_clean_cycle();
 	test_readonly();
