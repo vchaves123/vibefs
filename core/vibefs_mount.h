@@ -75,6 +75,7 @@
 #define VIBEFS_MNT_RDONLY	0x1
 #define VIBEFS_MNT_FORCE	0x2	/* dirty or apparently in use */
 #define VIBEFS_MNT_DEGRADED	0x4	/* missing disks; read-only */
+#define VIBEFS_MNT_RECOUNT	0x8	/* rebuild the free summary (fsck_vibefs) */
 
 #define VIBEFS_HB_INTERVAL_DEF	(5ull * 1000000000u)	/* ns */
 
@@ -127,6 +128,7 @@ struct vibefs_mount {
 	vibefs_cond_t	mnt_txn_cv;
 	unsigned	mnt_txn_ops;
 	int		mnt_txn_quiescing;
+	int		mnt_frozen;	/* operations held: vibefs_mount_freeze */
 	uint32_t	mnt_replayed;	/* blocks the journal replay wrote */
 
 	/* Private. */
@@ -152,6 +154,8 @@ void	vibefs_mount_defaults(struct vibefs_mount_args *a);
  * cache has so much uncommitted that it should commit, the caller's enter
  * does it. A thread between enter and leave must not sync.
  */
+void	vibefs_mount_freeze(struct vibefs_mount *m);
+void	vibefs_mount_thaw(struct vibefs_mount *m);
 void	vibefs_mount_txn_enter(struct vibefs_mount *m);
 void	vibefs_mount_txn_leave(struct vibefs_mount *m);
 
@@ -222,6 +226,13 @@ int	vibefs_mount(struct vibefs_dev *const *devs, unsigned ndevs,
  * mnt_label_lock around each write of the labels, mnt_fail_lock for a
  * moment to change mnt_rdonly; the rest as in an unmount or a mount.
  */
+/*
+ * Makes sure the read-only-compatible feature bit is set in the labels:
+ * if it is not, sets it and writes the labels (dirty). EROFS on a
+ * read-only mount.
+ */
+int	vibefs_mount_need_ro_compat(struct vibefs_mount *m, uint64_t bit);
+
 int	vibefs_mount_remount(struct vibefs_mount *m, int rdonly, int flags,
 	    char *msg, size_t msglen);
 

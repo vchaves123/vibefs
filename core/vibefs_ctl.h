@@ -222,6 +222,9 @@ int	vibefs_grow_offline(struct vibefs_dev *const *devs, unsigned ndevs,
  */
 int	vibefs_mount_has_dev(struct vibefs_mount *m, const struct vibefs_dev *dev);
 
+/* The name of the device of disk d, NULL if d is not a disk that is there. */
+const char *vibefs_mount_disk_name(struct vibefs_mount *m, uint32_t d);
+
 /* What a mounted file system looks like to vibefsctl. */
 struct vibefs_ctl_info {
 	vibefs_uuid_t	ci_fs_uuid;
@@ -232,6 +235,56 @@ struct vibefs_ctl_info {
 };
 void	vibefs_mount_ctl_info(struct vibefs_mount *m,
 	    struct vibefs_ctl_info *ci);
+
+/* ------------------------------------------------------------------ */
+/* remove a disk */
+
+#define VIBEFS_REMOVE_DRYRUN	0x1	/* plan only: write nothing */
+
+struct vibefs_remove_args {
+	uint32_t	ra_disk;	/* index of the disk, as the member list has it */
+	int		ra_flags;
+};
+
+struct vibefs_remove_result {
+	uint32_t	rr_regions_moved;	/* regions with data, that change place */
+	uint32_t	rr_regions_copied;	/* of those, done */
+	uint32_t	rr_regions_retired;	/* regions that ceased to exist */
+	uint32_t	rr_crit_moved;		/* second copy of the critical metadata */
+	uint64_t	rr_bytes;		/* copied */
+	int		rr_done;		/* the disk is out of the file system */
+	int		rr_wiped;		/* and its labels and GPT are gone */
+};
+
+/*
+ * Takes a disk out of a file system mounted read-write, with the data of
+ * it staying: the disk keeps its member number (the labels list it as
+ * removed), its regions cease to exist, and a region that holds data
+ * takes the place of an empty region of another disk, so that the numbers
+ * of its blocks and of its inodes do not change (the specification's
+ * "diminuir ou remover um disco"). The operations of the file system are
+ * held, one region at a time, for as long as that region takes to copy:
+ * only the blocks in use are copied.
+ *
+ * ENOSPC: the data is spread over more regions than the other disks have
+ * empty ones; nothing is changed. EINVAL: not a member, or the only disk.
+ * Every step leaves a file system that mounts and checks; after an
+ * interruption the same command finishes the work. The disk is wiped (both
+ * labels and both GPTs) when it is out; the device stays open until the
+ * unmount, owned by whoever gave it.
+ */
+int	vibefs_mount_remove(struct vibefs_mount *m,
+	    const struct vibefs_remove_args *a, struct vibefs_remove_result *res,
+	    char *msg, size_t msglen);
+
+/*
+ * The offline form: mounts the file system on devs (all its disks, open
+ * read-write), takes victim (one of them) out and unmounts. The device
+ * stays open, and is wiped.
+ */
+int	vibefs_remove_offline(struct vibefs_dev *const *devs, unsigned ndevs,
+	    const struct vibefs_dev *victim, int flags,
+	    struct vibefs_remove_result *res, char *msg, size_t msglen);
 
 /* ------------------------------------------------------------------ */
 /* recreate */

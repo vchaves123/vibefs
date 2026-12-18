@@ -98,6 +98,9 @@ struct ck {
 	uint8_t		**claimed;		/* per region, 1 bit per block */
 	uint8_t		*rok;			/* region header and bitmap ok */
 	uint32_t	*hfree, *hinodes, *hlargest;
+	uint32_t	*rinodes;		/* free inodes the groups have */
+	struct vibefs_check_opts *opts;
+	unsigned	nfixable;		/* problems a repair covers */
 	vibefs_baddr_t	*igroot;
 	struct used	*used;
 	size_t		nused, capused;
@@ -122,6 +125,24 @@ problem(struct ck *k, const char *fmt, ...)
 	if (k->n == VIBEFS_CHECK_REPORT_MAX)
 		k->report(k->arg, "too many problems; the rest are only "
 		    "counted");
+}
+
+/* A problem that a repair covers (see vibefs_check_opts). */
+static void
+emit_fix(struct ck *k, int kind, vibefs_ino_t ino, uint32_t value,
+    uint16_t mode, uint32_t subvol)
+{
+	struct vibefs_check_fix f;
+
+	k->nfixable++;
+	if (k->opts == NULL || k->opts->co_fix == NULL)
+		return;
+	f.cf_kind = kind;
+	f.cf_ino = ino;
+	f.cf_value = value;
+	f.cf_mode = mode;
+	f.cf_subvol = subvol;
+	k->opts->co_fix(k->opts->co_arg, &f);
 }
 
 static int
@@ -439,6 +460,8 @@ check_sb(struct ck *k)
 		if (vibefs_le32_get(&m[i].m_index) != i)
 			problem(k, "member %u: index %u", i,
 			    vibefs_le32_get(&m[i].m_index));
+		if (st == VIBEFS_DEV_REMOVED)
+			continue;
 		if (st != VIBEFS_DEV_ACTIVE && st != VIBEFS_DEV_LEAVING)
 			problem(k, "member %u: state %u", i, st);
 		if (vibefs_le64_get(&m[i].m_size) !=
@@ -468,6 +491,8 @@ pass_disks(struct ck *k)
 	}
 	check_sb(k);
 	for (d = 0; d < k->fs->fs_ndisks; d++) {
+		if (k->fs->fs_disks[d].fd_dev == NULL)
+			continue;
 		if (k->fs->fs_disks[d].fd_gpt)
 			check_gpt(k, d);
 		check_labels(k, d, sb, mem);
@@ -525,7 +550,14 @@ check_region(struct ck *k, uint32_t r, struct span *sp, size_t *nsp)
 		problem(k, "region %u: disk %u does not exist", r, dev);
 		return;
 	}
+	/* A retired region is a number that is gone: nothing else is true of it. */
+	if (e->rm_state == VIBEFS_REGION_RETIRED)
+		return;
 	fd = &fs->fs_disks[dev];
+	if (fd->fd_dev == NULL) {
+		problem(k, "region %u: disk %u is not there", r, dev);
+		return;
+	}
 	if (pos % align != 0 || pos < VIBEFS_REGIONS_START)
 		problem(k, "region %u: position %llu not aligned to %u "
 		    "blocks", r, (unsigned long long)pos, align);
@@ -769,9 +801,13 @@ pass_igroups(struct ck *k)
 			    ENOMEM)
 				k->error = ENOMEM;
 		}
+		k->rinodes[r] = w.nfree;
 		if (w.nfree != k->hinodes[r])
+		{
 			problem(k, "region %u: header says %u free inodes, the "
 			    "inode groups have %u", r, k->hinodes[r], w.nfree);
+			k->nfixable++;
+		}
 	}
 	used_sort(k);
 	for (i = 1; i < k->nused; i++)
@@ -1118,6 +1154,18 @@ vector_entries(struct ck *k, const struct sysfile *sf, vibefs_ino_t num,
 				break;
 			}
 			m = &fs->fs_members[g];
+			if (vibefs_le32_get(&m->m_state) == VIBEFS_DEV_REMOVED) {
+				/* Gone: the disk is not read, only its number is kept. */
+				if (!vibefs_uuid_equal(&e->d_dev_uuid,
+				    &m->m_dev_uuid) ||
+				    vibefs_le32_get(&e->d_index) != g ||
+				    e->d_state != VIBEFS_DEV_REMOVED)
+					problem(k, "device table: entry %u differs "
+					    "from the label", g);
+			} else if (e->d_state == VIBEFS_DEV_REMOVED) {
+				problem(k, "device table: entry %u removed, the "
+				    "label says it is a member", g);
+			} else
 			if (!vibefs_uuid_equal(&e->d_dev_uuid, &m->m_dev_uuid) ||
 			    vibefs_le32_get(&e->d_index) != g ||
 			    vibefs_le64_get(&e->d_size) !=
@@ -1654,6 +1702,7 @@ pass_crit(struct ck *k)
 	struct vibefs_crit_look *l;
 	struct vibefs_crit_blk cb;
 	uint32_t r, i, n = vibefs_crit_count(fs), home = UINT32_MAX;
+	unsigned nact, nareg;
 
 	if (n == 0)
 		return;
@@ -1681,10 +1730,17 @@ pass_crit(struct ck *k)
 		claim(k, vibefs_baddr(home, (uint32_t)(c->cr_pos - pos)), n,
 		    "second copy of the critical metadata", 0);
 		/* R31: far from the original. */
-		if (fs->fs_ndisks > 1 && c->cr_dev == fs->fs_r0_dev)
+		nact = 0;
+		nareg = 0;
+		for (i = 0; i < k->nreg; i++)
+			nareg += fs->fs_rmap[i].rm_state == VIBEFS_REGION_ACTIVE;
+		for (i = 0; i < fs->fs_ndisks; i++)
+			nact += vibefs_le32_get(&fs->fs_members[i].m_state) !=
+			    VIBEFS_DEV_REMOVED;
+		if (nact > 1 && c->cr_dev == fs->fs_r0_dev)
 			problem(k, "critical metadata: the second copy is on "
 			    "disk %u, the disk of region 0", c->cr_dev);
-		else if (fs->fs_ndisks == 1 && fs->fs_nregions > 1 &&
+		else if (nact == 1 && nareg > 1 &&
 		    home == 0)
 			problem(k, "critical metadata: the second copy is in "
 			    "region 0 although the disk has other regions");
@@ -1965,9 +2021,12 @@ check_dir(struct ck *k, const struct dirwork *dw)
 			k->error = ENOMEM;
 	}
 	vibefs_os_free(w.gbuf, GROUP_BUF);
-	if (vibefs_le32_get(&ino.i_nlink) != 2 + w.nsub)
+	if (vibefs_le32_get(&ino.i_nlink) != 2 + w.nsub) {
 		problem(k, "directory " INO_FMT ": nlink %u, expected %u",
 		    INO(dw->w_ino), vibefs_le32_get(&ino.i_nlink), 2 + w.nsub);
+		emit_fix(k, VIBEFS_FIX_DIRNLINK, dw->w_ino, 2 + w.nsub,
+		    vibefs_le16_get(&ino.i_mode), vibefs_le32_get(&ino.i_subvol));
+	}
 	if (vibefs_le64_get(&ino.i_blocks) != w.nodes)
 		problem(k, "directory " INO_FMT ": inode says %llu blocks, "
 		    "the tree has %u", INO(dw->w_ino),
@@ -2023,6 +2082,7 @@ static void
 space_report(struct ck *k, uint32_t r, uint32_t first, uint32_t n,
     int inuse, unsigned *shown)
 {
+	k->nfixable++;
 	if (++*shown > 10)
 		return;
 	problem(k, "region %u: blocks %u-%u %s", r, first, first + n - 1,
@@ -2038,9 +2098,10 @@ pass_totals(struct ck *k)
 	const struct vibefs_fs_disk *fd;
 	const struct used *u;
 	uint32_t r, b, start = 0, size;
-	unsigned shown;
-	int error, chk, state, cur, run;
+	unsigned shown, diff;
+	int error, chk, state, cur, run, structural;
 	size_t i;
+	uint32_t nfree, largest;
 
 	for (i = 0; i < k->nused && k->error == 0; i++) {
 		u = &k->used[i];
@@ -2069,18 +2130,27 @@ pass_totals(struct ck *k)
 		if (u->u_refs == 0 && !(u->u_flags & U_ORPHAN)) {
 			problem(k, "inode " INO_FMT ": in use but not named by "
 			    "any directory", INO(u->u_ino));
+			emit_fix(k, VIBEFS_FIX_LOST, u->u_ino, 0, u->u_mode,
+			    u->u_subvol);
+			/* Its blocks are used all the same (the repair keeps them). */
+			if (k->opts != NULL && k->opts->co_fix != NULL)
+				check_file(k, u);
 			continue;
 		}
 		if ((u->u_flags & U_ORPHAN) && u->u_orphan_op ==
 		    VIBEFS_ORPHAN_DELETE && (u->u_nlink != 0 || u->u_refs != 0))
 			problem(k, "orphan " INO_FMT ": to be deleted but has "
 			    "%u links", INO(u->u_ino), u->u_nlink);
-		if (u->u_nlink != u->u_refs)
+		if (u->u_nlink != u->u_refs) {
 			problem(k, "inode " INO_FMT ": nlink %u, named by %u "
 			    "entries", INO(u->u_ino), u->u_nlink, u->u_refs);
+			emit_fix(k, VIBEFS_FIX_NLINK, u->u_ino, u->u_refs,
+			    u->u_mode, u->u_subvol);
+		}
 		check_file(k, u);
 	}
 
+	structural = k->n == k->nfixable;
 	/* Bitmap of each region against the blocks the structures use. */
 	for (r = 0; r < k->nreg && k->error == 0; r++) {
 		if (!k->rok[r])
@@ -2099,12 +2169,14 @@ pass_totals(struct ck *k)
 		size = ri.ri_size;
 		shown = 0;
 		run = -1;
+		diff = 0;
 		for (b = 0; b <= size; b++) {
 			if (b < size) {
 				state = vibefs_bitmap_test(ri.ri_bm, b);
 				cur = k->claimed[r] != NULL &&
 				    (k->claimed[r][b / 8] >> (b % 8)) & 1;
 				cur = state == cur ? -1 : state;
+				diff += cur != -1;
 			} else
 				cur = -1;
 			if (cur != run) {
@@ -2118,6 +2190,48 @@ pass_totals(struct ck *k)
 		if (shown > 10)
 			problem(k, "region %u: %u more block ranges wrong", r,
 			    shown - 10);
+		/*
+		 * The bitmap becomes what the structures use, and the counters
+		 * of the header what the bitmap and the inode groups say; only
+		 * when everything else was read without a problem, or what is
+		 * marked used for nothing might be used by what was not read.
+		 */
+		vibefs_region_img_count(&ri, &nfree, &largest);
+		if (k->opts != NULL && k->opts->co_fixspace && structural &&
+		    (diff != 0 || nfree != k->hfree[r] || largest != k->hlargest[r] ||
+		    k->rinodes[r] != k->hinodes[r])) {
+			struct vibefs_region_img ni;
+
+			error = vibefs_region_img_init(&ni, r, size, fs->fs_full);
+			if (error != 0) {
+				k->error = error;
+				vibefs_region_img_free(&ri);
+				break;
+			}
+			for (b = 0; b < size; b++)
+				if (k->claimed[r] != NULL &&
+				    (k->claimed[r][b / 8] >> (b % 8)) & 1)
+					vibefs_region_img_mark(&ni, b, 1);
+			vibefs_region_img_finish(&ni, &fs->fs_meta,
+			    k->rinodes[r], k->igroot[r]);
+			/* What the header says besides the counters is kept. */
+			ni.ri_hdr->rh_state = ri.ri_hdr->rh_state;
+			ni.ri_hdr->rh_type = ri.ri_hdr->rh_type;
+			ni.ri_hdr->rh_owner = ri.ri_hdr->rh_owner;
+			vibefs_le64_set(&ni.ri_hdr->rh_hdr.h_version,
+			    vibefs_le64_get(&ri.ri_hdr->rh_hdr.h_version) + 1);
+			vibefs_hdr_seal(ni.ri_hdr, vibefs_meta_crc_seed(&fs->fs_meta));
+			error = vibefs_region_img_write(&ni, fd->fd_dev,
+			    fd->fd_part_off + vibefs_le64_get(
+			    &fs->fs_rmap[r].rm_pos) * VIBEFS_META_SIZE);
+			vibefs_region_img_free(&ni);
+			if (error != 0) {
+				k->error = error;
+				vibefs_region_img_free(&ri);
+				break;
+			}
+			k->opts->co_regions_fixed++;
+		}
 		vibefs_region_img_free(&ri);
 	}
 }
@@ -2125,6 +2239,13 @@ pass_totals(struct ck *k)
 int
 vibefs_check(struct vibefs_fs *fs, vibefs_check_report_t report, void *arg,
     unsigned *nproblems)
+{
+	return vibefs_check_ex(fs, report, arg, nproblems, NULL);
+}
+
+int
+vibefs_check_ex(struct vibefs_fs *fs, vibefs_check_report_t report, void *arg,
+    unsigned *nproblems, struct vibefs_check_opts *opts)
 {
 	struct ck k;
 	uint32_t r, n = fs->fs_nregions;
@@ -2134,6 +2255,8 @@ vibefs_check(struct vibefs_fs *fs, vibefs_check_report_t report, void *arg,
 	k.report = report;
 	k.arg = arg;
 	k.nreg = n;
+	k.opts = opts;
+	k.rinodes = vibefs_os_alloc(n * sizeof(uint32_t));
 	k.claimed = vibefs_os_alloc(n * sizeof(*k.claimed));
 	k.rok = vibefs_os_alloc(n);
 	k.hfree = vibefs_os_alloc(n * sizeof(uint32_t));
@@ -2143,7 +2266,7 @@ vibefs_check(struct vibefs_fs *fs, vibefs_check_report_t report, void *arg,
 	k.blk = vibefs_os_alloc(VIBEFS_META_SIZE);
 	if (k.claimed == NULL || k.rok == NULL || k.hfree == NULL ||
 	    k.hinodes == NULL || k.hlargest == NULL || k.igroot == NULL ||
-	    k.blk == NULL)
+	    k.rinodes == NULL || k.blk == NULL)
 		k.error = ENOMEM;
 
 	if (k.error == 0)
@@ -2176,6 +2299,8 @@ vibefs_check(struct vibefs_fs *fs, vibefs_check_report_t report, void *arg,
 		vibefs_os_free(k.hinodes, n * sizeof(uint32_t));
 	if (k.hlargest != NULL)
 		vibefs_os_free(k.hlargest, n * sizeof(uint32_t));
+	if (k.rinodes != NULL)
+		vibefs_os_free(k.rinodes, n * sizeof(uint32_t));
 	if (k.igroot != NULL)
 		vibefs_os_free(k.igroot, n * sizeof(vibefs_baddr_t));
 	if (k.blk != NULL)
@@ -2184,6 +2309,8 @@ vibefs_check(struct vibefs_fs *fs, vibefs_check_report_t report, void *arg,
 		vibefs_os_free(k.used, k.capused * sizeof(*k.used));
 	if (k.work != NULL)
 		vibefs_os_free(k.work, k.capwork * sizeof(*k.work));
+	if (opts != NULL)
+		opts->co_structural = k.n - k.nfixable;
 	*nproblems = k.n;
 	return k.error;
 }

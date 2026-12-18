@@ -52,4 +52,34 @@ typedef void (*vibefs_check_report_t)(void *arg, const char *problem);
 int	vibefs_check(struct vibefs_fs *fs, vibefs_check_report_t report,
 	    void *arg, unsigned *nproblems);
 
+/*
+ * What fsck_vibefs can repair, found while checking: the namespace repairs
+ * go to a callback (they need the file system mounted), the space repairs
+ * (bitmaps and counters of the regions) are made by the check itself.
+ */
+#define VIBEFS_FIX_NLINK	1	/* file: nlink must be cf_value */
+#define VIBEFS_FIX_DIRNLINK	2	/* directory: nlink must be cf_value */
+#define VIBEFS_FIX_LOST		3	/* in use, named by nothing: reconnect */
+
+struct vibefs_check_fix {
+	int		cf_kind;
+	vibefs_ino_t	cf_ino;
+	uint32_t	cf_value;
+	uint16_t	cf_mode;
+	uint32_t	cf_subvol;
+};
+
+struct vibefs_check_opts {
+	/* In. */
+	void	(*co_fix)(void *arg, const struct vibefs_check_fix *f);
+	void	*co_arg;
+	int	co_fixspace;	/* rewrite bitmaps and counters that are wrong */
+	/* Out. */
+	unsigned co_structural;	/* problems no repair here covers */
+	unsigned co_regions_fixed;
+};
+
+int	vibefs_check_ex(struct vibefs_fs *fs, vibefs_check_report_t report,
+	    void *arg, unsigned *nproblems, struct vibefs_check_opts *opts);
+
 #endif /* !VIBEFS_CHECK_H */

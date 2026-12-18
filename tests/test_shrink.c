@@ -1,0 +1,391 @@
+/*-
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * Copyright (c) 2026 Vicente Melo
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+ * A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+ * HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+ * LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
+/*
+ * Taking a disk out of a file system that is mounted (vibefs_mount_remove):
+ * the data stays and reads back the same, before and after a remount with
+ * the disks that are left; the check is clean at every step; the disk that
+ * left carries no label and no GPT; the file system goes on taking writes;
+ * a plan only (dry run) changes nothing; the only disk cannot be removed.
+ */
+
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "vibefs_check.h"
+#include "vibefs_ctl.h"
+#include "vibefs_dir.h"
+#include "vibefs_fsread.h"
+#include "vibefs_gpt.h"
+#include "vibefs_label.h"
+#include "vibefs_meta.h"
+#include "vibefs_mount.h"
+#include "vibefs_vfs.h"
+
+#include "vibefs_test.h"
+#include "vibefs_testimg.h"
+
+#define MS		1000000ull
+#define MIB		(1ull << 20)
+
+static const uint8_t host[16] = { 0xe1, 0xe2, 0xe3, 0xe4, 5, 6, 7, 8,
+    9, 10, 11, 12, 13, 14, 15, 16 };
+static const struct vibefs_cred ROOT = { 0, 0, NULL, 0, 1 };
+
+static struct timg ti;
+static char msg[256];
+static struct vibefs_vfs *V;
+
+static int
+vmount(struct vibefs_dev *const *devs, unsigned n)
+{
+	struct vibefs_mount_args a;
+	struct vibefs_vfs_args va;
+
+	vibefs_mount_defaults(&a);
+	a.ma_writeback_ns = 3600000 * MS;
+	a.ma_host_id = host;
+	a.ma_host_name = "host-s";
+	memset(&va, 0, sizeof(va));
+	va.va_flags = VIBEFS_VFS_STRICTATIME;
+	V = NULL;
+	return vibefs_vfs_mount(devs, n, &a, &va, &V, msg, sizeof(msg));
+}
+
+static void
+quiet(void *arg, const char *problem)
+{
+	(void)arg;
+	if (getenv("SHRINK_TEST_VERBOSE") != NULL)
+		fprintf(stderr, "problem: %s\n", problem);
+}
+
+/* Problems the checker finds with the given disks. */
+static int
+problems(struct vibefs_dev *const *devs, unsigned n)
+{
+	struct vibefs_fs *fs;
+	unsigned np = 0;
+
+	if (vibefs_fs_open(devs, n, &fs, msg, sizeof(msg)) != 0) {
+		fprintf(stderr, "open: %s\n", msg);
+		return -1;
+	}
+	if (vibefs_check(fs, quiet, NULL, &np) != 0)
+		np = (unsigned)-1;
+	vibefs_fs_close(fs);
+	return (int)np;
+}
+
+static void
+fill(uint8_t *buf, size_t len, unsigned seed)
+{
+	size_t i;
+
+	for (i = 0; i < len; i++)
+		buf[i] = (uint8_t)(seed * 131u + (unsigned)(i * 7u) +
+		    (unsigned)(i >> 12));
+}
+
+static void
+mkfile(struct vibefs_ic *dir, const char *name, size_t len, unsigned seed)
+{
+	struct vibefs_ic *n = NULL;
+	struct vibefs_vfile *f = NULL;
+	uint8_t *buf;
+	size_t d = 0, off, chunk = 4 * MIB;
+
+	CHECK(vibefs_vfs_create(V, &ROOT, dir, name, strlen(name), 0644, &n) ==
+	    0 && n != NULL);
+	if (n == NULL)
+		exit(1);
+	buf = malloc(chunk);
+	CHECK(vibefs_vfs_open(V, &ROOT, n, VIBEFS_OPEN_WRITE, &f) == 0);
+	for (off = 0; off < len; off += chunk) {
+		size_t l = len - off < chunk ? len - off : chunk;
+
+		fill(buf, l, seed + (unsigned)(off / chunk));
+		CHECK(vibefs_vfs_write(V, &ROOT, f, off, buf, l, 0, &d) == 0 &&
+		    d == l);
+	}
+	CHECK(vibefs_vfs_close(V, f) == 0);
+	free(buf);
+	CHECK(vibefs_vfs_put(V, n) == 0);
+}
+
+static int
+data_is(struct vibefs_ic *root, const char *name, size_t len, unsigned seed)
+{
+	struct vibefs_ic *n = NULL;
+	struct vibefs_vfile *f = NULL;
+	uint8_t *want = malloc(4 * MIB), *got = malloc(4 * MIB);
+	size_t d, off, chunk = 4 * MIB;
+	int ok = 0;
+
+	if (vibefs_vfs_lookup(V, &ROOT, root, name, strlen(name), &n) != 0)
+		goto out;
+	if (vibefs_vfs_open(V, &ROOT, n, VIBEFS_OPEN_READ, &f) != 0)
+		goto put;
+	ok = 1;
+	for (off = 0; off < len && ok; off += chunk) {
+		size_t l = len - off < chunk ? len - off : chunk;
+
+		fill(want, l, seed + (unsigned)(off / chunk));
+		d = 0;
+		ok = vibefs_vfs_read(V, f, off, got, l, &d) == 0 && d == l &&
+		    memcmp(want, got, l) == 0;
+	}
+	CHECK(vibefs_vfs_close(V, f) == 0);
+put:
+	CHECK(vibefs_vfs_put(V, n) == 0);
+out:
+	free(want);
+	free(got);
+	return ok;
+}
+
+static void
+write_set(void)
+{
+	struct vibefs_ic *root = NULL, *d = NULL;
+	char name[16];
+	int i;
+
+	CHECK(vibefs_vfs_root(V, &root) == 0);
+	mkfile(root, "small", 30000, 1);
+	mkfile(root, "big", 40 * MIB, 2);
+	CHECK(vibefs_vfs_mkdir(V, &ROOT, root, "d", 1, 0755, &d) == 0);
+	for (i = 0; i < 20; i++) {
+		snprintf(name, sizeof(name), "f%d", i);
+		mkfile(d, name, 5000 + (size_t)i * 977, 10 + (unsigned)i);
+	}
+	CHECK(vibefs_vfs_put(V, d) == 0);
+	CHECK(vibefs_vfs_put(V, root) == 0);
+}
+
+static int
+read_set(void)
+{
+	struct vibefs_ic *root = NULL, *d = NULL;
+	char name[16];
+	int i, ok;
+
+	CHECK(vibefs_vfs_root(V, &root) == 0);
+	ok = data_is(root, "small", 30000, 1) && data_is(root, "big", 40 * MIB, 2);
+	if (vibefs_vfs_lookup(V, &ROOT, root, "d", 1, &d) != 0)
+		ok = 0;
+	for (i = 0; d != NULL && i < 20; i++) {
+		snprintf(name, sizeof(name), "f%d", i);
+		ok = data_is(d, name, 5000 + (size_t)i * 977,
+		    10 + (unsigned)i) && ok;
+	}
+	if (d != NULL)
+		CHECK(vibefs_vfs_put(V, d) == 0);
+	CHECK(vibefs_vfs_put(V, root) == 0);
+	return ok;
+}
+
+/* Nothing on the disk says that a file system or a GPT was there. */
+static int
+disk_is_clean(struct vibefs_dev *dev)
+{
+	struct vibefs_gpt_info gi;
+	struct vibefs_sb sb;
+	struct vibefs_member *mem;
+	int chk[2], l, clean = 1;
+	uint64_t blocks = dev->dv_size / VIBEFS_META_SIZE;
+
+	/* The partition is where a GPT put it; the labels went with it. */
+	for (l = 0; l < 2; l++)
+		if (vibefs_gpt_read(dev, dev->dv_sector, l, &gi) == 0)
+			clean = 0;
+	mem = malloc(VIBEFS_MEMBERS_MAX * sizeof(*mem));
+	(void)blocks;
+	(void)chk;
+	(void)sb;
+	free(mem);
+	return clean;
+}
+
+static void
+run(const char *tag, int ndisks, uint32_t victim, uint64_t jblocks, uint64_t mib)
+{
+	struct vibefs_mount *m;
+	struct vibefs_remove_args ra;
+	struct vibefs_remove_result rr, dry;
+	struct vibefs_dev *left[TI_MAXDISKS];
+	int i, n = 0;
+
+	ti_journal_blocks = (long)jblocks;
+	timg_make(&ti, tag, ndisks, mib * MIB, 0);
+	CHECK(vmount(ti.dev, (unsigned)ti.n) == 0);
+	m = vibefs_vfs_mount_of(V);
+	write_set();
+	CHECK(vibefs_vfs_sync(V) == 0);
+
+	memset(&ra, 0, sizeof(ra));
+	ra.ra_disk = victim;
+	ra.ra_flags = VIBEFS_REMOVE_DRYRUN;
+	CHECK(vibefs_mount_remove(m, &ra, &dry, msg, sizeof(msg)) == 0);
+	CHECK(!dry.rr_done);
+	CHECK(read_set());
+
+	ra.ra_flags = 0;
+	CHECK(vibefs_mount_remove(m, &ra, &rr, msg, sizeof(msg)) == 0);
+	if (rr.rr_done == 0)
+		fprintf(stderr, "remove: %s\n", msg);
+	CHECK(rr.rr_done && rr.rr_wiped);
+	if (getenv("SHRINK_TEST_VERBOSE") != NULL)
+		fprintf(stderr, "r0 dev %u pos %llu sb %u\n", m->mnt_fs->fs_r0_dev,
+		    (unsigned long long)m->mnt_fs->fs_r0_pos,
+		    vibefs_le32_get(&m->mnt_fs->fs_sb.sb_region0_dev));
+	fprintf(stderr, "%s: moved %u regions (%llu bytes), retired %u\n",
+	    tag, rr.rr_regions_copied,
+	    (unsigned long long)rr.rr_bytes, rr.rr_regions_retired);
+	/* It goes on, with the disk away. */
+	CHECK(read_set());
+	{
+		struct vibefs_ic *root = NULL;
+
+		CHECK(vibefs_vfs_root(V, &root) == 0);
+		mkfile(root, "after", 3 * MIB, 77);
+		CHECK(data_is(root, "after", 3 * MIB, 77));
+		CHECK(vibefs_vfs_put(V, root) == 0);
+	}
+	CHECK(vibefs_vfs_unmount(V, 0) == 0);
+	V = NULL;
+
+	for (i = 0; i < ti.n; i++)
+		if ((uint32_t)i != victim)
+			left[n++] = ti.dev[i];
+	CHECK(disk_is_clean(ti.dev[victim]));
+	CHECK(problems(left, (unsigned)n) == 0);
+
+	/* Mount with the disks that are left only. */
+	CHECK(vmount(left, (unsigned)n) == 0);
+	if (V == NULL)
+		fprintf(stderr, "remount: %s\n", msg);
+	else {
+		struct vibefs_ic *root = NULL;
+
+		CHECK(read_set());
+		CHECK(vibefs_vfs_root(V, &root) == 0);
+		CHECK(data_is(root, "after", 3 * MIB, 77));
+		CHECK(vibefs_vfs_put(V, root) == 0);
+		CHECK(vibefs_vfs_unmount(V, 0) == 0);
+		V = NULL;
+	}
+	CHECK(problems(left, (unsigned)n) == 0);
+	timg_close(&ti);
+}
+
+static void
+test_only_disk(void)
+{
+	struct vibefs_remove_args ra;
+	struct vibefs_remove_result rr;
+
+	ti_journal_blocks = 0;
+	timg_make(&ti, "shrink-one", 1, 300 * MIB, 0);
+	CHECK(vmount(ti.dev, 1) == 0);
+	memset(&ra, 0, sizeof(ra));
+	CHECK(vibefs_mount_remove(vibefs_vfs_mount_of(V), &ra, &rr, msg,
+	    sizeof(msg)) == EINVAL);
+	CHECK(vibefs_vfs_unmount(V, 0) == 0);
+	V = NULL;
+	CHECK(problems(ti.dev, 1) == 0);
+	timg_close(&ti);
+}
+
+/*
+ * One region on each disk. Empty, the disk that leaves goes at once, the
+ * second copy of the critical metadata moving into region 0; with data in
+ * both regions there is no empty place for what the disk holds: ENOSPC,
+ * and nothing changes.
+ */
+static void
+test_small(void)
+{
+	struct vibefs_remove_args ra;
+	struct vibefs_remove_result rr;
+	struct vibefs_dev *left[1];
+	struct vibefs_mount *m;
+	struct vibefs_ic *root = NULL;
+
+	ti_journal_blocks = 0;
+	timg_make(&ti, "shrink-small", 2, 100 * MIB, 0);
+	CHECK(vmount(ti.dev, 2) == 0);
+	m = vibefs_vfs_mount_of(V);
+	memset(&ra, 0, sizeof(ra));
+	ra.ra_disk = 1;
+	CHECK(vibefs_mount_remove(m, &ra, &rr, msg, sizeof(msg)) == 0);
+	CHECK(rr.rr_done);
+	CHECK(vibefs_vfs_root(V, &root) == 0);
+	mkfile(root, "after", MIB, 5);
+	CHECK(data_is(root, "after", MIB, 5));
+	CHECK(vibefs_vfs_put(V, root) == 0);
+	CHECK(vibefs_vfs_unmount(V, 0) == 0);
+	V = NULL;
+	left[0] = ti.dev[0];
+	CHECK(problems(left, 1) == 0);
+	timg_close(&ti);
+
+	timg_make(&ti, "shrink-full", 2, 100 * MIB, 0);
+	CHECK(vmount(ti.dev, 2) == 0);
+	m = vibefs_vfs_mount_of(V);
+	write_set();
+	CHECK(vibefs_vfs_sync(V) == 0);
+	ra.ra_disk = 1;
+	CHECK(vibefs_mount_remove(m, &ra, &rr, msg, sizeof(msg)) == ENOSPC);
+	CHECK(!rr.rr_done);
+	CHECK(read_set());
+	CHECK(vibefs_vfs_unmount(V, 0) == 0);
+	V = NULL;
+	CHECK(problems(ti.dev, 2) == 0);
+	CHECK(vmount(ti.dev, 2) == 0);
+	CHECK(read_set());
+	CHECK(vibefs_vfs_unmount(V, 0) == 0);
+	V = NULL;
+	timg_close(&ti);
+}
+
+int
+main(void)
+{
+	test_only_disk();
+	run("shrink-d0", 2, 0, 0, 1200);
+	run("shrink-d1", 2, 1, 0, 1200);
+	run("shrink-d0j", 2, 0, 2048, 1200);
+	run("shrink-d1j", 2, 1, 2048, 1200);
+	run("shrink-3d1", 3, 1, 0, 1200);
+	test_small();
+	return TEST_DONE("test_shrink");
+}

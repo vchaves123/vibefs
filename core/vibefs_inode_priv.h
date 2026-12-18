@@ -70,6 +70,8 @@ struct vibefs_ictx {
 	unsigned	ix_ndirty;
 	vibefs_mutex_t	ix_orphan_lock;
 	vibefs_ino_t	ix_orphan_ino;
+	vibefs_mutex_t	ix_sv_lock;		/* the subvolume table (vibefs_subvol.c) */
+	vibefs_ino_t	ix_sv_ino;
 	/*
 	 * Names: taken shared by lookup and readdir, exclusive by every
 	 * operation that changes a directory (vibefs_dir.c). The outermost

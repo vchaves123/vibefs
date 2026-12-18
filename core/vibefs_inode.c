@@ -56,9 +56,11 @@ vibefs_ictx_create(struct vibefs_fs *fs, struct vibefs_cache *c,
 	ix->ix_alloc = a;
 	ix->ix_dpb = fs->fs_dpb;
 	ix->ix_orphan_ino = vibefs_le64_get(&fs->fs_sb.sb_orphans);
+	ix->ix_sv_ino = vibefs_le64_get(&fs->fs_sb.sb_subvols);
 	vibefs_mutex_init(&ix->ix_lock);
 	vibefs_cond_init(&ix->ix_cv);
 	vibefs_mutex_init(&ix->ix_orphan_lock);
+	vibefs_mutex_init(&ix->ix_sv_lock);
 	vibefs_rwlock_init(&ix->ix_nslock);
 	*ixp = ix;
 	return 0;
@@ -107,6 +109,7 @@ vibefs_ictx_destroy(struct vibefs_ictx *ix)
 	}
 	vibefs_rwlock_destroy(&ix->ix_nslock);
 	vibefs_mutex_destroy(&ix->ix_orphan_lock);
+	vibefs_mutex_destroy(&ix->ix_sv_lock);
 	vibefs_cond_destroy(&ix->ix_cv);
 	vibefs_mutex_destroy(&ix->ix_lock);
 	vibefs_os_free(ix, sizeof(*ix));

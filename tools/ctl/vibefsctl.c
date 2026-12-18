@@ -65,6 +65,7 @@
 #include "vibefs_fsread.h"
 #include "vibefs_meta.h"
 #include "vibefs_region.h"
+#include "vibefs_subvol.h"
 #include "vibefs_gpt.h"
 #include "vibefs_mkfs.h"
 #include "vibefs_user.h"
@@ -84,6 +85,8 @@ usage(void)
 	    "usage: " PROG " scan [-pv] [-S sector] [device ...]\n"
 	    "       " PROG " grow [-NUfp] [-S sector] [-s socket] [-a disk]... "
 	    "target ...\n"
+	    "       " PROG " remove [-Np] [-S sector] [-s socket] [-r disk] target ...\n"
+	    "       " PROG " subvol [-s socket] create|delete|list [MOUNTPOINT] [name]\n"
 	    "       " PROG " recreate [-Nfp] [-n name] [-S sector] disk ...\n"
 	    "       " PROG " usage [-p] [-S sector] [-s socket] mountpoint | disk ...\n"
 	    "       " PROG " help\n");
@@ -117,6 +120,19 @@ help(void)
 	    "    used. -N shows the plan and writes nothing. -U (unmounted):\n"
 	    "    go on although the labels say the file system was not\n"
 	    "    unmounted cleanly, to finish a grow that was interrupted.\n\n"
+	    "subvol [-s socket] create|delete|list [MOUNTPOINT] [name]\n"
+	    "        make, remove or list the subvolumes of a mounted file system\n"
+	    "        (mount one with mount_vibefs -o subvol=NAME)\n"
+	    "remove [-Np] [-S sector] [-s socket] [-r disk] target ...\n"
+	    "    Takes a disk out of the file system, its data staying and the\n"
+	    "    file system in use.\n"
+	    "      mounted:   remove MOUNTPOINT disk   (or -s SOCKET disk)\n"
+	    "      unmounted: remove -r disk DISK...   (every disk of it)\n"
+	    "    disk is a path of one of its devices, or #N for the disk of that\n"
+	    "    number. The regions of the disk that hold data go whole to the\n"
+	    "    place of empty regions of the other disks (those need as many\n"
+	    "    empty regions as that); the rest are given up. When it is out,\n"
+	    "    its labels and GPT are erased. -N shows the plan only.\n\n"
 	    "usage [-p] [-S sector] [-s socket] mountpoint | disk ...\n"
 	    "    The space used and available on each disk of the file system.\n"
 	    "    Mounted (give the mount point): asked of the kernel (or of the\n"
@@ -758,6 +774,191 @@ cmd_grow(int argc, char **argv)
 }
 
 /* ------------------------------------------------------------------ */
+/* remove */
+
+static void
+remove_print(const struct vibefs_remove_result *r, int dry)
+{
+	char sz[32];
+
+	if (script) {
+		printf("%s\tregions_moved=%u\tregions_copied=%u\tregions_retired=%u\t"
+		    "crit_moved=%u\tbytes=%llu\twiped=%d\n", dry ? "plan" : "removed",
+		    r->rr_regions_moved, r->rr_regions_copied,
+		    r->rr_regions_retired, r->rr_crit_moved,
+		    (unsigned long long)r->rr_bytes, r->rr_wiped);
+		return;
+	}
+	human(r->rr_bytes, sz, sizeof(sz));
+	if (dry)
+		printf("plan (nothing written): %u region%s with data would move "
+		    "to the place of empty ones; %u would be given up\n",
+		    r->rr_regions_moved, r->rr_regions_moved == 1 ? "" : "s",
+		    r->rr_regions_retired);
+	else
+		printf("removed: %u region%s moved (%s copied), %u given up%s%s\n",
+		    r->rr_regions_copied, r->rr_regions_copied == 1 ? "" : "s",
+		    sz, r->rr_regions_retired, r->rr_crit_moved ?
+		    "; the second copy of the critical metadata moved" : "",
+		    r->rr_wiped ? "; the disk was erased" : "");
+}
+
+static int
+cmd_subvol(int argc, char **argv)
+{
+	struct vibefs_subvol_info *si;
+	char msg[512], sock[PATH_MAX];
+	const char *sockpath = NULL, *verb;
+	unsigned i, n;
+	uint32_t id;
+	int ch, error, list;
+
+	optind = 1;
+	while ((ch = getopt(argc, argv, "s:")) != -1) {
+		if (ch != 's')
+			usage();
+		sockpath = optarg;
+	}
+	argc -= optind;
+	argv += optind;
+	if (argc < 1)
+		usage();
+	verb = argv[0];
+	list = strcmp(verb, "list") == 0;
+	if (!list && strcmp(verb, "create") != 0 && strcmp(verb, "delete") != 0)
+		usage();
+	/* [MOUNTPOINT] name, or just name with -s; list takes the mountpoint only. */
+	if (list ? argc != (sockpath != NULL ? 1 : 2) :
+	    argc != (sockpath != NULL ? 2 : 3))
+		usage();
+	if (sockpath == NULL) {
+		error = vibefs_ctlsock_path(argv[1], 0, sock, sizeof(sock));
+		if (error != 0)
+			fail("%s: no control socket (%s); was it mounted by "
+			    "this user with mount_vibefs? else name it with -s",
+			    argv[1], strerror(error));
+		sockpath = sock;
+	}
+	(void)signal(SIGPIPE, SIG_IGN);
+	if (list) {
+		si = calloc(256, sizeof(*si));
+		if (si == NULL)
+			fail("out of memory");
+		error = vibefs_ctlsock_subvol_list(sockpath, si, 256, &n, msg,
+		    sizeof(msg));
+		if (error != 0)
+			fail("%s (errno %d)", msg, error);
+		for (i = 0; i < n; i++)
+			printf("%u\t%s\t%s\n", si[i].si_id, si[i].si_name,
+			    si[i].si_state == VIBEFS_SUBVOL_ACTIVE ? "active" :
+			    "deleting");
+		free(si);
+		return 0;
+	}
+	error = vibefs_ctlsock_subvol(sockpath, strcmp(verb, "create") == 0 ?
+	    "SVCREATE" : "SVDELETE", argv[argc - 1], &id, msg, sizeof(msg));
+	if (error != 0)
+		fail("%s (errno %d)", msg, error);
+	printf("%s subvolume %u\n", strcmp(verb, "create") == 0 ? "made" :
+	    "removed", id);
+	return 0;
+}
+
+static int
+cmd_remove(int argc, char **argv)
+{
+	struct vibefs_dev *devs[MAX_DEVS];
+	struct vibefs_remove_result res;
+	char msg[512], sock[PATH_MAX], real[PATH_MAX];
+	const char *sockpath = NULL, *victim = NULL;
+	unsigned i, ndevs;
+	uint32_t sector = 0;
+	int ch, error, dry = 0;
+
+	optind = 1;
+	while ((ch = getopt(argc, argv, "Npr:S:s:")) != -1) {
+		switch (ch) {
+		case 'N':
+			dry = 1;
+			break;
+		case 'p':
+			script = 1;
+			break;
+		case 'r':
+			victim = optarg;
+			break;
+		case 'S':
+			if (parse_sector(optarg, &sector) != 0)
+				usage();
+			break;
+		case 's':
+			sockpath = optarg;
+			break;
+		default:
+			usage();
+		}
+	}
+	argc -= optind;
+	argv += optind;
+
+	if (victim == NULL) {
+		/* Mounted: [MOUNTPOINT] disk, the daemon does it. */
+		const char *what;
+
+		if (sockpath != NULL ? argc != 1 : argc != 2)
+			usage();
+		what = argv[argc - 1];
+		if (sockpath == NULL) {
+			error = vibefs_ctlsock_path(argv[0], 0, sock, sizeof(sock));
+			if (error != 0)
+				fail("%s: no control socket (%s); was it mounted "
+				    "by this user with mount_vibefs? else name it "
+				    "with -s", argv[0], strerror(error));
+			sockpath = sock;
+		}
+		if (what[0] != '#') {
+			if (realpath(what, real) == NULL)
+				fail("%s: %s", what, strerror(errno));
+			what = real;
+		}
+		(void)signal(SIGPIPE, SIG_IGN);
+		error = vibefs_ctlsock_remove(sockpath, what, dry ?
+		    VIBEFS_REMOVE_DRYRUN : 0, &res, msg, sizeof(msg));
+		if (error != 0)
+			fail("%s (errno %d)", msg, error);
+		remove_print(&res, dry);
+		return 0;
+	}
+
+	/* Unmounted: every disk, and the one to take out among them. */
+	if (argc == 0)
+		usage();
+	if ((unsigned)argc > MAX_DEVS)
+		fail("too many disks");
+	ndevs = (unsigned)argc;
+	memset(devs, 0, sizeof(devs));
+	open_all(argv, ndevs, 0, sector, devs);
+	for (i = 0; i < ndevs; i++) {
+		struct stat a, b;
+
+		if (stat(victim, &a) == 0 && stat(argv[i], &b) == 0 &&
+		    ((S_ISREG(a.st_mode) && a.st_dev == b.st_dev &&
+		    a.st_ino == b.st_ino) || (!S_ISREG(a.st_mode) &&
+		    !S_ISREG(b.st_mode) && a.st_rdev == b.st_rdev)))
+			break;
+	}
+	if (i == ndevs)
+		fail("%s is not among the disks given", victim);
+	error = vibefs_remove_offline(devs, ndevs, devs[i], dry ?
+	    VIBEFS_REMOVE_DRYRUN : 0, &res, msg, sizeof(msg));
+	close_all(devs, ndevs);
+	if (error != 0)
+		fail("%s (errno %d)", msg, error);
+	remove_print(&res, dry);
+	return 0;
+}
+
+/* ------------------------------------------------------------------ */
 /* recreate */
 
 static int
@@ -1167,6 +1368,7 @@ cmd_usage(int argc, char **argv)
 	uint32_t sector = 0;
 	char msg[256];
 	uint32_t r;
+	char **owned = NULL;
 	int c, error, chk, try;
 
 	optind = 1;
@@ -1213,6 +1415,7 @@ cmd_usage(int argc, char **argv)
 
 		argc = (int)disks_of_mount(argv[0], &names);
 		argv = names;
+		owned = names;
 	}
 	/* One disk of several: its label lists the members; the rest are found. */
 	else if (argc == 1) {
@@ -1220,6 +1423,7 @@ cmd_usage(int argc, char **argv)
 
 		argc = (int)disks_of_first(argv[0], argv[0], &names);
 		argv = names;
+		owned = names;
 	}
 	if ((unsigned)argc > MAX_DEVS)
 		fail("too many disks");
@@ -1279,6 +1483,10 @@ cmd_usage(int argc, char **argv)
 	free(u);
 	vibefs_fs_close(fs);
 	close_all(devs, (unsigned)argc);
+	if (owned != NULL) {
+		free(owned[0]);
+		free(owned);
+	}
 	return 0;
 }
 
@@ -1298,6 +1506,10 @@ main(int argc, char **argv)
 		return cmd_scan(argc, argv);
 	if (strcmp(argv[0], "grow") == 0)
 		return cmd_grow(argc, argv);
+	if (strcmp(argv[0], "remove") == 0)
+		return cmd_remove(argc, argv);
+	if (strcmp(argv[0], "subvol") == 0)
+		return cmd_subvol(argc, argv);
 	if (strcmp(argv[0], "usage") == 0)
 		return cmd_usage(argc, argv);
 	if (strcmp(argv[0], "recreate") == 0)

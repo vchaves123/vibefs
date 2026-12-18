@@ -178,6 +178,20 @@ void	vibefs_alloc_get_stats(struct vibefs_alloc *a,
  */
 int	vibefs_alloc_grow(struct vibefs_alloc *a);
 
+/*
+ * Removing a disk: VIBEFS_REGION_ACTIVE gives the region back to the
+ * allocator, VIBEFS_REGION_DRAINING stops it from taking new blocks
+ * there (in memory only), VIBEFS_REGION_RETIRED ends it. The free summary
+ * entry is written at the next flush. ENOENT for a region that is not
+ * there.
+ */
+int	vibefs_alloc_region_state(struct vibefs_alloc *a, uint32_t r, int state);
+/* A region got bigger (the map already says newsize): see vibefs_alloc.c. */
+int	vibefs_alloc_region_extend(struct vibefs_alloc *a, uint32_t r,
+	    uint32_t newsize);
+/* Nothing but the header, the bitmap and extra blocks is in use (after a sync). */
+int	vibefs_alloc_region_empty(struct vibefs_alloc *a, uint32_t r, uint32_t extra);
+
 /* For a B+ tree store (vibefs_cache_store_init): one metadata block. */
 int	vibefs_alloc_bt_alloc(void *a, vibefs_baddr_t hint,
 	    vibefs_baddr_t *addr);

@@ -114,6 +114,7 @@ static uint32_t
 region_size_nl(const struct vibefs_fs *fs, uint32_t region)
 {
 	if (fs->fs_rmap == NULL || region >= fs->fs_nregions ||
+	    fs->fs_rmap[region].rm_state == VIBEFS_REGION_RETIRED ||
 	    fs->fs_rmap[region].rm_state == VIBEFS_REGION_UNUSED)
 		return 0;
 	return vibefs_le32_get(&fs->fs_rmap[region].rm_size);
@@ -774,6 +775,8 @@ vibefs_fs_open_flags(struct vibefs_dev *const *devs, unsigned ndevs,
 	}
 	for (d = 0; d < fs->fs_ndisks; d++) {
 		if (fs->fs_disks[d].fd_dev != NULL)
+			continue;
+		if (vibefs_le32_get(&members[d].m_state) == VIBEFS_DEV_REMOVED)
 			continue;
 		if (error == 0) {
 			error = ENXIO;

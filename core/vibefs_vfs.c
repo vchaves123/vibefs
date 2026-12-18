@@ -35,6 +35,7 @@
 #include "vibefs_alloc.h"
 #include "vibefs_cache.h"
 #include "vibefs_meta.h"
+#include "vibefs_subvol.h"
 #include "vibefs_vfs.h"
 
 #define ALL_SF		(VIBEFS_SF_ARCHIVED | VIBEFS_SF_IMMUTABLE | \
@@ -334,6 +335,17 @@ vibefs_vfs_mount(struct vibefs_dev *const *devs, unsigned ndevs,
 	v->vv_ix = m->mnt_ictx;
 	v->vv_flags = va->va_flags;
 	v->vv_subvol = va->va_subvol;
+	if (va->va_subvol_name != NULL) {
+		error = vibefs_subvol_find(v->vv_ix, va->va_subvol_name,
+		    &v->vv_subvol);
+		if (error != 0) {
+			snprintf(msg, msglen, "no subvolume called %s",
+			    va->va_subvol_name);
+			vibefs_os_free(v, sizeof(*v));
+			(void)vibefs_unmount(m);
+			return vibefs_vfs_errno(error);
+		}
+	}
 	vibefs_mutex_init(&v->vv_lock);
 	vibefs_cond_init(&v->vv_gate_cv);
 	error = vibefs_dir_root(v->vv_ix, v->vv_subvol, &root);
@@ -347,6 +359,13 @@ vibefs_vfs_mount(struct vibefs_dev *const *devs, unsigned ndevs,
 		return vibefs_vfs_errno(error);
 	}
 	(void)vibefs_ic_put(root);
+	/* A removal of a subvolume that a stop interrupted goes on. */
+	if (!vibefs_mount_rdonly(m)) {
+		error = vibefs_subvol_purge(v->vv_ix);
+		if (error != 0)
+			vibefs_os_log(VIBEFS_LOG_WARN, "subvolume removal "
+			    "did not finish (errno %d)", error);
+	}
 	*vp = v;
 	return 0;
 }
@@ -1823,4 +1842,59 @@ vibefs_mount_usage(struct vibefs_mount *m, struct vibefs_vusage *u)
 out:
 	vibefs_mutex_unlock(&m->mnt_grow_lock);
 	return error;
+}
+
+/*
+ * Subvolumes (vibefs_subvol.h). Made and removed through any mount of the
+ * file system; the one that is mounted cannot be removed.
+ */
+
+int
+vibefs_vfs_subvol_create(struct vibefs_vfs *v, const char *name, uint32_t *idp)
+{
+	int error;
+
+	gate_enter(v);
+	error = vibefs_subvol_create(v->vv_ix, name, idp);
+	if (error == 0)
+		error = vibefs_mount_need_ro_compat(v->vv_mnt,
+		    VIBEFS_RO_COMPAT_SUBVOL);
+	gate_leave(v);
+	return vibefs_vfs_errno(error);
+}
+
+int
+vibefs_vfs_subvol_delete(struct vibefs_vfs *v, uint32_t id)
+{
+	int error;
+
+	if (id == v->vv_subvol)
+		return EBUSY;
+	gate_enter(v);
+	error = vibefs_subvol_delete(v->vv_ix, id);
+	gate_leave(v);
+	return vibefs_vfs_errno(error);
+}
+
+int
+vibefs_vfs_subvol_find(struct vibefs_vfs *v, const char *name, uint32_t *idp)
+{
+	int error;
+
+	gate_enter(v);
+	error = vibefs_subvol_find(v->vv_ix, name, idp);
+	gate_leave(v);
+	return vibefs_vfs_errno(error);
+}
+
+int
+vibefs_vfs_subvol_list(struct vibefs_vfs *v,
+    int (*fn)(void *arg, const struct vibefs_subvol_info *si), void *arg)
+{
+	int error;
+
+	gate_enter(v);
+	error = vibefs_subvol_list(v->vv_ix, fn, arg);
+	gate_leave(v);
+	return vibefs_vfs_errno(error);
 }

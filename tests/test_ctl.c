@@ -1095,7 +1095,7 @@ t_lun(unsigned dshift, int ndisks, int which, uint64_t s0, uint64_t s1)
 	CHECK(vibefs_mount_grow(m, &ga, &dry, msg, sizeof(msg)) == 0);
 	CHECK(sum_writes(ti.dev, (unsigned)ndisks) == w0);
 	CHECK(dry.gr_disks_grown == 1 && dry.gr_disks_added == 0);
-	CHECK(dry.gr_regions_added >= 1);
+	CHECK(dry.gr_blocks_added >= 1);
 	ga.ga_flags = 0;
 	CHECK(vibefs_mount_grow(m, &ga, &res, msg, sizeof(msg)) == 0);
 	CHECK(res.gr_disks_grown == 1);
