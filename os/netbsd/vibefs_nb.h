@@ -76,6 +76,8 @@ struct vibefs_nbmount {
 	struct vibefs_vfs *nm_vfs;
 	struct vibefs_dev **nm_devs;	/* nm_ndevs open devices */
 	unsigned	nm_ndevs;
+	unsigned	nm_sector;	/* sector size asked at the mount, 0: ask the disk */
+	kmutex_t	nm_ctllock;	/* nm_devs and nm_ndevs, vfs.vibefs.ctl */
 	vibefs_ino_t	nm_rootino;
 	int		nm_degraded;	/* mounted with disks missing: read-only */
 	/*
