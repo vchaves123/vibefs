@@ -134,7 +134,7 @@ Como no GPFS, todo disco usado pelo Vibe FS aparece para qualquer ferramenta com
 - **Nome da partição:** `vibefs:<nome do sistema de arquivos>`. `gpt show`, `lsblk`, `fdisk` e `parted` mostram a quem o disco pertence. O GPT limita o nome a 36 caracteres; por isso o nome do sistema de arquivos tem no máximo 29 caracteres, de `[A-Za-z0-9._-]`.
 - **Setor lógico:** o do disco, informado pelo sistema operacional; em arquivos de imagem, 512 bytes por padrão, ou 4096 por opção.
 - O `vibefsctl scan` filtra os discos candidatos pelo tipo GPT antes de ler rótulos.
-- Quem preferir pode entregar uma partição criada por conta própria; o Vibe FS a usa como está.
+- **Sempre o disco inteiro** (decisão de 18/12/2026): o Vibe FS não trabalha sobre partição, LV do LVM ou volume de outro gerenciador; quem quiser isso entrega o dispositivo inteiro (uma LUN, um disco virtual) e o `newfs` grava o GPT dentro. Imagens em arquivo servem para teste e se tratam como disco inteiro.
 
 ### Layout de uma região (exemplo com 1 GiB)
 
@@ -1139,6 +1139,8 @@ O fuzzing com AFL++ ou libFuzzer fica para depois, fora do `make test`, que prec
 Na fase 1, uma queda sem journal pode deixar o sistema de arquivos inconsistente e sem `fsck` para consertar. É aceitável nessa etapa de desenvolvimento: recria-se a imagem.
 
 ### Estado da fase 1
+
+**Concluída em 18/12/2026.** O que ficou sem rodar (`pjdfstest`, `xfstests`, `fsstress`, NFS com cliente real, máquina big-endian, diretórios de milhões de entradas) foi adiado por decisão do dono do projeto.
 
 **Pronto.**
 
