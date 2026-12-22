@@ -625,6 +625,69 @@ test_async(void)
 	end();
 }
 
+/* Data hooks: a freeze flushes and stops, a failed one resumes at once. */
+static int hook_stopped, hook_flushed, hook_fail;
+
+static int
+h_flush(void *arg)
+{
+	(void)arg;
+	hook_flushed++;
+	return hook_fail ? EIO : 0;
+}
+
+static void
+h_stop(void *arg)
+{
+	(void)arg;
+	hook_stopped++;
+}
+
+static void
+h_resume(void *arg)
+{
+	(void)arg;
+	hook_stopped--;
+}
+
+static void
+test_hooks(void)
+{
+	struct vibefs_mount *m;
+	struct vibefs_ic *ic;
+	char msg[128];
+	size_t mapped;
+	int inlined;
+
+	begin("hooks", 300);
+	m = vibefs_vfs_mount_of(V);
+	vibefs_mount_set_data_hooks(m, h_flush, h_stop, h_resume, NULL);
+	CHECK(vibefs_mount_ext_freeze(m, "t", 60, msg, sizeof(msg)) == 0);
+	CHECK(hook_flushed == 1 && hook_stopped == 1);
+	CHECK(vibefs_mount_ext_thaw(m) == 0);
+	CHECK(hook_stopped == 0);
+	hook_fail = 1;
+	CHECK(vibefs_mount_ext_freeze(m, "t", 60, msg, sizeof(msg)) != 0);
+	CHECK(hook_flushed == 2 && hook_stopped == 0);
+	CHECK(!vibefs_mount_frozen(m));
+	vibefs_mount_set_data_hooks(m, NULL, NULL, NULL, NULL);
+
+	/* remap never makes the file longer; forget gives up the memory. */
+	ic = mkfile("a");
+	CHECK(map(ic, 0, 2 * unit, 0) == 2 * unit);
+	CHECK(vibefs_vfs_remap(V, ic, unit, 4 * unit, &mapped, &inlined) == 0);
+	CHECK(mapped == unit && size_of(ic) == 2 * unit);
+	CHECK(vibefs_vfs_remap(V, ic, 8 * unit, unit, &mapped, &inlined) == 0);
+	CHECK(mapped == 0 && size_of(ic) == 2 * unit);
+	CHECK(vibefs_ictx_pending(ic->ic_ix) == 1);
+	vibefs_vfs_forget(V, ic);
+	CHECK(vibefs_ictx_pending(ic->ic_ix) == 0);
+	CHECK(size_of(ic) == 0);
+	vibefs_vfs_forget(V, ic);
+	CHECK(vibefs_vfs_put(V, ic) == 0);
+	end();
+}
+
 /* An inline file is left to vibefs_ic_write until it outgrows the inode. */
 static void
 test_inline(void)
@@ -779,6 +842,7 @@ main(void)
 	test_cut();
 	test_split_under_write();
 	test_async();
+	test_hooks();
 	test_inline();
 	test_full();
 	test_error();

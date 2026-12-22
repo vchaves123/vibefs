@@ -2488,8 +2488,17 @@ static void
 rmv_freeze(struct vibefs_mount *m)
 {
 	vibefs_mount_label_unlock(m);
+	/* The data first: its conclude is an operation. */
+	vibefs_mount_data_stop(m);
 	vibefs_mount_freeze(m);
 	vibefs_mount_label_lock(m);
+}
+
+static void
+rmv_thaw(struct vibefs_mount *m)
+{
+	vibefs_mount_thaw(m);
+	vibefs_mount_data_resume(m);
 }
 
 /* The region map on the disk (both copies) is v->map. */
@@ -2849,7 +2858,9 @@ vibefs_mount_remove(struct vibefs_mount *m, const struct vibefs_remove_args *a,
 		error = EBUSY;
 		goto out;
 	}
-	if (vibefs_ictx_pending(m->mnt_ictx) != 0) {
+	/* With data hooks the writes are stopped instead: rmv_freeze. */
+	if (m->mnt_data_stop == NULL &&
+	    vibefs_ictx_pending(m->mnt_ictx) != 0) {
 		setmsg(msg, msglen, "data is still being written");
 		error = EBUSY;
 		goto out;
@@ -3014,7 +3025,8 @@ vibefs_mount_remove(struct vibefs_mount *m, const struct vibefs_remove_args *a,
 
 		rmv_freeze(m);
 		frozen = 1;
-		if (vibefs_ictx_pending(m->mnt_ictx) != 0) {
+		if (m->mnt_data_stop == NULL &&
+		    vibefs_ictx_pending(m->mnt_ictx) != 0) {
 			setmsg(msg, msglen, "data is still being written");
 			error = EBUSY;
 			goto thaw;
@@ -3145,7 +3157,7 @@ thaw:
 			vibefs_cache_release(m->mnt_cache);
 			held = 0;
 		}
-		vibefs_mount_thaw(m);
+		rmv_thaw(m);
 		frozen = 0;
 		if (error != 0)
 			goto out;
@@ -3231,7 +3243,7 @@ thaw:
 		    "(errno %d): the disk was not erased", error);
 		goto out;
 	}
-	vibefs_mount_thaw(m);
+	rmv_thaw(m);
 	frozen = 0;
 
 	/* 6. Nothing there says that a file system lived on it. */
@@ -3246,7 +3258,7 @@ thaw:
 
 out:
 	if (frozen)
-		vibefs_mount_thaw(m);
+		rmv_thaw(m);
 	if (drained && !res->rr_done) {
 		/* What was not given up is the allocator's again. */
 		for (r = 0; r < v.nr; r++)

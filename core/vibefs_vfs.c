@@ -1732,6 +1732,35 @@ vibefs_vfs_map(struct vibefs_vfs *v, const struct vibefs_cred *cr,
 	}
 }
 
+int
+vibefs_vfs_remap(struct vibefs_vfs *v, struct vibefs_ic *ic, uint64_t off,
+    size_t len, size_t *mapped, int *inlined)
+{
+	int error, tries;
+
+	for (tries = 0; ; tries++) {
+		*mapped = 0;
+		*inlined = 0;
+		gate_enter_w(v);
+		error = check_writable(v);
+		if (error == 0)
+			error = vibefs_ic_remap(ic, off, len, mapped, inlined);
+		error = done(v, error, 1);
+		gate_leave(v);
+		if (error != ENOSPC || tries != 0 || vibefs_vfs_sync(v) != 0)
+			return error;
+	}
+}
+
+void
+vibefs_vfs_forget(struct vibefs_vfs *v, struct vibefs_ic *ic)
+{
+	/* Memory only: also on a failed or frozen file system. */
+	gate_enter(v);
+	vibefs_ic_forget(ic);
+	gate_leave(v);
+}
+
 static void
 data_failed(struct vibefs_vfs *v)
 {

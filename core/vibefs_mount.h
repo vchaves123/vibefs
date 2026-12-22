@@ -129,6 +129,11 @@ struct vibefs_mount {
 	unsigned	mnt_xf_seq;	/* one more at each freeze */
 	unsigned	mnt_xf_done;	/* the last one that is over */
 	int		mnt_nofreeze;	/* mnt_grow_lock */
+	/* File data written behind: vibefs_mount_set_data_hooks. */
+	int		(*mnt_data_flush)(void *);
+	void		(*mnt_data_stop)(void *);
+	void		(*mnt_data_resume)(void *);
+	void		*mnt_data_arg;
 	void		(*mnt_thawed)(void *);
 	void		*mnt_thawed_arg;
 	uint64_t	mnt_xf_gen;	/* sb_inode_gen before it */
@@ -291,6 +296,19 @@ void	vibefs_mount_set_thawed_hook(struct vibefs_mount *m,
  * after it: a server with a fixed set of threads makes another meanwhile.
  * Set before the first operation.
  */
+/*
+ * For an OS layer that writes file data behind the calls (vibefs_vfs_map and
+ * vibefs_vfs_conclude). flush writes what is dirty and waits for it; stop
+ * holds back every write of data and waits for the ones under way, their
+ * conclude too; resume lets them go. A freeze flushes and stops; a region
+ * copy stops. They are called with no transaction open. Set after mounting.
+ */
+void	vibefs_mount_set_data_hooks(struct vibefs_mount *m,
+	    int (*flush)(void *), void (*stop)(void *), void (*resume)(void *),
+	    void *arg);
+void	vibefs_mount_data_stop(struct vibefs_mount *m);
+void	vibefs_mount_data_resume(struct vibefs_mount *m);
+
 void	vibefs_mount_set_wait_hook(struct vibefs_mount *m,
 	    void (*fn)(void *, int), void *arg);
 /* Returns when the file system is not frozen. */

@@ -313,6 +313,16 @@ int	vibefs_ic_bmap(struct vibefs_ic *ic, uint64_t fb, vibefs_baddr_t *addr,
 	    uint32_t *n, uint32_t *flags);
 int	vibefs_ic_conclude(struct vibefs_ic *ic, uint64_t off, uint64_t len,
 	    int ioerror);
+/*
+ * vibefs_ic_remap maps again, for a page that is about to be written and
+ * has no blocks: never past the size the file has (*mapped 0 past it).
+ * vibefs_ic_forget drops what is pending, for a file whose pages are gone
+ * (deleted, or its node reclaimed): the size goes back to the one on disk
+ * and the blocks stay unwritten.
+ */
+int	vibefs_ic_remap(struct vibefs_ic *ic, uint64_t off, size_t len,
+	    size_t *mapped, int *inlined);
+void	vibefs_ic_forget(struct vibefs_ic *ic);
 int	vibefs_ic_unmap(struct vibefs_ic *ic, uint64_t off, uint64_t len,
 	    uint64_t oldsize);
 unsigned vibefs_ictx_pending(struct vibefs_ictx *ix);

@@ -502,6 +502,10 @@ int	vibefs_vfs_conclude(struct vibefs_vfs *v, struct vibefs_ic *ic,
 	    uint64_t off, uint64_t len, int ioerror);
 int	vibefs_vfs_unmap(struct vibefs_vfs *v, struct vibefs_ic *ic,
 	    uint64_t off, uint64_t len, uint64_t oldsize);
+/* vibefs_ic_remap and vibefs_ic_forget (vibefs_inode.h). */
+int	vibefs_vfs_remap(struct vibefs_vfs *v, struct vibefs_ic *ic,
+	    uint64_t off, size_t len, size_t *mapped, int *inlined);
+void	vibefs_vfs_forget(struct vibefs_vfs *v, struct vibefs_ic *ic);
 /* EIO once data was lost: fsync, sync, close and unmount say so too. */
 int	vibefs_vfs_data_error(struct vibefs_vfs *v);
 int	vibefs_vfs_write(struct vibefs_vfs *v, const struct vibefs_cred *cr,

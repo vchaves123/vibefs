@@ -678,6 +678,7 @@ xf_thread(void *arg)
 	m->mnt_xfrozen = 0;
 	vibefs_cond_broadcast(&m->mnt_xf_cv);
 	vibefs_mutex_unlock(&m->mnt_xf_lock);
+	vibefs_mount_data_resume(m);
 	if (m->mnt_thawed != NULL)
 		m->mnt_thawed(m->mnt_thawed_arg);
 	vibefs_mutex_lock(&m->mnt_xf_lock);
@@ -706,6 +707,30 @@ vibefs_mount_thaw_wait(struct vibefs_mount *m)
 	vibefs_mutex_unlock(&m->mnt_xf_lock);
 	if (waited)
 		m->mnt_wait_hook(m->mnt_wait_arg, -1);
+}
+
+void
+vibefs_mount_set_data_hooks(struct vibefs_mount *m, int (*flush)(void *),
+    void (*stop)(void *), void (*resume)(void *), void *arg)
+{
+	m->mnt_data_arg = arg;
+	m->mnt_data_flush = flush;
+	m->mnt_data_stop = stop;
+	m->mnt_data_resume = resume;
+}
+
+void
+vibefs_mount_data_stop(struct vibefs_mount *m)
+{
+	if (m->mnt_data_stop != NULL)
+		m->mnt_data_stop(m->mnt_data_arg);
+}
+
+void
+vibefs_mount_data_resume(struct vibefs_mount *m)
+{
+	if (m->mnt_data_resume != NULL)
+		m->mnt_data_resume(m->mnt_data_arg);
 }
 
 void
@@ -742,7 +767,7 @@ vibefs_mount_ext_freeze(struct vibefs_mount *m, const char *text,
     unsigned seconds, char *msg, size_t msglen)
 {
 	uint64_t id = 0;
-	int error, held = 0, i;
+	int error, held = 0, stopped = 0, i;
 
 	msg[0] = '\0';
 	if (seconds == 0)
@@ -769,8 +794,18 @@ vibefs_mount_ext_freeze(struct vibefs_mount *m, const char *text,
 		goto out;
 	}
 	xf_reap(m);
-	/* Most of the writing is done with the operations going on. */
-	error = vibefs_mount_sync(m);
+	/*
+	 * Most of the writing is done with the operations going on. The data
+	 * written so far goes first; then none is sent until the thaw.
+	 */
+	error = 0;
+	if (m->mnt_data_flush != NULL)
+		error = m->mnt_data_flush(m->mnt_data_arg);
+	if (error == 0) {
+		vibefs_mount_data_stop(m);
+		stopped = 1;
+		error = vibefs_mount_sync(m);
+	}
 	if (error == 0) {
 		vibefs_mount_freeze(m);
 		held = 1;
@@ -818,6 +853,8 @@ vibefs_mount_ext_freeze(struct vibefs_mount *m, const char *text,
 	/* From here on only what changes something waits. */
 	if (held)
 		vibefs_mount_thaw(m);
+	if (error != 0 && stopped)
+		vibefs_mount_data_resume(m);
 	if (error != 0 && m->mnt_thawed != NULL)
 		m->mnt_thawed(m->mnt_thawed_arg);
 out:

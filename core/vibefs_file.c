@@ -2374,11 +2374,12 @@ out:
 	return error;
 }
 
-int
-vibefs_ic_map(struct vibefs_ic *ic, uint64_t off, size_t len, size_t *mapped,
-    int *inlined)
+static int
+ic_map_common(struct vibefs_ic *ic, uint64_t off, size_t len, int clamp,
+    size_t *mapped, int *inlined)
 {
 	struct fop fo;
+	uint64_t size;
 	int error;
 
 	*mapped = 0;
@@ -2395,6 +2396,13 @@ vibefs_ic_map(struct vibefs_ic *ic, uint64_t off, size_t len, size_t *mapped,
 		return error;
 	}
 	vibefs_mutex_lock(&ic->ic_lock);
+	if (clamp) {
+		size = vibefs_ic_size(ic);
+		if (off >= size)
+			goto out;
+		if (len > size - off)
+			len = (size_t)(size - off);
+	}
 	if (ic->ic_di.i_format == VIBEFS_IFMT_INLINE) {
 		if (off + len <= INLINE_MAX) {
 			/* The data is in the inode: it goes by vibefs_ic_write. */
@@ -2416,6 +2424,34 @@ out:
 	if (fo.fo_put)
 		vibefs_ic_unref(ic);
 	return error;
+}
+
+int
+vibefs_ic_map(struct vibefs_ic *ic, uint64_t off, size_t len, size_t *mapped,
+    int *inlined)
+{
+	return ic_map_common(ic, off, len, 0, mapped, inlined);
+}
+
+int
+vibefs_ic_remap(struct vibefs_ic *ic, uint64_t off, size_t len,
+    size_t *mapped, int *inlined)
+{
+	return ic_map_common(ic, off, len, 1, mapped, inlined);
+}
+
+void
+vibefs_ic_forget(struct vibefs_ic *ic)
+{
+	int was, put;
+
+	vibefs_mutex_lock(&ic->ic_lock);
+	was = ic->ic_pr.ps_n != 0;
+	prs_del(&ic->ic_pr, 0, UINT64_MAX);
+	put = pend_update(ic, was);
+	vibefs_mutex_unlock(&ic->ic_lock);
+	if (put)
+		vibefs_ic_unref(ic);
 }
 
 int
