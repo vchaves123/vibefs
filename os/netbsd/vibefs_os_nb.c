@@ -344,6 +344,7 @@ struct nb_dev {
 	struct vnode	*nd_vp;		/* open, referenced, not locked */
 	int		nd_mode;	/* FREAD, FREAD | FWRITE */
 	int		nd_marked;	/* spec_node_setmountedfs was done */
+	unsigned	nd_nosync;	/* the missing cache flush was logged */
 };
 
 #define NBDEV(d)	((struct nb_dev *)(d))
@@ -494,8 +495,22 @@ nbdev_flush(struct vibefs_dev *dev)
 		error = VOP_IOCTL(nd->nd_vp, DIOCCACHESYNC, &force, FWRITE,
 		    curlwp->l_cred);
 		/* A device with no cache to flush, or no ioctl for it. */
-		if (error == ENOTTY || error == EOPNOTSUPP || error == ENODEV)
+		if (error == ENOTTY || error == EOPNOTSUPP || error == ENODEV) {
+			/*
+			 * Right for a disk with no write cache; a driver that
+			 * has one and lacks the ioctl loses the protection,
+			 * so say it, once. The first flush of a disk is the
+			 * one of the mount that writes it.
+			 */
+			if (atomic_swap_uint(&nd->nd_nosync, 1) == 0)
+				vibefs_os_log(VIBEFS_LOG_WARN, "disk %u,%u: "
+				    "no cache flush (error %d): if it has a "
+				    "write cache, a power loss can damage the "
+				    "file system",
+				    (unsigned)major(nd->nd_vp->v_rdev),
+				    (unsigned)minor(nd->nd_vp->v_rdev), error);
 			error = 0;
+		}
 	}
 	return error;
 }

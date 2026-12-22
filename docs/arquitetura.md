@@ -636,7 +636,7 @@ Intervalo de commit: 5 segundos por padrão, ajustável na montagem.
 
 ### Dados: só modo ordenado
 
-Os dados de um arquivo são gravados antes do commit da transação que alocou seus blocos, com flush de cache do disco (`DIOCCACHESYNC` no NetBSD). Depois de uma queda, nunca aparece lixo de outro arquivo dentro de um arquivo. Não há modo writeback nem journal de dados; os dados inline do inode entram no log naturalmente.
+Os dados de um arquivo são gravados antes do commit da transação que alocou seus blocos, com flush de cache do disco (`DIOCCACHESYNC` no NetBSD). Se o dispositivo não aceita o ioctl (`ENOTTY`, `EOPNOTSUPP`, `ENODEV`), o módulo segue e avisa no log, uma vez por disco, na primeira descarga (a da montagem para escrita). Depois de uma queda, nunca aparece lixo de outro arquivo dentro de um arquivo. Não há modo writeback nem journal de dados; os dados inline do inode entram no log naturalmente.
 
 ### Operações longas
 
