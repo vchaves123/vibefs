@@ -636,7 +636,7 @@ Intervalo de commit: 5 segundos por padrão, ajustável na montagem.
 
 ### Dados: só modo ordenado
 
-Os dados de um arquivo são gravados antes do commit da transação que alocou seus blocos, com flush de cache do disco (`DIOCCACHESYNC` no NetBSD). Se o dispositivo não aceita o ioctl (`ENOTTY`, `EOPNOTSUPP`, `ENODEV`), o módulo segue e avisa no log, uma vez por disco, na primeira descarga (a da montagem para escrita). Depois de uma queda, nunca aparece lixo de outro arquivo dentro de um arquivo. Não há modo writeback nem journal de dados; os dados inline do inode entram no log naturalmente.
+Os dados de um arquivo são gravados antes do commit da transação que alocou seus blocos, com flush de cache do disco (`DIOCCACHESYNC` no NetBSD). Se o dispositivo não aceita o ioctl (`ENOTTY`, `EOPNOTSUPP`, `ENODEV`), o módulo segue e avisa no log, uma vez por disco, na primeira descarga (a da montagem para escrita). Depois de uma queda, nunca aparece lixo de outro arquivo dentro de um arquivo. Não há modo writeback nem journal de dados; os dados inline do inode entram no log naturalmente. A escrita pelo cache de páginas, ainda não implementada, está desenhada em "Caminho de escrita com cache".
 
 ### Operações longas
 
@@ -778,6 +778,81 @@ DIO sem a trava exclusiva de escrita do inode: várias threads gravam em trechos
 - Com o arquivo pré-alocado (`posix_fallocate`), as escritas quase nunca tocam a árvore e o paralelismo é total.
 - Ativação: opção de montagem `-o cio`, para o sistema de arquivos inteiro, ou flag `CIO` no inode, ligada com `vibefsctl` em arquivos ou diretórios; arquivos novos herdam a flag do diretório.
 - Formato: só um bit nas flags internas do inode.
+
+### Caminho de escrita com cache (desenho; ainda não implementado)
+
+Hoje o `write` grava o dado no disco antes de voltar (ver "Camada de inodes" e "Driver NetBSD"). Este é o desenho para o dado passar pelo cache de páginas e descer depois. Decisão (22/12/2026): aceita-se que, numa queda, o dado recente sem `fsync` se perca, como no FFS e no ext4. Vale primeiro para o módulo do NetBSD (e o rump). No FUSE nada muda: o `writeback_cache` segue desligado e o `vibefs_ic_write` continua como está.
+
+**O que continua garantido**
+
+- Nunca aparece dado de outro arquivo dentro de um arquivo.
+- O sistema de arquivos continua consistente, com o mesmo journal.
+- O que o `fsync`, `O_SYNC` ou `O_DSYNC` confirmou está em mídia estável.
+
+**O que deixa de valer:** um arquivo gravado há pouco e sem `fsync` pode voltar de uma queda mais curto, com zeros em trechos recentes, ou, numa sobrescrita, com uma mistura de dado velho e novo. A janela é o intervalo do `syncer` do NetBSD (dezenas de segundos), não os 5 s do escritor de metadados.
+
+**Três passos no núcleo**
+
+1. **Mapear** (`write` e falha de página de escrita): sob as travas do inode, aloca os buracos como extents "não escritos", **reserva os blocos de metadados do pior caso** das conversões pendentes (um extent dividido em três pode pedir nós novos na árvore) e muda o tamanho **em memória**. O `ENOSPC` aparece aqui, para quem chamou.
+2. **Gravar** (depois): consulta o mapa e manda os pedidos ao disco, assíncronos. Não aloca blocos.
+3. **Concluir** (depois de o disco responder): marca o trecho como "escrito", se não era, avança o tamanho **em disco** e devolve a reserva.
+
+O inode passa a ter dois tamanhos: o de memória, que `stat` e `read` usam, e o de disco, que vai nas transações. **Toda** E/S de dado que termina além do tamanho em disco passa pelo "concluir", mesmo num extent já escrito (um acréscimo no último bloco, por exemplo); só a sobrescrita inteiramente abaixo dele o dispensa. O tamanho em disco é o maior entre o que já valia e o fim do trecho concluído, limitado ao de memória. Operações sem dado pendente (truncar que aumenta, `fallocate`, arquivo inline) mudam os dois tamanhos na própria transação.
+
+**A E/S só termina quando o "concluir" termina.** Até lá as páginas continuam ocupadas (o `biodone` delas só é entregue depois da conversão) e não podem ser liberadas nem relidas. Sem isso, uma releitura acharia o extent "não escrito", devolveria zeros e uma escrita parcial poderia gravá-los por cima do dado. Toda espera por E/S neste desenho inclui o "concluir".
+
+**Regras de ordem**
+
+- **R1. Commit não espera dado.** Um extent só vira "escrito" depois que a E/S terminou, e o flush dos discos antes do log (já existente) leva esse dado à mídia antes de o mapa ser confirmado.
+- **R2. Blocos só são liberados sem E/S em voo.** Truncar, apagar, furar buraco e o desfazer de um "mapear" primeiro descartam as páginas do trecho e esperam a E/S já enviada, com o "concluir"; só então tiram os blocos do mapa. A liberação adiada até o commit não basta: uma escrita atrasada poderia cair num bloco já reutilizado, e um "concluir" atrasado marcaria como escrito um extent novo.
+- **R3. Cópia de região é uma barreira para o dado.** Remover disco, diminuir e congelar seguem esta ordem: (1) fechar o envio de gravações de dado (o `syncer` pula a montagem, o `pagedaemon` recebe `ENOMEM` sem esperar, o `write` fica parado); (2) esperar toda a E/S e os "concluir"; (3) só então congelar as operações de metadados (`vibefs_mount_freeze`) e sincronizar; (4) copiar e trocar o mapa; (5) reabrir. Páginas ainda sujas são gravadas depois, já pelo mapa novo, porque o endereço é consultado no envio. O núcleo não conhece as páginas: a montagem ganha dois ganchos do sistema operacional, "parar o dado" e "retomar".
+- **R4. A unidade de conversão é o bloco de dados.** Com bloco de dados maior que a página, a primeira gravação de um bloco "não escrito" grava o bloco inteiro (o que não está no cache vai como zeros). Duas gravações no mesmo bloco não convertido são serializadas **até a conversão**, para os zeros de uma não apagarem o dado da outra.
+- **R5. Os zeros depois do fim do arquivo** continuam sendo mantidos: a página parcial é gravada completada com zeros.
+
+**Travas e esperas** (para não haver impasse entre E/S, commit e congelamento)
+
+- Ninguém espera E/S, "concluir" ou o teto de sujo **dentro do portão** de transação nem com a trava de E/S do inode (`ic_io`). Truncar e `fsync` esperam antes de entrar; o `write` que bate no teto sai do portão, espera e reentra.
+- O "concluir" é uma operação de metadados comum, numa thread própria: toma só `ic_lock`, nunca `ic_io` nem a trava do vnode. Como quem está no portão não espera por ele, o commit sempre consegue fechar o portão e reabri-lo.
+- Durante o congelamento (R3) não há "concluir" pendente, pela própria ordem dos passos.
+
+**`fsync` e `fdatasync`**
+
+1. Grava as páginas sujas do arquivo e espera **toda** a E/S dele, com o "concluir", inclusive a que o `syncer` enviou.
+2. Confere o erro guardado (abaixo).
+3. Faz o `sync` (commit, com os flushes).
+
+Na primeira versão o `sync` é o do sistema de arquivos inteiro, como hoje. Um `fsync` só do arquivo, que pesa para bancos de dados, fica para a otimização. `mount -o sync`, `O_SYNC` e `O_DSYNC` seguem o mesmo caminho antes de o `write` voltar.
+
+**Erros**
+
+Uma gravação de dado que falha, ou um "concluir" que falha por qualquer motivo que não se resolva repetindo (`ENOMEM` é repetido), dispara a falha de disco (R30) e o sistema passa a só leitura. O erro fica **guardado na montagem**, marcado antes de as páginas serem liberadas, e não depende de ainda haver páginas pendentes: a partir dele `fsync`, `fdatasync`, `sync`, `O_SYNC`, `close` e a desmontagem devolvem `EIO`. A conferência vem antes, e independe, do teste de "só leitura" (no NetBSD, uma página cuja gravação falhou fica limpa, e o `fsync` seguinte não acharia nada a fazer). Nenhum erro de gravação em segundo plano pode virar um `fsync` com sucesso. **O módulo de hoje não cumpre isto:** `vibefs_fsync` e `vibefs_sync` pulam o `sync` quando `vibefs_vfs_rdonly` é verdadeiro, o que inclui o sistema já marcado com falha, e devolvem 0.
+
+**Memória**
+
+- **O `pagedaemon` não grava.** Gravar exige consultar o mapa, o que toma travas do núcleo e pode ler metadados. A `gop_write` chamada por ele continua devolvendo `ENOMEM` e acorda uma thread de gravação do módulo, que tem buffers e zeros reservados de antemão.
+- **Limite de sujo.** Ao atravessar cada fronteira de 1 MiB numa escrita sequencial, a gravação do trecho anterior é disparada, como no FFS. Há um teto de páginas sujas e não concluídas por montagem, contado no `write` e na falha de escrita do `mmap`, folgado o bastante para a thread de gravação sempre ter memória; acima dele, quem suja espera (fora do portão).
+
+**mmap, DIO, CIO e o que falta**
+
+- **mmap:** a falha de escrita faz o "mapear"; hoje a alocação acontece na hora de gravar, e um `ENOSPC` ali se perde.
+- **DIO:** os três passos em sequência, dentro da chamada, com as mesmas regras de ordem e de erro. Antes, as páginas do trecho são gravadas e descartadas.
+- **CIO:** DIO com a trava de E/S compartilhada. "Mapear" e "concluir" travam o inode por pouco tempo; vale R4.
+- **Furar buraco:** R2; as pontas parciais são zeradas e o resto sai do mapa.
+- **Congelar (freeze):** R3, mais segurar `write` e falhas de escrita no portão.
+- **Arquivos inline** continuam como hoje: o dado está no inode e vai pelo journal. A passagem de inline para extents grava o bloco antes de mudar o inode.
+- **Leitura antecipada** não faz parte deste desenho.
+
+**Pontos em aberto**
+
+- Depois de uma queda, podem sobrar extents "não escritos" além do tamanho em disco: não vazam dado, mas ocupam espaço até o arquivo ser truncado ou apagado. Registrar o inode na lista de órfãos como "truncar" resolveria.
+- O custo de dividir e juntar extents no "concluir" não foi medido.
+
+**Ordem de implementação**
+
+1. Núcleo: "mapear" com reserva, "concluir", os dois tamanhos e o erro guardado, com testes e com o simulador de queda cortando antes de "concluir" (incluindo acréscimo pequeno, `fsync` e queda).
+2. Dispositivo: pedido de escrita assíncrono em `vibefs_dev`.
+3. Módulo: `VOP_WRITE` pelo UBC, `gop_write` nova e thread de gravação, `fsync`, truncar e os ganchos da barreira R3.
+4. Testes: `fsx` com mmap, truncar durante a gravação, disco cheio, bloco de dados grande, remover disco sob escrita, falha de disco com páginas sujas.
 
 ### Camada de operações (`core/vibefs_vfs.[ch]`)
 
