@@ -51,6 +51,9 @@
  *             "SVDELETE" name        remove it, all of it (reply: OK id)
  *             "SVLIST"               reply: OK n, then for each id name root
  *                                    state (1 active, 2 deleting)
+ *             "FREEZE" seconds text, "THAW"
+ *             "TRIM"                        TRIM of the free space (reply:
+ *                                    OK bytes)
  *             "REMOVE" flags disk    flags is VIBEFS_REMOVE_DRYRUN or 0; disk is
  *                                    a path of a device of the file system, or
  *                                    #N for the disk of that number; the reply
@@ -159,6 +162,13 @@ int	vibefs_ctlsock_subvol_list(const char *sockpath,
 	    struct vibefs_subvol_info *out, unsigned cap, unsigned *np, char *msg,
 	    size_t msglen);
 /* disk: a path of one of its devices, or #N for the disk of that number */
+/* Freeze for a snapshot (thaw: 0), or thaw; seconds 0: the default. */
+int	vibefs_ctlsock_freeze(const char *sockpath, int thaw, const char *text,
+	    unsigned seconds, char *msg, size_t msglen);
+/* vibefs_ctlsock_path of a canonical mount point, without looking it up. */
+int	vibefs_ctlsock_path_of(const char *mountpoint, char *out, size_t outlen);
+int	vibefs_ctlsock_trim(const char *sockpath, uint64_t *bytesp, char *msg,
+	    size_t msglen);
 int	vibefs_ctlsock_remove(const char *sockpath, const char *disk, int flags,
 	    struct vibefs_remove_result *res, char *msg, size_t msglen);
 

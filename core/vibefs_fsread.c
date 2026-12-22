@@ -377,7 +377,28 @@ vibefs_fs_write(struct vibefs_fs *fs, vibefs_baddr_t addr, const void *buf)
 	return vibefs_fs_write_plain(fs, addr, buf);
 }
 
+/*
+ * TRIM of n blocks at addr. EAGAIN if they are not one piece of one disk
+ * (the caller then asks block by block), EOPNOTSUPP with no TRIM.
+ */
+int
+vibefs_fs_discard(struct vibefs_fs *fs, vibefs_baddr_t addr, uint32_t n)
+{
+	struct vibefs_dev *dev;
+	uint64_t off;
+	int error;
+
+	if (n == 1)
+		error = locate(fs, addr, &dev, &off);
+	else
+		error = run_one_request(fs, addr, n, &dev, &off);
+	if (error != 0)
+		return error;
+	return vibefs_dev_discard(dev, off, (uint64_t)n * VIBEFS_META_SIZE);
+}
+
 /* The disk and byte offset of a physical block of disk d. */
+
 static int
 disk_locate(struct vibefs_fs *fs, uint32_t d, uint64_t pos,
     struct vibefs_dev **devp, uint64_t *offp)

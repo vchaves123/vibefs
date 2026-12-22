@@ -70,6 +70,75 @@ MODULE(MODULE_CLASS_VFS, vibefs, NULL);
  * mounted; the module says so at unload if the last one is not.
  */
 static volatile unsigned vibefs_nb_nmounts;
+
+/*
+ * Thaw must find its mount while the VFS is suspending it (umount, mount
+ * -u) and waits for operations that wait for the thaw: the list of mounts
+ * of the VFS does not give it then, this one does.
+ */
+static kmutex_t vibefs_reg_lock;
+static kcondvar_t vibefs_reg_cv;
+static struct vibefs_nbmount *vibefs_reg;
+
+static void
+vibefs_reg_add(struct vibefs_nbmount *nm, struct mount *mp)
+{
+	nm->nm_mp = mp;
+	nm->nm_fsid[0] = (uint32_t)mp->mnt_stat.f_fsidx.__fsid_val[0];
+	nm->nm_fsid[1] = (uint32_t)mp->mnt_stat.f_fsidx.__fsid_val[1];
+	mutex_enter(&vibefs_reg_lock);
+	nm->nm_next = vibefs_reg;
+	vibefs_reg = nm;
+	mutex_exit(&vibefs_reg_lock);
+}
+
+static void
+vibefs_reg_remove(struct vibefs_nbmount *nm)
+{
+	struct vibefs_nbmount **p;
+
+	mutex_enter(&vibefs_reg_lock);
+	for (p = &vibefs_reg; *p != NULL; p = &(*p)->nm_next)
+		if (*p == nm) {
+			*p = nm->nm_next;
+			break;
+		}
+	while (nm->nm_refs != 0)
+		cv_wait(&vibefs_reg_cv, &vibefs_reg_lock);
+	mutex_exit(&vibefs_reg_lock);
+}
+
+static int
+vibefs_kctl_thaw(struct vibefs_kctl *k, struct lwp *l)
+{
+	struct vibefs_nbmount *nm;
+	int error;
+
+	mutex_enter(&vibefs_reg_lock);
+	for (nm = vibefs_reg; nm != NULL; nm = nm->nm_next)
+		if (nm->nm_fsid[0] == k->kc_fsid[0] &&
+		    nm->nm_fsid[1] == k->kc_fsid[1])
+			break;
+	if (nm != NULL)
+		nm->nm_refs++;
+	mutex_exit(&vibefs_reg_lock);
+	if (nm == NULL)
+		return ENOENT;
+	error = kauth_authorize_system(l->l_cred, KAUTH_SYSTEM_MOUNT,
+	    KAUTH_REQ_SYSTEM_MOUNT_UPDATE, nm->nm_mp, NULL, NULL);
+	if (error == 0) {
+		k->kc_msg[0] = '\0';
+		k->kc_error = vibefs_mount_ext_thaw(
+		    vibefs_vfs_mount_of(nm->nm_vfs));
+		if (k->kc_error == EINVAL)
+			snprintf(k->kc_msg, sizeof(k->kc_msg), "not frozen");
+	}
+	mutex_enter(&vibefs_reg_lock);
+	nm->nm_refs--;
+	cv_broadcast(&vibefs_reg_cv);
+	mutex_exit(&vibefs_reg_lock);
+	return error;
+}
 volatile unsigned vibefs_nb_nnodes;
 volatile uint64_t vibefs_nb_kmem;
 
@@ -328,6 +397,12 @@ vibefs_sync(struct mount *mp, int waitfor, kauth_cred_t cred)
 	struct vnode *vp;
 	int error, allerror = 0;
 
+	/*
+	 * Frozen: the disks have all there was, and a vnode may be locked by
+	 * one who waits for the thaw.
+	 */
+	if (vibefs_mount_frozen(vibefs_vfs_mount_of(nm->nm_vfs)))
+		return 0;
 	vfs_vnode_iterator_init(mp, &marker);
 	while ((vp = vfs_vnode_iterator_next(marker, vibefs_sync_selector,
 	    NULL)) != NULL) {
@@ -432,7 +507,12 @@ vibefs_nb_update(struct mount *mp)
 
 	if (nm == NULL)
 		return EIO;
+	/* Before vflush, which would revoke open files and then fail. */
+	if (vibefs_mount_frozen(vibefs_vfs_mount_of(nm->nm_vfs)))
+		return EBUSY;
 	msg[0] = '\0';
+	vibefs_mount_set_discard(vibefs_vfs_mount_of(nm->nm_vfs),
+	    (mp->mnt_flag & MNT_DISCARD) != 0);
 	if (mp->mnt_iflag & IMNT_WANTRDONLY) {
 		flags = WRITECLOSE;
 		if (mp->mnt_flag & MNT_FORCE)
@@ -545,6 +625,7 @@ vibefs_nb_mount(struct mount *mp, const char *path, void *data, size_t *data_len
 		ma.ma_flags |= VIBEFS_MNT_DEGRADED;
 	if (args->va_cache_mib != 0)
 		ma.ma_cache_bytes = (uint64_t)args->va_cache_mib << 20;
+	ma.ma_discard = (mp->mnt_flag & MNT_DISCARD) != 0;
 
 	/*
 	 * NetBSD gives a new file the group of its directory; the access
@@ -590,6 +671,7 @@ vibefs_nb_mount(struct mount *mp, const char *path, void *data, size_t *data_len
 		goto failcore;
 	}
 	kmem_free(paths, (size_t)args->va_ndevs * MAXPATHLEN);
+	vibefs_reg_add(nm, mp);
 	atomic_inc_uint(&vibefs_nb_nmounts);
 	return 0;
 
@@ -617,13 +699,23 @@ vibefs_nb_unmount(struct mount *mp, int mntflags)
 
 	if (mntflags & MNT_FORCE)
 		flags |= FORCECLOSE;
+	/* A snapshot may be under way: only a forced unmount ends it. */
+	if (vibefs_mount_frozen(vibefs_vfs_mount_of(nm->nm_vfs))) {
+		if (!(mntflags & MNT_FORCE))
+			return EBUSY;
+		(void)vibefs_mount_ext_thaw(vibefs_vfs_mount_of(nm->nm_vfs));
+	}
 	/* Every vnode goes: reclaim gives the nodes back to the core. */
 	error = vflush(mp, NULL, flags);
 	if (error != 0)
 		return error;
+	/* Before the core goes: a thaw that found it finishes first. */
+	vibefs_reg_remove(nm);
 	error = vibefs_vfs_unmount(nm->nm_vfs, (mntflags & MNT_FORCE) != 0);
-	if (error == EBUSY)
+	if (error == EBUSY) {
+		vibefs_reg_add(nm, mp);
 		return EBUSY;
+	}
 	/*
 	 * Any other error (the labels could not be left clean) frees the
 	 * mount all the same: the file system needs a check at the next
@@ -641,11 +733,15 @@ vibefs_nb_unmount(struct mount *mp, int mntflags)
 static void
 vibefs_init(void)
 {
+	mutex_init(&vibefs_reg_lock, MUTEX_DEFAULT, IPL_NONE);
+	cv_init(&vibefs_reg_cv, "vibefsth");
 }
 
 static void
 vibefs_done(void)
 {
+	cv_destroy(&vibefs_reg_cv);
+	mutex_destroy(&vibefs_reg_lock);
 }
 
 const struct vnodeopv_desc * const vibefs_vnodeopv_descs[] = {
@@ -922,6 +1018,34 @@ vibefs_kctl_remove(struct vibefs_nbmount *nm, struct vibefs_kctl *k)
 	return error;
 }
 
+/* TRIM and freeze. */
+static int
+vibefs_kctl_quiet(struct mount *mp, struct vibefs_nbmount *nm,
+    struct vibefs_kctl *k, struct lwp *l)
+{
+	struct vibefs_mount *m = vibefs_vfs_mount_of(nm->nm_vfs);
+	int error;
+
+	if (k->kc_verb == VIBEFS_KCTL_TRIM)
+		return vibefs_vfs_errno(vibefs_vfs_trim(nm->nm_vfs,
+		    &k->kc_bytes));
+	k->kc_path[0][VIBEFS_KCTL_PATHLEN - 1] = '\0';
+	if (vibefs_mount_frozen(m)) {
+		snprintf(k->kc_msg, sizeof(k->kc_msg), "frozen already");
+		return EBUSY;
+	}
+	/* What mappings changed goes to the disks first. */
+	error = VFS_SYNC(mp, MNT_WAIT, l->l_cred);
+	if (error != 0)
+		return error;
+	/* No operation on names is under way while it starts. */
+	rw_enter(&nm->nm_namelock, RW_WRITER);
+	error = vibefs_mount_ext_freeze(m, k->kc_path[0], k->kc_flags,
+	    k->kc_msg, sizeof(k->kc_msg));
+	rw_exit(&nm->nm_namelock);
+	return error;
+}
+
 struct vibefs_kctl_svarg {
 	struct vibefs_kctl *sa_k;
 	int sa_full;
@@ -1003,6 +1127,14 @@ vibefs_sysctl_ctl(SYSCTLFN_ARGS)
 	error = sysctl_copyin(l, newp, k, sizeof(*k));
 	if (error != 0)
 		goto out;
+	if (k->kc_verb == VIBEFS_KCTL_THAW) {
+		error = vibefs_kctl_thaw(k, l);
+		if (error == 0) {
+			error = sysctl_copyout(l, k, oldp, sizeof(*k));
+			*oldlenp = sizeof(*k);
+		}
+		goto out;
+	}
 	error = ENOENT;
 	mountlist_iterator_init(&iter);
 	while ((mp = mountlist_iterator_next(iter)) != NULL) {
@@ -1022,6 +1154,23 @@ vibefs_sysctl_ctl(SYSCTLFN_ARGS)
 		if (error != 0)
 			break;
 		k->kc_msg[0] = '\0';
+		/*
+		 * Without nm_ctllock: whoever holds it may be waiting for
+		 * the thaw.
+		 */
+		if (k->kc_verb >= VIBEFS_KCTL_TRIM &&
+		    k->kc_verb <= VIBEFS_KCTL_THAW) {
+			k->kc_error = vibefs_kctl_quiet(mp, nm, k, l);
+			break;
+		}
+		if ((k->kc_verb == VIBEFS_KCTL_SVCREATE ||
+		    k->kc_verb == VIBEFS_KCTL_SVDELETE) &&
+		    vibefs_mount_frozen(vibefs_vfs_mount_of(nm->nm_vfs))) {
+			snprintf(k->kc_msg, sizeof(k->kc_msg),
+			    "the file system is frozen");
+			k->kc_error = EBUSY;
+			break;
+		}
 		mutex_enter(&nm->nm_ctllock);
 		switch (k->kc_verb) {
 		case VIBEFS_KCTL_GROW:

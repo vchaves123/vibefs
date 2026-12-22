@@ -75,6 +75,7 @@
 #define VIBEFS_MNT_RDONLY	0x1
 #define VIBEFS_MNT_FORCE	0x2	/* dirty or apparently in use */
 #define VIBEFS_MNT_DEGRADED	0x4	/* missing disks; read-only */
+#define VIBEFS_MNT_THAW		0x10	/* take off a freeze mark left behind */
 #define VIBEFS_MNT_RECOUNT	0x8	/* rebuild the free summary (fsck_vibefs) */
 
 #define VIBEFS_HB_INTERVAL_DEF	(5ull * 1000000000u)	/* ns */
@@ -89,6 +90,7 @@ struct vibefs_mount_args {
 	const char	*ma_host_name;
 	uint32_t	ma_gen_batch;		/* 0: VIBEFS_ALLOC_GEN_BATCH */
 	int		ma_no_reserve;		/* tests: no reserve of blocks for removals */
+	int		ma_discard;		/* TRIM the blocks that are freed */
 };
 
 struct vibefs_mount {
@@ -116,6 +118,23 @@ struct vibefs_mount {
 	int		mnt_degraded;
 	uint32_t	mnt_gen_batch;	/* ma_gen_batch of the mount */
 	int		mnt_no_reserve;	/* ma_no_reserve of the mount */
+	int		mnt_discard;	/* ma_discard of the mount */
+	/* Freeze for a snapshot (mnt_xf_lock). */
+	vibefs_mutex_t	mnt_xf_lock;
+	vibefs_cond_t	mnt_xf_cv;
+	vibefs_thread_t	mnt_xf_thread;
+	uint64_t	mnt_xf_timeout;	/* ns */
+	int		mnt_xfrozen, mnt_xf_release, mnt_xf_joinable;
+	int		mnt_xf_error;
+	unsigned	mnt_xf_seq;	/* one more at each freeze */
+	unsigned	mnt_xf_done;	/* the last one that is over */
+	int		mnt_nofreeze;	/* mnt_grow_lock */
+	void		(*mnt_thawed)(void *);
+	void		*mnt_thawed_arg;
+	uint64_t	mnt_xf_gen;	/* sb_inode_gen before it */
+	int		mnt_labels_all;	/* mnt_label_lock; see labels_write */
+	void		(*mnt_wait_hook)(void *, int);
+	void		*mnt_wait_arg;
 
 	/*
 	 * The journal, if the file system has one, and the gate that holds the
@@ -243,6 +262,43 @@ int	vibefs_mount_remount(struct vibefs_mount *m, int rdonly, int flags,
  * and every dirty block, and empties the disk caches.
  */
 int	vibefs_mount_sync(struct vibefs_mount *m);
+
+/*
+ * TRIM of all the free space of a mounted file system, after a sync;
+ * *bytesp is how much. EROFS on a read-only or failed mount, EOPNOTSUPP
+ * with a disk that has no TRIM.
+ */
+/*
+ * Freeze for a snapshot taken by the storage: everything goes to the disks,
+ * the operations are held and the labels get a freeze mark.  After seconds
+ * (0: VIBEFS_FREEZE_DEF) it thaws on its own.  EBUSY if frozen already,
+ * EROFS on a read-only mount.  Thaw: EINVAL if it is not frozen.  While
+ * frozen, grow, remove, remount and trim answer EBUSY.
+ */
+#define VIBEFS_FREEZE_DEF	60u
+#define VIBEFS_FREEZE_MAX	600u
+int	vibefs_mount_ext_freeze(struct vibefs_mount *m, const char *text,
+	    unsigned seconds, char *msg, size_t msglen);
+int	vibefs_mount_ext_thaw(struct vibefs_mount *m);
+int	vibefs_mount_frozen(struct vibefs_mount *m);
+/* Thaws, and no freeze starts any more: the mount is about to end. */
+void	vibefs_mount_end_freezes(struct vibefs_mount *m);
+/* fn(arg) is called after each thaw, before vibefs_mount_ext_thaw returns. */
+void	vibefs_mount_set_thawed_hook(struct vibefs_mount *m,
+	    void (*fn)(void *), void *arg);
+/*
+ * fn(arg, 1) is called by a thread about to wait for a thaw, fn(arg, -1)
+ * after it: a server with a fixed set of threads makes another meanwhile.
+ * Set before the first operation.
+ */
+void	vibefs_mount_set_wait_hook(struct vibefs_mount *m,
+	    void (*fn)(void *, int), void *arg);
+/* Returns when the file system is not frozen. */
+void	vibefs_mount_thaw_wait(struct vibefs_mount *m);
+
+/* The discard option of a mount that is there (mount -u). */
+void	vibefs_mount_set_discard(struct vibefs_mount *m, int on);
+int	vibefs_mount_trim(struct vibefs_mount *m, uint64_t *bytesp);
 
 /*
  * Unmounts and frees the mount; the devices stay open. Before the labels

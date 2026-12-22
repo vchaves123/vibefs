@@ -115,15 +115,12 @@ fnv1a(const char *s)
 	return h;
 }
 
-int
-vibefs_ctlsock_path(const char *mountpoint, int create, char *out,
-    size_t outlen)
+static int
+sock_of(const char *real, int create, char *out, size_t outlen)
 {
-	char real[PATH_MAX], dir[PATH_MAX];
+	char dir[PATH_MAX];
 	int error, n;
 
-	if (realpath(mountpoint, real) == NULL)
-		return errno;
 	error = ctl_dir(create, dir, sizeof(dir));
 	if (error != 0)
 		return error;
@@ -133,6 +130,24 @@ vibefs_ctlsock_path(const char *mountpoint, int create, char *out,
 	    (size_t)n >= sizeof(((struct sockaddr_un *)0)->sun_path))
 		return ENAMETOOLONG;
 	return 0;
+}
+
+int
+vibefs_ctlsock_path(const char *mountpoint, int create, char *out,
+    size_t outlen)
+{
+	char real[PATH_MAX];
+
+	if (realpath(mountpoint, real) == NULL)
+		return errno;
+	return sock_of(real, create, out, outlen);
+}
+
+/* The same for a mount point as the mount table has it: no lookup. */
+int
+vibefs_ctlsock_path_of(const char *mountpoint, char *out, size_t outlen)
+{
+	return sock_of(mountpoint, 0, out, outlen);
 }
 
 /* ------------------------------------------------------------------ */
@@ -509,6 +524,67 @@ find_disk(struct vibefs_ctlsrv *s, const char *what, uint32_t *idx)
 }
 
 static void
+srv_trim(struct vibefs_ctlsrv *s, int fd, int nf)
+{
+	uint8_t buf[64];
+	uint64_t bytes = 0;
+	size_t len = 0;
+	int error;
+
+	if (nf != 1) {
+		(void)send_err(fd, EINVAL, "bad request");
+		return;
+	}
+	error = vibefs_mount_trim(s->cs_mount, &bytes);
+	if (error != 0) {
+		(void)send_err(fd, error, error == EOPNOTSUPP ?
+		    "a disk has no TRIM" : "TRIM failed");
+		return;
+	}
+	if (app(buf, sizeof(buf), &len, "OK") != 0 ||
+	    appf(buf, sizeof(buf), &len, "%llu",
+	    (unsigned long long)bytes) != 0) {
+		(void)send_err(fd, EMSGSIZE, "reply too long");
+		return;
+	}
+	(void)frame_write(fd, buf, len);
+}
+
+/* "FREEZE" seconds text, and "THAW". */
+static void
+srv_freeze(struct vibefs_ctlsrv *s, int fd, char **f, int nf)
+{
+	uint8_t buf[16];
+	char msg[256];
+	unsigned long long seconds = 0;
+	size_t len = 0;
+	int error;
+
+	msg[0] = '\0';
+	if (strcmp(f[0], "THAW") == 0 && nf == 1) {
+		error = vibefs_mount_ext_thaw(s->cs_mount);
+		if (error == EINVAL)
+			snprintf(msg, sizeof(msg), "not frozen");
+		else if (error != 0)
+			snprintf(msg, sizeof(msg), "thawed, but the freeze "
+			    "mark stayed on a disk");
+	} else if (strcmp(f[0], "FREEZE") == 0 && nf == 3 &&
+	    parse_u(f[1], UINT32_MAX, &seconds) == 0) {
+		error = vibefs_mount_ext_freeze(s->cs_mount, f[2],
+		    (unsigned)seconds, msg, sizeof(msg));
+	} else {
+		(void)send_err(fd, EINVAL, "bad request");
+		return;
+	}
+	if (error != 0) {
+		(void)send_err(fd, error, msg);
+		return;
+	}
+	if (app(buf, sizeof(buf), &len, "OK") == 0)
+		(void)frame_write(fd, buf, len);
+}
+
+static void
 srv_remove(struct vibefs_ctlsrv *s, int fd, char **f, int nf)
 {
 	struct vibefs_remove_args ra;
@@ -774,8 +850,16 @@ srv_conn(struct vibefs_ctlsrv *s, int fd)
 		srv_usage(s, fd);
 	else if (strcmp(f[0], "GROW") == 0)
 		srv_grow(s, fd, f, nf);
+	else if (strcmp(f[0], "FREEZE") == 0 || strcmp(f[0], "THAW") == 0)
+		srv_freeze(s, fd, f, nf);
+	else if (strcmp(f[0], "TRIM") == 0)
+		srv_trim(s, fd, nf);
 	else if (strcmp(f[0], "REMOVE") == 0)
 		srv_remove(s, fd, f, nf);
+	else if ((strcmp(f[0], "SVCREATE") == 0 ||
+	    strcmp(f[0], "SVDELETE") == 0) &&
+	    vibefs_mount_frozen(s->cs_mount))
+		(void)send_err(fd, EBUSY, "the file system is frozen");
 	else if (strcmp(f[0], "SVCREATE") == 0 || strcmp(f[0], "SVDELETE") == 0 ||
 	    strcmp(f[0], "SVLIST") == 0)
 		srv_subvol(s, fd, f, nf);
@@ -1113,6 +1197,49 @@ vibefs_ctlsock_grow(const char *sockpath, const char *const *paths,
 bad:
 	setmsg(msg, msglen, "%s: malformed answer", sockpath);
 	return EPROTO;
+}
+
+int
+vibefs_ctlsock_trim(const char *sockpath, uint64_t *bytesp, char *msg,
+    size_t msglen)
+{
+	uint8_t req[16], buf[256];
+	char *f[4];
+	unsigned long long v;
+	size_t len = 0;
+	int nf, error;
+
+	if (app(req, sizeof(req), &len, "TRIM") != 0)
+		return EMSGSIZE;
+	error = client_call(sockpath, req, len, buf, sizeof(buf), f, 4, &nf,
+	    msg, msglen);
+	if (error != 0)
+		return error;
+	if (nf != 2 || parse_u(f[1], UINT64_MAX, &v) != 0) {
+		setmsg(msg, msglen, "%s: malformed answer", sockpath);
+		return EPROTO;
+	}
+	*bytesp = v;
+	return 0;
+}
+
+int
+vibefs_ctlsock_freeze(const char *sockpath, int thaw, const char *text,
+    unsigned seconds, char *msg, size_t msglen)
+{
+	uint8_t req[512], buf[256];
+	char *f[4], num[16];
+	size_t len = 0;
+	int nf;
+
+	snprintf(num, sizeof(num), "%u", seconds);
+	if (thaw ? app(req, sizeof(req), &len, "THAW") != 0 :
+	    app(req, sizeof(req), &len, "FREEZE") != 0 ||
+	    app(req, sizeof(req), &len, num) != 0 ||
+	    app(req, sizeof(req), &len, text) != 0)
+		return EMSGSIZE;
+	return client_call(sockpath, req, len, buf, sizeof(buf), f, 4, &nf,
+	    msg, msglen);
 }
 
 int

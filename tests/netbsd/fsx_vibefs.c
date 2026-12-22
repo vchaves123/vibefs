@@ -41,6 +41,11 @@
  * -m  no mapped operations (for a file system that cannot map)
  */
 
+#ifdef __linux__
+#define _GNU_SOURCE	/* fallocate */
+#include <linux/falloc.h>
+#endif
+
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -305,6 +310,33 @@ op_fallocate(void)
 	}
 }
 
+/* A hole in the file: zeros there, the same size. */
+static void
+op_punch(void)
+{
+	size_t off, len;
+
+	if (gsize == 0)
+		return;
+	off = rndn(gsize);
+	len = 1 + rndn(gsize - off);
+	opname = "punch";
+	oparg1 = off;
+	oparg2 = len;
+#ifdef __linux__
+	if (fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+	    (off_t)off, (off_t)len) != 0) {
+#else
+	if (fdiscard(fd, (off_t)off, (off_t)len) != 0) {
+#endif
+		/* A file system may not have it. */
+		if (errno == EOPNOTSUPP || errno == ENOSYS || errno == ENODEV)
+			return;
+		failerr("punch");
+	}
+	memset(good + off, 0, len);
+}
+
 static void
 usage(void)
 {
@@ -374,6 +406,9 @@ main(int argc, char **argv)
 			break;
 		case 18:
 			op_fallocate();
+			break;
+		case 19:
+			op_punch();
 			break;
 		default:
 			op_read();

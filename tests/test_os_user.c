@@ -177,7 +177,7 @@ cd_close(struct vibefs_dev *dev)
 }
 
 static const struct vibefs_dev_ops counting_ops = {
-	cd_read, cd_write, cd_flush, cd_close, NULL
+	cd_read, cd_write, cd_flush, cd_close, NULL, NULL
 };
 
 static void

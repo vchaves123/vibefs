@@ -161,6 +161,16 @@ int	vibefs_alloc_abandon_inode(struct vibefs_alloc *a, vibefs_ino_t ino);
  */
 int	vibefs_alloc_flush(struct vibefs_alloc *a);
 
+/* TRIM of the blocks freed from now on (mount option discard). */
+void	vibefs_alloc_set_discard(struct vibefs_alloc *a, int on);
+/*
+ * TRIM of the free space, a piece from (*regionp, *blockp), which start at
+ * 0, until *donep. *blocksp counts what was discarded. EOPNOTSUPP with no
+ * TRIM.
+ */
+int	vibefs_alloc_trim(struct vibefs_alloc *a, uint32_t *regionp,
+	    uint32_t *blockp, uint64_t *blocksp, int *donep);
+
 void	vibefs_alloc_get_stats(struct vibefs_alloc *a,
 	    struct vibefs_alloc_stats *s);
 

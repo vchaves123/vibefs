@@ -47,9 +47,11 @@
  * copy: vibefsctl recreate makes it a file system of its own).
  */
 static int
-marks_check(const struct vibefs_fs *fs, int rdonly, char *msg, size_t msglen)
+marks_check(const struct vibefs_fs *fs, int rdonly, int thaw, char *msg,
+    size_t msglen)
 {
 	const struct vibefs_sb *first = NULL, *s;
+	uint64_t id = 0, mine;
 	uint32_t d;
 
 	for (d = 0; d < fs->fs_ndisks; d++) {
@@ -63,19 +65,26 @@ marks_check(const struct vibefs_fs *fs, int rdonly, char *msg, size_t msglen)
 			    fs->fs_disks[d].fd_dev->dv_name);
 			return EBUSY;
 		}
-		if (first == NULL)
+		mine = vibefs_le64_get(&s->sb_freeze_id);
+		/*
+		 * thaw --force also takes a mark that a stop left on part
+		 * of the disks: one mark, or none, on each.
+		 */
+		if (first == NULL) {
 			first = s;
-		else if (vibefs_le64_get(&s->sb_freeze_id) !=
-		    vibefs_le64_get(&first->sb_freeze_id)) {
+			id = mine;
+		} else if (mine != id && thaw && (mine == 0 || id == 0)) {
+			id |= mine;
+		} else if (mine != id) {
 			snprintf(msg, msglen, "%s: freeze mark differs from "
-			    "the other disks: disks of different snapshots, or "
-			    "a copy that is not whole",
+			    "the other disks: disks of different snapshots, a "
+			    "copy that is not whole, or a freeze that a stop "
+			    "cut short (vibefsctl thaw --force)",
 			    fs->fs_disks[d].fd_dev->dv_name);
 			return EINVAL;
 		}
 	}
-	if (first != NULL && vibefs_le64_get(&first->sb_freeze_id) != 0 &&
-	    !rdonly) {
+	if (id != 0 && !rdonly && !thaw) {
 		snprintf(msg, msglen, "snapshot copy (frozen mark): mount "
 		    "read-only, or run vibefsctl recreate to make it a file "
 		    "system of its own");
@@ -154,7 +163,7 @@ labels_write(struct vibefs_mount *m, uint32_t state, int mounting)
 	struct vibefs_timespec now;
 	uint64_t pos;
 	uint32_t d;
-	int round, error = 0;
+	int round, error = 0, e;
 
 	s = vibefs_os_alloc(sizeof(*s));
 	if (s == NULL)
@@ -169,8 +178,11 @@ labels_write(struct vibefs_mount *m, uint32_t state, int mounting)
 		vibefs_le32_set(&sb->sb_mount_count,
 		    vibefs_le32_get(&sb->sb_mount_count) + 1);
 	}
-	for (round = 0; round < 2 && error == 0; round++) {
-		for (d = 0; d < fs->fs_ndisks && error == 0; d++) {
+	/* mnt_labels_all: a disk that fails does not stop the others. */
+	for (round = 0; round < 2 && (error == 0 || m->mnt_labels_all);
+	    round++) {
+		for (d = 0; d < fs->fs_ndisks &&
+		    (error == 0 || m->mnt_labels_all); d++) {
 			fd = &fs->fs_disks[d];
 			if (fd->fd_dev == NULL)
 				continue;
@@ -183,13 +195,18 @@ labels_write(struct vibefs_mount *m, uint32_t state, int mounting)
 			    sizeof(s->sb_last_hostname));
 			pos = round == 0 ? VIBEFS_LABEL_PRIMARY :
 			    vibefs_label_backup_pos(fd->fd_part_blocks);
-			error = vibefs_label_write(fd->fd_dev, fd->fd_part_off,
+			e = vibefs_label_write(fd->fd_dev, fd->fd_part_off,
 			    pos, s, fs->fs_members, fs->fs_ndisks);
-			if (round == 1 && error == 0)
+			if (round == 1 && e == 0)
 				fd->fd_sb = *s;
+			if (error == 0)
+				error = e;
 		}
-		if (error == 0)
-			error = vibefs_fs_flush(fs);
+		if (error == 0 || m->mnt_labels_all) {
+			e = vibefs_fs_flush(fs);
+			if (error == 0)
+				error = e;
+		}
 	}
 	vibefs_os_free(s, sizeof(*s));
 	return error;
@@ -465,6 +482,8 @@ mount_free(struct vibefs_mount *m)
 	vibefs_mutex_destroy(&m->mnt_fail_lock);
 	vibefs_cond_destroy(&m->mnt_txn_cv);
 	vibefs_mutex_destroy(&m->mnt_txn_lock);
+	vibefs_cond_destroy(&m->mnt_xf_cv);
+	vibefs_mutex_destroy(&m->mnt_xf_lock);
 	vibefs_os_free(m, sizeof(*m));
 }
 
@@ -515,6 +534,43 @@ txn_resume(void *arg)
 	vibefs_mutex_unlock(&m->mnt_txn_lock);
 }
 
+void
+vibefs_mount_set_discard(struct vibefs_mount *m, int on)
+{
+	m->mnt_discard = on != 0;
+	if (m->mnt_alloc != NULL)
+		vibefs_alloc_set_discard(m->mnt_alloc, m->mnt_discard);
+}
+
+int
+vibefs_mount_trim(struct vibefs_mount *m, uint64_t *bytesp)
+{
+	uint64_t blocks = 0;
+	uint32_t region = 0, block = 0;
+	int error, done = 0;
+
+	*bytesp = 0;
+	if (vibefs_mount_rdonly(m) || vibefs_mount_failed(m) != 0 ||
+	    m->mnt_alloc == NULL)
+		return EROFS;
+	if (vibefs_mount_frozen(m))
+		return EBUSY;
+	/* What waits for a commit is free, and trimmed too, after it. */
+	error = vibefs_mount_sync(m);
+	if (error != 0)
+		return error;
+	/* A step at a time: a commit, and all that waits for one, goes on. */
+	while (error == 0 && !done) {
+		vibefs_mount_txn_enter(m);
+		error = vibefs_mount_rdonly(m) || m->mnt_alloc == NULL ?
+		    EROFS : vibefs_mount_frozen(m) ? EBUSY : vibefs_alloc_trim(m->mnt_alloc, &region, &block,
+		    &blocks, &done);
+		vibefs_mount_txn_leave(m);
+	}
+	*bytesp = blocks * VIBEFS_META_SIZE;
+	return error;
+}
+
 /*
  * Holds every operation of the file system (the ones that go through the
  * gate of the VFS layer): returns when none is running, and none starts
@@ -538,6 +594,275 @@ vibefs_mount_thaw(struct vibefs_mount *m)
 	m->mnt_frozen = 0;
 	vibefs_cond_broadcast(&m->mnt_txn_cv);
 	vibefs_mutex_unlock(&m->mnt_txn_lock);
+}
+
+/*
+ * Freeze for a snapshot of the storage (R28, R29).  The file system is
+ * made consistent on the disks, the operations are held, and every label
+ * gets a freeze mark, so that a copy of the disks taken now is known as
+ * a copy.  A thread of its own takes the mark off and lets go, when asked
+ * or when the time is up.
+ */
+static int
+xf_labels(struct vibefs_mount *m, uint64_t id, const char *text)
+{
+	struct vibefs_sb *sb = &m->mnt_fs->fs_sb;
+	struct vibefs_alloc_stats st;
+	struct vibefs_timespec now;
+	uint32_t state = VIBEFS_SB_DIRTY;
+	int error;
+
+	if (id != 0)
+		vibefs_alloc_get_stats(m->mnt_alloc, &st);
+	vibefs_mutex_lock(&m->mnt_label_lock);
+	/*
+	 * A frozen file system is as a clean unmount leaves it: so say the
+	 * labels, and a copy of the disks needs no recovery and no force.
+	 * The ceiling of inode generations goes back with the thaw.
+	 */
+	if (id != 0) {
+		m->mnt_xf_gen = vibefs_le64_get(&sb->sb_inode_gen);
+		vibefs_le64_set(&sb->sb_inode_gen, st.as_gen_next);
+		state = VIBEFS_SB_CLEAN;
+	} else
+		vibefs_le64_set(&sb->sb_inode_gen, m->mnt_xf_gen);
+	memset(&sb->sb_freeze_time, 0, sizeof(sb->sb_freeze_time));
+	memset(&sb->sb_freeze_host, 0, sizeof(sb->sb_freeze_host));
+	memset(sb->sb_freeze_text, 0, sizeof(sb->sb_freeze_text));
+	vibefs_le64_set(&sb->sb_freeze_id, id);
+	if (id != 0) {
+		vibefs_os_realtime(&now);
+		vibefs_time16_set(&sb->sb_freeze_time, &now);
+		sb->sb_freeze_host = m->mnt_host;
+		text_set(sb->sb_freeze_text, sizeof(sb->sb_freeze_text),
+		    text != NULL ? text : "");
+	}
+	m->mnt_labels_all = id == 0;
+	error = labels_write(m, state, 0);
+	m->mnt_labels_all = 0;
+	vibefs_mutex_unlock(&m->mnt_label_lock);
+	return error;
+}
+
+static void
+xf_thread(void *arg)
+{
+	struct vibefs_mount *m = arg;
+	int error;
+
+	vibefs_mutex_lock(&m->mnt_xf_lock);
+	while (!m->mnt_xf_release) {
+		if (vibefs_cond_timedwait(&m->mnt_xf_cv, &m->mnt_xf_lock,
+		    m->mnt_xf_timeout) == ETIMEDOUT && !m->mnt_xf_release) {
+			vibefs_os_log(VIBEFS_LOG_WARN, "frozen for too long: "
+			    "thawed now; a snapshot taken from here on has no "
+			    "freeze mark");
+			break;
+		}
+	}
+	vibefs_mutex_unlock(&m->mnt_xf_lock);
+	error = xf_labels(m, 0, NULL);
+	if (error != 0) {
+		/*
+		 * A label may still say clean and frozen: writing on would
+		 * make that a lie.
+		 */
+		vibefs_os_log(VIBEFS_LOG_ERR, "thaw: the freeze mark could "
+		    "not be removed (errno %d): the file system is "
+		    "read-only now", error);
+		vibefs_mount_set_failed(m, error);
+	}
+	/* Frozen ends here: what was waiting goes on. */
+	vibefs_mutex_lock(&m->mnt_xf_lock);
+	m->mnt_xf_error = error;
+	m->mnt_xfrozen = 0;
+	vibefs_cond_broadcast(&m->mnt_xf_cv);
+	vibefs_mutex_unlock(&m->mnt_xf_lock);
+	if (m->mnt_thawed != NULL)
+		m->mnt_thawed(m->mnt_thawed_arg);
+	vibefs_mutex_lock(&m->mnt_xf_lock);
+	m->mnt_xf_done = m->mnt_xf_seq;
+	vibefs_cond_broadcast(&m->mnt_xf_cv);
+	vibefs_mutex_unlock(&m->mnt_xf_lock);
+}
+
+void
+vibefs_mount_thaw_wait(struct vibefs_mount *m)
+{
+	int waited = 0;
+
+	vibefs_mutex_lock(&m->mnt_xf_lock);
+	while (m->mnt_xfrozen) {
+		if (!waited && m->mnt_wait_hook != NULL) {
+			/* Without the lock: it may make a thread. */
+			vibefs_mutex_unlock(&m->mnt_xf_lock);
+			m->mnt_wait_hook(m->mnt_wait_arg, 1);
+			waited = 1;
+			vibefs_mutex_lock(&m->mnt_xf_lock);
+			continue;
+		}
+		vibefs_cond_wait(&m->mnt_xf_cv, &m->mnt_xf_lock);
+	}
+	vibefs_mutex_unlock(&m->mnt_xf_lock);
+	if (waited)
+		m->mnt_wait_hook(m->mnt_wait_arg, -1);
+}
+
+void
+vibefs_mount_set_wait_hook(struct vibefs_mount *m, void (*fn)(void *, int),
+    void *arg)
+{
+	m->mnt_wait_arg = arg;
+	m->mnt_wait_hook = fn;
+}
+
+int
+vibefs_mount_frozen(struct vibefs_mount *m)
+{
+	int frozen;
+
+	vibefs_mutex_lock(&m->mnt_xf_lock);
+	frozen = m->mnt_xfrozen;
+	vibefs_mutex_unlock(&m->mnt_xf_lock);
+	return frozen;
+}
+
+/* The thread of the last freeze, which has finished. mnt_grow_lock held. */
+static void
+xf_reap(struct vibefs_mount *m)
+{
+	if (m->mnt_xf_joinable) {
+		vibefs_thread_join(&m->mnt_xf_thread);
+		m->mnt_xf_joinable = 0;
+	}
+}
+
+int
+vibefs_mount_ext_freeze(struct vibefs_mount *m, const char *text,
+    unsigned seconds, char *msg, size_t msglen)
+{
+	uint64_t id = 0;
+	int error, held = 0, i;
+
+	msg[0] = '\0';
+	if (seconds == 0)
+		seconds = VIBEFS_FREEZE_DEF;
+	if (seconds > VIBEFS_FREEZE_MAX) {
+		snprintf(msg, msglen, "at most %u seconds",
+		    (unsigned)VIBEFS_FREEZE_MAX);
+		return EINVAL;
+	}
+	vibefs_mutex_lock(&m->mnt_grow_lock);
+	if (m->mnt_nofreeze) {
+		snprintf(msg, msglen, "the mount is ending");
+		error = EBUSY;
+		goto out;
+	}
+	if (vibefs_mount_rdonly(m) || vibefs_mount_failed(m) != 0) {
+		snprintf(msg, msglen, "the file system is read-only");
+		error = EROFS;
+		goto out;
+	}
+	if (vibefs_mount_frozen(m)) {
+		snprintf(msg, msglen, "frozen already");
+		error = EBUSY;
+		goto out;
+	}
+	xf_reap(m);
+	/* Most of the writing is done with the operations going on. */
+	error = vibefs_mount_sync(m);
+	if (error == 0) {
+		vibefs_mount_freeze(m);
+		held = 1;
+		/*
+		 * What the first sync released dirties bitmaps, which the
+		 * second writes.
+		 */
+		for (i = 0; error == 0 && i < 2; i++)
+			error = vibefs_mount_sync(m);
+	}
+	if (error == 0) {
+		while (id == 0)
+			vibefs_os_random(&id, sizeof(id));
+		error = xf_labels(m, id, text);
+	}
+	if (error == 0) {
+		m->mnt_xf_timeout = (uint64_t)seconds * 1000000000ull;
+		m->mnt_xf_release = 0;
+		m->mnt_xf_error = 0;
+		/* Set while all is held: no operation sees it change. */
+		vibefs_mutex_lock(&m->mnt_xf_lock);
+		m->mnt_xfrozen = 1;
+		m->mnt_xf_seq++;
+		vibefs_mutex_unlock(&m->mnt_xf_lock);
+		error = vibefs_thread_create(&m->mnt_xf_thread, xf_thread, m,
+		    "vibefs-freeze");
+		if (error == 0)
+			m->mnt_xf_joinable = 1;
+		else {
+			vibefs_mutex_lock(&m->mnt_xf_lock);
+			m->mnt_xfrozen = 0;
+			vibefs_cond_broadcast(&m->mnt_xf_cv);
+			vibefs_mutex_unlock(&m->mnt_xf_lock);
+		}
+	}
+	if (error != 0) {
+		if (id != 0) {
+			int e = xf_labels(m, 0, NULL);
+
+			if (e != 0)
+				vibefs_mount_set_failed(m, e);
+		}
+		snprintf(msg, msglen, "freeze failed (errno %d)", error);
+	}
+	/* From here on only what changes something waits. */
+	if (held)
+		vibefs_mount_thaw(m);
+	if (error != 0 && m->mnt_thawed != NULL)
+		m->mnt_thawed(m->mnt_thawed_arg);
+out:
+	vibefs_mutex_unlock(&m->mnt_grow_lock);
+	return error;
+}
+
+void
+vibefs_mount_end_freezes(struct vibefs_mount *m)
+{
+	/* A freeze under way finishes first, and is then thawed. */
+	vibefs_mutex_lock(&m->mnt_grow_lock);
+	m->mnt_nofreeze = 1;
+	vibefs_mutex_unlock(&m->mnt_grow_lock);
+	(void)vibefs_mount_ext_thaw(m);
+}
+
+void
+vibefs_mount_set_thawed_hook(struct vibefs_mount *m, void (*fn)(void *),
+    void *arg)
+{
+	m->mnt_thawed_arg = arg;
+	m->mnt_thawed = fn;
+}
+
+int
+vibefs_mount_ext_thaw(struct vibefs_mount *m)
+{
+	unsigned seq;
+	int error;
+
+	vibefs_mutex_lock(&m->mnt_xf_lock);
+	if (!m->mnt_xfrozen) {
+		vibefs_mutex_unlock(&m->mnt_xf_lock);
+		return EINVAL;
+	}
+	seq = m->mnt_xf_seq;
+	/* Until the thread of this freeze is through. */
+	m->mnt_xf_release = 1;
+	vibefs_cond_broadcast(&m->mnt_xf_cv);
+	while (m->mnt_xf_done != seq && m->mnt_xf_seq == seq)
+		vibefs_cond_wait(&m->mnt_xf_cv, &m->mnt_xf_lock);
+	error = m->mnt_xf_error;
+	vibefs_mutex_unlock(&m->mnt_xf_lock);
+	return error;
 }
 
 void
@@ -630,8 +955,9 @@ mount_rw_enter(struct vibefs_mount *m, int flags, int *uncleanp, int *labeledp,
 			return error;
 		}
 	}
-	if (vibefs_le32_get(&sb->sb_state) != VIBEFS_SB_CLEAN &&
-	    !(flags & VIBEFS_MNT_FORCE)) {
+	/* A frozen file system says clean while it is mounted. */
+	if ((vibefs_le32_get(&sb->sb_state) != VIBEFS_SB_CLEAN ||
+	    (flags & VIBEFS_MNT_THAW)) && !(flags & VIBEFS_MNT_FORCE)) {
 		if (m->mnt_multihost) {
 			error = hb_alive(m, &alive, msg, msglen);
 			if (error == 0 && alive)
@@ -639,7 +965,8 @@ mount_rw_enter(struct vibefs_mount *m, int flags, int *uncleanp, int *labeledp,
 			if (error != 0)
 				return error;
 		}
-		if (m->mnt_journal == NULL) {
+		if (m->mnt_journal == NULL &&
+		    vibefs_le32_get(&sb->sb_state) != VIBEFS_SB_CLEAN) {
 			snprintf(msg, msglen, "not unmounted cleanly: mount "
 			    "read-only and run vibefsdebug check, or force");
 			return EROFS;
@@ -732,12 +1059,15 @@ vibefs_mount(struct vibefs_dev *const *devs, unsigned ndevs,
 	vibefs_mutex_init(&m->mnt_grow_lock);
 	vibefs_mutex_init(&m->mnt_fail_lock);
 	vibefs_mutex_init(&m->mnt_txn_lock);
+	vibefs_mutex_init(&m->mnt_xf_lock);
+	vibefs_cond_init(&m->mnt_xf_cv);
 	vibefs_cond_init(&m->mnt_txn_cv);
 	vibefs_cond_init(&m->mnt_hb_cv);
 	m->mnt_rdonly = (flags & VIBEFS_MNT_RDONLY) != 0;
 	m->mnt_degraded = (flags & VIBEFS_MNT_DEGRADED) != 0;
 	m->mnt_gen_batch = a->ma_gen_batch;
 	m->mnt_no_reserve = a->ma_no_reserve;
+	m->mnt_discard = a->ma_discard;
 	m->mnt_hb_interval = a->ma_heartbeat_ns != 0 ? a->ma_heartbeat_ns :
 	    VIBEFS_HB_INTERVAL_DEF;
 	if (a->ma_host_id != NULL) {
@@ -774,9 +1104,18 @@ vibefs_mount(struct vibefs_dev *const *devs, unsigned ndevs,
 		    "mount only", (unsigned long long)bits);
 		goto fail;
 	}
-	error = marks_check(m->mnt_fs, m->mnt_rdonly, msg, msglen);
+	error = marks_check(m->mnt_fs, m->mnt_rdonly,
+	    (flags & VIBEFS_MNT_THAW) != 0, msg, msglen);
 	if (error != 0)
 		goto fail;
+	if ((flags & VIBEFS_MNT_THAW) != 0 && !m->mnt_rdonly) {
+		struct vibefs_sb *s = &m->mnt_fs->fs_sb;
+
+		vibefs_le64_set(&s->sb_freeze_id, 0);
+		memset(&s->sb_freeze_time, 0, sizeof(s->sb_freeze_time));
+		memset(&s->sb_freeze_host, 0, sizeof(s->sb_freeze_host));
+		memset(s->sb_freeze_text, 0, sizeof(s->sb_freeze_text));
+	}
 	error = mount_journal_open(m, msg, msglen);
 	if (error != 0)
 		goto fail;
@@ -815,6 +1154,7 @@ vibefs_mount(struct vibefs_dev *const *devs, unsigned ndevs,
 			    "%d)", error);
 			goto fail;
 		}
+		vibefs_alloc_set_discard(m->mnt_alloc, m->mnt_discard);
 	}
 	error = vibefs_ictx_create(m->mnt_fs, m->mnt_cache, m->mnt_alloc,
 	    &m->mnt_ictx);
@@ -941,8 +1281,10 @@ vibefs_unmount(struct vibefs_mount *m)
 	struct vibefs_alloc_stats st;
 	int error = 0;
 
-	/* A grow in progress finishes first. */
+	/* A grow in progress finishes first; a freeze ends. */
+	(void)vibefs_mount_ext_thaw(m);
 	vibefs_mutex_lock(&m->mnt_grow_lock);
+	xf_reap(m);
 	vibefs_mutex_unlock(&m->mnt_grow_lock);
 
 	if (!m->mnt_rdonly) {
@@ -1116,7 +1458,7 @@ mount_to_rdwr(struct vibefs_mount *m, int flags, char *msg, size_t msglen)
 		    "mount only", (unsigned long long)bits);
 		return EROFS;
 	}
-	error = marks_check(m->mnt_fs, 0, msg, msglen);
+	error = marks_check(m->mnt_fs, 0, 0, msg, msglen);
 	if (error != 0)
 		return error;
 	error = mount_labels_unchanged(m, msg, msglen);
@@ -1139,6 +1481,7 @@ mount_to_rdwr(struct vibefs_mount *m, int flags, char *msg, size_t msglen)
 		goto fail;
 	}
 	m->mnt_alloc = a;
+	vibefs_alloc_set_discard(a, m->mnt_discard);
 	vibefs_ictx_set_alloc(m->mnt_ictx, a);
 	ictx_set = 1;
 	error = vibefs_cache_start(m->mnt_cache);
@@ -1196,6 +1539,8 @@ vibefs_mount_remount(struct vibefs_mount *m, int rdonly, int flags, char *msg,
 	vibefs_mutex_lock(&m->mnt_grow_lock);
 	if ((rdonly != 0) == (vibefs_mount_rdonly(m) != 0))
 		error = 0;
+	else if (vibefs_mount_frozen(m))
+		error = EBUSY;
 	else if (rdonly)
 		error = mount_to_rdonly(m);
 	else

@@ -150,6 +150,12 @@ struct vibefs_dev_ops {
 	 * Optional: NULL when the implementation cannot.
 	 */
 	int	(*d_refresh)(struct vibefs_dev *dev);
+	/*
+	 * TRIM: the range holds nothing any more. Optional: NULL, or
+	 * EOPNOTSUPP, when the device cannot.
+	 */
+	int	(*d_discard)(struct vibefs_dev *dev, uint64_t off,
+		    uint64_t len);
 };
 
 struct vibefs_dev {
@@ -198,6 +204,16 @@ static inline void
 vibefs_dev_close(struct vibefs_dev *dev)
 {
 	dev->dv_ops->d_close(dev);
+}
+
+static inline int
+vibefs_dev_discard(struct vibefs_dev *dev, uint64_t off, uint64_t len)
+{
+	if (dev->dv_ops->d_discard == NULL)
+		return EOPNOTSUPP;
+	if (len > dev->dv_size || off > dev->dv_size - len)
+		return EINVAL;
+	return dev->dv_ops->d_discard(dev, off, len);
 }
 
 /* ENOTSUP if the device cannot say that its size changed. */

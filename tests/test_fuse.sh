@@ -309,7 +309,24 @@ ok "fallocate" fallocate -l 10M "$M/fa"
 eq "fallocate size" 10485760 "$(stat -c %s "$M/fa")"
 ok "fallocate keep size" fallocate -n -o 20M -l 1M "$M/fa"
 eq "keep size" 10485760 "$(stat -c %s "$M/fa")"
-eq "fallocate punch not supported" EOPNOTSUPP "$("$STRESS" falloc "$M/fa" 3 0 4096)"
+printf 'hole%.0s' 1 2 3 4 >"$M/ph"
+ok "fallocate punch hole" fallocate -p -o 4 -l 8 "$M/ph"
+eq "punched bytes read as zeros" "686f6c650000000000000000686f6c65" \
+    "$(od -An -tx1 "$M/ph" | tr -d ' \n')"
+eq "fallocate zero range not supported" EOPNOTSUPP "$("$STRESS" falloc "$M/fa" 16 0 4096)"
+
+# Freeze for a snapshot: reading goes on, a write waits for the thaw.
+ok "freeze" "$B/vibefsctl" freeze -l fusetest "$M"
+bad_freeze=0; "$B/vibefsctl" freeze "$M" >/dev/null 2>&1 || bad_freeze=1
+eq "frozen already" 1 "$bad_freeze"
+eq "read while frozen" 10485760 "$(timeout 10 stat -c %s "$M/fa")"
+( echo waited >"$M/fz" ) &
+fz=$!
+sleep 1
+ok "the write waits" kill -0 $fz
+ok "thaw" timeout 20 "$B/vibefsctl" thaw "$M"
+wait $fz
+eq "written after the thaw" waited "$(cat "$M/fz")"
 ok "append from 4 threads" "$STRESS" append "$M/ap" 4 500
 ok "O_DIRECT" "$STRESS" dio "$M/dio"
 ok "file used after unlink" "$STRESS" unlinked "$M/unl"

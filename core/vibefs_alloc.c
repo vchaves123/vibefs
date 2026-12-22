@@ -96,6 +96,7 @@ struct vibefs_alloc {
 	uint32_t	a_regcap;	/* entries of the table a_reg */
 	struct areg	**a_reg;
 	uint32_t	a_nbm, a_dpb;
+	int		a_discard;	/* TRIM what is freed; a_pend_lock */
 
 	vibefs_mutex_t	a_sum_lock;	/* taken before region locks */
 	vibefs_ino_t	a_fsum_ino;
@@ -1046,7 +1047,124 @@ free_locked(struct vibefs_alloc *a, struct areg *g, uint32_t r,
 }
 
 /*
+ * TRIM of blocks that nothing uses. It only advises the device: a failure
+ * is told once and ends the discards of this mount, and never fails the
+ * operation that freed the blocks.
+ */
+static int
+alloc_discard(struct vibefs_alloc *a, vibefs_baddr_t addr, uint32_t n)
+{
+	uint32_t i;
+	int error;
+
+	error = vibefs_fs_discard(a->a_fs, addr, n);
+	if (error == 0)
+		return 0;
+	/* A run that is not in one piece on one disk: block by block. */
+	if (error == EAGAIN) {
+		error = 0;
+		for (i = 0; i < n && error == 0; i++)
+			error = vibefs_fs_discard(a->a_fs, addr + i, 1);
+	}
+	return error;
+}
+
+void
+vibefs_alloc_set_discard(struct vibefs_alloc *a, int on)
+{
+	vibefs_mutex_lock(&a->a_pend_lock);
+	a->a_discard = on != 0;
+	vibefs_mutex_unlock(&a->a_pend_lock);
+}
+
+/* The online discard of a run that is still pending, so not allocatable. */
+static void
+discard_freed(struct vibefs_alloc *a, vibefs_baddr_t addr, uint32_t n)
+{
+	int error, on;
+
+	vibefs_mutex_lock(&a->a_pend_lock);
+	on = a->a_discard;
+	vibefs_mutex_unlock(&a->a_pend_lock);
+	if (!on)
+		return;
+	error = alloc_discard(a, addr, n);
+	if (error == 0)
+		return;
+	vibefs_mutex_lock(&a->a_pend_lock);
+	on = a->a_discard;
+	a->a_discard = 0;
+	vibefs_mutex_unlock(&a->a_pend_lock);
+	if (on)
+		vibefs_os_log(VIBEFS_LOG_WARN, "discard failed (errno %d): "
+		    "no more TRIM until the next mount", error);
+}
+
+/*
+ * TRIM of free space, a piece at a time: the runs of free blocks of region
+ * *regionp from block *blockp on, up to TRIM_STEP blocks, with the region
+ * locked so that none is allocated meanwhile.  Blocks waiting for a sync
+ * are still in use in the bitmap.  The position moves on; *donep is set
+ * when there is nothing more, *blocksp grows by what was discarded.
+ */
+#define TRIM_STEP	32768		/* 128 MiB */
+
+int
+vibefs_alloc_trim(struct vibefs_alloc *a, uint32_t *regionp, uint32_t *blockp,
+    uint64_t *blocksp, int *donep)
+{
+	uint32_t r = *regionp, i = *blockp, start = 0, end = 0, sent = 0;
+	const uint8_t *bits;
+	struct areg *g;
+	int error = 0;
+
+	*donep = r >= areg_count(a);
+	if (*donep)
+		return 0;
+	g = areg_at(a, r);
+	vibefs_mutex_lock(&g->r_lock);
+	if (!g->r_active || g->r_bad || region_load(a, g, r) != 0)
+		i = g->r_size;
+	/* [start, end): free and not discarded yet. */
+	for (; i <= g->r_size && error == 0 && sent < TRIM_STEP; i++) {
+		bits = NULL;
+		if (i < g->r_size) {
+			error = bm_load(a, g, r, i / BITS);
+			if (error != 0)
+				break;
+			bits = bm_bits(g->r_bb);
+		}
+		if (bits != NULL && !bm_bit(bits, i % BITS)) {
+			if (start == end)
+				start = i;
+			end = i + 1;
+			if (end - start < TRIM_STEP)
+				continue;
+		}
+		if (start == end)
+			continue;
+		error = alloc_discard(a, vibefs_baddr(r, start), end - start);
+		if (error == 0)
+			*blocksp += end - start;
+		sent += end - start;
+		start = end = 0;
+	}
+	/* A run still open when the step is full starts the next one. */
+	if (start != end)
+		i = start;
+	if (i > g->r_size) {
+		r++;
+		i = 0;
+	}
+	vibefs_mutex_unlock(&g->r_lock);
+	*regionp = r;
+	*blockp = i;
+	return error;
+}
+
+/*
  * Frees the pending runs whose sync is done. A claimed run stays in
+
  * as_pending, and in a_inflight, until it is back in the bitmap, so
  * that "nothing pending" means "everything is free" for whoever reads
  * the statistics, and so that synced() can wait for the runs another
@@ -1083,6 +1201,7 @@ release_ready(struct vibefs_alloc *a)
 	for (i = 0; i < n && ready != NULL; i++) {
 		r = vibefs_baddr_region(ready[i].p_addr);
 		g = areg_at(a, r);
+		discard_freed(a, ready[i].p_addr, ready[i].p_n);
 		vibefs_mutex_lock(&g->r_lock);
 		error = release_locked(a, g, r,
 		    vibefs_baddr_block(ready[i].p_addr), ready[i].p_n);

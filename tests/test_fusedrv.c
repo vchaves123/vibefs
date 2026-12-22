@@ -751,11 +751,14 @@ test_nodes(void)
 	err_is(0);
 	t_getattr(f, &st);
 	CHECK(st.st_size == 8192);
+	/* Punching a hole (with KEEP_SIZE); no other mode. */
 	rq(0, 0);
 	O->fallocate(&R, f, 3, 0, 4096, &fi);
-	err_is(EOPNOTSUPP);
+	err_is(0);
+	t_getattr(f, &st);
+	CHECK(st.st_size == 8192);
 	rq(0, 0);
-	O->fallocate(&R, f, 2, 0, 4096, &fi);
+	O->fallocate(&R, f, 0x10, 0, 4096, &fi);
 	err_is(EOPNOTSUPP);
 	t_release(f, fh);
 	(void)b;

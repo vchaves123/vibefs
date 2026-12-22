@@ -48,6 +48,9 @@
 #define VIBEFS_KCTL_SVCREATE	3	/* kc_name */
 #define VIBEFS_KCTL_SVDELETE	4	/* kc_name */
 #define VIBEFS_KCTL_SVLIST	5
+#define VIBEFS_KCTL_TRIM	6
+#define VIBEFS_KCTL_FREEZE	7	/* kc_path[0]: text; kc_flags: seconds */
+#define VIBEFS_KCTL_THAW	8
 
 #define VIBEFS_KCTL_PATHS	16
 #define VIBEFS_KCTL_PATHLEN	512
@@ -74,6 +77,7 @@ struct vibefs_kctl {
 	uint32_t	kc_id;		/* SVCREATE, SVDELETE */
 	uint32_t	kc_nsv;		/* SVLIST: entries of kc_sv */
 	uint32_t	kc_more;	/* SVLIST: there are more than fit */
+	uint64_t	kc_bytes;	/* TRIM: discarded */
 	struct vibefs_grow_result	kc_grow;
 	struct vibefs_remove_result	kc_remove;
 	struct vibefs_kctl_sv		kc_sv[VIBEFS_KCTL_SVMAX];

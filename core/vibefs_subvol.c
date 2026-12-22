@@ -549,8 +549,11 @@ empty_tree(struct vibefs_ictx *ix, struct vibefs_ic *root,
 		error = empty_step(ix, root, &cur, fe, ce, &done);
 		hk_leave(h);
 	}
-	if (cur != root)
+	if (cur != root) {
+		hk_enter(h);
 		(void)vibefs_ic_put(cur);
+		hk_leave(h);
+	}
 	vibefs_os_free(fe, sizeof(*fe));
 	vibefs_os_free(ce, sizeof(*ce));
 	return error;
@@ -597,7 +600,9 @@ purge_one(struct vibefs_ictx *ix, const struct vibefs_subvol_info *si,
 			error = vibefs_ic_setattr(root, VIBEFS_IA_NLINK, &ia);
 			hk_leave(h);
 		}
+		hk_enter(h);
 		(void)vibefs_ic_put(root);
+		hk_leave(h);
 		if (error != 0)
 			return error;
 	} else if (error != ENOENT && error != EPERM && error != EINVAL) {

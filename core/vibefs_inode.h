@@ -285,8 +285,13 @@ int	vibefs_ic_truncate_modify(struct vibefs_ic *ic, uint64_t size,
  * Allocates blocks for the holes of [off, off + len), marked
  * "unwritten" (they read as zeros). The size grows to cover the range
  * unless KEEP_SIZE. ENOSPC part way keeps what was allocated.
+ *
+ * With PUNCH_HOLE the range is made a hole instead: it reads as zeros,
+ * its whole data blocks are freed, and the size stays. ENOSPC is
+ * possible when an extent has to be split.
  */
 #define VIBEFS_FALLOC_KEEP_SIZE	0x1
+#define VIBEFS_FALLOC_PUNCH_HOLE	0x2
 int	vibefs_ic_fallocate(struct vibefs_ic *ic, uint64_t off, uint64_t len,
 	    int flags);
 

@@ -94,6 +94,10 @@ struct vibefs_nbmount {
 	 */
 	volatile unsigned nm_wopen;
 	krwlock_t	nm_namelock;	/* names: see the top of this file */
+	/* The mounts that thaw finds (vibefs_reg_lock). */
+	struct vibefs_nbmount *nm_next;
+	uint32_t	nm_fsid[2];
+	unsigned	nm_refs;
 };
 
 #define VFSTOVIBEFS(mp)	((struct vibefs_nbmount *)(mp)->mnt_data)

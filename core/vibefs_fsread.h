@@ -143,6 +143,8 @@ int	vibefs_fs_read_run(struct vibefs_fs *fs, vibefs_baddr_t addr, uint32_t n,
 int	vibefs_fs_write_run(struct vibefs_fs *fs, vibefs_baddr_t addr,
 	    uint32_t n, const void *buf);
 int	vibefs_fs_flush(struct vibefs_fs *fs);
+/* TRIM; EAGAIN: ask block by block; EOPNOTSUPP: the disk has none. */
+int	vibefs_fs_discard(struct vibefs_fs *fs, vibefs_baddr_t addr, uint32_t n);
 /* Empties the write cache of the disk that holds addr (region 0 included). */
 int	vibefs_fs_flush_block(struct vibefs_fs *fs, vibefs_baddr_t addr);
 int	vibefs_fs_read_plain(struct vibefs_fs *fs, vibefs_baddr_t addr, void *buf);

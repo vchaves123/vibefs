@@ -79,6 +79,7 @@ static const struct mntopt mopts[] = {
 	MOPT_UPDATE,
 	MOPT_GETARGS,
 	MOPT_RELATIME,
+	{ "discard", 0, MNT_DISCARD, 0 },
 	{ "degraded", 0, ALTF_DEGRADED, 1 },
 	{ "force", 0, ALTF_FORCE, 1 },
 	{ "sysvgroups", 0, ALTF_SYSVGROUPS, 1 },

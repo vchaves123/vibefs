@@ -35,6 +35,12 @@
  * since the raw device does not flush the disk cache by itself.
  */
 
+#if defined(__linux__)
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE		/* fallocate */
+#endif
+#endif
+
 #include <sys/types.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
@@ -46,6 +52,7 @@
 #include <unistd.h>
 
 #if defined(__linux__)
+#include <linux/falloc.h>
 #include <linux/fs.h>
 #elif defined(__NetBSD__)
 #include <sys/dkio.h>
@@ -215,10 +222,39 @@ user_refresh(struct vibefs_dev *dev)
 	return 0;
 }
 
+static int
+user_discard(struct vibefs_dev *dev, uint64_t off, uint64_t len)
+{
+	struct user_dev *ud = dev->dv_priv;
+	int error;
+
+#if defined(__NetBSD__)
+	if (fdiscard(ud->ud_fd, (off_t)off, (off_t)len) == 0)
+		return 0;
+#elif defined(__linux__)
+	if (ud->ud_disk) {
+		uint64_t range[2] = { off, len };
+
+		if (ioctl(ud->ud_fd, BLKDISCARD, range) == 0)
+			return 0;
+	} else if (fallocate(ud->ud_fd,
+	    FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)off,
+	    (off_t)len) == 0)
+		return 0;
+#else
+	errno = EOPNOTSUPP;
+#endif
+	error = errno;
+	return error == ENOTTY || error == ENODEV || error == ENOSYS ?
+	    EOPNOTSUPP : error;
+}
+
 static const struct vibefs_dev_ops user_dev_ops = {
+
 	.d_read = user_read,
 	.d_write = user_write,
 	.d_flush = user_flush,
+	.d_discard = user_discard,
 	.d_close = user_close,
 	.d_refresh = user_refresh,
 };

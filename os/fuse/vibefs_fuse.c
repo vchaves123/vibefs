@@ -1324,16 +1324,22 @@ op_fallocate(fuse_req_t req, fuse_ino_t ino, int mode, off_t offset,
     off_t length, struct fuse_file_info *fi)
 {
 	struct vibefs_fuse *vx = vx_of(req);
+	struct rq q;
 
 	(void)ino;
-	/* Mode 0 and FALLOC_FL_KEEP_SIZE (1); no punching or zeroing. */
-	if ((mode & ~1) != 0) {
+	/*
+	 * Mode 0, FALLOC_FL_KEEP_SIZE (1) and PUNCH_HOLE (2, which the
+	 * kernel only sends with KEEP_SIZE); no zeroing or collapsing.
+	 */
+	if ((mode & ~3) != 0) {
 		fuse_reply_err(req, EOPNOTSUPP);
 		return;
 	}
-	fuse_reply_err(req, vibefs_vfs_fallocate(vx->vx_vfs,
+	(void)rq_init(req, &q, 0);
+	fuse_reply_err(req, vibefs_vfs_fallocate(vx->vx_vfs, &q.rq_cred,
 	    handle_of(fi)->hd_file, offset, length,
-	    (mode & 1) ? VIBEFS_FALLOC_KEEP_SIZE : 0));
+	    ((mode & 1) ? VIBEFS_FALLOC_KEEP_SIZE : 0) |
+	    ((mode & 2) ? VIBEFS_FALLOC_PUNCH_HOLE : 0)));
 }
 
 static void

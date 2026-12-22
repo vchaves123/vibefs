@@ -389,7 +389,7 @@ check_refused(struct vibefs_ic *root, struct vibefs_ic *f,
 	CHECK(vibefs_vfs_write(V, &ROOT, of, 0, "x", 1, 0, &d) == EROFS);
 	CHECK(vibefs_vfs_write(V, &ROOT, of, 0, "x", 1, VIBEFS_IO_APPEND, &d) ==
 	    EROFS);
-	CHECK(vibefs_vfs_fallocate(V, of, 0, 10, 0) == EROFS);
+	CHECK(vibefs_vfs_fallocate(V, &ROOT, of, 0, 10, 0) == EROFS);
 	CHECK(vibefs_vfs_open(V, &ROOT, f, VIBEFS_OPEN_WRITE, &nf) == EROFS &&
 	    nf == NULL);
 	CHECK(vibefs_vfs_access(V, &ROOT, f, VIBEFS_ACC_W) == EROFS);
@@ -1485,7 +1485,7 @@ gop_main(void *arg)
 		    &d);
 		break;
 	case GO_FALLOC:
-		g->go_err = vibefs_vfs_fallocate(V, g->go_of, 0, 10, 0);
+		g->go_err = vibefs_vfs_fallocate(V, &ROOT, g->go_of, 0, 10, 0);
 		break;
 	case GO_SYNC:
 		g->go_err = vibefs_vfs_sync(V);

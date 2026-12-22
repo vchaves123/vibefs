@@ -497,8 +497,13 @@ int	vibefs_vfs_read_touch(struct vibefs_vfs *v, struct vibefs_vfile *f);
 int	vibefs_vfs_write(struct vibefs_vfs *v, const struct vibefs_cred *cr,
 	    struct vibefs_vfile *f, int64_t off, const void *buf, size_t len,
 	    unsigned ioflags, size_t *done);
-/* As the core: VIBEFS_FALLOC_KEEP_SIZE; the file must be open for write. */
-int	vibefs_vfs_fallocate(struct vibefs_vfs *v, struct vibefs_vfile *f,
+/*
+ * As the core: VIBEFS_FALLOC_KEEP_SIZE and _PUNCH_HOLE; the file must be
+ * open for write. A punch by other than the superuser drops setuid and
+ * setgid, as a write does.
+ */
+int	vibefs_vfs_fallocate(struct vibefs_vfs *v,
+	    const struct vibefs_cred *cr, struct vibefs_vfile *f,
 	    int64_t off, int64_t len, int flags);
 /*
  * SEEK_DATA and SEEK_HOLE (lseek): vibefs_ic_seek, with off >= 0 and
@@ -515,6 +520,11 @@ int	vibefs_vfs_seek(struct vibefs_vfs *v, struct vibefs_vfile *f,
  */
 int	vibefs_vfs_fsync(struct vibefs_vfs *v, struct vibefs_vfile *f);
 int	vibefs_vfs_sync(struct vibefs_vfs *v);
+/*
+ * TRIM of all the free space; *bytesp is how much. EOPNOTSUPP when a disk
+ * has no TRIM, EROFS on a read-only mount.
+ */
+int	vibefs_vfs_trim(struct vibefs_vfs *v, uint64_t *bytesp);
 
 /*
  * Space, as statvfs. Counts are in units of vs_frsize (4 KiB). The free

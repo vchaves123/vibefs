@@ -134,6 +134,26 @@ vibefs_names_enter(struct vnode *vp)
 	rw_enter(&NMOUNT(vp)->nm_namelock, RW_READER);
 }
 
+/*
+ * The lock of names for what changes one: a thaw is waited for without it,
+ * so that looking names up goes on in a frozen file system.  A freeze takes
+ * the lock exclusive to start, so none starts under a holder.
+ */
+static void
+vibefs_names_change(struct vnode *vp, krw_t how)
+{
+	struct vibefs_nbmount *nm = NMOUNT(vp);
+	struct vibefs_mount *m = vibefs_vfs_mount_of(nm->nm_vfs);
+
+	for (;;) {
+		rw_enter(&nm->nm_namelock, how);
+		if (!vibefs_mount_frozen(m))
+			return;
+		rw_exit(&nm->nm_namelock);
+		vibefs_mount_thaw_wait(m);
+	}
+}
+
 static void
 vibefs_names_exit(struct vnode *vp)
 {
@@ -591,7 +611,7 @@ vibefs_create(void *v)
 	int error;
 
 	vibefs_nb_cred(cnp->cn_cred, &nc);
-	vibefs_names_enter(dvp);
+	vibefs_names_change(dvp, RW_READER);
 	/*
 	 * bind(2) on a Unix domain socket makes its name with VOP_CREATE and
 	 * a va_type of VSOCK: that name is a socket, not a regular file.
@@ -634,7 +654,7 @@ vibefs_mkdir(void *v)
 	int error;
 
 	vibefs_nb_cred(cnp->cn_cred, &nc);
-	vibefs_names_enter(dvp);
+	vibefs_names_change(dvp, RW_READER);
 	error = vibefs_vfs_mkdir(NVFS(dvp), &nc.nc_cred, VTOVN(dvp)->vn_ic,
 	    cnp->cn_nameptr, cnp->cn_namelen, ap->a_vap->va_mode & ALLPERMS,
 	    &ic);
@@ -694,7 +714,7 @@ vibefs_mknod(void *v)
 		rmin = minor(vap->va_rdev);
 	}
 	vibefs_nb_cred(cnp->cn_cred, &nc);
-	vibefs_names_enter(dvp);
+	vibefs_names_change(dvp, RW_READER);
 	error = vibefs_vfs_mknod(NVFS(dvp), &nc.nc_cred, VTOVN(dvp)->vn_ic,
 	    cnp->cn_nameptr, cnp->cn_namelen, type, vap->va_mode & ALLPERMS,
 	    rmaj, rmin, &ic);
@@ -732,7 +752,7 @@ vibefs_symlink(void *v)
 	if (ap->a_target[0] == '\0')
 		return ENAMETOOLONG;
 	vibefs_nb_cred(cnp->cn_cred, &nc);
-	vibefs_names_enter(dvp);
+	vibefs_names_change(dvp, RW_READER);
 	error = vibefs_vfs_symlink_mode(NVFS(dvp), &nc.nc_cred,
 	    VTOVN(dvp)->vn_ic, cnp->cn_nameptr, cnp->cn_namelen, ap->a_target,
 	    strlen(ap->a_target), ap->a_vap->va_mode & ACCESSPERMS, &ic);
@@ -778,7 +798,7 @@ vibefs_link(void *v)
 		VOP_UNLOCK(vp);
 		return error;
 	}
-	vibefs_names_enter(dvp);
+	vibefs_names_change(dvp, RW_READER);
 	error = vibefs_vfs_link(NVFS(dvp), &nc.nc_cred, VTOVN(dvp)->vn_ic,
 	    cnp->cn_nameptr, cnp->cn_namelen, VTOVN(vp)->vn_ic);
 	vibefs_names_exit(dvp);
@@ -806,7 +826,7 @@ vibefs_remove(void *v)
 		goto out;
 	}
 	vibefs_nb_cred(cnp->cn_cred, &nc);
-	vibefs_names_enter(dvp);
+	vibefs_names_change(dvp, RW_READER);
 	error = vibefs_vfs_unlink(NVFS(dvp), &nc.nc_cred, VTOVN(dvp)->vn_ic,
 	    cnp->cn_nameptr, cnp->cn_namelen);
 	if (error == 0) {
@@ -845,7 +865,7 @@ vibefs_rmdir(void *v)
 		return ENOTDIR;
 	}
 	vibefs_nb_cred(cnp->cn_cred, &nc);
-	vibefs_names_enter(dvp);
+	vibefs_names_change(dvp, RW_READER);
 	error = vibefs_vfs_rmdir(NVFS(dvp), &nc.nc_cred, VTOVN(dvp)->vn_ic,
 	    cnp->cn_nameptr, cnp->cn_namelen);
 	if (error == 0) {
@@ -892,7 +912,7 @@ vibefs_rename(void *v)
 		goto out;
 	}
 	vibefs_nb_cred(tcnp->cn_cred, &nc);
-	rw_enter(&NMOUNT(fdvp)->nm_namelock, RW_WRITER);
+	vibefs_names_change(fdvp, RW_WRITER);
 	error = vibefs_vfs_lookup(NVFS(fdvp), &nc.nc_cred, VTOVN(fdvp)->vn_ic,
 	    fcnp->cn_nameptr, fcnp->cn_namelen, &fic);
 	if (error != 0)
@@ -1574,8 +1594,7 @@ vibefs_gop_write(struct vnode *vp, struct vm_page **pgs, int npages,
 
 /*
  * posix_fallocate: the core makes the extents "unwritten" (no zeros are
- * written) and makes the file longer if the range passes its end. Making a
- * hole in a file (VOP_FDISCARD) is not in the core yet.
+ * written) and makes the file longer if the range passes its end.
  */
 static int
 vibefs_fallocate(void *v)
@@ -1588,6 +1607,7 @@ vibefs_fallocate(void *v)
 	struct vnode *vp = ap->a_vp;
 	struct vibefs_vfile *wf;
 	struct vibefs_vattr a;
+	struct vibefs_nbcred nc;
 	int error;
 
 	if (vp->v_type != VREG)
@@ -1601,14 +1621,85 @@ vibefs_fallocate(void *v)
 		return error;
 	if (ap->a_pos + ap->a_len > vp->v_size)
 		vibefs_pages_zerotail(vp);
-	error = vibefs_vfs_fallocate(NVFS(vp), wf, (int64_t)ap->a_pos,
-	    (int64_t)ap->a_len, 0);
+	vibefs_nb_cred(kauth_cred_get(), &nc);
+	error = vibefs_vfs_fallocate(NVFS(vp), &nc.nc_cred, wf,
+	    (int64_t)ap->a_pos, (int64_t)ap->a_len, 0);
 	if (error != 0)
 		return error;
 	vibefs_vfs_getattr(NVFS(vp), VTOVN(vp)->vn_ic, &a);
 	if (a.va_size > (uint64_t)vp->v_size)
 		uvm_vnp_setsize(vp, (voff_t)a.va_size);
 	return 0;
+}
+
+/*
+ * The pages of a hole just punched: a fault since they were written back
+ * may have read the old data.  The pages wholly in the hole are dropped
+ * unwritten.  A page at an edge holds bytes outside the hole too, which a
+ * mapping may have changed: only the bytes in the hole are zeroed in it.
+ * Such a page is in a data block that the hole does not cover whole, so
+ * writing it back allocates nothing.
+ */
+static void
+vibefs_pages_punched(struct vnode *vp, off_t pos, off_t len)
+{
+	off_t end = pos + len, size = vp->v_size, a, b;
+
+	if (pos >= size)
+		return;
+	if (end >= size)
+		end = size;
+	a = round_page(pos);
+	b = end == size ? round_page(end) : trunc_page(end);
+	if (a < b)
+		(void)vibefs_pages_flush(vp, a, b - a,
+		    PGO_FREE | VIBEFS_PGO_NOCLEAN);
+	if (pos < a)
+		ubc_zerorange(&vp->v_uobj, pos,
+		    (size_t)((a < end ? a : end) - pos),
+		    UBC_VNODE_FLAGS(vp));
+	if (end < size && b >= a && end > b)
+		ubc_zerorange(&vp->v_uobj, b, (size_t)(end - b),
+		    UBC_VNODE_FLAGS(vp));
+}
+
+/*
+ * Punching a hole. The pages of the range are written back and dropped
+ * before the blocks leave the map.
+ */
+static int
+vibefs_fdiscard(void *v)
+{
+	struct vop_fdiscard_args /* {
+		struct vnode *a_vp;
+		off_t a_pos;
+		off_t a_len;
+	} */ *ap = v;
+	struct vnode *vp = ap->a_vp;
+	struct vibefs_vfile *wf;
+	struct vibefs_nbcred nc;
+	off_t pos = ap->a_pos, len = ap->a_len;
+	int error;
+
+	if (vp->v_type != VREG)
+		return ENODEV;
+	if (pos < 0 || len < 0)
+		return EINVAL;
+	if (pos > VIBEFS_NB_OFFMAX - len)
+		return EFBIG;
+	if (len == 0)
+		return 0;
+	error = vibefs_nb_getfile(vp, 1, &wf);
+	if (error != 0)
+		return error;
+	error = vibefs_pages_flush(vp, pos, len, PGO_FREE);
+	if (error != 0)
+		return error;
+	vibefs_nb_cred(kauth_cred_get(), &nc);
+	error = vibefs_vfs_fallocate(NVFS(vp), &nc.nc_cred, wf, (int64_t)pos,
+	    (int64_t)len, VIBEFS_FALLOC_PUNCH_HOLE);
+	vibefs_pages_punched(vp, pos, len);
+	return error;
 }
 
 const struct genfs_ops vibefs_genfsops = {
@@ -1632,6 +1723,14 @@ vibefs_fsync(void *v)
 	struct uvm_object *uobj = &vp->v_uobj;
 	const int flags = ap->a_flags;
 	int error = 0, pflags;
+
+	/*
+	 * The syncer does not wait for a thaw: it serves every file system.
+	 * What a mapping changed stays in its pages.
+	 */
+	if ((flags & FSYNC_LAZY) &&
+	    vibefs_mount_frozen(vibefs_vfs_mount_of(NVFS(vp))))
+		return 0;
 
 	if (vp->v_type == VREG) {
 		pflags = PGO_CLEANIT;
@@ -2009,7 +2108,7 @@ static const struct vnodeopv_entry_desc vibefs_vnodeop_entries[] = {
 	{ &vop_read_desc,		vibefs_read },
 	{ &vop_write_desc,		vibefs_write },
 	{ &vop_fallocate_desc,		vibefs_fallocate },
-	{ &vop_fdiscard_desc,		genfs_eopnotsupp },
+	{ &vop_fdiscard_desc,		vibefs_fdiscard },
 	{ &vop_ioctl_desc,		genfs_enoioctl },
 	{ &vop_fcntl_desc,		genfs_fcntl },
 	{ &vop_poll_desc,		genfs_poll },

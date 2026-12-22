@@ -64,6 +64,7 @@
 #include "vibefs_ctlsock.h"
 #include "vibefs_fsread.h"
 #include "vibefs_meta.h"
+#include "vibefs_mount.h"
 #include "vibefs_region.h"
 #include "vibefs_subvol.h"
 #include "vibefs_gpt.h"
@@ -148,6 +149,19 @@ help(void)
 	    "    the same reserve taken off. Writes nothing. -p: tab separated (disk, index, name,\n"
 	    "    regions, bytes total, used, available, regions left out; then\n"
 	    "    total, used, available).\n\n"
+	    "freeze [-l text] [-t seconds] [-s socket] mountpoint\n"
+	    "thaw [-s socket] mountpoint\n"
+	    "thaw --force [-S sector] disk ...\n"
+	    "    freeze: everything to the disks and nothing changes until thaw\n"
+	    "    (or -t seconds, 60 by default), for a snapshot taken by the\n"
+	    "    storage; the copy carries a freeze mark with the text of -l.\n"
+	    "    thaw --force removes the mark of an original that went down\n"
+	    "    frozen; never use it on a copy (recreate does that).\n\n"
+	    "trim [-p] [-S sector] [-s socket] mountpoint | disk ...\n"
+	    "    TRIM of all the free space, for SSDs and thin LUNs (the mount\n"
+	    "    option discard does it as files are removed). Mounted: asked of\n"
+	    "    the daemon of the mount; unmounted: every disk of the file\n"
+	    "    system.\n\n"
 	    "recreate [-Nfp] [-n name] [-S sector] disk ...\n"
 	    "    Gives a copy of a file system made by the storage (same\n"
 	    "    identity as the original) an identity of its own, so that\n"
@@ -667,6 +681,21 @@ chan_kernel(const char *dir, char *sock, size_t cap)
 }
 
 #ifdef __NetBSD__
+/* The entry of the mount table at dir: no lookup. */
+static int
+mount_sv(const char *dir, struct statvfs *sv)
+{
+	struct statvfs *mnt;
+	int i, n = getmntinfo(&mnt, MNT_NOWAIT);
+
+	for (i = 0; i < n; i++)
+		if (strcmp(mnt[i].f_mntonname, dir) == 0) {
+			*sv = mnt[i];
+			return 1;
+		}
+	return 0;
+}
+
 /* One request to the module: 0, or the errno (msg has the reason). */
 static int
 kctl_call(const char *dir, struct vibefs_kctl *k, char *msg, size_t msglen)
@@ -677,7 +706,7 @@ kctl_call(const char *dir, struct vibefs_kctl *k, char *msg, size_t msglen)
 	size_t miblen = CTL_MAXNAME, len = sizeof(*k);
 	int error;
 
-	if (statvfs(dir, &sv) != 0) {
+	if (!mount_sv(dir, &sv) && statvfs(dir, &sv) != 0) {
 		snprintf(msg, msglen, "%s: %s", dir, strerror(errno));
 		return errno;
 	}
@@ -1701,6 +1730,352 @@ cmd_usage(int argc, char **argv)
 	return 0;
 }
 
+#ifdef __NetBSD__
+static int
+freeze_kernel(const char *dir, int thaw, const char *text, unsigned seconds,
+    char *msg, size_t msglen)
+{
+	struct vibefs_kctl *k;
+	int error;
+
+	k = calloc(1, sizeof(*k));
+	if (k == NULL)
+		fail("out of memory");
+	k->kc_verb = thaw ? VIBEFS_KCTL_THAW : VIBEFS_KCTL_FREEZE;
+	k->kc_flags = seconds;
+	strlcpy(k->kc_path[0], text, sizeof(k->kc_path[0]));
+	error = kctl_call(dir, k, msg, msglen);
+	free(k);
+	return error;
+}
+
+static int
+trim_kernel(const char *dir, uint64_t *bytesp, char *msg, size_t msglen)
+{
+	struct vibefs_kctl *k;
+	int error;
+
+	k = calloc(1, sizeof(*k));
+	if (k == NULL)
+		fail("out of memory");
+	k->kc_verb = VIBEFS_KCTL_TRIM;
+	error = kctl_call(dir, k, msg, msglen);
+	*bytesp = k->kc_bytes;
+	free(k);
+	return error;
+}
+#else
+static int
+freeze_kernel(const char *dir, int thaw, const char *text, unsigned seconds,
+    char *msg, size_t msglen)
+{
+	(void)dir; (void)thaw; (void)text; (void)seconds;
+	(void)msg; (void)msglen;
+	return ENOTSUP;
+}
+
+static int
+trim_kernel(const char *dir, uint64_t *bytesp, char *msg, size_t msglen)
+{
+	(void)dir; (void)bytesp; (void)msg; (void)msglen;
+	return ENOTSUP;
+}
+#endif
+
+/*
+ * The absolute form of a path, from its text alone: the working directory
+ * in front, "." and extra slashes taken out.
+ */
+static int
+textual_path(const char *path, char *out, size_t cap)
+{
+	char all[2 * PATH_MAX], *p, *save = NULL;
+	size_t len = 0, n;
+
+	if (path[0] == '/')
+		n = (size_t)snprintf(all, sizeof(all), "%s", path);
+	else {
+		if (getcwd(all, PATH_MAX) == NULL)
+			return 0;
+		n = strlen(all);
+		n += (size_t)snprintf(all + n, sizeof(all) - n, "/%s", path);
+	}
+	if (n >= sizeof(all) || cap < 2)
+		return 0;
+	out[0] = '\0';
+	for (p = strtok_r(all, "/", &save); p != NULL;
+	    p = strtok_r(NULL, "/", &save)) {
+		if (strcmp(p, ".") == 0)
+			continue;
+		/* After a link, ".." is not what the text says. */
+		if (strcmp(p, "..") == 0)
+			return 0;
+		n = (size_t)snprintf(out + len, cap - len, "/%s", p);
+		if (n >= cap - len)
+			return 0;
+		len += n;
+	}
+	if (len == 0)
+		snprintf(out, cap, "/");
+	return 1;
+}
+
+#ifndef __NetBSD__
+/* /proc/self/mounts writes a space and such as \040. */
+static void
+unescape_octal(char *s)
+{
+	char *w = s;
+
+	while (*s != '\0') {
+		if (s[0] == '\\' && s[1] >= '0' && s[1] <= '3' &&
+		    s[2] >= '0' && s[2] <= '7' && s[3] >= '0' && s[3] <= '7') {
+			*w++ = (char)((s[1] - '0') * 64 + (s[2] - '0') * 8 +
+			    (s[3] - '0'));
+			s += 4;
+		} else
+			*w++ = *s++;
+	}
+	*w = '\0';
+}
+#endif
+
+/*
+ * The mount point as the system's table has it, without looking the path
+ * up: a lookup in a frozen file system can wait for the thaw, and thaw
+ * must not.
+ */
+static int
+mount_listed(const char *dir, char *out, size_t cap)
+{
+	char want[PATH_MAX];
+	int found = 0;
+
+	if (!textual_path(dir, want, sizeof(want)))
+		return 0;
+#ifdef __NetBSD__
+	{
+		struct statvfs *mnt;
+		int i, nmnt = getmntinfo(&mnt, MNT_NOWAIT);
+
+		for (i = 0; i < nmnt && !found; i++)
+			if (strcmp(mnt[i].f_mntonname, want) == 0)
+				found = strcmp(mnt[i].f_fstypename,
+				    "vibefs") == 0 ? 2 : 1;
+	}
+#else
+	{
+		FILE *f = fopen("/proc/self/mounts", "r");
+		char line[2 * PATH_MAX], at[PATH_MAX];
+
+		while (f != NULL && !found &&
+		    fgets(line, sizeof(line), f) != NULL) {
+			if (sscanf(line, "%*s %4095s", at) != 1)
+				continue;
+			unescape_octal(at);
+			found = strcmp(at, want) == 0;
+		}
+		if (f != NULL)
+			fclose(f);
+	}
+#endif
+	if (found)
+		snprintf(out, cap, "%s", want);
+	return found;
+}
+
+/*
+ * vibefsctl freeze [-l text] [-t seconds] mountpoint
+ * vibefsctl thaw mountpoint
+ * vibefsctl thaw --force disk ...
+ */
+static int
+cmd_freeze(int argc, char **argv, int thaw)
+{
+	struct vibefs_dev *devs[MAX_DEVS];
+	struct vibefs_mount_args ma;
+	struct vibefs_vfs_args va;
+	struct vibefs_vfs *v = NULL;
+	char msg[512], sock[PATH_MAX], dir[PATH_MAX];
+	const char *sockpath = NULL, *text = "";
+	unsigned seconds = 0;
+	uint32_t sector = 0;
+	int ch, error, i, n, force = 0, kernel = 0, listed = 0;
+
+	for (i = n = 1; i < argc; i++) {
+		if (thaw && strcmp(argv[i], "--force") == 0)
+			force = 1;
+		else
+			argv[n++] = argv[i];
+	}
+	argc = n;
+	optind = 1;
+	while ((ch = getopt(argc, argv, "l:s:S:t:")) != -1) {
+		switch (ch) {
+		case 'l':
+			text = optarg;
+			break;
+		case 's':
+			sockpath = optarg;
+			break;
+		case 'S':
+			if (parse_sector(optarg, &sector) != 0)
+				usage();
+			break;
+		case 't':
+			seconds = (unsigned)strtoul(optarg, NULL, 10);
+			if (seconds == 0)
+				usage();
+			break;
+		default:
+			usage();
+		}
+	}
+	argc -= optind;
+	argv += optind;
+	msg[0] = '\0';
+	if (thaw && force) {
+		if (argc == 0 || argc > MAX_DEVS)
+			usage();
+		memset(devs, 0, sizeof(devs));
+		open_all(argv, (unsigned)argc, 0, sector, devs);
+		vibefs_mount_defaults(&ma);
+		ma.ma_flags = VIBEFS_MNT_THAW;
+		memset(&va, 0, sizeof(va));
+		error = vibefs_vfs_mount(devs, (unsigned)argc, &ma, &va, &v,
+		    msg, sizeof(msg));
+		if (error != 0)
+			fail("%s (errno %d)", msg, error);
+		error = vibefs_vfs_unmount(v, 0);
+		if (error != 0)
+			fail("unmount: %s (errno %d)", strerror(error), error);
+		close_all(devs, (unsigned)argc);
+		printf("freeze mark removed\n");
+		return 0;
+	}
+	if (argc != 1 || strlen(text) >= VIBEFS_FREEZE_TEXT_MAX)
+		usage();
+	if (thaw)
+		listed = mount_listed(argv[0], dir, sizeof(dir));
+	if (!listed)
+		snprintf(dir, sizeof(dir), "%s", argv[0]);
+	if (sockpath == NULL) {
+		/* A mount of the module: chan_kernel would look it up. */
+		kernel = listed == 2 ||
+		    chan_kernel(dir, sock, sizeof(sock));
+		if (!kernel) {
+			/* Not in the table as written: a link; look it up. */
+			error = listed ? vibefs_ctlsock_path_of(dir, sock,
+			    sizeof(sock)) : vibefs_ctlsock_path(dir, 0, sock,
+			    sizeof(sock));
+			if (error != 0)
+				fail("%s: no control socket (%s)", dir,
+				    strerror(error));
+		}
+		sockpath = sock;
+	}
+	(void)signal(SIGPIPE, SIG_IGN);
+	if (kernel)
+		error = freeze_kernel(dir, thaw, text, seconds, msg,
+		    sizeof(msg));
+	else
+		error = vibefs_ctlsock_freeze(sockpath, thaw, text, seconds,
+		    msg, sizeof(msg));
+	if (error != 0)
+		fail("%s (errno %d)", msg, error);
+	printf(thaw ? "thawed\n" : "frozen: take the snapshot, then run "
+	    "vibefsctl thaw\n");
+	return 0;
+}
+
+/*
+ * vibefsctl trim mountpoint | disk ...
+ * A mounted file system is asked, through its control channel; disks that
+ * are not mounted are mounted here for the time of the TRIM.
+ */
+static int
+cmd_trim(int argc, char **argv)
+{
+	struct vibefs_dev *devs[MAX_DEVS];
+	struct vibefs_mount_args ma;
+	struct vibefs_vfs_args va;
+	struct vibefs_vfs *v = NULL;
+	char msg[512], sock[PATH_MAX];
+	const char *sockpath = NULL;
+	uint64_t bytes = 0;
+	uint32_t sector = 0;
+	int ch, error, e;
+
+	optind = 1;
+	while ((ch = getopt(argc, argv, "ps:S:")) != -1) {
+		switch (ch) {
+		case 'p':
+			script = 1;
+			break;
+		case 's':
+			sockpath = optarg;
+			break;
+		case 'S':
+			if (parse_sector(optarg, &sector) != 0)
+				usage();
+			break;
+		default:
+			usage();
+		}
+	}
+	argc -= optind;
+	argv += optind;
+	msg[0] = '\0';
+	if (sockpath != NULL ? argc > 1 : argc == 0)
+		usage();
+	if (sockpath != NULL || (argc == 1 && is_dir(argv[0]))) {
+		if (sockpath == NULL && chan_kernel(argv[0], sock, sizeof(sock)))
+			error = trim_kernel(argv[0], &bytes, msg, sizeof(msg));
+		else {
+			if (sockpath == NULL) {
+				error = vibefs_ctlsock_path(argv[0], 0, sock,
+				    sizeof(sock));
+				if (error != 0)
+					fail("%s: no control socket (%s)",
+					    argv[0], strerror(error));
+				sockpath = sock;
+			}
+			(void)signal(SIGPIPE, SIG_IGN);
+			error = vibefs_ctlsock_trim(sockpath, &bytes, msg,
+			    sizeof(msg));
+		}
+		if (error != 0)
+			fail("%s (errno %d)", msg, error);
+	} else {
+		if (argc > MAX_DEVS)
+			fail("too many disks");
+		memset(devs, 0, sizeof(devs));
+		open_all(argv, (unsigned)argc, 0, sector, devs);
+		vibefs_mount_defaults(&ma);
+		memset(&va, 0, sizeof(va));
+		error = vibefs_vfs_mount(devs, (unsigned)argc, &ma, &va, &v,
+		    msg, sizeof(msg));
+		if (error != 0)
+			fail("%s (errno %d)", msg, error);
+		error = vibefs_vfs_trim(v, &bytes);
+		e = vibefs_vfs_unmount(v, 0);
+		if (error != 0)
+			fail("TRIM: %s (errno %d)", strerror(error), error);
+		if (e != 0)
+			fail("unmount: %s (errno %d)", strerror(e), e);
+		close_all(devs, (unsigned)argc);
+	}
+	if (script)
+		printf("trimmed\t%llu\n", (unsigned long long)bytes);
+	else {
+		char h[32];
+
+		human(bytes, h, sizeof(h));
+		printf("trimmed %s of free space\n", h);
+	}
+	return 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1721,6 +2096,12 @@ main(int argc, char **argv)
 		return cmd_remove(argc, argv);
 	if (strcmp(argv[0], "subvol") == 0)
 		return cmd_subvol(argc, argv);
+	if (strcmp(argv[0], "freeze") == 0)
+		return cmd_freeze(argc, argv, 0);
+	if (strcmp(argv[0], "thaw") == 0)
+		return cmd_freeze(argc, argv, 1);
+	if (strcmp(argv[0], "trim") == 0)
+		return cmd_trim(argc, argv);
 	if (strcmp(argv[0], "usage") == 0)
 		return cmd_usage(argc, argv);
 	if (strcmp(argv[0], "recreate") == 0)

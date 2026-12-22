@@ -1926,6 +1926,11 @@ vibefs_mount_grow(struct vibefs_mount *m, const struct vibefs_grow_args *a,
 		error = EROFS;
 		goto out;
 	}
+	if (vibefs_mount_frozen(m)) {
+		setmsg(msg, msglen, "the file system is frozen");
+		error = EBUSY;
+		goto out;
+	}
 	/*
 	 * A disk that failed at run time leaves the file system read-only
 	 * (vibefs_vfs_fail): nothing is written to it, and the critical
@@ -2837,6 +2842,11 @@ vibefs_mount_remove(struct vibefs_mount *m, const struct vibefs_remove_args *a,
 	if (vibefs_mount_rdonly(m) || alloc == NULL) {
 		setmsg(msg, msglen, "the file system is mounted read-only");
 		error = EROFS;
+		goto out;
+	}
+	if (vibefs_mount_frozen(m)) {
+		setmsg(msg, msglen, "the file system is frozen");
+		error = EBUSY;
 		goto out;
 	}
 	if (vibefs_mount_failed(m) != 0) {

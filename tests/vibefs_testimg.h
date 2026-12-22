@@ -274,8 +274,16 @@ w_refresh(struct vibefs_dev *dev)
 	return error;
 }
 
+static inline int
+w_discard(struct vibefs_dev *dev, uint64_t off, uint64_t len)
+{
+	struct wdev *w = dev->dv_priv;
+
+	return vibefs_dev_discard(w->w_inner, off, len);
+}
+
 static const struct vibefs_dev_ops w_ops = { w_read, w_write, w_flush,
-    w_close, w_refresh };
+    w_close, w_refresh, w_discard };
 
 /* Opens path behind a wrapper; NULL if it cannot. */
 static inline struct wdev *

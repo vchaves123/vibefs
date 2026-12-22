@@ -576,10 +576,27 @@ nbdev_close_ops(struct vibefs_dev *dev)
 	vibefs_nbdev_close(dev);
 }
 
+static int
+nbdev_discard(struct vibefs_dev *dev, uint64_t off, uint64_t len)
+{
+	struct nb_dev *nd = NBDEV(dev);
+	int error;
+
+	if (!(nd->nd_mode & FWRITE))
+		return EROFS;
+	vn_lock(nd->nd_vp, LK_EXCLUSIVE | LK_RETRY);
+	error = VOP_FDISCARD(nd->nd_vp, (off_t)off, (off_t)len);
+	VOP_UNLOCK(nd->nd_vp);
+	return error == ENOTTY || error == ENODEV || error == ENOSYS ?
+	    EOPNOTSUPP : error;
+}
+
 static const struct vibefs_dev_ops nbdev_ops = {
+
 	.d_read = nbdev_read,
 	.d_write = nbdev_write,
 	.d_flush = nbdev_flush,
+	.d_discard = nbdev_discard,
 	.d_close = nbdev_close_ops,
 	.d_refresh = nbdev_refresh,
 };

@@ -1705,6 +1705,142 @@ vibefs_file_resume_truncate(struct vibefs_ic *ic, uint64_t size)
 }
 
 /*
+ * Punching a hole.
+ */
+
+/*
+ * Zeros the bytes [a, b) that written blocks hold. Holes and unwritten
+ * extents read as zeros already.
+ */
+static int
+fo_zero_range(struct fop *fo, uint64_t a, uint64_t b)
+{
+	struct vibefs_fs *fs = fo->fo_ix->ix_fs;
+	uint64_t fb, bs, cs, ce;
+	vibefs_baddr_t addr;
+	struct ext e;
+	int error;
+
+	for (fb = a >> BSHIFT; (fb << BSHIFT) < b; fb++) {
+		error = em_find(fo, fb, &e);
+		if (error == ENOENT)
+			continue;
+		if (error != 0)
+			return error;
+		if (e.flags & VIBEFS_EXT_UNWRITTEN)
+			continue;
+		bs = fb << BSHIFT;
+		cs = a > bs ? a : bs;
+		ce = b < bs + BSIZE ? b : bs + BSIZE;
+		addr = e.addr + (fb - e.off);
+		if (cs != bs || ce != bs + BSIZE) {
+			error = vibefs_fs_read(fs, addr, fo->fo_buf);
+			if (error != 0)
+				return error;
+		}
+		memset(fo->fo_buf + (cs - bs), 0, ce - cs);
+		error = vibefs_fs_write(fs, addr, fo->fo_buf);
+		if (error != 0)
+			return error;
+	}
+	return 0;
+}
+
+/*
+ * Takes the blocks [sfb, efb) (multiples of the data block) out of the
+ * map. An extent that goes past the range keeps the rest; its new piece
+ * is inserted before the old one is changed, so that running out of
+ * space leaves the map as it was.
+ */
+static int
+fo_punch_blocks(struct fop *fo, uint64_t sfb, uint64_t efb)
+{
+	struct ext e, pre, post;
+	uint64_t fb, end, cut;
+	int error;
+
+	for (fb = sfb; fb < efb; fb = cut) {
+		error = em_find(fo, fb, &e);
+		if (error == ENOENT) {
+			error = em_next(fo, fb, &e);
+			if (error == ENOENT || (error == 0 && e.off >= efb))
+				return 0;
+			if (error != 0)
+				return error;
+			cut = e.off;
+			continue;
+		}
+		if (error != 0)
+			return error;
+		end = e.off + e.len;
+		cut = end < efb ? end : efb;
+		pre = e;
+		pre.len = (uint32_t)(fb - e.off);
+		post.off = cut;
+		post.addr = e.addr + (cut - e.off);
+		post.len = (uint32_t)(end - cut);
+		post.flags = e.flags;
+		if (post.len > 0) {
+			error = em_put(fo, &post);
+			if (error != 0)
+				return error;
+		}
+		error = pre.len > 0 ? em_upd(fo, &pre) : em_del(fo, e.off);
+		if (error != 0) {
+			if (post.len > 0)
+				(void)em_del(fo, post.off);
+			return error;
+		}
+		error = fo_queue_free(fo, e.addr + (fb - e.off),
+		    (uint32_t)(cut - fb));
+		if (error != 0)
+			return error;
+	}
+	return 0;
+}
+
+/* ic_io held exclusively, ic_lock held. The size does not change. */
+static int
+ic_punch_locked(struct fop *fo, uint64_t off, uint64_t end)
+{
+	struct vibefs_ic *ic = fo->fo_ic;
+	uint64_t unit = (uint64_t)fo->fo_ix->ix_dpb << BSHIFT;
+	uint64_t size = isize(ic), sb, eb, z;
+	int error = 0, ce;
+
+	if (ic->ic_di.i_format == VIBEFS_IFMT_INLINE) {
+		if (off < INLINE_MAX)
+			memset(ic->ic_di.i_u.raw + off, 0,
+			    (end < INLINE_MAX ? end : INLINE_MAX) - off);
+		touch_mc(ic);
+		return fo_commit(fo);
+	}
+	/* Past the end of the file is zero: the last unit goes whole. */
+	if (end >= size)
+		end = roundup_u(end, unit);
+	sb = roundup_u(off, unit);
+	eb = end - end % unit;
+	if (sb >= eb) {
+		z = end < size ? end : size;
+		if (off < z)
+			error = fo_zero_range(fo, off, z);
+	} else {
+		z = sb < size ? sb : size;
+		if (off < z)
+			error = fo_zero_range(fo, off, z);
+		z = end < size ? end : size;
+		if (error == 0 && eb < z)
+			error = fo_zero_range(fo, eb, z);
+		if (error == 0)
+			error = fo_punch_blocks(fo, sb >> BSHIFT,
+			    eb >> BSHIFT);
+	}
+	touch_mc(ic);
+	ce = fo_commit(fo);
+	return error != 0 ? error : ce;
+}
+
+/*
  * fallocate.
  */
 
@@ -1722,7 +1858,8 @@ vibefs_ic_fallocate(struct vibefs_ic *ic, uint64_t off, uint64_t len,
 	error = file_check(ic, 1);
 	if (error != 0)
 		return error;
-	if ((flags & ~VIBEFS_FALLOC_KEEP_SIZE) != 0 || len == 0)
+	if ((flags & ~(VIBEFS_FALLOC_KEEP_SIZE | VIBEFS_FALLOC_PUNCH_HOLE)) != 0 ||
+	    len == 0)
 		return EINVAL;
 	if (off > (uint64_t)INT64_MAX || len > (uint64_t)INT64_MAX - off)
 		return EFBIG;
@@ -1735,6 +1872,10 @@ vibefs_ic_fallocate(struct vibefs_ic *ic, uint64_t off, uint64_t len,
 	}
 	dpb = fo.fo_ix->ix_dpb;
 	vibefs_mutex_lock(&ic->ic_lock);
+	if (flags & VIBEFS_FALLOC_PUNCH_HOLE) {
+		error = ic_punch_locked(&fo, off, end);
+		goto out;
+	}
 	if (ic->ic_di.i_format == VIBEFS_IFMT_INLINE) {
 		if (end > INLINE_MAX)
 			error = fo_inline_to_extents(&fo);

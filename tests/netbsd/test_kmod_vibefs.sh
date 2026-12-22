@@ -271,7 +271,60 @@ out 5 sh -c "wc -l < $MNT/r | tr -d ' '"
 ok sh -c "echo still > $MNT/w"
 out still cat "$MNT/w"
 out 1 sysctl -n vfs.vibefs.mounts
-ok umount "$MNT"
+
+# Freeze for a snapshot: reading goes on, what changes something waits, and
+# thaw works with a create blocked in the directory that is the mount point.
+ok "$B/vibefsctl" freeze -l kmod "$MNT"
+bad "$B/vibefsctl" freeze "$MNT"
+bad "$B/vibefsctl" trim "$MNT"
+out 5 sh -c "wc -l < $MNT/r | tr -d ' '"
+sh -c "echo waited > $MNT/fz" &
+fz=$!
+sleep 1
+ok kill -0 $fz
+ok "$B/vibefsctl" thaw "$MNT/"
+wait $fz || fail "the create that waited for the thaw"
+out waited cat "$MNT/fz"
+bad "$B/vibefsctl" thaw "$MNT"
+# A rename waits without stopping lookups elsewhere (the directories it works
+# in stay locked); sync and a second freeze do not wait; thaw takes a
+# relative path.
+ok mkdir "$MNT/fzd"
+ok mv "$MNT/fz" "$MNT/fzd/a"
+ok "$B/vibefsctl" freeze "$MNT"
+mv "$MNT/fzd/a" "$MNT/fzd/b" &
+fz=$!
+sleep 1
+ok kill -0 $fz
+ok timeout 10 sh -c "ls $MNT/r $MNT/w >/dev/null"
+ok timeout 10 sync
+bad timeout 10 "$B/vibefsctl" freeze "$MNT"
+ok sh -c "cd ${MNT%/*} && timeout 20 $(cd "$B" && pwd)/vibefsctl thaw ${MNT##*/}"
+wait $fz || fail "the rename that waited for the thaw"
+out waited cat "$MNT/fzd/b"
+ok mv "$MNT/fzd/b" "$MNT/fz2"
+# An unmount that waits for a blocked writer: thaw still finds the mount.
+ok "$B/vibefsctl" freeze "$MNT"
+sh -c "echo parked >> $MNT/fz2" &
+fz=$!
+sleep 1
+umount "$MNT" &
+um=$!
+sleep 1
+timeout 20 "$B/vibefsctl" thaw "$MNT" >"$T.out" 2>&1
+wait $fz
+wait $um
+# The unmount may have found the file still open: then once more.
+if mount | grep -q " $MNT "; then ok umount "$MNT"; fi
+ok "$MV" "$dev" "$MNT"
+out waited sh -c "head -1 $MNT/fz2"
+# It thaws on its own; an unmount thaws too (below).
+ok "$B/vibefsctl" freeze -t 1 "$MNT"
+sleep 3
+bad "$B/vibefsctl" thaw "$MNT"
+ok "$B/vibefsctl" freeze "$MNT"
+bad umount "$MNT"
+ok umount -f "$MNT"
 vnd_detach_all
 modwait mounts || fail "mounts did not go to 0"
 modwait vnodes || fail "vnodes did not go to 0"

@@ -86,6 +86,7 @@ struct opts {
 	int		o_export;
 	int		o_foreground, o_debug;
 	int		o_ro;
+	int		o_discard;
 	/* The control socket of vibefsctl (os/user/vibefs_ctlsock.h). */
 	char		*o_ctl;		/* path given with ctl=, else derived */
 	int		o_noctl;
@@ -118,6 +119,7 @@ usage(void)
 	    "mountpoint\n"
 	    "options:\n"
 	    "  ro, rw              read-only or read-write (default)\n"
+	    "  discard             TRIM the blocks that are freed\n"
 	    "  degraded            mount with disks missing (read-only)\n"
 	    "  force               mount although the labels are dirty\n"
 	    "  noatime, relatime, strictatime   access time policy "
@@ -291,6 +293,10 @@ parse_option(struct opts *o, char *s)
 			o->o_ro = 1;
 		else if (strcmp(s, "rw") == 0)
 			o->o_ro = 0;
+		else if (strcmp(s, "discard") == 0)
+			o->o_discard = 1;
+		else if (strcmp(s, "nodiscard") == 0)
+			o->o_discard = 0;
 		else if (strcmp(s, "degraded") == 0)
 			o->o_mflags |= VIBEFS_MNT_DEGRADED;
 		else if (strcmp(s, "force") == 0)
@@ -429,6 +435,9 @@ static void
 request_exit(void)
 {
 	G.s_exit = 1;
+	/* A worker waiting for a thaw would hold up the end. */
+	if (G.s_vfs != NULL)
+		vibefs_mount_end_freezes(vibefs_vfs_mount_of(G.s_vfs));
 	if (G.s_wake[1] >= 0)
 		wr_ignore(G.s_wake[1], "x", 1);
 }
@@ -461,6 +470,52 @@ signal_thread(void *arg)
  * lost the race for a request goes back to waiting and none is stuck
  * in a read when the end comes.
  */
+/*
+ * Workers that wait for a thaw are made up for, so that reading goes on
+ * however much writing waits: one more thread for each that waits, and it
+ * ends when no longer needed.
+ */
+#define MAX_EXTRA	256
+
+static pthread_mutex_t extra_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t extra_cv = PTHREAD_COND_INITIALIZER;
+static unsigned extra_blocked, extra_threads;
+
+static void *worker(void *arg);
+
+static void
+wait_hook(void *arg, int delta)
+{
+	pthread_t t;
+
+	(void)arg;
+	pthread_mutex_lock(&extra_lock);
+	extra_blocked += (unsigned)delta;
+	if (delta > 0 && extra_threads < extra_blocked &&
+	    extra_threads < MAX_EXTRA && !G.s_exit &&
+	    pthread_create(&t, NULL, worker, &extra_threads) == 0) {
+		(void)pthread_detach(t);
+		extra_threads++;
+	}
+	pthread_mutex_unlock(&extra_lock);
+}
+
+/* An extra worker that is one too many counts itself out. */
+static int
+extra_done(void)
+{
+	int done;
+
+	pthread_mutex_lock(&extra_lock);
+	done = G.s_exit || extra_threads > extra_blocked;
+	if (done) {
+		extra_threads--;
+		pthread_cond_broadcast(&extra_cv);
+	}
+	pthread_mutex_unlock(&extra_lock);
+	return done;
+}
+
 static void *
 worker(void *arg)
 {
@@ -468,7 +523,6 @@ worker(void *arg)
 	struct pollfd pfd[2];
 	int r;
 
-	(void)arg;
 	memset(&fbuf, 0, sizeof(fbuf));
 	pfd[0].fd = fuse_session_fd(G.s_se);
 	pfd[0].events = POLLIN;
@@ -499,6 +553,16 @@ worker(void *arg)
 			request_exit();
 			break;
 		}
+		if (arg != NULL && extra_done()) {
+			free(fbuf.mem);
+			return NULL;
+		}
+	}
+	if (arg != NULL) {
+		pthread_mutex_lock(&extra_lock);
+		extra_threads--;
+		pthread_cond_broadcast(&extra_cv);
+		pthread_mutex_unlock(&extra_lock);
 	}
 	free(fbuf.mem);
 	return NULL;
@@ -594,6 +658,7 @@ main(int argc, char **argv)
 	vibefs_mount_defaults(&ma);
 	ma.ma_flags = o.o_mflags;
 	ma.ma_cache_bytes = o.o_cache;
+	ma.ma_discard = o.o_discard;
 	memset(&va, 0, sizeof(va));
 	va.va_flags = o.o_vflags;
 	va.va_subvol = o.o_subvol;
@@ -694,6 +759,8 @@ main(int argc, char **argv)
 		fail_msg = "cannot make the FUSE device non-blocking";
 		nthreads = 0;
 	}
+	vibefs_mount_set_wait_hook(vibefs_vfs_mount_of(G.s_vfs), wait_hook,
+	    NULL);
 	for (i = 0; i < nthreads; i++) {
 		if (pthread_create(&workers[i], NULL, worker, NULL) != 0)
 			break;
@@ -730,6 +797,10 @@ main(int argc, char **argv)
 
 	for (i = 0; i < started; i++)
 		(void)pthread_join(workers[i], NULL);
+	pthread_mutex_lock(&extra_lock);
+	while (extra_threads != 0)
+		pthread_cond_wait(&extra_cv, &extra_lock);
+	pthread_mutex_unlock(&extra_lock);
 	/* The workers are done: stop the thread of signals. */
 	(void)pthread_kill(sigt, SIGUSR2);
 	(void)pthread_join(sigt, NULL);

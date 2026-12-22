@@ -37,11 +37,15 @@
  * Every file system a test leaves is checked with vibefs_check.
  */
 
+#include <sys/stat.h>
+
 #include <errno.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "vibefs_alloc.h"
 #include "vibefs_check.h"
@@ -75,6 +79,8 @@ static struct timg ti;
 static char msg[256];
 static struct vibefs_vfs *V;
 
+static int vm_discard;	/* mount option discard */
+
 static int
 vmount_on(struct timg *t, int mflags, int vflags, struct vibefs_vfs **vp)
 {
@@ -84,6 +90,7 @@ vmount_on(struct timg *t, int mflags, int vflags, struct vibefs_vfs **vp)
 
 	vibefs_mount_defaults(&a);
 	a.ma_flags = mflags;
+	a.ma_discard = vm_discard;
 	a.ma_writeback_ns = 3600000 * MS;
 	a.ma_host_id = host;
 	a.ma_host_name = "host-a";
@@ -948,8 +955,8 @@ test_flags(void)
 	CHECK(vibefs_vfs_write(V, &ALICE, of, 0, "z", 1, VIBEFS_IO_APPEND,
 	    &n) == 0 && n == 1);
 	CHECK(reads_as(f, "DATA++z"));
-	CHECK(vibefs_vfs_fallocate(V, of, 0, 10, 0) == EPERM);
-	CHECK(vibefs_vfs_fallocate(V, of, 7, 4096, VIBEFS_FALLOC_KEEP_SIZE)
+	CHECK(vibefs_vfs_fallocate(V, &ROOT, of, 0, 10, 0) == EPERM);
+	CHECK(vibefs_vfs_fallocate(V, &ROOT, of, 7, 4096, VIBEFS_FALLOC_KEEP_SIZE)
 	    == 0);
 	Close(of);
 	/* Immutable makes an open file refuse writes too. */
@@ -957,7 +964,7 @@ test_flags(void)
 	CHECK(Open(&ALICE, f, VIBEFS_OPEN_WRITE, &of) == 0);
 	CHECK(Flags(&ALICE, f, VIBEFS_UF_IMMUTABLE) == 0);
 	CHECK(vibefs_vfs_write(V, &ALICE, of, 0, "z", 1, 0, &n) == EPERM);
-	CHECK(vibefs_vfs_fallocate(V, of, 0, 10, 0) == EPERM);
+	CHECK(vibefs_vfs_fallocate(V, &ROOT, of, 0, 10, 0) == EPERM);
 	Close(of);
 	CHECK(Flags(&ALICE, f, 0) == 0);
 	/* Directories: immutable takes everything, append-only takes removal. */
@@ -1210,7 +1217,7 @@ test_open(void)
 	/* Read-only files refuse writing, write-only files refuse reading. */
 	CHECK(Open(&ALICE, f, VIBEFS_OPEN_READ, &of) == 0);
 	CHECK(vibefs_vfs_write(V, &ALICE, of, 0, "x", 1, 0, &n) == EBADF);
-	CHECK(vibefs_vfs_fallocate(V, of, 0, 1, 0) == EBADF);
+	CHECK(vibefs_vfs_fallocate(V, &ROOT, of, 0, 1, 0) == EBADF);
 	CHECK(vibefs_vfs_read(V, of, 0, buf, 6, &n) == 0 && n == 6 &&
 	    memcmp(buf, "abcdef", 6) == 0);
 	CHECK(vibefs_vfs_read(V, of, -1, buf, 6, &n) == EINVAL && n == 0);
@@ -1403,12 +1410,12 @@ test_big_files(void)
 	CHECK(a.va_size == (uint64_t)INT64_MAX);
 	CHECK(vibefs_vfs_read(V, of, INT64_MAX - 2, buf, 4, &n) == 0 &&
 	    n == 2 && buf[0] == 0 && buf[1] == 'a');
-	CHECK(vibefs_vfs_fallocate(V, of, INT64_MAX - 10, 11, 0) == EFBIG);
-	CHECK(vibefs_vfs_fallocate(V, of, INT64_MAX, 1, 0) == EFBIG);
-	CHECK(vibefs_vfs_fallocate(V, of, 0, 0, 0) == EINVAL);
-	CHECK(vibefs_vfs_fallocate(V, of, 0, -5, 0) == EINVAL);
-	CHECK(vibefs_vfs_fallocate(V, of, -1, 5, 0) == EINVAL);
-	CHECK(vibefs_vfs_fallocate(V, of, 0, 5, 0x40) == EINVAL);
+	CHECK(vibefs_vfs_fallocate(V, &ROOT, of, INT64_MAX - 10, 11, 0) == EFBIG);
+	CHECK(vibefs_vfs_fallocate(V, &ROOT, of, INT64_MAX, 1, 0) == EFBIG);
+	CHECK(vibefs_vfs_fallocate(V, &ROOT, of, 0, 0, 0) == EINVAL);
+	CHECK(vibefs_vfs_fallocate(V, &ROOT, of, 0, -5, 0) == EINVAL);
+	CHECK(vibefs_vfs_fallocate(V, &ROOT, of, -1, 5, 0) == EINVAL);
+	CHECK(vibefs_vfs_fallocate(V, &ROOT, of, 0, 5, 0x40) == EINVAL);
 	CHECK(vibefs_vfs_write(V, &ALICE, of, 1ll << 40, "m", 1, 0, &n) == 0 &&
 	    n == 1);
 	CHECK(At(f).va_size == (uint64_t)INT64_MAX);
@@ -1941,7 +1948,7 @@ test_fallocate(void)
 
 	f = mkfile(&ALICE, root, "f", 0644, NULL);
 	CHECK(Open(&ALICE, f, VIBEFS_OPEN_READ | VIBEFS_OPEN_WRITE, &of) == 0);
-	CHECK(vibefs_vfs_fallocate(V, of, 0, 1 << 20, 0) == 0);
+	CHECK(vibefs_vfs_fallocate(V, &ROOT, of, 0, 1 << 20, 0) == 0);
 	CHECK(At(f).va_size == 1u << 20 && At(f).va_blocks >= 2048);
 	/* st_blocks counts 512-byte units: eight to a 4 KiB block. */
 	{
@@ -1953,23 +1960,23 @@ test_fallocate(void)
 	}
 	CHECK(vibefs_vfs_read(V, of, 1000, buf, 16, &n) == 0 && n == 16 &&
 	    buf[0] == 0 && buf[15] == 0);
-	CHECK(vibefs_vfs_fallocate(V, of, 2 << 20, 4096,
+	CHECK(vibefs_vfs_fallocate(V, &ROOT, of, 2 << 20, 4096,
 	    VIBEFS_FALLOC_KEEP_SIZE) == 0);
 	CHECK(At(f).va_size == 1u << 20);
 	CHECK(vibefs_vfs_write(V, &ALICE, of, 100, "data", 4, 0, &n) == 0);
-	CHECK(vibefs_vfs_fallocate(V, of, 0, 1 << 20, 0) == 0);
+	CHECK(vibefs_vfs_fallocate(V, &ROOT, of, 0, 1 << 20, 0) == 0);
 	CHECK(vibefs_vfs_read(V, of, 100, buf, 4, &n) == 0 &&
 	    memcmp(buf, "data", 4) == 0);
 	Close(of);
 	CHECK(Open(&ALICE, root, VIBEFS_OPEN_READ, &of) == 0);
-	CHECK(vibefs_vfs_fallocate(V, of, 0, 10, 0) == EBADF);
+	CHECK(vibefs_vfs_fallocate(V, &ROOT, of, 0, 10, 0) == EBADF);
 	Close(of);
 	CHECK(Open(&ALICE, f, VIBEFS_OPEN_WRITE, &of) == 0);
-	CHECK(vibefs_vfs_fallocate(V, of, 0, 0, 0) == EINVAL);
-	CHECK(vibefs_vfs_fallocate(V, of, 5, 0, 0) == EINVAL);
-	CHECK(vibefs_vfs_fallocate(V, of, 0, -1, 0) == EINVAL);
-	CHECK(vibefs_vfs_fallocate(V, of, -1, 10, 0) == EINVAL);
-	CHECK(vibefs_vfs_fallocate(V, of, 0, 1, 0) == 0);
+	CHECK(vibefs_vfs_fallocate(V, &ROOT, of, 0, 0, 0) == EINVAL);
+	CHECK(vibefs_vfs_fallocate(V, &ROOT, of, 5, 0, 0) == EINVAL);
+	CHECK(vibefs_vfs_fallocate(V, &ROOT, of, 0, -1, 0) == EINVAL);
+	CHECK(vibefs_vfs_fallocate(V, &ROOT, of, -1, 10, 0) == EINVAL);
+	CHECK(vibefs_vfs_fallocate(V, &ROOT, of, 0, 1, 0) == 0);
 	Close(of);
 	P(f);
 	end(root);
@@ -2027,7 +2034,7 @@ test_failed_state(void)
 	    n == 0);
 	CHECK(vibefs_vfs_write(V, &ROOT, of, 0, "x", 1, VIBEFS_IO_APPEND,
 	    &n) == EROFS);
-	CHECK(vibefs_vfs_fallocate(V, of, 0, 10, 0) == EROFS);
+	CHECK(vibefs_vfs_fallocate(V, &ROOT, of, 0, 10, 0) == EROFS);
 	CHECK(Open(&ROOT, f, VIBEFS_OPEN_WRITE, NULL) == EROFS);
 	CHECK(vibefs_vfs_access(V, &ROOT, f, VIBEFS_ACC_W) == EROFS);
 	CHECK(vibefs_vfs_access(V, &ROOT, d, VIBEFS_ACC_W) == EROFS);
@@ -2635,7 +2642,7 @@ seek_case(unsigned dshift)
 	sk.data[0] = 1;
 	sk.size = sk.unit;
 	CHECK(Open(&ROOT, f, VIBEFS_OPEN_READ | VIBEFS_OPEN_WRITE, &of) == 0);
-	CHECK(vibefs_vfs_fallocate(V, of, 3 * (int64_t)sk.unit,
+	CHECK(vibefs_vfs_fallocate(V, &ROOT, of, 3 * (int64_t)sk.unit,
 	    2 * (int64_t)sk.unit, VIBEFS_FALLOC_KEEP_SIZE) == 0);
 	CHECK(At(f).va_size == sk.unit);
 	sk_all(of);
@@ -2649,7 +2656,7 @@ seek_case(unsigned dshift)
 	CHECK(vibefs_vfs_seek(V, of, 3 * (int64_t)sk.unit, VIBEFS_SEEK_HOLE,
 	    &r) == 0 && r == 5 * (int64_t)sk.unit);
 	/* Allocated all over: no hole but the end. */
-	CHECK(vibefs_vfs_fallocate(V, of, 0, 6 * (int64_t)sk.unit, 0) == 0);
+	CHECK(vibefs_vfs_fallocate(V, &ROOT, of, 0, 6 * (int64_t)sk.unit, 0) == 0);
 	for (i = 0; i < 6; i++)
 		sk.data[i] = 1;
 	sk_all(of);
@@ -2678,6 +2685,440 @@ test_seek(void)
 	seek_case(12);
 	seek_case(13);
 	seek_case(16);
+}
+
+/*
+ * Punching holes, against a copy of the file kept in memory: random
+ * writes, punches, truncations and fallocates, with data blocks of 4, 8
+ * and 64 KiB, so that extents are cut at every place and the map moves
+ * between the inode and a tree.
+ */
+#define PH_MAX		(2 * MIB)
+
+static uint32_t ph_state;
+
+static uint32_t
+ph_rnd(uint32_t n)
+{
+	ph_state = ph_state * 1103515245u + 12345u;
+	return (ph_state >> 8) % n;
+}
+
+static void
+punch_case(unsigned dshift, uint32_t seed)
+{
+	struct vibefs_ic *root, *f;
+	struct vibefs_vfile *of;
+	uint8_t *want, *got, *src;
+	uint64_t size = 0, off, len, unit = 1ull << dshift, before;
+	unsigned i, k;
+	size_t n;
+
+	want = calloc(1, PH_MAX);
+	got = malloc(PH_MAX);
+	src = malloc(PH_MAX);
+	CHECK(want != NULL && got != NULL && src != NULL);
+	ph_state = seed;
+	timg_make_ex(&ti, "vfs-punch", 1, 300 * MIB, 0, dshift);
+	CHECK(vmount(0, 0) == 0);
+	if (V == NULL)
+		exit(1);
+	root = root_node();
+	f = mkfile(&ROOT, root, "f", 0644, NULL);
+	CHECK(Open(&ROOT, f, VIBEFS_OPEN_READ | VIBEFS_OPEN_WRITE, &of) == 0);
+
+	/* The errors, and a file short enough to live in the inode. */
+	CHECK(vibefs_vfs_fallocate(V, &ROOT, of, 0, 0,
+	    VIBEFS_FALLOC_PUNCH_HOLE) == EINVAL);
+	CHECK(put_data(&ROOT, f, 0, "0123456789", 10) == 0);
+	CHECK(vibefs_vfs_fallocate(V, &ROOT, of, 2, 3,
+	    VIBEFS_FALLOC_PUNCH_HOLE) == 0);
+	CHECK(At(f).va_size == 10);
+	CHECK(vibefs_vfs_read(V, of, 0, got, 20, &n) == 0 && n == 10 &&
+	    memcmp(got, "01\0\0\00056789", 10) == 0);
+	CHECK(Trunc(&ROOT, f, 0) == 0);
+
+	for (i = 0; i < 1500; i++) {
+		off = ph_rnd(PH_MAX - 1);
+		len = 1 + ph_rnd(ph_rnd(2) ? 3 * (uint32_t)unit : 300000);
+		if (len > PH_MAX - off)
+			len = PH_MAX - off;
+		if (ph_rnd(3) == 0) {
+			off = off / unit * unit;
+			len = (len + unit - 1) / unit * unit;
+			if (len > PH_MAX - off)
+				len = PH_MAX - off;
+		}
+		switch (ph_rnd(8)) {
+		case 0: case 1: case 2:
+			for (k = 0; k < len; k++)
+				src[k] = (uint8_t)(1 + ph_rnd(255));
+			CHECK(put_data(&ROOT, f, (int64_t)off, src, len) == 0);
+			memcpy(want + off, src, len);
+			if (off + len > size)
+				size = off + len;
+			break;
+		case 3: case 4: case 5:
+			CHECK(vibefs_vfs_fallocate(V, &ROOT, of, (int64_t)off,
+			    (int64_t)len, VIBEFS_FALLOC_PUNCH_HOLE |
+			    VIBEFS_FALLOC_KEEP_SIZE) == 0);
+			memset(want + off, 0, len);
+			break;
+		case 6:
+			CHECK(Trunc(&ROOT, f, off) == 0);
+			if (off < size)
+				memset(want + off, 0, size - off);
+			size = off;
+			break;
+		default:
+			CHECK(vibefs_vfs_fallocate(V, &ROOT, of, (int64_t)off,
+			    (int64_t)len, 0) == 0);
+			if (off + len > size)
+				size = off + len;
+			break;
+		}
+		CHECK(At(f).va_size == size);
+		if (i % 50 == 49 || i == 1499) {
+			CHECK(vibefs_vfs_read(V, of, 0, got, PH_MAX, &n) == 0 &&
+			    n == size && memcmp(got, want, size) == 0);
+		}
+		if (i % 500 == 499) {
+			/* The second writes the bitmaps the first released. */
+			CHECK(vibefs_vfs_sync(V) == 0);
+			CHECK(vibefs_vfs_sync(V) == 0);
+			CHECK(fs_problems() == 0);
+		}
+	}
+
+	/* The blocks come back, and the file is then one hole. */
+	CHECK(put_data(&ROOT, f, 0, src, PH_MAX) == 0);
+	CHECK(vibefs_vfs_sync(V) == 0);
+	before = free_blocks();
+	CHECK(vibefs_vfs_fallocate(V, &ROOT, of, 0, PH_MAX,
+	    VIBEFS_FALLOC_PUNCH_HOLE) == 0);
+	CHECK(vibefs_vfs_sync(V) == 0);
+	CHECK(free_blocks() >= before + PH_MAX / 4096);
+	CHECK(At(f).va_blocks == 0);
+	memset(want, 0, PH_MAX);
+	CHECK(vibefs_vfs_read(V, of, 0, got, PH_MAX, &n) == 0 && n == PH_MAX &&
+	    memcmp(got, want, PH_MAX) == 0);
+	CHECK(vibefs_vfs_failed(V) == 0);
+	Close(of);
+	P(f);
+	end(root);
+	free(want);
+	free(got);
+	free(src);
+}
+
+static void
+test_punch(void)
+{
+	punch_case(12, 1);
+	punch_case(13, 2);
+	punch_case(16, 3);
+}
+
+/*
+ * TRIM, on image files: what is freed leaves the image (mount option
+ * discard, and on demand), and nothing that is in use is ever discarded,
+ * which the data of the files that stay would show.
+ */
+#ifdef __linux__
+static uint64_t
+image_blocks(void)
+{
+	struct stat st;
+
+	CHECK(stat(ti.path[0], &st) == 0);
+	return (uint64_t)st.st_blocks * 512;
+}
+
+static void
+trim_case(int online)
+{
+	struct vibefs_ic *root, *keep, *gone;
+	uint8_t *a, *b;
+	uint64_t full, after, bytes = 0;
+	size_t i, n = 8 * MIB;
+	int error;
+
+	a = malloc(n);
+	b = malloc(n);
+	CHECK(a != NULL && b != NULL);
+	for (i = 0; i < n; i++)
+		a[i] = (uint8_t)(i * 7 + i / 4096 + 1);
+	new_image("vfs-trim", 1, 300);
+	vm_discard = online;
+	CHECK(vmount(0, 0) == 0);
+	vm_discard = 0;
+	if (V == NULL)
+		exit(1);
+	root = root_node();
+	keep = mkfile(&ROOT, root, "keep", 0644, NULL);
+	gone = mkfile(&ROOT, root, "gone", 0644, NULL);
+	CHECK(put_data(&ROOT, keep, 0, a, n) == 0);
+	CHECK(put_data(&ROOT, gone, 0, a, n) == 0);
+	CHECK(vibefs_vfs_sync(V) == 0);
+	full = image_blocks();
+	P(gone);
+	CHECK(Un(&ROOT, root, "gone") == 0);
+	CHECK(vibefs_vfs_sync(V) == 0);
+	CHECK(vibefs_vfs_sync(V) == 0);
+	after = image_blocks();
+	if (online)
+		CHECK(after + n / 2 < full);
+	else
+		CHECK(after + n / 2 >= full);
+	error = vibefs_vfs_trim(V, &bytes);
+	/* The file system that holds the images may have no holes. */
+	if (error == EOPNOTSUPP)
+		fprintf(stderr, "trim: not supported here, not checked\n");
+	else {
+		CHECK(error == 0 && bytes > 100 * MIB);
+		CHECK(image_blocks() + n / 2 < full);
+	}
+	CHECK(vibefs_vfs_failed(V) == 0);
+	CHECK(get_data(keep, 0, b, n, &i) == 0 && i == n &&
+	    memcmp(a, b, n) == 0);
+	P(keep);
+	P(root);
+	vunmount();
+	/* All that is in use is still there after a mount. */
+	CHECK(vmount(0, 0) == 0);
+	if (V == NULL)
+		exit(1);
+	root = root_node();
+	keep = Look(&ROOT, root, "keep");
+	CHECK(get_data(keep, 0, b, n, &i) == 0 && i == n &&
+	    memcmp(a, b, n) == 0);
+	P(keep);
+	end(root);
+	free(a);
+	free(b);
+}
+
+#endif
+
+/*
+ * Freeze for a snapshot.
+ */
+struct frozen_op {
+	pthread_t	th;
+	struct vibefs_ic *dir, *open;
+	int		kind, error, done;
+	pthread_mutex_t	lock;
+};
+
+static void *
+frozen_run(void *arg)
+{
+	struct frozen_op *o = arg;
+	struct vibefs_ic *n = NULL;
+
+	if (o->kind == 0) {
+		o->error = Cr(&ROOT, o->dir, "while-frozen", 0644, &n);
+		P(n);
+	} else
+		/* The last close of a deleted file frees it. */
+		o->error = vibefs_vfs_put(V, o->open);
+	pthread_mutex_lock(&o->lock);
+	o->done = 1;
+	pthread_mutex_unlock(&o->lock);
+	return NULL;
+}
+
+static void
+frozen_start(struct frozen_op *o)
+{
+	o->done = 0;
+	pthread_mutex_init(&o->lock, NULL);
+	CHECK(pthread_create(&o->th, NULL, frozen_run, o) == 0);
+}
+
+static int
+frozen_done(struct frozen_op *o)
+{
+	int done;
+
+	pthread_mutex_lock(&o->lock);
+	done = o->done;
+	pthread_mutex_unlock(&o->lock);
+	return done;
+}
+
+static void
+frozen_nap(unsigned ms)
+{
+	struct timespec t = { ms / 1000, (long)(ms % 1000) * 1000000 };
+
+	while (nanosleep(&t, &t) != 0 && errno == EINTR)
+		continue;
+}
+
+static void
+mark_set(struct vibefs_sb *sb)
+{
+	vibefs_le64_set(&sb->sb_freeze_id, 0x1122334455667788ull);
+}
+
+static uint32_t
+label_state(int disk)
+{
+	struct vibefs_fs_disk fd;
+	struct vibefs_sb *sb = malloc(sizeof(*sb));
+	uint32_t n, state = 0;
+
+	CHECK(sb != NULL);
+	if (sb != NULL &&
+	    vibefs_fs_probe_dev(ti.dev[disk], &fd, NULL, &n) == 0)
+		state = vibefs_le32_get(&fd.fd_sb.sb_state);
+	free(sb);
+	return state;
+}
+
+static void
+test_freeze(void)
+{
+	struct vibefs_mount *m;
+	struct vibefs_vfs *v2 = NULL;
+	struct vibefs_ic *root, *keep, *gone, *n;
+	struct frozen_op mk, cl;
+	struct timg one;
+	uint8_t buf[100], back[100];
+	uint64_t bytes;
+	size_t got;
+	int i;
+
+	memset(buf, 'f', sizeof(buf));
+	new_image("vfs-freeze", 1, 100);
+	CHECK(vmount(0, 0) == 0);
+	if (V == NULL)
+		exit(1);
+	m = vibefs_vfs_mount_of(V);
+	root = root_node();
+	keep = mkfile(&ROOT, root, "keep", 0644, NULL);
+	gone = mkfile(&ROOT, root, "gone", 0644, NULL);
+	CHECK(put_data(&ROOT, keep, 0, buf, sizeof(buf)) == 0);
+	CHECK(put_data(&ROOT, gone, 0, buf, sizeof(buf)) == 0);
+	CHECK(Un(&ROOT, root, "gone") == 0);
+
+	CHECK(vibefs_mount_ext_thaw(m) == EINVAL);
+	CHECK(vibefs_mount_ext_freeze(m, "backup", VIBEFS_FREEZE_MAX + 1, msg,
+	    sizeof(msg)) == EINVAL);
+	CHECK(vibefs_mount_ext_freeze(m, "backup", 0, msg, sizeof(msg)) == 0);
+	CHECK(vibefs_mount_frozen(m));
+	CHECK(vibefs_mount_ext_freeze(m, "again", 0, msg, sizeof(msg)) ==
+	    EBUSY);
+	CHECK(vibefs_vfs_trim(V, &bytes) == EBUSY);
+	CHECK(vibefs_vfs_remount(V, 1, 0, msg, sizeof(msg)) == EBUSY);
+
+	/* Reading goes on, and a sync. */
+	n = Look(&ROOT, root, "keep");
+	CHECK(get_data(n, 0, back, sizeof(back), &got) == 0 &&
+	    got == sizeof(back) && memcmp(back, buf, got) == 0);
+	P(n);
+	CHECK(vibefs_vfs_sync(V) == 0);
+
+	/*
+	 * What the disks hold now is what a snapshot gets: consistent, the
+	 * mark keeps it from being written, and it mounts read-only.
+	 */
+	CHECK(fs_problems() == 0);
+	CHECK(vmount_on(&ti, 0, 0, &v2) == EROFS && v2 == NULL);
+	CHECK(vmount_on(&ti, VIBEFS_MNT_RDONLY, 0, &v2) == 0);
+	if (v2 != NULL)
+		CHECK(vibefs_vfs_unmount(v2, 0) == 0);
+
+	/* What changes something waits for the thaw. */
+	mk.kind = 0;
+	mk.dir = root;
+	cl.kind = 1;
+	cl.open = gone;
+	frozen_start(&mk);
+	frozen_start(&cl);
+	frozen_nap(200);
+	CHECK(!frozen_done(&mk));
+	/* The close does not wait: the file is freed after the thaw. */
+	CHECK(frozen_done(&cl));
+	CHECK(vibefs_mount_ext_thaw(m) == 0);
+	CHECK(!vibefs_mount_frozen(m));
+	pthread_join(mk.th, NULL);
+	pthread_join(cl.th, NULL);
+	CHECK(mk.error == 0 && cl.error == 0);
+
+	/* It thaws on its own when the time is up. */
+	CHECK(vibefs_mount_ext_freeze(m, NULL, 1, msg, sizeof(msg)) == 0);
+	for (i = 0; i < 100 && vibefs_mount_frozen(m); i++)
+		frozen_nap(100);
+	CHECK(!vibefs_mount_frozen(m));
+	CHECK(Cr(&ROOT, root, "after", 0644, NULL) == 0);
+
+	/* An unmount leaves a freeze alone; forced, it thaws. */
+	CHECK(vibefs_mount_ext_freeze(m, "x", 0, msg, sizeof(msg)) == 0);
+	P(keep);
+	P(root);
+	CHECK(vibefs_vfs_unmount(V, 0) == EBUSY);
+	CHECK(vibefs_mount_frozen(m));
+	CHECK(vibefs_vfs_unmount(V, 1) == 0);
+	V = NULL;
+	CHECK(fs_problems() == 0);
+	CHECK(vmount(0, 0) == 0);
+	if (V == NULL)
+		exit(1);
+	root = root_node();
+	CHECK(Lk(&ROOT, root, "while-frozen", NULL) == 0);
+	CHECK(Lk(&ROOT, root, "after", NULL) == 0);
+	CHECK(Lk(&ROOT, root, "gone", NULL) == ENOENT);
+	P(root);
+	vunmount();
+
+	/* An original that went down frozen: thaw --force. */
+	timg_edit_labels(&ti, mark_set);
+	CHECK(vmount(0, 0) == EROFS);
+	CHECK(vmount(VIBEFS_MNT_THAW, 0) == 0);
+	if (V != NULL)
+		vunmount();
+	CHECK(vmount(0, 0) == 0);
+	if (V != NULL)
+		vunmount();
+	timg_close(&ti);
+
+	/* Frozen with two disks: the labels are those of a clean stop. */
+	new_image("vfs-freeze2", 2, 100);
+	CHECK(vmount(0, 0) == 0);
+	if (V == NULL)
+		exit(1);
+	m = vibefs_vfs_mount_of(V);
+	CHECK(vibefs_mount_ext_freeze(m, "two", 0, msg, sizeof(msg)) == 0);
+	CHECK(label_state(0) == VIBEFS_SB_CLEAN &&
+	    label_state(1) == VIBEFS_SB_CLEAN);
+	CHECK(vibefs_mount_ext_thaw(m) == 0);
+	CHECK(label_state(0) == VIBEFS_SB_DIRTY &&
+	    label_state(1) == VIBEFS_SB_DIRTY);
+	vunmount();
+	/* A stop that left the mark on one disk only. */
+	one = ti;
+	one.n = 1;
+	timg_edit_labels(&one, mark_set);
+	CHECK(vmount(0, 0) == EINVAL);
+	CHECK(vmount(VIBEFS_MNT_RDONLY, 0) == EINVAL);
+	CHECK(vmount(VIBEFS_MNT_THAW, 0) == 0);
+	if (V != NULL)
+		vunmount();
+	CHECK(vmount(0, 0) == 0);
+	if (V != NULL)
+		vunmount();
+	timg_close(&ti);
+}
+
+static void
+test_trim(void)
+{
+#ifdef __linux__
+	trim_case(1);
+	trim_case(0);
+#endif
 }
 
 /*
@@ -3013,7 +3454,7 @@ test_runs_holes(void)
 	CHECK(vibefs_vfs_write(V, &ALICE, of, (int64_t)MIB, junk, 12288, 0,
 	    &n) == 0 && n == 12288);
 	/* [2 MiB, 2 MiB + 256 KiB) unwritten. */
-	CHECK(vibefs_vfs_fallocate(V, of, (int64_t)(2 * MIB), 256 * 1024,
+	CHECK(vibefs_vfs_fallocate(V, &ROOT, of, (int64_t)(2 * MIB), 256 * 1024,
 	    0) == 0);
 	CHECK(Trunc(&ALICE, f, size) == 0);
 	same_as(of, model, size, 0, (size_t)size);
@@ -3175,6 +3616,9 @@ main(void)
 	test_cio_inherit();
 	test_put_fail();
 	test_seek();
+	test_punch();
+	test_trim();
+	test_freeze();
 	test_rename2();
 	test_created_open();
 	test_runs();
