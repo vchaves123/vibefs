@@ -345,6 +345,7 @@ struct nb_dev {
 	int		nd_mode;	/* FREAD, FREAD | FWRITE */
 	int		nd_marked;	/* spec_node_setmountedfs was done */
 	unsigned	nd_nosync;	/* the missing cache flush was logged */
+	unsigned	nd_buffered;	/* written by vn_rdwr since a flush */
 };
 
 #define NBDEV(d)	((struct nb_dev *)(d))
@@ -446,6 +447,8 @@ nbdev_rw(struct nb_dev *nd, enum uio_rw rw, uint64_t off, void *buf,
 	if (nd->nd_vp->v_type == VBLK && ((off | len) & (DEV_BSIZE - 1)) == 0)
 		return nbdev_bio(nd, rw == UIO_READ, off, buf, len);
 #endif
+	if (rw == UIO_WRITE)
+		atomic_swap_uint(&nd->nd_buffered, 1);
 	while (len > 0) {
 		n = len < NBDEV_CHUNK ? len : NBDEV_CHUNK;
 		resid = 0;
@@ -478,6 +481,89 @@ nbdev_write(struct vibefs_dev *dev, uint64_t off, const void *buf,
 	return nbdev_rw(NBDEV(dev), UIO_WRITE, off, __UNCONST(buf), len);
 }
 
+/*
+ * A write that does not wait: buffers of MAXPHYS to the strategy routine of
+ * the disk, and done() from the last one to end, which runs in a soft
+ * interrupt.
+ */
+struct nbdev_wreq {
+	vibefs_io_done_t wr_done;
+	void		*wr_arg;
+	unsigned	wr_refs;	/* pieces in flight, and the sender */
+	unsigned	wr_error;	/* the first one */
+};
+
+static void
+nbdev_wput(struct nbdev_wreq *wr)
+{
+	if (atomic_dec_uint_nv(&wr->wr_refs) != 0)
+		return;
+	wr->wr_done(wr->wr_arg, (int)wr->wr_error);
+	kmem_intr_free(wr, sizeof(*wr));
+}
+
+static void
+nbdev_wdone(struct buf *bp)
+{
+	struct nbdev_wreq *wr = bp->b_private;
+	int error = bp->b_error;
+
+	if (error == 0 && bp->b_resid != 0)
+		error = EIO;
+	if (error != 0)
+		(void)atomic_cas_uint(&wr->wr_error, 0, (unsigned)error);
+	putiobuf(bp);
+	nbdev_wput(wr);
+}
+
+static void
+nbdev_write_async(struct vibefs_dev *dev, uint64_t off, const void *buf,
+    size_t len, vibefs_io_done_t done, void *arg)
+{
+	struct nb_dev *nd = NBDEV(dev);
+	struct nbdev_wreq *wr;
+	uint8_t *p = __UNCONST(buf);
+	struct buf *bp;
+	size_t n;
+
+#ifndef VIBEFS_NB_NOBIO
+	if (nd->nd_vp->v_type != VBLK || ((off | len) & (DEV_BSIZE - 1)) != 0)
+#endif
+	{
+		done(arg, nbdev_write(dev, off, buf, len));
+		return;
+	}
+	wr = kmem_intr_alloc(sizeof(*wr), KM_SLEEP);
+	wr->wr_done = done;
+	wr->wr_arg = arg;
+	wr->wr_refs = 1;
+	wr->wr_error = 0;
+	while (len > 0) {
+		n = len < MAXPHYS ? len : MAXPHYS;
+		bp = getiobuf(nd->nd_vp, true);
+		bp->b_flags = B_WRITE;
+		bp->b_cflags |= BC_BUSY;
+		bp->b_bcount = bp->b_bufsize = (int)n;
+		bp->b_error = 0;
+		bp->b_resid = 0;
+		bp->b_data = p;
+		bp->b_blkno = bp->b_rawblkno = (daddr_t)(off >> DEV_BSHIFT);
+		bp->b_proc = NULL;
+		bp->b_dev = nd->nd_vp->v_rdev;
+		bp->b_iodone = nbdev_wdone;
+		bp->b_private = wr;
+		mutex_enter(nd->nd_vp->v_interlock);
+		nd->nd_vp->v_numoutput++;
+		mutex_exit(nd->nd_vp->v_interlock);
+		atomic_inc_uint(&wr->wr_refs);
+		VOP_STRATEGY(nd->nd_vp, bp);
+		p += n;
+		off += n;
+		len -= n;
+	}
+	nbdev_wput(wr);
+}
+
 static int
 nbdev_flush(struct vibefs_dev *dev)
 {
@@ -486,11 +572,22 @@ nbdev_flush(struct vibefs_dev *dev)
 
 	if (!(nd->nd_mode & FWRITE))
 		return 0;
-	vn_lock(nd->nd_vp, LK_EXCLUSIVE | LK_RETRY);
-	error = VOP_FSYNC(nd->nd_vp, FSCRED, FSYNC_WAIT, 0, 0);
-	VOP_UNLOCK(nd->nd_vp);
-	if (error != 0)
+	/*
+	 * Only what went by vn_rdwr may be in a cache here. The fsync also
+	 * waits for every write of the disk, which a stream of them would
+	 * make wait for ever: the flush covers what has ended.
+	 */
+	error = 0;
+	if (nd->nd_vp->v_type != VBLK ||
+	    atomic_swap_uint(&nd->nd_buffered, 0) != 0) {
+		vn_lock(nd->nd_vp, LK_EXCLUSIVE | LK_RETRY);
+		error = VOP_FSYNC(nd->nd_vp, FSCRED, FSYNC_WAIT, 0, 0);
+		VOP_UNLOCK(nd->nd_vp);
+	}
+	if (error != 0) {
+		atomic_swap_uint(&nd->nd_buffered, 1);
 		return error;
+	}
 	if (nd->nd_vp->v_type == VBLK) {
 		error = VOP_IOCTL(nd->nd_vp, DIOCCACHESYNC, &force, FWRITE,
 		    curlwp->l_cred);
@@ -597,6 +694,7 @@ static const struct vibefs_dev_ops nbdev_ops = {
 	.d_write = nbdev_write,
 	.d_flush = nbdev_flush,
 	.d_discard = nbdev_discard,
+	.d_write_async = nbdev_write_async,
 	.d_close = nbdev_close_ops,
 	.d_refresh = nbdev_refresh,
 };
