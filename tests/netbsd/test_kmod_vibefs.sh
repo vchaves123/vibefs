@@ -98,6 +98,7 @@ vnd_detach_all() {
 }
 
 cleanup() {
+	[ -n "$SPM" ] && { umount -f "$SPM" >/dev/null 2>&1; rmdir "$SPM" 2>/dev/null; }
 	umount "$MNT" >/dev/null 2>&1
 	umount -f "$MNT" >/dev/null 2>&1
 	vnd_detach_all
@@ -275,6 +276,35 @@ modwait mounts || fail "mounts did not go to 0"
 modwait vnodes || fail "vnodes did not go to 0"
 modwait kmem || fail "the core kept $(cnt kmem) bytes after the unmount"
 ok "$B/vibefsdebug" "$IMG" check
+
+# mount -o symperm: the permission bits of a link count, as on FFS. Reading it
+# needs r, going through it needs x. Checked as nobody (root passes anyway),
+# on a mount point nobody can reach.
+SPM=$(mktemp -d /var/tmp/vibefs_symperm.XXXXXX) || fail "mktemp"
+as_nobody() { su -m nobody -c "$*"; }
+dev=$(vnd_attach "$IMG") || fail "vnd"
+ok "$MV" -o symperm "$dev" "$SPM"
+ok chmod 755 "$SPM"
+ok sh -c "cd $SPM && mkdir spd && echo data > spd/f && chmod 755 spd && chmod 644 spd/f"
+ok sh -c "cd $SPM/spd && umask 022 && ln -s f l755 && umask 077 && ln -s f l700 && umask 066 && ln -s f l711 && umask 033 && ln -s f l744"
+ok as_nobody "cat $SPM/spd/f"
+ok as_nobody "readlink $SPM/spd/l755 && cat $SPM/spd/l755"
+bad as_nobody "readlink $SPM/spd/l700"
+bad as_nobody "cat $SPM/spd/l700"
+bad as_nobody "readlink $SPM/spd/l711"
+ok as_nobody "cat $SPM/spd/l711"
+ok as_nobody "readlink $SPM/spd/l744"
+bad as_nobody "cat $SPM/spd/l744"
+ok cat "$SPM/spd/l700"
+ok chmod -h 700 "$SPM/spd/l755"
+bad as_nobody "cat $SPM/spd/l755"
+ok chmod -h 755 "$SPM/spd/l700"
+ok as_nobody "cat $SPM/spd/l700"
+ok rm -r "$SPM/spd"
+ok umount "$SPM"
+ok rmdir "$SPM"
+vnd_detach_all
+modwait kmem || fail "the core kept $(cnt kmem) bytes after a symperm mount"
 
 # Read-only through the kernel (the flag of mount(2)).
 dev=$(vnd_attach "$IMG") || fail "vnd"
