@@ -2375,6 +2375,16 @@ vibefs_grow_offline(struct vibefs_dev *const *devs, unsigned ndevs,
 /* remove a disk */
 
 /* Working state of one removal. */
+/*
+ * What moving the second copy of the critical metadata needs: allocated
+ * with the rest, so that nothing fails for memory midway and the kernel
+ * stack stays small.
+ */
+struct rmv_critbuf {
+	struct vibefs_crit nc;
+	struct vibefs_crit_repair rp;
+};
+
 struct rmv {
 	struct vibefs_mount	*m;
 	struct vibefs_fs	*fs;
@@ -2397,6 +2407,7 @@ struct rmv {
 	struct vibefs_remove_result *res;
 	char			*msg;
 	size_t			msglen;
+	struct rmv_critbuf *cb;
 };
 
 #define RMV_XFER	(1u << 20)
@@ -2599,8 +2610,8 @@ static int
 rmv_crit_place(struct rmv *v)
 {
 	struct vibefs_fs *fs = v->fs;
-	struct vibefs_crit nc;
-	struct vibefs_crit_repair rp;
+	struct vibefs_crit *nc = &v->cb->nc;
+	struct vibefs_crit_repair *rp = &v->cb->rp;
 	vibefs_baddr_t addr, old_addr = 0;
 	uint32_t home, r, got, n = fs->fs_crit.cr_blocks, nact = 0, i;
 	int need = 0, have_home, error, old_alive = 0;
@@ -2672,25 +2683,25 @@ found:
 	error = vibefs_mount_sync(v->m);
 	if (error != 0)
 		return error;
-	memset(&nc, 0, sizeof(nc));
-	nc.cr_on = 1;
-	nc.cr_dev = vibefs_le32_get(&v->map[vibefs_baddr_region(addr)].rm_dev);
-	nc.cr_pos = vibefs_le64_get(&v->map[vibefs_baddr_region(addr)].rm_pos) +
+	memset(nc, 0, sizeof(*nc));
+	nc->cr_on = 1;
+	nc->cr_dev = vibefs_le32_get(&v->map[vibefs_baddr_region(addr)].rm_dev);
+	nc->cr_pos = vibefs_le64_get(&v->map[vibefs_baddr_region(addr)].rm_pos) +
 	    vibefs_baddr_block(addr);
-	nc.cr_blocks = n;
-	nc.cr_ino_addr = fs->fs_crit.cr_ino_addr;
-	memcpy(nc.cr_file, fs->fs_crit.cr_file, sizeof(nc.cr_file));
-	memset(&rp, 0, sizeof(rp));
-	error = vibefs_crit_install(fs, &nc, &rp);
-	if (error == 0 && rp.rp_failed != 0)
-		error = rp.rp_error != 0 ? rp.rp_error : EIO;
+	nc->cr_blocks = n;
+	nc->cr_ino_addr = fs->fs_crit.cr_ino_addr;
+	memcpy(nc->cr_file, fs->fs_crit.cr_file, sizeof(nc->cr_file));
+	memset(rp, 0, sizeof(*rp));
+	error = vibefs_crit_install(fs, nc, rp);
+	if (error == 0 && rp->rp_failed != 0)
+		error = rp->rp_error != 0 ? rp->rp_error : EIO;
 	if (error != 0) {
 		setmsg(v->msg, v->msglen, "second copy of the critical "
 		    "metadata: errno %d", error);
 		return error;
 	}
-	vibefs_le32_set(&fs->fs_sb.sb_crit_dev, nc.cr_dev);
-	vibefs_le64_set(&fs->fs_sb.sb_crit_pos, nc.cr_pos);
+	vibefs_le32_set(&fs->fs_sb.sb_crit_dev, nc->cr_dev);
+	vibefs_le64_set(&fs->fs_sb.sb_crit_pos, nc->cr_pos);
 	error = vibefs_mount_labels_write(v->m, VIBEFS_SB_DIRTY);
 	if (error != 0) {
 		setmsg(v->msg, v->msglen, "writing the labels failed (errno "
@@ -2858,13 +2869,14 @@ vibefs_mount_remove(struct vibefs_mount *m, const struct vibefs_remove_args *a,
 	v.buf = vibefs_os_alloc(VIBEFS_META_SIZE);
 	v.avoid = vibefs_os_alloc(v.nr);
 	v.xfer = vibefs_os_alloc(RMV_XFER);
+	v.cb = vibefs_os_alloc(sizeof(*v.cb));
 	pairs = vibefs_os_alloc((v.nr + 1) * sizeof(*pairs));
 	need = vibefs_os_alloc((v.nr + 1) * sizeof(*need));
 	donors = vibefs_os_alloc((v.nr + 1) * sizeof(*donors));
 	if (v.avoid != NULL)
 		memset(v.avoid, 0, v.nr);
 	if (v.avoid == NULL || v.map == NULL || v.buf == NULL || v.xfer == NULL ||
-	    pairs == NULL ||
+	    v.cb == NULL || pairs == NULL ||
 	    need == NULL || donors == NULL) {
 		setmsg(msg, msglen, "out of memory");
 		error = ENOMEM;
@@ -3071,29 +3083,29 @@ vibefs_mount_remove(struct vibefs_mount *m, const struct vibefs_remove_args *a,
 			goto thaw;
 		}
 		if (crit_in) {
-			struct vibefs_crit nc;
-			struct vibefs_crit_repair rp;
+			struct vibefs_crit *nc = &v.cb->nc;
+			struct vibefs_crit_repair *rp = &v.cb->rp;
 
-			memset(&nc, 0, sizeof(nc));
-			nc.cr_on = 1;
-			nc.cr_dev = vibefs_le32_get(&old_t.rm_dev);
-			nc.cr_pos = vibefs_le64_get(&old_t.rm_pos) + (cpos -
+			memset(nc, 0, sizeof(*nc));
+			nc->cr_on = 1;
+			nc->cr_dev = vibefs_le32_get(&old_t.rm_dev);
+			nc->cr_pos = vibefs_le64_get(&old_t.rm_pos) + (cpos -
 			    vibefs_le64_get(&old_s.rm_pos));
-			nc.cr_blocks = fs->fs_crit.cr_blocks;
-			nc.cr_ino_addr = fs->fs_crit.cr_ino_addr;
-			memcpy(nc.cr_file, fs->fs_crit.cr_file,
-			    sizeof(nc.cr_file));
-			memset(&rp, 0, sizeof(rp));
-			error = vibefs_crit_install(fs, &nc, &rp);
-			if (error == 0 && rp.rp_failed != 0)
-				error = rp.rp_error != 0 ? rp.rp_error : EIO;
+			nc->cr_blocks = fs->fs_crit.cr_blocks;
+			nc->cr_ino_addr = fs->fs_crit.cr_ino_addr;
+			memcpy(nc->cr_file, fs->fs_crit.cr_file,
+			    sizeof(nc->cr_file));
+			memset(rp, 0, sizeof(*rp));
+			error = vibefs_crit_install(fs, nc, rp);
+			if (error == 0 && rp->rp_failed != 0)
+				error = rp->rp_error != 0 ? rp->rp_error : EIO;
 			if (error != 0) {
 				setmsg(msg, msglen, "second copy of the "
 				    "critical metadata: errno %d", error);
 				goto thaw;
 			}
-			vibefs_le32_set(&fs->fs_sb.sb_crit_dev, nc.cr_dev);
-			vibefs_le64_set(&fs->fs_sb.sb_crit_pos, nc.cr_pos);
+			vibefs_le32_set(&fs->fs_sb.sb_crit_dev, nc->cr_dev);
+			vibefs_le64_set(&fs->fs_sb.sb_crit_pos, nc->cr_pos);
 		}
 		(void)cdev;
 		/* The labels say where region 0 and the second copy are. */
@@ -3226,6 +3238,8 @@ out:
 	if (locked)
 		vibefs_mount_label_unlock(m);
 	vibefs_mutex_unlock(&m->mnt_grow_lock);
+	if (v.cb != NULL)
+		vibefs_os_free(v.cb, sizeof(*v.cb));
 	if (v.map != NULL)
 		vibefs_os_free(v.map, v.nr * sizeof(*v.map));
 	if (v.buf != NULL)
