@@ -166,6 +166,7 @@ fi
 ok cc -O1 -Wall -Wextra -o "$T.fsx" "$D/fsx_vibefs.c"
 ok cc -O1 -Wall -o "$T.hlp" "$D/rump_helper.c"
 ok cc -O1 -Wall -o "$T.cch" "$D/cache_helper.c"
+ok cc -O1 -Wall -Wextra -o "$T.ffl" "$D/fsync_fail.c"
 ok "$B/newfs_vibefs" -n kmodtest -M -c 160m "$IMG"
 dmesg >"$T.dmesg0"
 
@@ -618,6 +619,16 @@ ok sh -c "echo again > $MNT/again"
 out again cat "$MNT/again"
 ok umount "$MNT"
 vnd_detach_all
+
+# The disk goes away under a mount: no fsync may succeed after that.
+ok "$B/newfs_vibefs" -n gone -M -c 64m "$T.gone"
+dev=$(vnd_attach "$T.gone") || fail "vnd"
+ok "$MV" "$dev" "$MNT"
+unit=${dev#/dev/}
+ok "$T.ffl" "$MNT" "${unit%d}"
+ok umount "$MNT"
+rm -f "$VNDS"
+echo "  fsync after a disk failure passed"
 ok modunload vibefs
 loaded=0
 ok "$B/vibefsdebug" "$IMG" check

@@ -1420,7 +1420,7 @@ vibefs_write(void *v)
 	if (total > 0 && error != ENOSPC)
 		error = 0;
 	if (error == 0 && total > 0 && (ioflag & (IO_SYNC | IO_DSYNC)))
-		error = vibefs_vfs_sync(NVFS(vp));
+		error = vibefs_vfs_fsync(NVFS(vp), NULL);
 	return error;
 }
 
@@ -1650,9 +1650,13 @@ vibefs_fsync(void *v)
 	 * is a sync of the mount. A lazy request (the syncer, the
 	 * reclaim) leaves that to the writer thread of the core.
 	 */
-	if ((flags & (FSYNC_LAZY | FSYNC_RECLAIM)) == 0 &&
-	    !vibefs_vfs_rdonly(NVFS(vp)))
-		error = vibefs_vfs_sync(NVFS(vp));
+	/*
+	 * Also after a disk failure, when the file system is read-only: what
+	 * is left in the cache is tried again, and fsync tells whether it got
+	 * to the disk.  (A read-only mount has nothing: the sync returns 0.)
+	 */
+	if ((flags & (FSYNC_LAZY | FSYNC_RECLAIM)) == 0)
+		error = vibefs_vfs_fsync(NVFS(vp), NULL);
 	return error;
 }
 
