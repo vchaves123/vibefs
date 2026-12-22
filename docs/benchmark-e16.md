@@ -111,3 +111,56 @@ Microbenchmark, mesmo disco (FFS / Vibe FS antes / Vibe FS depois):
 | `cp` 4 GiB + sync | 115 s | 1041 s | 107 s |
 
 Build de `devel/cmake` (extrair, bootstrap, compilar; FFS / Vibe FS sem cache de leitura / com cache): 3079 s / 4252 s / 4036 s. O cache ajudou pouco no build: o tempo extra está em `sys` (metadados, arquivos pequenos, `exec`), não na releitura de dados. Desempenho fica para depois da fase 2 (o journal pode mudar estes caminhos).
+
+## Segunda rodada: os dois com journal (18 e 19/12/2026)
+
+Mesma máquina, mesmos discos, mesmo pkgsrc e `MAKE_JOBS=8`. FFS com WAPBL
+(`mount -o log,noatime`) em `ld1`; Vibe FS com journal (`newfs_vibefs -M`,
+102,4 MiB) em `ld2`. O código do Vibe FS é o da fase 2, portanto a diferença
+para a primeira rodada não vem só do journal.
+
+| Fase | FFS sem journal | FFS com journal | Vibe FS sem journal | Vibe FS com journal | Vibe / FFS (com journal) |
+|---|---|---|---|---|---|
+| Extrair o pkgsrc | 547 s | 190 s | 343 s | 360 s | 1,89 |
+| Bootstrap | 308 s | 285 s | 350 s | 412 s | 1,44 |
+| Build do e16 (tempo real) | 21 279 s (5 h 55) | 20 940 s (5 h 49) | 26 263 s (7 h 18) | 27 659 s (7 h 41) | **1,32** |
+| Build: `user` | 49 698 s | 50 204 s | 50 963 s | 51 598 s | 1,03 |
+| Build: `sys` | 8 898 s | 9 293 s | 14 960 s | 14 892 s | 1,60 |
+| `umount` | 2,4 s | 2,7 s | 10,2 s | 10,4 s | |
+
+A distância no build passou de 23% para 32%: o FFS ficou 1,6% mais rápido e o
+Vibe FS 5,3% mais lento. O `sys` do Vibe FS não mudou, então o tempo a mais é
+de espera; onde se espera não foi medido.
+
+### Integridade
+
+Os dois builds terminaram sem erro, com 129 pacotes. No disco do Vibe FS,
+`vibefsdebug check` achou 0 problemas e `fsck_vibefs -n` respondeu `clean`.
+
+Os 24 291 arquivos dos pacotes têm os mesmos caminhos nos dois. 72 pacotes são
+idênticos e 5 257 arquivos diferem. Entre duas compilações no próprio FFS
+diferem 5 266.
+
+- 4 579 `.pyc`: 4 577 só no cabeçalho (data do fonte); 2 (`test_text`) mudam 15
+  bytes de tamanho, o que também acontece entre as duas rodadas do FFS.
+- 590 páginas de manual e `info`: datas.
+- 76 bibliotecas `.a`: 74 só no cabeçalho do `ar`; 2 têm a hora do build.
+- `cc1*`, `libperl.so` e `libpython3.13.so`: de 5 a 16 bytes, que diferem na
+  mesma posição e quantidade entre duas compilações no FFS.
+- `libgdbm`, `config.h`, `Config_heavy.pl`, `perlbug` e `perlthanks`: data do build.
+- `libgettextlib-1.0.so`: ver abaixo.
+
+Tipo, modo, dono, caminho e destino de link das 26 798 entradas dos pacotes são
+iguais, menos o modo dos links simbólicos.
+
+### Diferenças de comportamento entre os sistemas de arquivos
+
+- **`utimes`.** O `configure` do gettext responde `no` a "whether the utimes
+  function works" no FFS e `yes` no Vibe FS, e por isso a `libgettextlib` usa
+  funções diferentes. O programa do teste, rodado nos dois (com e sem WAPBL,
+  `noatime`): num arquivo recém-criado, o FFS devolve a hora atual no `atime`
+  logo depois de `utimes`; o Vibe FS devolve o valor gravado, como o POSIX pede.
+- **Modo de link simbólico (a corrigir).** O FFS cria os links com
+  `rwxr-xr-x` (`0777` menos a `umask`) e o Vibe FS com `rwxrwxrwx`: o núcleo
+  grava `0777` fixo e o módulo do NetBSD ignora o modo que recebe. Atinge os
+  1 445 links dos pacotes. No Linux, `0777` é o comportamento normal.
