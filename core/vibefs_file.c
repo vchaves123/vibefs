@@ -84,6 +84,7 @@ struct fop {
 		uint32_t n;
 	} fo_fl[FL_MAX];
 	unsigned	fo_nfl;
+	int		fo_put;		/* put the inode once unlocked */
 	uint8_t		*fo_buf;	/* one block */
 };
 
@@ -111,13 +112,25 @@ blocks_sub(struct vibefs_ic *ic, uint64_t n)
 static uint64_t
 isize(const struct vibefs_ic *ic)
 {
-	return vibefs_le64_get(&ic->ic_di.i_size);
+	return vibefs_ic_size(ic);
 }
 
 static void
 set_isize(struct vibefs_ic *ic, uint64_t size)
 {
 	vibefs_le64_set(&ic->ic_di.i_size, size);
+	ic->ic_msize = 0;
+}
+
+/* Data was stored up to pos: the size on the disk follows. */
+static void
+grow_isize(struct vibefs_ic *ic, uint64_t pos)
+{
+	if (pos <= vibefs_le64_get(&ic->ic_di.i_size))
+		return;
+	vibefs_le64_set(&ic->ic_di.i_size, pos);
+	if (ic->ic_msize <= pos)
+		ic->ic_msize = 0;
 }
 
 static uint64_t
@@ -1000,6 +1013,204 @@ fo_inline_to_extents(struct fop *fo)
 	return 0;
 }
 
+/*
+ * Writing through a cache: map, write, conclude (docs/arquitetura.md,
+ * "Caminho de escrita com cache").
+ *
+ * A data block is pending from the map that covers it until its conclude
+ * (or unmap), if concluding changes something: the block is unwritten, or
+ * it ends past the size on the disk. While a file has pending blocks it
+ * keeps one reference of its own, has blocks reserved for the tree nodes
+ * the conversions may need, and may have a size in memory (ic_msize)
+ * ahead of the one on the disk. When the last pending block goes, the two
+ * sizes are one again.
+ */
+
+/* Room for more ranges, so that the changes after it cannot fail. */
+static int
+prs_grow(struct vibefs_prset *s, unsigned more)
+{
+	struct vibefs_prange *v;
+	unsigned cap;
+
+	if (s->ps_n + more <= s->ps_cap)
+		return 0;
+	cap = s->ps_cap * 2 > s->ps_n + more ? s->ps_cap * 2 :
+	    s->ps_n + more + 4;
+	v = vibefs_os_alloc(cap * sizeof(*v));
+	if (v == NULL)
+		return ENOMEM;
+	if (s->ps_n != 0)
+		memcpy(v, s->ps_v, s->ps_n * sizeof(*v));
+	if (s->ps_v != NULL)
+		vibefs_os_free(s->ps_v, s->ps_cap * sizeof(*v));
+	s->ps_v = v;
+	s->ps_cap = cap;
+	return 0;
+}
+
+void
+vibefs_prs_free(struct vibefs_prset *s)
+{
+	if (s->ps_v != NULL)
+		vibefs_os_free(s->ps_v, s->ps_cap * sizeof(*s->ps_v));
+	memset(s, 0, sizeof(*s));
+}
+
+/* Adds [a, b), joining what it touches. Room for one range must exist. */
+static void
+prs_add(struct vibefs_prset *s, uint64_t a, uint64_t b)
+{
+	struct vibefs_prange *v = s->ps_v;
+	unsigned i, j;
+
+	for (i = 0; i < s->ps_n && v[i].pr_end < a; i++)
+		;
+	for (j = i; j < s->ps_n && v[j].pr_start <= b; j++) {
+		if (v[j].pr_start < a)
+			a = v[j].pr_start;
+		if (v[j].pr_end > b)
+			b = v[j].pr_end;
+	}
+	if (j != i + 1)
+		memmove(v + i + 1, v + j, (s->ps_n - j) * sizeof(*v));
+	s->ps_n = s->ps_n - (j - i) + 1;
+	v[i].pr_start = a;
+	v[i].pr_end = b;
+}
+
+/* Takes [a, b) out. Room for one range must exist if b is not the end. */
+static void
+prs_del(struct vibefs_prset *s, uint64_t a, uint64_t b)
+{
+	struct vibefs_prange *v = s->ps_v;
+	unsigned i = 0;
+
+	while (i < s->ps_n) {
+		if (v[i].pr_end <= a || v[i].pr_start >= b) {
+			i++;
+		} else if (v[i].pr_start < a && v[i].pr_end > b) {
+			memmove(v + i + 2, v + i + 1,
+			    (s->ps_n - i - 1) * sizeof(*v));
+			v[i + 1].pr_start = b;
+			v[i + 1].pr_end = v[i].pr_end;
+			v[i].pr_end = a;
+			s->ps_n++;
+			return;
+		} else if (v[i].pr_start < a) {
+			v[i++].pr_end = a;
+		} else if (v[i].pr_end > b) {
+			v[i++].pr_start = b;
+		} else {
+			memmove(v + i, v + i + 1,
+			    (s->ps_n - i - 1) * sizeof(*v));
+			s->ps_n--;
+		}
+	}
+}
+
+/* The first range with something of [a, b), or NULL. */
+static const struct vibefs_prange *
+prs_find(const struct vibefs_prset *s, uint64_t a, uint64_t b)
+{
+	unsigned i;
+
+	for (i = 0; i < s->ps_n; i++)
+		if (s->ps_v[i].pr_end > a && s->ps_v[i].pr_start < b)
+			return &s->ps_v[i];
+	return NULL;
+}
+
+/* The bytes of a data block. */
+static uint64_t
+ic_unit(const struct vibefs_ic *ic)
+{
+	return (uint64_t)ic->ic_ix->ix_dpb << BSHIFT;
+}
+
+/*
+ * Blocks for the tree nodes that concluding nd data blocks, pending in
+ * ranges runs, may need, with room to spare: each data block adds two
+ * extents at most, each range may split two leaves that were full, and a
+ * split can go up to the root.
+ */
+static uint64_t
+resv_for(const struct vibefs_ic *ic, uint64_t nd, uint64_t ranges)
+{
+	uint64_t leaves, level;
+
+	if (nd == 0)
+		return 0;
+	leaves = 2 * ranges + (2 * nd + 55) / 56;
+	if (leaves > 2 * nd)
+		leaves = 2 * nd;
+	level = is_arr(ic) ? 1 :
+	    (uint64_t)vibefs_le16_get(&ic->ic_di.i_u.root.ir_level) + 1;
+	return leaves * (level + 1) + 3;
+}
+
+static uint64_t
+pend_blocks(const struct vibefs_ic *ic)
+{
+	uint64_t nd = 0;
+	unsigned i;
+
+	for (i = 0; i < ic->ic_pr.ps_n; i++)
+		nd += (ic->ic_pr.ps_v[i].pr_end - ic->ic_pr.ps_v[i].pr_start) /
+		    ic->ic_ix->ix_dpb;
+	return nd;
+}
+
+/* The reservation only goes down where nothing may fail. ic_lock held. */
+static void
+resv_lower(struct vibefs_ic *ic)
+{
+	uint64_t need = resv_for(ic, pend_blocks(ic), ic->ic_pr.ps_n);
+
+	if (need < ic->ic_resv) {
+		vibefs_alloc_resv_sub(ic->ic_ix->ix_alloc, ic->ic_resv - need);
+		ic->ic_resv = need;
+	}
+}
+
+/*
+ * After the pending set changed, was saying whether it had something
+ * before; ic_lock held. Returns 1 if the reference of the pending state
+ * is to be put once the lock is gone.
+ */
+static int
+pend_update(struct vibefs_ic *ic, int was)
+{
+	struct vibefs_ictx *ix = ic->ic_ix;
+	int is = ic->ic_pr.ps_n != 0;
+
+	if (!is)
+		ic->ic_msize = 0;
+	resv_lower(ic);
+	if (was == is)
+		return 0;
+	if (is)
+		vibefs_ic_ref(ic);
+	vibefs_mutex_lock(&ix->ix_lock);
+	if (is)
+		ix->ix_npending++;
+	else
+		ix->ix_npending--;
+	vibefs_mutex_unlock(&ix->ix_lock);
+	if (!is)
+		vibefs_prs_free(&ic->ic_pr);
+	return !is;
+}
+
+/* Is the data block that holds byte off pending? */
+static int
+pend_block(const struct vibefs_ic *ic, uint64_t off)
+{
+	uint64_t fb = off / ic_unit(ic) * ic->ic_ix->ix_dpb;
+
+	return prs_find(&ic->ic_pr, fb, fb + ic->ic_ix->ix_dpb) != NULL;
+}
+
 static void
 touch_mc(struct vibefs_ic *ic)
 {
@@ -1244,9 +1455,20 @@ fo_write_chunk(struct fop *fo, uint64_t pos, uint64_t end, const uint8_t *src,
 		error = fo_wblocks(fo, 1, e.addr + (ustart - e.off), ustart,
 		    (uint32_t)(uend - ustart), pos, pos + nb, src);
 		vibefs_mutex_lock(&ic->ic_lock);
-		if (error == 0)
-			error = em_mark_written(fo, &e, ustart,
-			    (uint32_t)(uend - ustart));
+		/*
+		 * A conclude may have split the extent meanwhile (it takes
+		 * ic_lock only): look again, and mark what is still unwritten.
+		 */
+		while (error == 0 && ustart < uend) {
+			error = em_find(fo, ustart, &e);
+			if (error != 0)
+				break;
+			seg_end = e.off + e.len < uend ? e.off + e.len : uend;
+			if (e.flags & VIBEFS_EXT_UNWRITTEN)
+				error = em_mark_written(fo, &e, ustart,
+				    (uint32_t)(seg_end - ustart));
+			ustart = seg_end;
+		}
 		if (error == 0)
 			*nbytes = nb;
 		return error;
@@ -1320,11 +1542,16 @@ ic_write(struct vibefs_ic *ic, uint64_t off, int append, const void *buf,
 	}
 	end = off + len;
 	pos = off;
+	/* Data on its way to the disk is not written over from here. */
+	if (prs_find(&ic->ic_pr, off / ic_unit(ic) * ic->ic_ix->ix_dpb,
+	    roundup_u((end + BSIZE - 1) >> BSHIFT, ic->ic_ix->ix_dpb)) != NULL) {
+		error = EBUSY;
+		goto done;
+	}
 	if (ic->ic_di.i_format == VIBEFS_IFMT_INLINE) {
 		if (end <= INLINE_MAX) {
 			memcpy(ic->ic_di.i_u.raw + off, src, len);
-			if (end > isize(ic))
-				set_isize(ic, end);
+			grow_isize(ic, end);
 			touch_mc(ic);
 			pos = end;
 			error = vibefs_ic_store(ic);
@@ -1337,8 +1564,7 @@ ic_write(struct vibefs_ic *ic, uint64_t off, int append, const void *buf,
 		if (error != 0)
 			break;
 		pos += nb;
-		if (pos > isize(ic))
-			set_isize(ic, pos);
+		grow_isize(ic, pos);
 		touch_mc(ic);
 		error = fo_commit(&fo);
 	}
@@ -1577,7 +1803,7 @@ fo_shrink(struct fop *fo, uint64_t newsize)
 
 /* ic_io held exclusively, ic_lock held. */
 static int
-ic_truncate_locked(struct fop *fo, uint64_t size)
+ic_resize(struct fop *fo, uint64_t size)
 {
 	struct vibefs_ic *ic = fo->fo_ic;
 	uint64_t cur;
@@ -1595,6 +1821,34 @@ ic_truncate_locked(struct fop *fo, uint64_t size)
 		touch_mc(ic);
 		error = fo_commit(fo);
 	}
+	return error;
+}
+
+/*
+ * Pending blocks past the new size go: the caller has no I/O under way
+ * for them and drops their pages. The block the new size cuts must have
+ * been concluded, as its tail is zeroed on the disk.
+ */
+static int
+ic_truncate_locked(struct fop *fo, uint64_t size)
+{
+	struct vibefs_ic *ic = fo->fo_ic;
+	uint64_t unit = ic_unit(ic), cur = isize(ic);
+	int error, was = ic->ic_pr.ps_n != 0;
+
+	if (!was || size == cur)
+		return ic_resize(fo, size);
+	if (size < cur && size % unit != 0 && pend_block(ic, size))
+		return EBUSY;
+	error = ic_resize(fo, size);
+	if (error != 0 && vibefs_le64_get(&ic->ic_di.i_size) != size)
+		;
+	else if (ic->ic_di.i_format == VIBEFS_IFMT_INLINE)
+		prs_del(&ic->ic_pr, 0, UINT64_MAX);
+	else if (size < cur)
+		prs_del(&ic->ic_pr, roundup_u(size, (uint32_t)unit) >> BSHIFT,
+		    UINT64_MAX);
+	fo->fo_put |= pend_update(ic, was);
 	return error;
 }
 
@@ -1620,6 +1874,8 @@ vibefs_ic_truncate(struct vibefs_ic *ic, uint64_t size)
 	vibefs_mutex_unlock(&ic->ic_lock);
 	fo_close(&fo);
 	vibefs_rwlock_unlock(&ic->ic_io);
+	if (fo.fo_put)
+		vibefs_ic_unref(ic);
 	return error;
 }
 
@@ -1666,6 +1922,8 @@ vibefs_ic_truncate_modify(struct vibefs_ic *ic, uint64_t size,
 	vibefs_mutex_unlock(&ic->ic_lock);
 	fo_close(&fo);
 	vibefs_rwlock_unlock(&ic->ic_io);
+	if (fo.fo_put)
+		vibefs_ic_unref(ic);
 	return error;
 }
 
@@ -1801,7 +2059,7 @@ fo_punch_blocks(struct fop *fo, uint64_t sfb, uint64_t efb)
 
 /* ic_io held exclusively, ic_lock held. The size does not change. */
 static int
-ic_punch_locked(struct fop *fo, uint64_t off, uint64_t end)
+ic_punch_blocks_locked(struct fop *fo, uint64_t off, uint64_t end)
 {
 	struct vibefs_ic *ic = fo->fo_ic;
 	uint64_t unit = (uint64_t)fo->fo_ix->ix_dpb << BSHIFT;
@@ -1841,6 +2099,89 @@ ic_punch_locked(struct fop *fo, uint64_t off, uint64_t end)
 }
 
 /*
+ * Gives blocks, as unwritten extents, to the holes of [fb, end_fb), and
+ * commits each. *reached is how far all of it is mapped.
+ */
+static int
+fo_fill_holes(struct fop *fo, uint64_t fb, uint64_t end_fb, uint64_t *reached)
+{
+	struct ext e, nx, ne;
+	uint32_t got;
+	uint64_t hole_end, uend;
+	vibefs_baddr_t addr;
+	int error = 0, rc;
+
+	while (error == 0 && fb < end_fb) {
+		rc = em_find(fo, fb, &e);
+		if (rc == 0) {
+			fb = e.off + e.len;
+			continue;
+		}
+		if (rc != ENOENT) {
+			error = rc;
+			break;
+		}
+		rc = em_next(fo, fb, &nx);
+		if (rc != 0 && rc != ENOENT) {
+			error = rc;
+			break;
+		}
+		hole_end = rc == 0 ? nx.off : EXT_BLOCKS_MAX;
+		uend = end_fb < hole_end ? end_fb : hole_end;
+		error = fo_alloc_run(fo, fb, uend - fb, &addr, &got);
+		if (error != 0)
+			break;
+		ne.off = fb;
+		ne.addr = addr;
+		ne.len = got;
+		ne.flags = VIBEFS_EXT_UNWRITTEN;
+		error = em_add_new(fo, &ne);
+		if (error != 0) {
+			vibefs_alloc_free(fo->fo_ix->ix_alloc, addr, got,
+			    VIBEFS_ALLOC_DATA);
+			break;
+		}
+		touch_mc(fo->fo_ic);
+		error = fo_commit(fo);
+		if (error == 0)
+			fb += got;
+	}
+	*reached = fb;
+	return error;
+}
+
+/*
+ * A punch with data pending: the blocks it cuts must have been concluded,
+ * the whole ones it takes are no longer pending, and the size in memory is
+ * stored, as what would have brought the one on the disk up may be gone.
+ */
+static int
+ic_punch_locked(struct fop *fo, uint64_t off, uint64_t end)
+{
+	struct vibefs_ic *ic = fo->fo_ic;
+	uint64_t unit = ic_unit(ic), size = isize(ic), stop, sb, eb;
+	int error, was = ic->ic_pr.ps_n != 0;
+
+	if (!was)
+		return ic_punch_blocks_locked(fo, off, end);
+	stop = end < size ? end : size;
+	if (off < stop && ((off % unit != 0 && pend_block(ic, off)) ||
+	    (end < size && end % unit != 0 && pend_block(ic, end))))
+		return EBUSY;
+	error = prs_grow(&ic->ic_pr, 1);
+	if (error != 0)
+		return error;
+	set_isize(ic, size);
+	error = ic_punch_blocks_locked(fo, off, end);
+	sb = roundup_u(off, (uint32_t)unit);
+	eb = end >= size ? roundup_u(end, (uint32_t)unit) : end - end % unit;
+	if (error == 0 && sb < eb)
+		prs_del(&ic->ic_pr, sb >> BSHIFT, eb >> BSHIFT);
+	fo->fo_put |= pend_update(ic, was);
+	return error;
+}
+
+/*
  * fallocate.
  */
 
@@ -1849,11 +2190,9 @@ vibefs_ic_fallocate(struct vibefs_ic *ic, uint64_t off, uint64_t len,
     int flags)
 {
 	struct fop fo;
-	struct ext e, nx, ne;
-	uint32_t dpb, got;
-	uint64_t end, fb, end_fb, hole_end, uend;
-	vibefs_baddr_t addr;
-	int error, rc, ce;
+	uint32_t dpb;
+	uint64_t end, fb, end_fb;
+	int error, ce;
 
 	error = file_check(ic, 1);
 	if (error != 0)
@@ -1890,40 +2229,7 @@ vibefs_ic_fallocate(struct vibefs_ic *ic, uint64_t off, uint64_t len,
 	}
 	fb = (off >> BSHIFT) / dpb * dpb;
 	end_fb = roundup_u((end + BSIZE - 1) >> BSHIFT, dpb);
-	while (error == 0 && fb < end_fb) {
-		rc = em_find(&fo, fb, &e);
-		if (rc == 0) {
-			fb = e.off + e.len;
-			continue;
-		}
-		if (rc != ENOENT) {
-			error = rc;
-			break;
-		}
-		rc = em_next(&fo, fb, &nx);
-		if (rc != 0 && rc != ENOENT) {
-			error = rc;
-			break;
-		}
-		hole_end = rc == 0 ? nx.off : EXT_BLOCKS_MAX;
-		uend = end_fb < hole_end ? end_fb : hole_end;
-		error = fo_alloc_run(&fo, fb, uend - fb, &addr, &got);
-		if (error != 0)
-			break;
-		ne.off = fb;
-		ne.addr = addr;
-		ne.len = got;
-		ne.flags = VIBEFS_EXT_UNWRITTEN;
-		error = em_add_new(&fo, &ne);
-		if (error != 0) {
-			vibefs_alloc_free(fo.fo_ix->ix_alloc, addr, got,
-			    VIBEFS_ALLOC_DATA);
-			break;
-		}
-		fb += got;
-		touch_mc(ic);
-		error = fo_commit(&fo);
-	}
+	error = error != 0 ? error : fo_fill_holes(&fo, fb, end_fb, &fb);
 	if (error == 0 && !(flags & VIBEFS_FALLOC_KEEP_SIZE) &&
 	    end > isize(ic))
 		set_isize(ic, end);
@@ -1935,7 +2241,338 @@ out:
 	vibefs_mutex_unlock(&ic->ic_lock);
 	fo_close(&fo);
 	vibefs_rwlock_unlock(&ic->ic_io);
+	if (fo.fo_put)
+		vibefs_ic_unref(ic);
 	return error;
+}
+
+/*
+ * Map, bmap, conclude and unmap.
+ */
+
+/*
+ * Does a write to the blocks [sfb, efb) leave something to conclude? Only
+ * an overwrite of written blocks inside the size on the disk does not.
+ */
+static int
+map_pends(struct fop *fo, uint64_t sfb, uint64_t efb, int *pends)
+{
+	uint64_t unit = ic_unit(fo->fo_ic), fb = sfb;
+	struct ext e;
+	int error;
+
+	*pends = 1;
+	if (efb > vibefs_le64_get(&fo->fo_ic->ic_di.i_size) / unit *
+	    fo->fo_ix->ix_dpb)
+		return 0;
+	while (fb < efb) {
+		error = em_find(fo, fb, &e);
+		if (error == ENOENT || (error == 0 &&
+		    (e.flags & VIBEFS_EXT_UNWRITTEN)))
+			return 0;
+		if (error != 0)
+			return error;
+		fb = e.off + e.len;
+	}
+	*pends = 0;
+	return 0;
+}
+
+/* The blocks of [sfb, efb), all mapped, that are to be concluded. */
+static int
+map_collect(struct fop *fo, uint64_t sfb, uint64_t efb, struct vibefs_prset *s)
+{
+	/* A block from this one on ends past the size on the disk. */
+	uint64_t dfb = vibefs_le64_get(&fo->fo_ic->ic_di.i_size) /
+	    ic_unit(fo->fo_ic) * fo->fo_ix->ix_dpb;
+	uint64_t fb = sfb, a, b;
+	struct ext e;
+	int error;
+
+	while (fb < efb) {
+		error = em_find(fo, fb, &e);
+		if (error != 0)
+			return error;
+		a = fb;
+		b = e.off + e.len < efb ? e.off + e.len : efb;
+		if (!(e.flags & VIBEFS_EXT_UNWRITTEN) && a < dfb)
+			a = dfb;
+		if (a < b) {
+			error = prs_grow(s, 1);
+			if (error != 0)
+				return error;
+			prs_add(s, a, b);
+		}
+		fb = e.off + e.len;
+	}
+	return 0;
+}
+
+/* The map of a file that is not inline any more; ic_io and ic_lock held. */
+static int
+ic_map_locked(struct fop *fo, uint64_t off, uint64_t end, size_t *mapped)
+{
+	struct vibefs_ic *ic = fo->fo_ic;
+	struct vibefs_prset add = { NULL, 0, 0 };
+	uint32_t dpb = fo->fo_ix->ix_dpb;
+	uint64_t unit = ic_unit(ic), sfb, efb, reached, stop, resv;
+	unsigned i;
+	int error, fill, pends, was = ic->ic_pr.ps_n != 0;
+
+	sfb = off / unit * dpb;
+	efb = roundup_u((end + BSIZE - 1) >> BSHIFT, dpb);
+	error = map_pends(fo, sfb, efb, &pends);
+	if (error != 0)
+		return error;
+	if (pends) {
+		/*
+		 * Reserved before anything changes, as if the whole range
+		 * became one more pending range.
+		 */
+		error = prs_grow(&ic->ic_pr, 1);
+		if (error != 0)
+			return error;
+		resv = resv_for(ic, pend_blocks(ic) + (efb - sfb) / dpb,
+		    (uint64_t)ic->ic_pr.ps_n + 1);
+		if (resv > ic->ic_resv) {
+			error = vibefs_alloc_resv_add(fo->fo_ix->ix_alloc,
+			    resv - ic->ic_resv);
+			if (error != 0)
+				return error;
+			ic->ic_resv = resv;
+		}
+	}
+	fill = fo_fill_holes(fo, sfb, efb, &reached);
+	stop = reached << BSHIFT;
+	if (stop > end)
+		stop = end;
+	if (stop <= off) {
+		error = fill != 0 ? fill : EIO;
+		goto out;
+	}
+	if (pends) {
+		error = map_collect(fo, sfb, reached < efb ? reached : efb,
+		    &add);
+		if (error == 0)
+			error = prs_grow(&ic->ic_pr, add.ps_n);
+		if (error != 0)
+			goto out;
+	}
+	touch_mc(ic);
+	error = fo_commit(fo);
+	if (error != 0)
+		goto out;
+	/* Nothing from here on fails: the caller is told of all of it. */
+	for (i = 0; i < add.ps_n; i++)
+		prs_add(&ic->ic_pr, add.ps_v[i].pr_start, add.ps_v[i].pr_end);
+	if (stop > vibefs_ic_size(ic))
+		ic->ic_msize = stop;
+	*mapped = (size_t)(stop - off);
+out:
+	vibefs_prs_free(&add);
+	fo->fo_put |= pend_update(ic, was);
+	return error;
+}
+
+int
+vibefs_ic_map(struct vibefs_ic *ic, uint64_t off, size_t len, size_t *mapped,
+    int *inlined)
+{
+	struct fop fo;
+	int error;
+
+	*mapped = 0;
+	*inlined = 0;
+	error = file_check(ic, 1);
+	if (error != 0 || len == 0)
+		return error;
+	if (off > (uint64_t)INT64_MAX || len > (uint64_t)INT64_MAX - off)
+		return EFBIG;
+	vibefs_rwlock_wrlock(&ic->ic_io);
+	error = fo_open(&fo, ic);
+	if (error != 0) {
+		vibefs_rwlock_unlock(&ic->ic_io);
+		return error;
+	}
+	vibefs_mutex_lock(&ic->ic_lock);
+	if (ic->ic_di.i_format == VIBEFS_IFMT_INLINE) {
+		if (off + len <= INLINE_MAX) {
+			/* The data is in the inode: it goes by vibefs_ic_write. */
+			*inlined = 1;
+			*mapped = len;
+			goto out;
+		}
+		error = fo_inline_to_extents(&fo);
+		if (error == 0)
+			error = fo_commit(&fo);
+		if (error != 0)
+			goto out;
+	}
+	error = ic_map_locked(&fo, off, off + len, mapped);
+out:
+	vibefs_mutex_unlock(&ic->ic_lock);
+	fo_close(&fo);
+	vibefs_rwlock_unlock(&ic->ic_io);
+	if (fo.fo_put)
+		vibefs_ic_unref(ic);
+	return error;
+}
+
+int
+vibefs_ic_bmap(struct vibefs_ic *ic, uint64_t fb, vibefs_baddr_t *addr,
+    uint32_t *n, uint32_t *flags)
+{
+	struct fop fo;
+	struct ext e, nx;
+	int error, rc;
+
+	error = fo_open(&fo, ic);
+	if (error != 0)
+		return error;
+	vibefs_mutex_lock(&ic->ic_lock);
+	if (ic->ic_di.i_format == VIBEFS_IFMT_INLINE) {
+		error = EINVAL;
+		goto out;
+	}
+	error = em_find(&fo, fb, &e);
+	if (error == 0) {
+		*addr = e.addr + (fb - e.off);
+		*n = (uint32_t)(e.off + e.len - fb);
+		*flags = e.flags;
+	} else if (error == ENOENT) {
+		rc = em_next(&fo, fb, &nx);
+		if (rc != 0 && rc != ENOENT) {
+			error = rc;
+			goto out;
+		}
+		*addr = 0;
+		*n = rc == 0 && nx.off - fb < UINT32_MAX ?
+		    (uint32_t)(nx.off - fb) : UINT32_MAX;
+		*flags = 0;
+	}
+out:
+	vibefs_mutex_unlock(&ic->ic_lock);
+	fo_close(&fo);
+	return error;
+}
+
+/*
+ * The pending blocks of [sfb, efb) have their data on the disk: the
+ * unwritten ones become written, and the size on the disk goes up to
+ * target. ic_lock held.
+ */
+static int
+ic_convert(struct fop *fo, uint64_t sfb, uint64_t efb, uint64_t target)
+{
+	struct vibefs_ic *ic = fo->fo_ic;
+	const struct vibefs_prange *r;
+	uint64_t fb = sfb, stop, size;
+	struct ext e;
+	uint32_t n;
+	int error;
+
+	while (fb < efb && (r = prs_find(&ic->ic_pr, fb, efb)) != NULL) {
+		if (fb < r->pr_start)
+			fb = r->pr_start;
+		error = em_find(fo, fb, &e);
+		if (error == ENOENT) {
+			/* A hole that a failed punch left: nothing to do. */
+			fb++;
+			continue;
+		}
+		if (error != 0)
+			return error;
+		stop = e.off + e.len;
+		if (stop > r->pr_end)
+			stop = r->pr_end;
+		if (stop > efb)
+			stop = efb;
+		n = (uint32_t)(stop - fb);
+		if (e.flags & VIBEFS_EXT_UNWRITTEN) {
+			error = em_mark_written(fo, &e, fb, n);
+			if (error != 0)
+				return error;
+		}
+		/* A written extent is never past the size that is stored. */
+		size = stop << BSHIFT < target ? stop << BSHIFT : target;
+		if (size > vibefs_le64_get(&ic->ic_di.i_size))
+			vibefs_le64_set(&ic->ic_di.i_size, size);
+		error = fo_commit(fo);
+		if (error != 0)
+			return error;
+		fb = stop;
+	}
+	if (target > vibefs_le64_get(&ic->ic_di.i_size))
+		vibefs_le64_set(&ic->ic_di.i_size, target);
+	return fo_commit(fo);
+}
+
+/* Takes [off, off + len) out of the pending state: concluded or given up. */
+static int
+ic_settle(struct vibefs_ic *ic, uint64_t off, uint64_t len, int written,
+    uint64_t oldsize)
+{
+	struct fop fo;
+	uint64_t unit, end, sfb, efb, size, dsize;
+	int error, was;
+
+	error = file_check(ic, 1);
+	if (error != 0)
+		return error;
+	unit = ic_unit(ic);
+	if (len == 0 || off % unit != 0 || off > (uint64_t)INT64_MAX ||
+	    len > (uint64_t)INT64_MAX - off)
+		return EINVAL;
+	end = off + len;
+	error = fo_open(&fo, ic);
+	if (error != 0)
+		return error;
+	vibefs_mutex_lock(&ic->ic_lock);
+	size = vibefs_ic_size(ic);
+	/* A block in part is data that was not written: up to the end only. */
+	if (written && end % unit != 0 && end < size) {
+		error = EINVAL;
+		goto out;
+	}
+	was = ic->ic_pr.ps_n != 0;
+	if (!was)
+		goto out;
+	error = prs_grow(&ic->ic_pr, 1);
+	if (error != 0)
+		goto out;	/* nothing changed: the caller tries again */
+	sfb = off >> BSHIFT;
+	efb = roundup_u(end, (uint32_t)unit) >> BSHIFT;
+	if (written && prs_find(&ic->ic_pr, sfb, efb) != NULL) {
+		error = ic_convert(&fo, sfb, efb, end < size ? end : size);
+		/* A change half made is not to be tried again. */
+		if (error != 0)
+			error = EIO;
+	}
+	dsize = vibefs_le64_get(&ic->ic_di.i_size);
+	if (oldsize < ic->ic_msize && end >= ic->ic_msize)
+		ic->ic_msize = oldsize > dsize ? oldsize : dsize;
+	prs_del(&ic->ic_pr, sfb, efb);
+	fo.fo_put |= pend_update(ic, was);
+out:
+	vibefs_mutex_unlock(&ic->ic_lock);
+	fo_close(&fo);
+	if (fo.fo_put)
+		(void)vibefs_ic_put(ic);
+	return error;
+}
+
+int
+vibefs_ic_conclude(struct vibefs_ic *ic, uint64_t off, uint64_t len,
+    int ioerror)
+{
+	return ic_settle(ic, off, len, ioerror == 0, UINT64_MAX);
+}
+
+int
+vibefs_ic_unmap(struct vibefs_ic *ic, uint64_t off, uint64_t len,
+    uint64_t oldsize)
+{
+	return ic_settle(ic, off, len, 0, oldsize);
 }
 
 /*

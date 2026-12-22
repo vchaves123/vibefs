@@ -42,6 +42,17 @@
 #define IC_LOADING	0x1		/* being read from the cache */
 #define IC_DYING	0x2		/* being deleted; no new references */
 
+/* 4 KiB blocks of a file, [pr_start, pr_end). */
+struct vibefs_prange {
+	uint64_t pr_start, pr_end;
+};
+
+/* Ranges sorted, apart from each other. */
+struct vibefs_prset {
+	struct vibefs_prange *ps_v;
+	unsigned	ps_n, ps_cap;
+};
+
 struct vibefs_ic {
 	struct vibefs_ictx *ic_ix;
 	vibefs_ino_t	ic_num;
@@ -56,6 +67,10 @@ struct vibefs_ic {
 	int		ic_orphan;	/* has a DELETE record */
 	int		ic_trec;	/* may keep a stale TRUNCATE record */
 	struct vibefs_inode ic_di;
+	/* Data mapped and not concluded (vibefs_file.c); ic_lock. */
+	struct vibefs_prset ic_pr;
+	uint64_t	ic_msize;	/* 0, or a size ahead of i_size */
+	uint64_t	ic_resv;	/* blocks reserved for the tree */
 };
 
 struct vibefs_ictx {
@@ -68,6 +83,7 @@ struct vibefs_ictx {
 	struct vibefs_ic *ix_tab[IC_BUCKETS];
 	unsigned	ix_count;
 	unsigned	ix_ndirty;
+	unsigned	ix_npending;	/* inodes with data pending */
 	vibefs_mutex_t	ix_orphan_lock;
 	vibefs_ino_t	ix_orphan_ino;
 	vibefs_mutex_t	ix_sv_lock;		/* the subvolume table (vibefs_subvol.c) */
@@ -90,6 +106,18 @@ struct vibefs_ictx {
 	unsigned	ix_fail_pre;
 	unsigned	ix_fail_store;
 };
+
+/* The size as the system calls see it; ic_lock held. */
+static inline uint64_t
+vibefs_ic_size(const struct vibefs_ic *ic)
+{
+	uint64_t size = vibefs_le64_get(&ic->ic_di.i_size);
+
+	return ic->ic_msize > size ? ic->ic_msize : size;
+}
+
+void	vibefs_prs_free(struct vibefs_prset *s);
+void	vibefs_ic_unref(struct vibefs_ic *ic);
 
 /* Writes ic_di to the cache; ic_lock held. */
 int	vibefs_ic_store(struct vibefs_ic *ic);

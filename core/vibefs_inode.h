@@ -292,6 +292,31 @@ int	vibefs_ic_truncate_modify(struct vibefs_ic *ic, uint64_t size,
  */
 #define VIBEFS_FALLOC_KEEP_SIZE	0x1
 #define VIBEFS_FALLOC_PUNCH_HOLE	0x2
+/*
+ * Writing through a cache (vibefs_file.c). map gets [off, off + len) ready
+ * to be written: holes become unwritten blocks and the size in memory goes
+ * to the end of it; *mapped may be short (no space). With *inlined set
+ * nothing was done: the data goes by vibefs_ic_write, in the same call of
+ * the caller. The caller then writes whole data blocks, zeros where it has
+ * nothing, at the addresses bmap gives, and concludes them when they are on
+ * the disk (ioerror: they are not). off is at a data block; the range ends
+ * at one, or at or past the end of the file. Two writes of one unwritten
+ * data block are serialised by the caller until its conclude. unmap gives
+ * up what was mapped and will not be written: oldsize is the size the file
+ * had before that map, which it goes back to if the range was its end. Truncate and punch drop what
+ * they take: no I/O may be under way there, and a block they cut in part
+ * must have been concluded (EBUSY).
+ */
+int	vibefs_ic_map(struct vibefs_ic *ic, uint64_t off, size_t len,
+	    size_t *mapped, int *inlined);
+int	vibefs_ic_bmap(struct vibefs_ic *ic, uint64_t fb, vibefs_baddr_t *addr,
+	    uint32_t *n, uint32_t *flags);
+int	vibefs_ic_conclude(struct vibefs_ic *ic, uint64_t off, uint64_t len,
+	    int ioerror);
+int	vibefs_ic_unmap(struct vibefs_ic *ic, uint64_t off, uint64_t len,
+	    uint64_t oldsize);
+unsigned vibefs_ictx_pending(struct vibefs_ictx *ix);
+
 int	vibefs_ic_fallocate(struct vibefs_ic *ic, uint64_t off, uint64_t len,
 	    int flags);
 

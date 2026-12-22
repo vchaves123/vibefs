@@ -89,6 +89,7 @@ struct vibefs_alloc_stats {
 	uint64_t	as_free_blocks;	/* in active regions */
 	uint64_t	as_free_inodes;	/* in existing inode groups */
 	uint64_t	as_reserve;	/* blocks that file data cannot take */
+	uint64_t	as_resv;	/* of them, promised to pending data */
 	uint64_t	as_pending;	/* freed blocks waiting for a sync */
 	uint64_t	as_released;	/* blocks freed by syncs, in all */
 	uint64_t	as_lost;	/* blocks that could not be freed (leaked) */
@@ -118,6 +119,8 @@ int	vibefs_alloc_blocks(struct vibefs_alloc *a, vibefs_baddr_t goal,
  * that add names or inodes: false when only the reserve is left.
  */
 int	vibefs_alloc_room(struct vibefs_alloc *a);
+int	vibefs_alloc_resv_add(struct vibefs_alloc *a, uint64_t n);
+void	vibefs_alloc_resv_sub(struct vibefs_alloc *a, uint64_t n);
 int	vibefs_alloc_wants_commit(struct vibefs_alloc *a);
 /*
  * The free blocks of each region 0..nreg-1, counting what waits for the

@@ -68,6 +68,7 @@ struct vibefs_vfs {
 	/* vv_lock: a leaf; protects what follows. */
 	vibefs_mutex_t	vv_lock;
 	int		vv_failed;	/* errno that made it read-only */
+	int		vv_dataerr;	/* EIO once data was lost */
 	unsigned	vv_nopen;
 	unsigned	vv_busy;	/* puts in progress; see release() */
 	/* The gate of a remount (see gate_enter): operations inside, switch. */
@@ -435,7 +436,7 @@ int
 vibefs_vfs_unmount(struct vibefs_vfs *v, int force)
 {
 	unsigned nopen, busy, nodes;
-	int error, switching;
+	int error, switching, dataerr;
 
 	/*
 	 * The nodes are counted first: a put that left none has raised
@@ -460,7 +461,10 @@ vibefs_vfs_unmount(struct vibefs_vfs *v, int force)
 	/* A remount in progress, or an operation inside the gate, is use. */
 	if (switching || (!force && (nopen != 0 || busy != 0 || nodes != 0)))
 		return EBUSY;
+	dataerr = v->vv_dataerr;
 	error = vibefs_unmount(v->vv_mnt);
+	if (error == 0)
+		error = dataerr;
 	vibefs_cond_destroy(&v->vv_gate_cv);
 	vibefs_mutex_destroy(&v->vv_lock);
 	vibefs_os_free(v, sizeof(*v));
@@ -483,7 +487,13 @@ vibefs_vfs_remount(struct vibefs_vfs *v, int rdonly, int flags, char *msg,
 		vibefs_cond_wait(&v->vv_gate_cv, &v->vv_lock);
 	vibefs_mutex_unlock(&v->vv_lock);
 
-	error = vibefs_mount_remount(v->vv_mnt, rdonly, flags, msg, msglen);
+	/* The operations are out: none can start a map now. */
+	if (rdonly && vibefs_ictx_pending(v->vv_ix) != 0) {
+		snprintf(msg, msglen, "data is still being written");
+		error = EBUSY;
+	} else
+		error = vibefs_mount_remount(v->vv_mnt, rdonly, flags, msg,
+		    msglen);
 	/* A switch that left the mount failed (labels lost): say so here too. */
 	e = vibefs_mount_failed(v->vv_mnt);
 	vibefs_mutex_lock(&v->vv_lock);
@@ -1565,8 +1575,11 @@ vibefs_vfs_close(struct vibefs_vfs *v, struct vibefs_vfile *f)
 {
 	struct vibefs_ic *ic = f->vf_ic;
 
+	int error;
+
 	vibefs_os_free(f, sizeof(*f));
-	return release(v, ic, 1);
+	error = release(v, ic, 1);
+	return error != 0 ? error : vibefs_vfs_data_error(v);
 }
 
 struct vibefs_ic *
@@ -1669,6 +1682,108 @@ op_write(struct vibefs_vfs *v, const struct vibefs_cred *cr,
 	return done(v, error, 1);
 }
 
+/*
+ * Writing through a cache: see vibefs_inode.h.
+ */
+static int
+op_map(struct vibefs_vfs *v, const struct vibefs_cred *cr,
+    struct vibefs_ic *ic, uint64_t off, size_t len, size_t *mapped,
+    int *inlined)
+{
+	struct vibefs_iattr a;
+	int error;
+
+	*mapped = 0;
+	*inlined = 0;
+	error = check_writable(v);
+	if (error != 0)
+		return error;
+	vibefs_ic_getattr(ic, &a);
+	if (a.ia_flags & IMMUTABLE)
+		return EPERM;
+	if ((a.ia_flags & APPENDONLY) && off < a.ia_size)
+		return EPERM;
+	error = vibefs_ic_map(ic, off, len, mapped, inlined);
+	if (*mapped > 0 && !*inlined && !cr->vc_super &&
+	    (a.ia_mode & (S_ISUID_BIT | S_ISGID_BIT)) &&
+	    type_of(&a) != VIBEFS_S_IFDIR) {
+		int e = vibefs_ic_modify(ic, kill_priv_decide, NULL);
+
+		if (error == 0)
+			error = e;
+	}
+	return done(v, error, 1);
+}
+
+int
+vibefs_vfs_map(struct vibefs_vfs *v, const struct vibefs_cred *cr,
+    struct vibefs_ic *ic, uint64_t off, size_t len, size_t *mapped,
+    int *inlined)
+{
+	int error, tries;
+
+	for (tries = 0; ; tries++) {
+		gate_enter_w(v);
+		error = op_map(v, cr, ic, off, len, mapped, inlined);
+		gate_leave(v);
+		/* Freed blocks may only wait for a sync: once. */
+		if (error != ENOSPC || tries != 0 || vibefs_vfs_sync(v) != 0)
+			return error;
+	}
+}
+
+static void
+data_failed(struct vibefs_vfs *v)
+{
+	vibefs_mutex_lock(&v->vv_lock);
+	v->vv_dataerr = EIO;
+	vibefs_mutex_unlock(&v->vv_lock);
+	vibefs_vfs_fail(v, EIO);
+}
+
+int
+vibefs_vfs_data_error(struct vibefs_vfs *v)
+{
+	int error;
+
+	vibefs_mutex_lock(&v->vv_lock);
+	error = v->vv_dataerr;
+	vibefs_mutex_unlock(&v->vv_lock);
+	return error;
+}
+
+int
+vibefs_vfs_conclude(struct vibefs_vfs *v, struct vibefs_ic *ic, uint64_t off,
+    uint64_t len, int ioerror)
+{
+	int error;
+
+	/*
+	 * The data is lost: that is remembered before anything can wait. A
+	 * failed mount still settles what it has pending.
+	 */
+	if (ioerror != 0)
+		data_failed(v);
+	gate_enter_w(v);
+	error = vibefs_ic_conclude(ic, off, len, ioerror);
+	gate_leave(v);
+	if (error != 0 && error != ENOMEM && error != EINVAL)
+		data_failed(v);
+	return vibefs_vfs_errno(error);
+}
+
+int
+vibefs_vfs_unmap(struct vibefs_vfs *v, struct vibefs_ic *ic, uint64_t off,
+    uint64_t len, uint64_t oldsize)
+{
+	int error;
+
+	gate_enter_w(v);
+	error = vibefs_ic_unmap(ic, off, len, oldsize);
+	gate_leave(v);
+	return vibefs_vfs_errno(error);
+}
+
 int
 vibefs_vfs_write(struct vibefs_vfs *v, const struct vibefs_cred *cr,
     struct vibefs_vfile *f, int64_t off, const void *buf, size_t len,
@@ -1759,10 +1874,11 @@ op_sync(struct vibefs_vfs *v)
 {
 	int error;
 
-	if (vibefs_mount_rdonly(v->vv_mnt))
-		return 0;
-	error = vibefs_mount_sync(v->vv_mnt);
-	return done(v, error, 1);
+	error = 0;
+	if (!vibefs_mount_rdonly(v->vv_mnt))
+		error = done(v, vibefs_mount_sync(v->vv_mnt), 1);
+	/* Data that was lost is told, read-only or not. */
+	return error != 0 ? error : vibefs_vfs_data_error(v);
 }
 
 int

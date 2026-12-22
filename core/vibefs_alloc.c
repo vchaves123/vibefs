@@ -131,6 +131,7 @@ struct vibefs_alloc {
 	 */
 	int		a_reserve_on;
 	uint64_t	a_reserve;
+	uint64_t	a_resv;		/* promised to pending data; a_pend_lock */
 };
 
 /* Region r, NULL if there is no such region. */
@@ -1353,14 +1354,53 @@ data_room(struct vibefs_alloc *a, uint64_t need)
 	return sum > a->a_reserve ? sum - a->a_reserve : 0;
 }
 
+static uint64_t
+resv_get(struct vibefs_alloc *a)
+{
+	uint64_t n;
+
+	vibefs_mutex_lock(&a->a_pend_lock);
+	n = a->a_resv;
+	vibefs_mutex_unlock(&a->a_pend_lock);
+	return n;
+}
+
+/*
+ * Promises n more blocks to what will be allocated later: file data leaves
+ * them alone. Metadata may still take them, out of the reserve's cushion.
+ */
+int
+vibefs_alloc_resv_add(struct vibefs_alloc *a, uint64_t n)
+{
+	uint64_t need;
+
+	/* Promised first, then looked: two cannot get the same blocks. */
+	vibefs_mutex_lock(&a->a_pend_lock);
+	a->a_resv += n;
+	need = a->a_resv;
+	vibefs_mutex_unlock(&a->a_pend_lock);
+	if (data_room(a, need) >= need)
+		return 0;
+	vibefs_alloc_resv_sub(a, n);
+	return ENOSPC;
+}
+
+void
+vibefs_alloc_resv_sub(struct vibefs_alloc *a, uint64_t n)
+{
+	vibefs_mutex_lock(&a->a_pend_lock);
+	a->a_resv -= n < a->a_resv ? n : a->a_resv;
+	vibefs_mutex_unlock(&a->a_pend_lock);
+}
+
 int
 vibefs_alloc_room(struct vibefs_alloc *a)
 {
-	uint64_t pending;
+	uint64_t pending, resv = resv_get(a);
 
-	if (a->a_reserve_on == 0)
+	if (a->a_reserve_on == 0 && resv == 0)
 		return 1;
-	if (data_room(a, 1) > 0)
+	if (data_room(a, resv + 1) > resv)
 		return 1;
 	/* Freed blocks waiting for a sync count: the next sync gives them. */
 	vibefs_mutex_lock(&a->a_pend_lock);
@@ -1377,11 +1417,11 @@ vibefs_alloc_room(struct vibefs_alloc *a)
 int
 vibefs_alloc_wants_commit(struct vibefs_alloc *a)
 {
-	uint64_t pending;
+	uint64_t pending, resv = resv_get(a);
 
-	if (a->a_reserve_on == 0)
+	if (a->a_reserve_on == 0 && resv == 0)
 		return 0;
-	if (data_room(a, 256) >= 256)
+	if (data_room(a, resv + 256) >= resv + 256)
 		return 0;
 	vibefs_mutex_lock(&a->a_pend_lock);
 	pending = a->a_pending;
@@ -1400,7 +1440,7 @@ vibefs_alloc_blocks(struct vibefs_alloc *a, vibefs_baddr_t goal,
 	size_t tsize = (nreg + 7) / 8;
 	uint32_t r = NONE, start, n, w;
 	int error = ENOSPC, round, hard = 0;
-	uint64_t pending, room;
+	uint64_t pending, room, resv;
 
 	if (min == 0 || min > want || want > a->a_fs->fs_full ||
 	    (kind != VIBEFS_ALLOC_META && kind != VIBEFS_ALLOC_DATA) ||
@@ -1423,9 +1463,12 @@ vibefs_alloc_blocks(struct vibefs_alloc *a, vibefs_baddr_t goal,
 				memset(tried, 0, tsize);
 		}
 		w = want;
-		if (kind == VIBEFS_ALLOC_DATA && a->a_reserve_on != 0) {
-			/* File data leaves the reserve alone. */
-			room = data_room(a, want);
+		resv = kind == VIBEFS_ALLOC_DATA ? resv_get(a) : 0;
+		if (kind == VIBEFS_ALLOC_DATA &&
+		    (a->a_reserve_on != 0 || resv != 0)) {
+			/* File data leaves the reserve and the promises alone. */
+			room = data_room(a, resv + want);
+			room = room > resv ? room - resv : 0;
 			if (room < want)
 				w = (uint32_t)(room / a->a_dpb * a->a_dpb);
 			if (w < min) {
@@ -2306,7 +2349,8 @@ vibefs_alloc_get_stats(struct vibefs_alloc *a, struct vibefs_alloc_stats *s)
 		vibefs_mutex_unlock(&g->r_lock);
 	}
 	vibefs_mutex_lock(&a->a_pend_lock);
-	s->as_reserve = a->a_reserve;
+	s->as_reserve = a->a_reserve + a->a_resv;
+	s->as_resv = a->a_resv;
 	s->as_pending = a->a_pending;
 	s->as_released = a->a_released;
 	s->as_lost = a->a_lost;

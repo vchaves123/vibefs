@@ -2849,6 +2849,11 @@ vibefs_mount_remove(struct vibefs_mount *m, const struct vibefs_remove_args *a,
 		error = EBUSY;
 		goto out;
 	}
+	if (vibefs_ictx_pending(m->mnt_ictx) != 0) {
+		setmsg(msg, msglen, "data is still being written");
+		error = EBUSY;
+		goto out;
+	}
 	if (vibefs_mount_failed(m) != 0) {
 		error = EROFS;
 		setmsg(msg, msglen, "the file system is read-only after a "
@@ -3009,6 +3014,11 @@ vibefs_mount_remove(struct vibefs_mount *m, const struct vibefs_remove_args *a,
 
 		rmv_freeze(m);
 		frozen = 1;
+		if (vibefs_ictx_pending(m->mnt_ictx) != 0) {
+			setmsg(msg, msglen, "data is still being written");
+			error = EBUSY;
+			goto thaw;
+		}
 		error = vibefs_mount_sync(m);
 		if (error == 0)
 			error = vibefs_fs_flush(fs);

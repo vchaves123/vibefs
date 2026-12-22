@@ -494,6 +494,16 @@ int	vibefs_vfs_read(struct vibefs_vfs *v, struct vibefs_vfile *f,
  * not pass to vibefs_vfs_read: updated as that read would have done.
  */
 int	vibefs_vfs_read_touch(struct vibefs_vfs *v, struct vibefs_vfile *f);
+/* Writing through a cache: see vibefs_ic_map in vibefs_inode.h. */
+int	vibefs_vfs_map(struct vibefs_vfs *v, const struct vibefs_cred *cr,
+	    struct vibefs_ic *ic, uint64_t off, size_t len, size_t *mapped,
+	    int *inlined);
+int	vibefs_vfs_conclude(struct vibefs_vfs *v, struct vibefs_ic *ic,
+	    uint64_t off, uint64_t len, int ioerror);
+int	vibefs_vfs_unmap(struct vibefs_vfs *v, struct vibefs_ic *ic,
+	    uint64_t off, uint64_t len, uint64_t oldsize);
+/* EIO once data was lost: fsync, sync, close and unmount say so too. */
+int	vibefs_vfs_data_error(struct vibefs_vfs *v);
 int	vibefs_vfs_write(struct vibefs_vfs *v, const struct vibefs_cred *cr,
 	    struct vibefs_vfile *f, int64_t off, const void *buf, size_t len,
 	    unsigned ioflags, size_t *done);

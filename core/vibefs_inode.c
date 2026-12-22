@@ -86,6 +86,7 @@ ic_free(struct vibefs_ic *ic)
 {
 	vibefs_mutex_destroy(&ic->ic_lock);
 	vibefs_rwlock_destroy(&ic->ic_io);
+	vibefs_prs_free(&ic->ic_pr);
 	vibefs_os_free(ic, sizeof(*ic));
 }
 
@@ -113,6 +114,17 @@ vibefs_ictx_destroy(struct vibefs_ictx *ix)
 	vibefs_cond_destroy(&ix->ix_cv);
 	vibefs_mutex_destroy(&ix->ix_lock);
 	vibefs_os_free(ix, sizeof(*ix));
+}
+
+unsigned
+vibefs_ictx_pending(struct vibefs_ictx *ix)
+{
+	unsigned n;
+
+	vibefs_mutex_lock(&ix->ix_lock);
+	n = ix->ix_npending;
+	vibefs_mutex_unlock(&ix->ix_lock);
+	return n;
 }
 
 unsigned
@@ -367,6 +379,24 @@ vibefs_ic_ref(struct vibefs_ic *ic)
 
 	vibefs_mutex_lock(&ix->ix_lock);
 	ic->ic_refs++;
+	vibefs_mutex_unlock(&ix->ix_lock);
+}
+
+/*
+ * Drops a reference that cannot be the last: the caller holds another. What
+ * becomes of the inode is for its put to decide.
+ */
+void
+vibefs_ic_unref(struct vibefs_ic *ic)
+{
+	struct vibefs_ictx *ix = ic->ic_ix;
+
+	vibefs_mutex_lock(&ix->ix_lock);
+	if (ic->ic_refs > 1)
+		ic->ic_refs--;
+	else
+		vibefs_os_log(VIBEFS_LOG_ERR, "inode %#llx: more puts than "
+		    "gets", (unsigned long long)ic->ic_num);
 	vibefs_mutex_unlock(&ix->ix_lock);
 }
 
@@ -678,7 +708,7 @@ vibefs_ic_getattr_locked(struct vibefs_ic *ic, struct vibefs_iattr *a)
 	a->ia_uid = vibefs_le32_get(&di->i_uid);
 	a->ia_gid = vibefs_le32_get(&di->i_gid);
 	a->ia_nlink = vibefs_le32_get(&di->i_nlink);
-	a->ia_size = vibefs_le64_get(&di->i_size);
+	a->ia_size = vibefs_ic_size(ic);
 	a->ia_blocks = vibefs_le64_get(&di->i_blocks);
 	time_get(&di->i_atime, &a->ia_atime);
 	time_get(&di->i_mtime, &a->ia_mtime);

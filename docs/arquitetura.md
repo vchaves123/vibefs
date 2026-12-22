@@ -844,6 +844,15 @@ Uma gravação de dado que falha, ou um "concluir" que falha por qualquer motivo
 - **Arquivos inline** continuam como hoje: o dado está no inode e vai pelo journal. A passagem de inline para extents grava o bloco antes de mudar o inode.
 - **Leitura antecipada** não faz parte deste desenho.
 
+**Como está o núcleo (passo 1, feito)**
+
+- As operações são `vibefs_vfs_map`, `vibefs_ic_bmap`, `vibefs_vfs_conclude` e `vibefs_vfs_unmap` (`vibefs_inode.h`, `vibefs_vfs.h`).
+- "Concluir" vale por pedido de E/S, não por "mapear": cada inode guarda os trechos pendentes, que são os blocos não escritos ou que passam do tamanho em disco. Concluir um trecho que não está pendente não faz nada. Quando o conjunto esvazia, os dois tamanhos voltam a ser um.
+- A reserva de metadados é um contador da montagem, com folga sobre o pior caso; o `statfs` a conta como espaço reservado. Ela é prometida antes de qualquer mudança. O dado não toma o que está prometido; os metadados podem, por cima da reserva de remoção.
+- `unmap` desfaz um "mapear" que não vai ser gravado, e recebe o tamanho que o arquivo tinha antes.
+- Truncar e furar buraco descartam os trechos pendentes que levam. Um bloco cortado ao meio precisa ter sido concluído antes (`EBUSY`). O `write` antigo sobre um bloco pendente também dá `EBUSY`.
+- Com dado pendente, remover disco e remontar só para leitura respondem `EBUSY`. Os ganchos de R3 ainda não existem: a sobrescrita de bloco já escrito não fica pendente, e só eles a cobrem (passo 3).
+
 **Pontos em aberto**
 
 - Depois de uma queda, podem sobrar extents "não escritos" além do tamanho em disco: não vazam dado, mas ocupam espaço até o arquivo ser truncado ou apagado. Registrar o inode na lista de órfãos como "truncar" resolveria.
