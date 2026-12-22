@@ -167,6 +167,7 @@ ok cc -O1 -Wall -Wextra -o "$T.fsx" "$D/fsx_vibefs.c"
 ok cc -O1 -Wall -o "$T.hlp" "$D/rump_helper.c"
 ok cc -O1 -Wall -o "$T.cch" "$D/cache_helper.c"
 ok cc -O1 -Wall -Wextra -o "$T.ffl" "$D/fsync_fail.c"
+ok cc -O1 -Wall -Wextra -o "$T.mm" "$D/mmap_vibefs.c" -lpthread
 ok "$B/newfs_vibefs" -n kmodtest -M -c 160m "$IMG"
 dmesg >"$T.dmesg0"
 
@@ -672,6 +673,22 @@ ok sh -c "echo again > $MNT/again"
 out again cat "$MNT/again"
 ok umount "$MNT"
 vnd_detach_all
+
+# Mappings against the write-behind, with data blocks of a page and larger.
+for b in 4k 64k; do
+	ok "$B/newfs_vibefs" -n kmodmm -M -b $b -c 128m "$T.mmimg"
+	dev=$(vnd_attach "$T.mmimg") || fail "vnd"
+	ok "$MV" "$dev" "$MNT"
+	ok "$T.mm" write "$MNT"
+	ok umount "$MNT"
+	ok "$MV" "$dev" "$MNT"
+	ok "$T.mm" check "$MNT"
+	ok umount "$MNT"
+	vnd_detach_all
+	ok "$B/vibefsdebug" "$T.mmimg" check
+	rm -f "$T.mmimg"
+done
+echo "  mappings passed"
 
 # The disk goes away under a mount: no fsync may succeed after that.
 ok "$B/newfs_vibefs" -n gone -M -c 64m "$T.gone"

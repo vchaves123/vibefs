@@ -116,6 +116,12 @@ vibefs_ictx_destroy(struct vibefs_ictx *ix)
 	vibefs_os_free(ix, sizeof(*ix));
 }
 
+uint32_t
+vibefs_ictx_data_unit(const struct vibefs_ictx *ix)
+{
+	return ix->ix_dpb * VIBEFS_META_SIZE;
+}
+
 unsigned
 vibefs_ictx_pending(struct vibefs_ictx *ix)
 {

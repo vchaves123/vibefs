@@ -502,6 +502,8 @@ int	vibefs_vfs_conclude(struct vibefs_vfs *v, struct vibefs_ic *ic,
 	    uint64_t off, uint64_t len, int ioerror);
 int	vibefs_vfs_unmap(struct vibefs_vfs *v, struct vibefs_ic *ic,
 	    uint64_t off, uint64_t len, uint64_t oldsize);
+/* Bytes of a data block, the unit of allocation and conversion. */
+uint32_t vibefs_vfs_data_unit(struct vibefs_vfs *v);
 /* vibefs_ic_remap and vibefs_ic_forget (vibefs_inode.h). */
 int	vibefs_vfs_remap(struct vibefs_vfs *v, struct vibefs_ic *ic,
 	    uint64_t off, size_t len, size_t *mapped, int *inlined);

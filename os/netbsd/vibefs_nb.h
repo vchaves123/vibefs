@@ -98,6 +98,7 @@ struct vibefs_nbmount {
 	struct vibefs_nbmount *nm_next;
 	uint32_t	nm_fsid[2];
 	unsigned	nm_refs;
+	struct vibefs_wb *nm_wb;	/* write-behind: vibefs_wb.c */
 };
 
 #define VFSTOVIBEFS(mp)	((struct vibefs_nbmount *)(mp)->mnt_data)
@@ -160,6 +161,21 @@ extern volatile unsigned vibefs_nb_nnodes;
 /* vibefs_vnops.c */
 int	vibefs_nb_getvnode(struct mount *, vibefs_ino_t, int, struct vnode **);
 int	vibefs_nb_fromic(struct mount *, struct vibefs_ic *, struct vnode **);
+
+int	vibefs_nb_corewrite(struct vnode *, struct vibefs_cred *, off_t,
+	    const void *, size_t, unsigned, size_t *);
+/* Writes every dirty page of the mount and waits; 0 or the data error. */
+int	vibefs_nb_flush_all(struct vibefs_nbmount *);
+
+/* vibefs_wb.c: see there. */
+int	vibefs_wb_create(struct vibefs_nbmount *);
+void	vibefs_wb_destroy(struct vibefs_nbmount *);
+int	vibefs_wb_gop_write(struct vnode *, struct vm_page **, int, int);
+void	vibefs_wb_wait(struct vnode *);	/* no page under writeback */
+void	vibefs_wb_running_wait(struct vibefs_wb *);
+bool	vibefs_wb_stopped(struct vibefs_wb *);
+void	vibefs_wb_mod_enter(struct vibefs_wb *);
+void	vibefs_wb_mod_exit(struct vibefs_wb *);
 
 /*
  * vibefs_os_nb.c: the devices. vibefs_nbdev_open makes a device of the

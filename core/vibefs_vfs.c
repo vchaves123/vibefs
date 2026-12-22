@@ -514,6 +514,12 @@ vibefs_vfs_drop(struct vibefs_vfs *v)
 	vibefs_os_free(v, sizeof(*v));
 }
 
+uint32_t
+vibefs_vfs_data_unit(struct vibefs_vfs *v)
+{
+	return vibefs_ictx_data_unit(v->vv_ix);
+}
+
 struct vibefs_mount *
 vibefs_vfs_mount_of(struct vibefs_vfs *v)
 {

@@ -389,6 +389,30 @@ vibefs_sync_selector(void *cl, struct vnode *vp)
 	return vp->v_type == VREG && vp->v_uobj.uo_npages != 0;
 }
 
+int
+vibefs_nb_flush_all(struct vibefs_nbmount *nm)
+{
+	struct vnode_iterator *marker;
+	struct vnode *vp;
+	int error, allerror = 0;
+
+	/* No vnode lock: who holds one may be waiting for this. */
+	vfs_vnode_iterator_init(nm->nm_mp, &marker);
+	while ((vp = vfs_vnode_iterator_next(marker, vibefs_sync_selector,
+	    NULL)) != NULL) {
+		rw_enter(vp->v_uobj.vmobjlock, RW_WRITER);
+		error = VOP_PUTPAGES(vp, 0, 0,
+		    PGO_ALLPAGES | PGO_CLEANIT | PGO_SYNCIO);
+		vibefs_wb_wait(vp);
+		if (error != 0)
+			allerror = error;
+		vrele(vp);
+	}
+	vfs_vnode_iterator_destroy(marker);
+	error = vibefs_vfs_data_error(nm->nm_vfs);
+	return error != 0 ? error : allerror;
+}
+
 static int
 vibefs_sync(struct mount *mp, int waitfor, kauth_cred_t cred)
 {
@@ -401,7 +425,8 @@ vibefs_sync(struct mount *mp, int waitfor, kauth_cred_t cred)
 	 * Frozen: the disks have all there was, and a vnode may be locked by
 	 * one who waits for the thaw.
 	 */
-	if (vibefs_mount_frozen(vibefs_vfs_mount_of(nm->nm_vfs)))
+	if (vibefs_mount_frozen(vibefs_vfs_mount_of(nm->nm_vfs)) ||
+	    vibefs_wb_stopped(nm->nm_wb))
 		return 0;
 	vfs_vnode_iterator_init(mp, &marker);
 	while ((vp = vfs_vnode_iterator_next(marker, vibefs_sync_selector,
@@ -528,8 +553,16 @@ vibefs_nb_update(struct mount *mp)
 		if (error == 0 && atomic_load_acquire(&nm->nm_wopen) != 0)
 			error = EBUSY;
 		if (error == 0)
+			error = vibefs_nb_flush_all(nm);
+		if (error == 0) {
+			struct vibefs_mount *m =
+			    vibefs_vfs_mount_of(nm->nm_vfs);
+
+			vibefs_mount_data_stop(m);
 			error = vibefs_vfs_remount(nm->nm_vfs, 1, 0, msg,
 			    sizeof(msg));
+			vibefs_mount_data_resume(m);
+		}
 		atomic_store_release(&nm->nm_remounting, 0);
 	} else if (mp->mnt_iflag & IMNT_WANTRDWR) {
 		if (nm->nm_degraded)
@@ -656,6 +689,10 @@ vibefs_nb_mount(struct mount *mp, const char *path, void *data, size_t *data_len
 		goto failcore;
 	nm->nm_rootino = vibefs_vfs_ino(root);
 	(void)vibefs_vfs_put(nm->nm_vfs, root);
+	nm->nm_mp = mp;
+	error = vibefs_wb_create(nm);
+	if (error != 0)
+		goto failcore;
 
 	mp->mnt_data = nm;
 	mp->mnt_flag |= MNT_LOCAL;
@@ -677,6 +714,7 @@ vibefs_nb_mount(struct mount *mp, const char *path, void *data, size_t *data_len
 
 failcore:
 	(void)vibefs_vfs_unmount(nm->nm_vfs, 1);
+	vibefs_wb_destroy(nm);
 fail:
 	vibefs_nbmount_free(nm);
 	kmem_free(paths, (size_t)args->va_ndevs * MAXPATHLEN);
@@ -724,6 +762,7 @@ vibefs_nb_unmount(struct mount *mp, int mntflags)
 	if (error != 0)
 		printf("vibefs: unmount: %s: the file system was not left "
 		    "clean (error %d)\n", mp->mnt_stat.f_mntonname, error);
+	vibefs_wb_destroy(nm);
 	vibefs_nbmount_free(nm);
 	mp->mnt_data = NULL;
 	atomic_dec_uint(&vibefs_nb_nmounts);

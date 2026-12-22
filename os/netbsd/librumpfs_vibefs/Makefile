@@ -19,7 +19,8 @@ RUMPTOP?=	${NETBSDSRCDIR}/sys/rump
 
 LIB=		rumpfs_vibefs
 
-SRCS=		vibefs_vfsops.c vibefs_vnops.c vibefs_os_nb.c ${VIBEFS_CORE_SRCS} \
+SRCS=		vibefs_vfsops.c vibefs_vnops.c vibefs_os_nb.c vibefs_wb.c \
+		${VIBEFS_CORE_SRCS} \
 		vibefs_ctl.c
 
 # The shims of <stdint.h>, <stddef.h> and <stdarg.h> come first: the core

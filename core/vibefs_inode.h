@@ -320,6 +320,7 @@ int	vibefs_ic_conclude(struct vibefs_ic *ic, uint64_t off, uint64_t len,
  * (deleted, or its node reclaimed): the size goes back to the one on disk
  * and the blocks stay unwritten.
  */
+uint32_t vibefs_ictx_data_unit(const struct vibefs_ictx *ix);	/* bytes */
 int	vibefs_ic_remap(struct vibefs_ic *ic, uint64_t off, size_t len,
 	    size_t *mapped, int *inlined);
 void	vibefs_ic_forget(struct vibefs_ic *ic);
