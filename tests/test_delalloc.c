@@ -212,6 +212,35 @@ map(struct vibefs_ic *ic, uint64_t off, size_t len, int want)
 	return mapped;
 }
 
+static void
+written(void *arg, int error)
+{
+	CHECK(error == 0);
+	(*(unsigned *)arg)++;
+}
+
+/* A run written without waiting, block by block if it must be. */
+static void
+write_run(struct vibefs_fs *fs, vibefs_baddr_t addr, uint32_t n,
+    const uint8_t *p)
+{
+	unsigned done = 0, asked = 0;
+	uint32_t i;
+	int error;
+
+	error = vibefs_fs_write_async(fs, addr, n, p, written, &done);
+	if (error == 0)
+		asked = 1;
+	else {
+		CHECK(error == EAGAIN);
+		for (i = 0; i < n; i++, asked++)
+			CHECK(vibefs_fs_write_async(fs, addr + i, 1,
+			    p + (size_t)i * BS, written, &done) == 0);
+	}
+	if (!ti_hold)
+		CHECK(done == asked);
+}
+
 /*
  * Writes whole data blocks at [off, off + len) of what was mapped, as the
  * operating system would from its pages: off at a data block, zeros after
@@ -224,7 +253,7 @@ put(struct vibefs_ic *ic, uint64_t off, const void *buf, size_t len)
 	size_t all = (len + unit - 1) / unit * unit, done;
 	uint8_t *p = calloc(1, all);
 	vibefs_baddr_t addr;
-	uint32_t n, flags, take, i;
+	uint32_t n, flags, take;
 
 	memcpy(p, buf, len);
 	CHECK(off % unit == 0);
@@ -237,9 +266,7 @@ put(struct vibefs_ic *ic, uint64_t off, const void *buf, size_t len)
 		take = (uint32_t)((all - done) / BS);
 		if (take > n)
 			take = n;
-		for (i = 0; i < take; i++)
-			CHECK(vibefs_fs_write(fs, addr + i,
-			    p + done + (size_t)i * BS) == 0);
+		write_run(fs, addr, take, p + done);
 	}
 	free(p);
 }
@@ -547,6 +574,57 @@ test_split_under_write(void)
 	end();
 }
 
+/* Writes that end later, the last first: concluded as each one ends. */
+static unsigned async_n;
+
+static void
+async_done(void *arg, int error)
+{
+	CHECK(error == 0);
+	*(uint64_t *)arg |= 1ull << 63;
+	async_n++;
+}
+
+static void
+test_async(void)
+{
+	struct vibefs_ic *ic;
+	struct vibefs_fs *fs;
+	uint8_t *p = malloc(8 * BS);
+	uint64_t off[8];
+	vibefs_baddr_t addr;
+	uint32_t n, flags;
+	int i;
+
+	begin("async", 300);
+	fs = vibefs_vfs_mount_of(V)->mnt_fs;
+	ic = mkfile("a");
+	fill(p, 8 * BS, 0, 13);
+	CHECK(map(ic, 0, 8 * BS, 0) == 8 * BS);
+	ti_hold = 1;
+	for (i = 0; i < 8; i++) {
+		off[i] = (uint64_t)i * BS;
+		CHECK(vibefs_ic_bmap(ic, (uint64_t)i, &addr, &n, &flags) == 0);
+		CHECK(vibefs_fs_write_async(fs, addr, 1, p + i * BS,
+		    async_done, &off[i]) == 0);
+	}
+	CHECK(async_n == 0 && ti_nheld == 8);
+	/* Not on the disk yet: still unwritten. */
+	CHECK(has(ic, 0, 8 * BS, 0));
+	ti_hold = 0;
+	ti_complete();
+	CHECK(async_n == 8);
+	for (i = 7; i >= 0; i--) {
+		CHECK(off[i] >> 63);
+		CHECK(conclude(ic, off[i] & ~(1ull << 63), BS) == 0);
+	}
+	CHECK(vibefs_ictx_pending(ic->ic_ix) == 0);
+	CHECK(has(ic, 0, 8 * BS, 13));
+	CHECK(vibefs_vfs_put(V, ic) == 0);
+	free(p);
+	end();
+}
+
 /* An inline file is left to vibefs_ic_write until it outgrows the inode. */
 static void
 test_inline(void)
@@ -700,6 +778,7 @@ main(void)
 	test_crash_sync();
 	test_cut();
 	test_split_under_write();
+	test_async();
 	test_inline();
 	test_full();
 	test_error();

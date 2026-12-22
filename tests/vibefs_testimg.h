@@ -282,8 +282,50 @@ w_discard(struct vibefs_dev *dev, uint64_t off, uint64_t len)
 	return vibefs_dev_discard(w->w_inner, off, len);
 }
 
+/*
+ * Writes that do not wait: while ti_hold is set they are queued, and
+ * ti_complete() does them, the last one first, as a disk may.
+ */
+#define TI_HELD_MAX	64
+
+struct ti_held {
+	struct vibefs_dev *h_dev;
+	uint64_t	h_off;
+	const void	*h_buf;
+	size_t		h_len;
+	vibefs_io_done_t h_done;
+	void		*h_arg;
+};
+
+static int ti_hold;
+static unsigned ti_nheld;
+static struct ti_held ti_held[TI_HELD_MAX];
+
+static inline void
+w_write_async(struct vibefs_dev *dev, uint64_t off, const void *buf,
+    size_t len, vibefs_io_done_t done, void *arg)
+{
+	if (ti_hold && ti_nheld < TI_HELD_MAX) {
+		struct ti_held h = { dev, off, buf, len, done, arg };
+
+		ti_held[ti_nheld++] = h;
+	} else
+		done(arg, w_write(dev, off, buf, len));
+}
+
+static inline void
+ti_complete(void)
+{
+	while (ti_nheld > 0) {
+		struct ti_held *h = &ti_held[--ti_nheld];
+
+		h->h_done(h->h_arg,
+		    w_write(h->h_dev, h->h_off, h->h_buf, h->h_len));
+	}
+}
+
 static const struct vibefs_dev_ops w_ops = { w_read, w_write, w_flush,
-    w_close, w_refresh, w_discard };
+    w_close, w_refresh, w_discard, w_write_async };
 
 /* Opens path behind a wrapper; NULL if it cannot. */
 static inline struct wdev *

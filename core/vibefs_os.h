@@ -138,6 +138,12 @@ void	vibefs_os_log(int level, const char *fmt, ...) VIBEFS_PRINTFLIKE(2, 3);
  */
 struct vibefs_dev;
 
+/*
+ * The end of a request that did not wait. It may run in a context that
+ * cannot sleep: it only records and wakes.
+ */
+typedef void (*vibefs_io_done_t)(void *arg, int error);
+
 struct vibefs_dev_ops {
 	int	(*d_read)(struct vibefs_dev *dev, uint64_t off, void *buf,
 		    size_t len);
@@ -156,6 +162,15 @@ struct vibefs_dev_ops {
 	 */
 	int	(*d_discard)(struct vibefs_dev *dev, uint64_t off,
 		    uint64_t len);
+	/*
+	 * A write that does not wait: done(arg, error) is called once, when
+	 * it is over, maybe before this returns. buf stays until then. A
+	 * flush covers what was done before it. Optional: NULL writes and
+	 * waits.
+	 */
+	void	(*d_write_async)(struct vibefs_dev *dev, uint64_t off,
+		    const void *buf, size_t len, vibefs_io_done_t done,
+		    void *arg);
 };
 
 struct vibefs_dev {
@@ -192,6 +207,18 @@ vibefs_dev_write(struct vibefs_dev *dev, uint64_t off, const void *buf,
 	if (!vibefs_dev_range_ok(dev, off, len))
 		return EINVAL;
 	return dev->dv_ops->d_write(dev, off, buf, len);
+}
+
+static inline void
+vibefs_dev_write_async(struct vibefs_dev *dev, uint64_t off, const void *buf,
+    size_t len, vibefs_io_done_t done, void *arg)
+{
+	if (!vibefs_dev_range_ok(dev, off, len))
+		done(arg, EINVAL);
+	else if (dev->dv_ops->d_write_async == NULL)
+		done(arg, dev->dv_ops->d_write(dev, off, buf, len));
+	else
+		dev->dv_ops->d_write_async(dev, off, buf, len, done, arg);
 }
 
 static inline int

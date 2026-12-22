@@ -356,6 +356,25 @@ vibefs_fs_write_run(struct vibefs_fs *fs, vibefs_baddr_t addr, uint32_t n,
 }
 
 int
+vibefs_fs_write_async(struct vibefs_fs *fs, vibefs_baddr_t addr, uint32_t n,
+    const void *buf, vibefs_io_done_t done, void *arg)
+{
+	struct vibefs_dev *dev;
+	uint64_t off;
+	int error;
+
+	if (n == 1)
+		error = locate(fs, addr, &dev, &off);
+	else
+		error = run_one_request(fs, addr, n, &dev, &off);
+	if (error != 0)
+		return error;
+	vibefs_dev_write_async(dev, off, buf, (size_t)n * VIBEFS_META_SIZE,
+	    done, arg);
+	return 0;
+}
+
+int
 vibefs_fs_read(struct vibefs_fs *fs, vibefs_baddr_t addr, void *buf)
 {
 	int error, handled;

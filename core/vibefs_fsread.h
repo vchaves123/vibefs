@@ -142,6 +142,14 @@ int	vibefs_fs_read_run(struct vibefs_fs *fs, vibefs_baddr_t addr, uint32_t n,
 	    void *buf);
 int	vibefs_fs_write_run(struct vibefs_fs *fs, vibefs_baddr_t addr,
 	    uint32_t n, const void *buf);
+/*
+ * A run of file data written without waiting (vibefs_dev_write_async).
+ * EAGAIN, and done is not called, if the run is not one piece of one disk:
+ * the caller then asks block by block. The region of the run must not move
+ * while the write is under way.
+ */
+int	vibefs_fs_write_async(struct vibefs_fs *fs, vibefs_baddr_t addr,
+	    uint32_t n, const void *buf, vibefs_io_done_t done, void *arg);
 int	vibefs_fs_flush(struct vibefs_fs *fs);
 /* TRIM; EAGAIN: ask block by block; EOPNOTSUPP: the disk has none. */
 int	vibefs_fs_discard(struct vibefs_fs *fs, vibefs_baddr_t addr, uint32_t n);
