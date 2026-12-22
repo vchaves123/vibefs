@@ -241,6 +241,11 @@ n=$((n + 1)); [ "$(cnt kmem)" -gt 0 ] || fail "a mount holds no memory"
 # unchanged, and after it is read-write again nothing was lost.
 ok sh -c "echo still > $MNT/r"
 out still cat "$MNT/r"
+# A link is made with 0777 less the umask, as on FFS.
+ok sh -c "umask 027 && ln -s r /ln27 && umask 022 && ln -s r /ln22"
+out lrwxr-x--- stat -f %Sp "/ln27"
+out lrwxr-xr-x stat -f %Sp "/ln22"
+ok rm "/ln27" "/ln22"
 ok "$MV" -o update,ro "$dev" "$MNT"
 out still cat "$MNT/r"
 bad sh -c "echo x >> $MNT/r"

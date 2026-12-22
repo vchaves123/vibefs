@@ -733,9 +733,9 @@ vibefs_symlink(void *v)
 		return ENAMETOOLONG;
 	vibefs_nb_cred(cnp->cn_cred, &nc);
 	vibefs_names_enter(dvp);
-	error = vibefs_vfs_symlink(NVFS(dvp), &nc.nc_cred, VTOVN(dvp)->vn_ic,
-	    cnp->cn_nameptr, cnp->cn_namelen, ap->a_target,
-	    strlen(ap->a_target), &ic);
+	error = vibefs_vfs_symlink_mode(NVFS(dvp), &nc.nc_cred,
+	    VTOVN(dvp)->vn_ic, cnp->cn_nameptr, cnp->cn_namelen, ap->a_target,
+	    strlen(ap->a_target), ap->a_vap->va_mode & ACCESSPERMS, &ic);
 	if (error != 0)
 	{
 		vibefs_names_exit(dvp);

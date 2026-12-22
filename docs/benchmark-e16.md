@@ -160,7 +160,8 @@ iguais, menos o modo dos links simbólicos.
   funções diferentes. O programa do teste, rodado nos dois (com e sem WAPBL,
   `noatime`): num arquivo recém-criado, o FFS devolve a hora atual no `atime`
   logo depois de `utimes`; o Vibe FS devolve o valor gravado, como o POSIX pede.
-- **Modo de link simbólico (a corrigir).** O FFS cria os links com
-  `rwxr-xr-x` (`0777` menos a `umask`) e o Vibe FS com `rwxrwxrwx`: o núcleo
-  grava `0777` fixo e o módulo do NetBSD ignora o modo que recebe. Atinge os
-  1 445 links dos pacotes. No Linux, `0777` é o comportamento normal.
+- **Modo de link simbólico (corrigido depois desta rodada).** O FFS cria os
+  links com `rwxr-xr-x` (`0777` menos a `umask`) e o Vibe FS criava com
+  `rwxrwxrwx`, nos 1 445 links dos pacotes: o núcleo gravava `0777` fixo e o
+  módulo do NetBSD ignorava o modo recebido. Agora o módulo passa o modo
+  (`vibefs_vfs_symlink_mode`); o FUSE continua com `0777`, o normal no Linux.

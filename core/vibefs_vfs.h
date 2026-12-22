@@ -378,6 +378,14 @@ int	vibefs_vfs_symlink(struct vibefs_vfs *v, const struct vibefs_cred *cr,
 	    struct vibefs_ic *dir, const char *name, size_t namelen,
 	    const char *target, size_t targetlen, struct vibefs_ic **np);
 /*
+ * The same with the permission bits of the link (only 0777 is kept). The BSDs
+ * make a link with 0777 less the umask; Linux always with 0777.
+ */
+int	vibefs_vfs_symlink_mode(struct vibefs_vfs *v, const struct vibefs_cred *cr,
+	    struct vibefs_ic *dir, const char *name, size_t namelen,
+	    const char *target, size_t targetlen, uint16_t mode,
+	    struct vibefs_ic **np);
+/*
  * Reads the target of a link, up to bufsize bytes, no NUL; *lenp is how
  * many were copied. EINVAL if the node is not a link.
  */

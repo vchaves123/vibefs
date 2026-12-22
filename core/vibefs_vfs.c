@@ -967,7 +967,7 @@ make_ng(struct vibefs_vfs *v, const struct vibefs_cred *cr,
 	c.cr_uid = cr->vc_uid;
 	c.cr_gid = ((v->vv_flags & VIBEFS_VFS_BSDGROUPS) ||
 	    (da.ia_mode & S_ISGID_BIT)) ? da.ia_gid : cr->vc_gid;
-	perms = type == VIBEFS_S_IFLNK ? 0777 : mode & VIBEFS_S_PERMS;
+	perms = mode & (type == VIBEFS_S_IFLNK ? 0777 : VIBEFS_S_PERMS);
 	if (type == VIBEFS_S_IFDIR && (da.ia_mode & S_ISGID_BIT))
 		perms |= S_ISGID_BIT;
 	else if (!cr->vc_super && !in_group(cr, c.cr_gid))
@@ -1046,12 +1046,22 @@ vibefs_vfs_mknod(struct vibefs_vfs *v, const struct vibefs_cred *cr,
 }
 
 int
+vibefs_vfs_symlink_mode(struct vibefs_vfs *v, const struct vibefs_cred *cr,
+    struct vibefs_ic *dir, const char *name, size_t namelen,
+    const char *target, size_t targetlen, uint16_t mode,
+    struct vibefs_ic **np)
+{
+	return make(v, cr, dir, name, namelen, VIBEFS_S_IFLNK, mode, 0, 0,
+	    target, targetlen, np);
+}
+
+int
 vibefs_vfs_symlink(struct vibefs_vfs *v, const struct vibefs_cred *cr,
     struct vibefs_ic *dir, const char *name, size_t namelen,
     const char *target, size_t targetlen, struct vibefs_ic **np)
 {
-	return make(v, cr, dir, name, namelen, VIBEFS_S_IFLNK, 0777, 0, 0,
-	    target, targetlen, np);
+	return vibefs_vfs_symlink_mode(v, cr, dir, name, namelen, target,
+	    targetlen, 0777, np);
 }
 
 static int

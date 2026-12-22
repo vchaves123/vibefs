@@ -506,6 +506,13 @@ test_basic(void)
 	    memcmp(buf, "tar", 3) == 0);
 	CHECK(vibefs_vfs_readlink(V, n, buf, sizeof(buf), &len) == EINVAL);
 	P(l);
+	/* A link made with a mode (the BSDs apply the umask): only 0777. */
+	l = NULL;
+	CHECK(vibefs_vfs_symlink_mode(V, &ALICE, root, "lm", 2, "target", 6,
+	    07750, &l) == 0 && l != NULL);
+	CHECK(At(l).va_mode == (VIBEFS_S_IFLNK | 0750));
+	P(l);
+	CHECK(vibefs_vfs_unlink(V, &ALICE, root, "lm", 2) == 0);
 	/* Devices, FIFO, socket. */
 	CHECK(vibefs_vfs_mknod(V, &ROOT, root, "c", 1, VIBEFS_S_IFCHR, 0600,
 	    7, 9, &p) == 0);
