@@ -42,6 +42,7 @@
 
 #include "vibefs_btree.h"
 #include "vibefs_crit.h"
+#include "vibefs_imap.h"
 #include "vibefs_format.h"
 #include "vibefs_os.h"
 
@@ -95,14 +96,45 @@ struct vibefs_fs {
 	uint32_t	fs_nregions;
 	struct vibefs_rmap_entry *fs_rmap;	/* fs_nregions entries */
 	struct vibefs_crit fs_crit;		/* second copy of region 0 (R31) */
+	/*
+	 * The inode map, and where the two copies of each of its blocks
+	 * are. fs_imap_lock guards both; it is a leaf, held only while an
+	 * address is looked up or an entry is changed. Changes to the map
+	 * are serialized by the allocator.
+	 */
+	vibefs_rwlock_t	fs_imap_lock;
+	struct vibefs_imap fs_imap;
+	struct vibefs_imap_loc *fs_imap_loc;	/* fs_imap_max entries */
+	uint32_t	fs_imap_max;		/* entries of the map index */
+	uint32_t	fs_imap_lost;		/* map blocks bad in both copies */
 	/* Tests only: replaces the SipHash of directory names (NULL: SipHash). */
 	uint64_t	(*fs_dirhash_test)(const uint8_t *name, size_t len);
 	/* Tests only: the highest collision sequence of an entry (0: 65535). */
 	uint32_t	fs_dirseq_max_test;
 };
 
+/* One block of the inode map. */
+struct vibefs_imap_loc {
+	vibefs_baddr_t	il_a, il_b;		/* its two copies */
+	uint64_t	il_version;		/* 0 = both copies bad */
+};
+
 /*
- * Opens the file system on the given devices, in any order. Returns 0;
+ * The block of inode ino. ENOENT: no inode has that number; EIO: the
+ * block of the map that would say is bad in both copies.
+ */
+int	vibefs_fs_ino_addr(struct vibefs_fs *fs, vibefs_ino_t ino,
+	    vibefs_baddr_t *addr);
+/*
+ * (Re)reads the inode map: vibefs_fs_open does, and the mount again after
+ * the journal is replayed. A map block with both copies bad only raises
+ * fs_imap_lost; EBADMSG is for a damaged index.
+ */
+int	vibefs_fs_imap_load(struct vibefs_fs *fs, char *msg, size_t msglen);
+
+/*
+ * Opens the file system on the given devices
+, in any order. Returns 0;
  * ENOENT if a device has no valid label; EINVAL if the devices are not
  * one file system (another fs_uuid, a device twice, an unknown disk);
  * ENXIO if a disk is missing; EBADMSG if a structure needed to open is

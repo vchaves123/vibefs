@@ -51,6 +51,7 @@ struct cbuf {
 	struct cbuf	*b_lprev, *b_lnext;	/* LRU, newest first */
 	struct cbuf	*b_dprev, *b_dnext;	/* dirty, oldest first */
 	vibefs_baddr_t	b_addr;
+	vibefs_ino_t	b_first;	/* inode blocks: number of slot 0 */
 	uint8_t		b_kind;
 	uint8_t		b_dirty;	/* header blocks: 1; inodes: slots */
 	uint8_t		b_bad;		/* inode slots that failed checks */
@@ -257,19 +258,15 @@ static int
 verify(struct vibefs_cache *c, struct cbuf *b, uint32_t magic)
 {
 	struct vibefs_fs *fs = c->c_fs;
-	uint32_t r = vibefs_baddr_region(b->b_addr);
-	uint32_t blk = vibefs_baddr_block(b->b_addr);
 	unsigned s;
 
 	if (b->b_kind == KIND_HDR)
 		return vibefs_hdr_check(b->b_u.raw, fs->fs_seed, magic,
 		    b->b_addr, &fs->fs_meta) == VIBEFS_CHK_OK ? 0 : EBADMSG;
-	if (blk > VIBEFS_INO_BLOCK_MAX)
-		return EINVAL;
 	b->b_bad = 0;
 	for (s = 0; s < NSLOTS; s++)
 		if (vibefs_inode_check(&b->b_u.ino[s], fs->fs_seed,
-		    vibefs_ino(r, blk, s)) != VIBEFS_CHK_OK)
+		    b->b_first + s) != VIBEFS_CHK_OK)
 			b->b_bad |= (uint8_t)(1u << s);
 	return 0;
 }
@@ -282,7 +279,7 @@ verify(struct vibefs_cache *c, struct cbuf *b, uint32_t magic)
  */
 static int
 get(struct vibefs_cache *c, vibefs_baddr_t addr, int kind, uint32_t magic,
-    int load, struct cbuf **bp)
+    vibefs_ino_t first, int load, struct cbuf **bp)
 {
 	struct cbuf *b, *nb;
 	int error;
@@ -373,6 +370,7 @@ get(struct vibefs_cache *c, vibefs_baddr_t addr, int kind, uint32_t magic,
 	memset(b, 0, sizeof(*b));
 	b->b_addr = addr;
 	b->b_kind = (uint8_t)kind;
+	b->b_first = first;
 	b->b_hnext = c->c_hash[hslot(c, addr)];
 	c->c_hash[hslot(c, addr)] = b;
 	lru_push(c, b);
@@ -482,7 +480,7 @@ vibefs_cache_read(struct vibefs_cache *c, vibefs_baddr_t addr,
 	int error;
 
 	vibefs_mutex_lock(&c->c_lock);
-	error = get(c, addr, KIND_HDR, magic, 1, &b);
+	error = get(c, addr, KIND_HDR, magic, 0, 1, &b);
 	if (error == 0) {
 		if (vibefs_le32_get(&((const struct vibefs_hdr *)(const void *)
 		    b->b_u.raw)->h_magic) != magic)
@@ -506,7 +504,7 @@ vibefs_cache_write(struct vibefs_cache *c, vibefs_baddr_t addr,
 	if (c->c_rdonly)
 		return EROFS;
 	vibefs_mutex_lock(&c->c_lock);
-	error = get(c, addr, KIND_HDR, 0, 0, &b);
+	error = get(c, addr, KIND_HDR, 0, 0, 0, &b);
 	if (error == 0) {
 		/*
 		 * The version never goes back: the copy may have been read
@@ -524,10 +522,26 @@ vibefs_cache_write(struct vibefs_cache *c, vibefs_baddr_t addr,
 	return error;
 }
 
-static vibefs_baddr_t
-ino_block(vibefs_ino_t ino)
+/* The block of inode ino, from the inode map. EINVAL: no such inode. */
+static int
+ino_block(struct vibefs_cache *c, vibefs_ino_t ino, vibefs_baddr_t *addr)
 {
-	return vibefs_baddr(vibefs_ino_region(ino), vibefs_ino_block(ino));
+	int error = vibefs_fs_ino_addr(c->c_fs, ino, addr);
+
+	return error == ENOENT ? EINVAL : error;
+}
+
+/* The buffer of the block of ino, loaded. */
+static int
+get_inode(struct vibefs_cache *c, vibefs_ino_t ino, vibefs_baddr_t addr,
+    struct cbuf **bp)
+{
+	int error;
+
+	error = get(c, addr, KIND_INODES, 0, VIBEFS_INO_FIRST(ino), 1, bp);
+	if (error == 0 && (*bp)->b_first != VIBEFS_INO_FIRST(ino))
+		error = EINVAL;
+	return error;
 }
 
 int
@@ -535,11 +549,15 @@ vibefs_cache_read_inode(struct vibefs_cache *c, vibefs_ino_t ino,
     struct vibefs_inode *out)
 {
 	struct cbuf *b;
-	unsigned s = vibefs_ino_slot(ino);
+	vibefs_baddr_t addr;
+	unsigned s = VIBEFS_INO_SLOT(ino);
 	int error;
 
+	error = ino_block(c, ino, &addr);
+	if (error != 0)
+		return error;
 	vibefs_mutex_lock(&c->c_lock);
-	error = get(c, ino_block(ino), KIND_INODES, 0, 1, &b);
+	error = get_inode(c, ino, addr, &b);
 	if (error == 0) {
 		if (b->b_bad & (1u << s))
 			error = EBADMSG;
@@ -555,7 +573,8 @@ vibefs_cache_write_inode(struct vibefs_cache *c, vibefs_ino_t ino,
     const struct vibefs_inode *in)
 {
 	struct cbuf *b;
-	unsigned s = vibefs_ino_slot(ino);
+	unsigned s = VIBEFS_INO_SLOT(ino);
+	vibefs_baddr_t addr;
 	uint64_t v;
 	int error;
 
@@ -563,8 +582,11 @@ vibefs_cache_write_inode(struct vibefs_cache *c, vibefs_ino_t ino,
 		return EROFS;
 	if (vibefs_le64_get(&in->i_ino) != ino)
 		return EINVAL;
+	error = ino_block(c, ino, &addr);
+	if (error != 0)
+		return error;
 	vibefs_mutex_lock(&c->c_lock);
-	error = get(c, ino_block(ino), KIND_INODES, 0, 1, &b);
+	error = get_inode(c, ino, addr, &b);
 	if (error == 0) {
 		/* As for blocks: the version never goes back. */
 		v = (b->b_bad & (1u << s)) ? 0 :
@@ -584,18 +606,21 @@ vibefs_cache_new_inodes(struct vibefs_cache *c, vibefs_baddr_t addr,
     const struct vibefs_inode *in)
 {
 	struct cbuf *b;
+	vibefs_ino_t first = vibefs_le64_get(&in[0].i_ino);
 	unsigned s;
 	int error;
 
 	if (c->c_rdonly)
 		return EROFS;
 	for (s = 0; s < NSLOTS; s++)
-		if (vibefs_le64_get(&in[s].i_ino) != vibefs_ino(
-		    vibefs_baddr_region(addr), vibefs_baddr_block(addr), s))
+		if (VIBEFS_INO_SLOT(first) != 0 ||
+		    vibefs_le64_get(&in[s].i_ino) != first + s)
 			return EINVAL;
 	vibefs_mutex_lock(&c->c_lock);
-	error = get(c, addr, KIND_INODES, 0, 0, &b);
+	error = get(c, addr, KIND_INODES, 0, first, 0, &b);
 	if (error == 0) {
+		/* The block may have held another chunk before. */
+		b->b_first = first;
 		memcpy(b->b_u.ino, in, sizeof(b->b_u.ino));
 		b->b_bad = 0;
 		dirty_add(c, b, (uint8_t)((1u << NSLOTS) - 1));

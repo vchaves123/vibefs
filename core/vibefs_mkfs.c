@@ -31,31 +31,18 @@
 #include "vibefs_label.h"
 #include "vibefs_meta.h"
 #include "vibefs_mkfs.h"
+#include "vibefs_imap.h"
 #include "vibefs_region.h"
 #include "vibefs_uuid.h"
 
 #define DIV_UP(a, b)	(((a) + (b) - 1) / (b))
 
-/* System inodes: slots of the inode group of region 0. */
-enum {
-	SLOT_RMAP,
-	SLOT_FSUM,
-	SLOT_DEVS,
-	SLOT_SUBVOLS,
-	SLOT_ORPHANS,
-	SLOT_LOGS,
-	SLOT_NODES,
-	SLOT_HB,
-	SLOT_ROOT,
-	SLOT_JOURNAL,		/* only with a journal */
-	SLOT_MAX
-};
-
 /* Blocks of region 0 after its bitmap, in this order (A.16). */
 struct r0_layout {
 	uint32_t	start;		/* first block after the bitmap */
-	uint32_t	ig;		/* inode group, 8 blocks */
-	uint32_t	igleaf;		/* inode group tree, one leaf */
+	uint32_t	ig;		/* chunk 0 of the inode file, 8 blocks */
+	uint32_t	imap;		/* block 0 of the inode map, copy A */
+	uint32_t	idx, nidx;	/* the index of the map */
 	uint32_t	rmap, nrmap;
 	uint32_t	fsum, nfsum;
 	uint32_t	devs, ndevs;
@@ -66,7 +53,7 @@ struct r0_layout {
 	uint32_t	end;		/* first block after all of them */
 	uint32_t	jrnl, njrnl;	/* the journal, after end; 0 blocks = none */
 	uint32_t	jend;		/* first block after the journal */
-	unsigned	nused;		/* system inode slots in use */
+	unsigned	nused;		/* system inodes in use, from 2 on */
 };
 
 void
@@ -211,13 +198,6 @@ region_size(const struct vibefs_mkfs_disk *md, uint64_t k, uint32_t full)
 	return k < md->md_nfull ? full : md->md_last_blocks;
 }
 
-static vibefs_ino_t
-slot_ino(const struct r0_layout *l, unsigned slot)
-{
-	return vibefs_ino(0, l->ig + slot / VIBEFS_INODES_PER_BLOCK,
-	    slot % VIBEFS_INODES_PER_BLOCK);
-}
-
 static void
 r0_plan(struct r0_layout *l, uint32_t start, uint32_t nregions,
     unsigned ndevs, uint32_t hb_slots, uint32_t njrnl)
@@ -227,7 +207,10 @@ r0_plan(struct r0_layout *l, uint32_t start, uint32_t nregions,
 	l->start = start;
 	l->ig = b;
 	b += VIBEFS_INODE_GROUP_BLOCKS;
-	l->igleaf = b++;
+	l->imap = b++;
+	l->idx = b;
+	l->nidx = VIBEFS_IMAP_IDX_BLOCKS;
+	b += l->nidx;
 	l->rmap = b;
 	l->nrmap = DIV_UP(nregions, (uint32_t)VIBEFS_RMAP_PER_BLOCK);
 	b += l->nrmap;
@@ -247,7 +230,8 @@ r0_plan(struct r0_layout *l, uint32_t start, uint32_t nregions,
 	l->jrnl = b;
 	l->njrnl = njrnl;
 	l->jend = b + njrnl;
-	l->nused = njrnl != 0 ? SLOT_JOURNAL + 1 : SLOT_ROOT + 1;
+	l->nused = (njrnl != 0 ? VIBEFS_SINO_JOURNAL + 1 :
+	    VIBEFS_SINO_IMAP + 1) - VIBEFS_INO_RESERVED;
 }
 
 /* Header of block i of a vector system file. */
@@ -347,18 +331,21 @@ leaf_one(struct vibefs_bt_node *n, uint32_t block,
  * are filled in by the caller; everything here is sealed by
  * r0_seal() once they are.
  */
-static void
+static int
 r0_build(uint8_t *meta, const struct r0_layout *l,
     const struct vibefs_mkfs_params *p, const vibefs_uuid_t *meta_uuid,
     const struct vibefs_member *members, unsigned ndevs,
-    const struct vibefs_mkfs_disk *md, const struct vibefs_timespec *now)
+    const struct vibefs_mkfs_disk *md, const struct vibefs_timespec *now,
+    vibefs_baddr_t imap_b)
 {
 #define BLK(b)	(meta + (size_t)((b) - l->start) * VIBEFS_META_SIZE)
 	struct vibefs_inode *inos = (struct vibefs_inode *)BLK(l->ig);
-	struct vibefs_inode *root = &inos[SLOT_ROOT];
+	struct vibefs_inode *root = &inos[VIBEFS_SINO_ROOT];
+	struct vibefs_imap map;
+	vibefs_ino_t ino;
+	int error;
 	struct vibefs_sysfile_block *sf;
 	struct vibefs_hb_slot *hb;
-	struct vibefs_igroup_rec igr;
 	struct {
 		struct vibefs_subvol_rec r;
 		char name[sizeof(VIBEFS_SUBVOL_ROOT_NAME) - 1];
@@ -366,23 +353,25 @@ r0_build(uint8_t *meta, const struct r0_layout *l,
 	unsigned d, s;
 	uint32_t i;
 
-	/* All 64 inodes of the group exist; the unused ones are free. */
+	/* All 64 inodes of the chunk exist; the unused ones are free. */
 	for (s = 0; s < VIBEFS_INODE_GROUP; s++) {
 		vibefs_le32_set(&inos[s].i_magic, VIBEFS_MAGIC_INODE);
-		vibefs_le64_set(&inos[s].i_ino, slot_ino(l, s));
+		vibefs_le64_set(&inos[s].i_ino, s);
 		vibefs_le64_set(&inos[s].i_version, 1);
 		vibefs_le64_set(&inos[s].i_gen, 1);
 	}
-	sys_inode_vector(&inos[SLOT_RMAP], l->rmap, l->nrmap, now);
-	sys_inode_vector(&inos[SLOT_FSUM], l->fsum, l->nfsum, now);
-	sys_inode_vector(&inos[SLOT_DEVS], l->devs, l->ndevs, now);
-	sys_inode_tree(&inos[SLOT_SUBVOLS], l->svleaf, now);
-	sys_inode_tree(&inos[SLOT_ORPHANS], 0, now);
-	sys_inode_vector(&inos[SLOT_LOGS], l->logs, 1, now);
-	sys_inode_vector(&inos[SLOT_NODES], l->nodes, 1, now);
-	sys_inode_vector(&inos[SLOT_HB], l->hb, l->nhb, now);
+	sys_inode_vector(&inos[VIBEFS_SINO_RMAP], l->rmap, l->nrmap, now);
+	sys_inode_vector(&inos[VIBEFS_SINO_FSUM], l->fsum, l->nfsum, now);
+	sys_inode_vector(&inos[VIBEFS_SINO_DEVS], l->devs, l->ndevs, now);
+	sys_inode_tree(&inos[VIBEFS_SINO_SUBVOLS], l->svleaf, now);
+	sys_inode_tree(&inos[VIBEFS_SINO_ORPHANS], 0, now);
+	sys_inode_vector(&inos[VIBEFS_SINO_LOGS], l->logs, 1, now);
+	sys_inode_vector(&inos[VIBEFS_SINO_NODES], l->nodes, 1, now);
+	sys_inode_vector(&inos[VIBEFS_SINO_HB], l->hb, l->nhb, now);
 	if (l->njrnl != 0)
-		sys_inode_vector(&inos[SLOT_JOURNAL], l->jrnl, l->njrnl, now);
+		sys_inode_vector(&inos[VIBEFS_SINO_JOURNAL], l->jrnl, l->njrnl,
+		    now);
+	sys_inode_vector(&inos[VIBEFS_SINO_IMAP], l->idx, l->nidx, now);
 
 	/* Root directory of subvolume 0: empty, inline, its own parent. */
 	vibefs_le16_set(&root->i_mode, VIBEFS_S_IFDIR | 0755);
@@ -390,18 +379,37 @@ r0_build(uint8_t *meta, const struct r0_layout *l,
 	vibefs_le32_set(&root->i_uid, p->mp_uid);
 	vibefs_le32_set(&root->i_gid, p->mp_gid);
 	vibefs_le32_set(&root->i_nlink, 2);
-	vibefs_le64_set(&root->i_parent, slot_ino(l, SLOT_ROOT));
+	vibefs_le64_set(&root->i_parent, VIBEFS_SINO_ROOT);
 	inode_times(root, now);
 
-	/* Inode group tree: the group, with slots 0 to SLOT_ROOT in use. */
-	vibefs_le64_set(&igr.ig_free, ~((1ull << l->nused) - 1));
-	leaf_one((struct vibefs_bt_node *)BLK(l->igleaf), l->igleaf,
-	    meta_uuid, vibefs_baddr(0, 0), VIBEFS_T_INODE_GROUPS, l->ig, &igr,
-	    sizeof(igr));
+	/* The inode map: chunk 0, with the system inodes taken. */
+	vibefs_imap_init(&map);
+	error = vibefs_imap_add_block(&map);
+	if (error == 0)
+		error = vibefs_imap_place(&map, 0, vibefs_baddr(0, l->ig));
+	for (s = 0; s < l->nused && error == 0; s++)
+		error = vibefs_imap_alloc(&map, 0, &ino);
+	if (error != 0) {
+		vibefs_imap_destroy(&map);
+		return error;
+	}
+	vibefs_imap_encode(&map, 0, (struct vibefs_imap_block *)BLK(l->imap),
+	    vibefs_baddr(0, l->imap), 1, meta_uuid);
+	vibefs_imap_destroy(&map);
+
+	/* Its index: map block 0 and no other. */
+	for (i = 0; i < l->nidx; i++)
+		sysfile_init((struct vibefs_sysfile_block *)BLK(l->idx + i),
+		    l->idx + i, i, meta_uuid, VIBEFS_SINO_IMAP,
+		    VIBEFS_T_IMAP_INDEX, sizeof(struct vibefs_imap_idx),
+		    VIBEFS_IMAP_IDX_PER_BLOCK);
+	sf = (struct vibefs_sysfile_block *)BLK(l->idx);
+	vibefs_le64_set(&sf->sf_u.imap[0].ix_a, vibefs_baddr(0, l->imap));
+	vibefs_le64_set(&sf->sf_u.imap[0].ix_b, imap_b);
 
 	/* Subvolume table: subvolume 0, "root". */
 	memset(&sv, 0, sizeof(sv));
-	vibefs_le64_set(&sv.r.sv_root, slot_ino(l, SLOT_ROOT));
+	vibefs_le64_set(&sv.r.sv_root, VIBEFS_SINO_ROOT);
 	sv.r.sv_state = VIBEFS_SUBVOL_ACTIVE;
 	sv.r.sv_kind = VIBEFS_SVKIND_SUBVOL;
 	sv.r.sv_namelen = sizeof(sv.name);
@@ -411,23 +419,23 @@ r0_build(uint8_t *meta, const struct r0_layout *l,
 	_Static_assert(sizeof(sv) == sizeof(sv.r) + sizeof(sv.name),
 	    "subvolume record without padding");
 	leaf_one((struct vibefs_bt_node *)BLK(l->svleaf), l->svleaf,
-	    meta_uuid, slot_ino(l, SLOT_SUBVOLS), VIBEFS_T_SUBVOLS,
+	    meta_uuid, VIBEFS_SINO_SUBVOLS, VIBEFS_T_SUBVOLS,
 	    VIBEFS_SUBVOL_ROOT_ID, &sv, sizeof(sv));
 
 	/* Vector system files. */
 	for (i = 0; i < l->nrmap; i++)
 		sysfile_init((struct vibefs_sysfile_block *)BLK(l->rmap + i),
-		    l->rmap + i, i, meta_uuid, slot_ino(l, SLOT_RMAP),
+		    l->rmap + i, i, meta_uuid, VIBEFS_SINO_RMAP,
 		    VIBEFS_T_REGION_MAP, sizeof(struct vibefs_rmap_entry),
 		    VIBEFS_RMAP_PER_BLOCK);
 	for (i = 0; i < l->nfsum; i++)
 		sysfile_init((struct vibefs_sysfile_block *)BLK(l->fsum + i),
-		    l->fsum + i, i, meta_uuid, slot_ino(l, SLOT_FSUM),
+		    l->fsum + i, i, meta_uuid, VIBEFS_SINO_FSUM,
 		    VIBEFS_T_FREE_SUMMARY, sizeof(struct vibefs_fsum_entry),
 		    VIBEFS_FSUM_PER_BLOCK);
 	for (i = 0; i < l->ndevs; i++)
 		sysfile_init((struct vibefs_sysfile_block *)BLK(l->devs + i),
-		    l->devs + i, i, meta_uuid, slot_ino(l, SLOT_DEVS),
+		    l->devs + i, i, meta_uuid, VIBEFS_SINO_DEVS,
 		    VIBEFS_T_DEVICES, sizeof(struct vibefs_dev_entry),
 		    VIBEFS_DEVS_PER_BLOCK);
 	for (d = 0; d < ndevs; d++) {
@@ -446,19 +454,19 @@ r0_build(uint8_t *meta, const struct r0_layout *l,
 
 	/* Log table: entry 0 for node slot 0, no log yet (all zero). */
 	sysfile_init((struct vibefs_sysfile_block *)BLK(l->logs), l->logs, 0,
-	    meta_uuid, slot_ino(l, SLOT_LOGS), VIBEFS_T_LOGS,
+	    meta_uuid, VIBEFS_SINO_LOGS, VIBEFS_T_LOGS,
 	    sizeof(struct vibefs_log_entry), VIBEFS_LOGS_PER_BLOCK);
 	if (l->njrnl != 0) {
 		struct vibefs_log_entry *le;
 
 		sf = (struct vibefs_sysfile_block *)BLK(l->logs);
 		le = &sf->sf_u.log[0];
-		vibefs_le64_set(&le->l_ino, slot_ino(l, SLOT_JOURNAL));
+		vibefs_le64_set(&le->l_ino, VIBEFS_SINO_JOURNAL);
 		vibefs_le64_set(&le->l_size, l->njrnl);
 	}
 	/* Node table: no nodes yet. */
 	sysfile_init((struct vibefs_sysfile_block *)BLK(l->nodes), l->nodes, 0,
-	    meta_uuid, slot_ino(l, SLOT_NODES), VIBEFS_T_NODES,
+	    meta_uuid, VIBEFS_SINO_NODES, VIBEFS_T_NODES,
 	    sizeof(struct vibefs_node_entry), VIBEFS_NODES_PER_BLOCK);
 
 	/* Heartbeat: one slot per block, counter 0. */
@@ -466,10 +474,11 @@ r0_build(uint8_t *meta, const struct r0_layout *l,
 		hb = (struct vibefs_hb_slot *)BLK(l->hb + i);
 		vibefs_hdr_init(&hb->hb_hdr, VIBEFS_MAGIC_HEARTBEAT,
 		    vibefs_baddr(0, l->hb + i), 1, meta_uuid,
-		    slot_ino(l, SLOT_HB), VIBEFS_T_NONE, 0);
+		    VIBEFS_SINO_HB, VIBEFS_T_NONE, 0);
 		vibefs_le16_set(&hb->hb_slot, (uint16_t)i);
 	}
 #undef BLK
+	return 0;
 }
 
 static void
@@ -546,14 +555,16 @@ sb_build(struct vibefs_sb *sb, const struct vibefs_mkfs_params *p,
 	vibefs_le64_set(&sb->sb_incompat,
 	    l->njrnl != 0 ? VIBEFS_INCOMPAT_LOG : 0);
 
-	vibefs_le64_set(&sb->sb_region_map, slot_ino(l, SLOT_RMAP));
-	vibefs_le64_set(&sb->sb_free_summary, slot_ino(l, SLOT_FSUM));
-	vibefs_le64_set(&sb->sb_devices, slot_ino(l, SLOT_DEVS));
-	vibefs_le64_set(&sb->sb_subvols, slot_ino(l, SLOT_SUBVOLS));
-	vibefs_le64_set(&sb->sb_orphans, slot_ino(l, SLOT_ORPHANS));
-	vibefs_le64_set(&sb->sb_logs, slot_ino(l, SLOT_LOGS));
-	vibefs_le64_set(&sb->sb_nodes, slot_ino(l, SLOT_NODES));
-	vibefs_le64_set(&sb->sb_heartbeat, slot_ino(l, SLOT_HB));
+	vibefs_le64_set(&sb->sb_region_map, VIBEFS_SINO_RMAP);
+	vibefs_le64_set(&sb->sb_free_summary, VIBEFS_SINO_FSUM);
+	vibefs_le64_set(&sb->sb_devices, VIBEFS_SINO_DEVS);
+	vibefs_le64_set(&sb->sb_subvols, VIBEFS_SINO_SUBVOLS);
+	vibefs_le64_set(&sb->sb_orphans, VIBEFS_SINO_ORPHANS);
+	vibefs_le64_set(&sb->sb_logs, VIBEFS_SINO_LOGS);
+	vibefs_le64_set(&sb->sb_nodes, VIBEFS_SINO_NODES);
+	vibefs_le64_set(&sb->sb_heartbeat, VIBEFS_SINO_HB);
+	vibefs_le64_set(&sb->sb_inode_chunk0, vibefs_baddr(0, l->ig));
+	vibefs_le64_set(&sb->sb_imap, VIBEFS_SINO_IMAP);
 
 	/* Second copy of the critical metadata of region 0 (R31). */
 	vibefs_le32_set(&sb->sb_crit_dev, crit_dev);
@@ -563,7 +574,7 @@ sb_build(struct vibefs_sb *sb, const struct vibefs_mkfs_params *p,
 	vibefs_le32_set(&sb->sb_state, VIBEFS_SB_CLEAN);
 	vibefs_le32_set(&sb->sb_ndisks, ndevs);
 	vibefs_le32_set(&sb->sb_nregions, nregions);
-	/* Generation 1 is taken by the inodes of the first group. */
+	/* Generation 1 is taken by the inodes of chunk 0. */
 	vibefs_le64_set(&sb->sb_inode_gen, 2);
 	vibefs_os_random(sb->sb_hash_seed, sizeof(sb->sb_hash_seed));
 	vibefs_time16_set(&sb->sb_write_time, now);
@@ -581,15 +592,21 @@ write_crit(const struct r0_layout *l, const uint8_t *meta,
 #define BLK(b)	(meta + (size_t)((b) - l->start) * VIBEFS_META_SIZE)
 	int error;
 
-	error = vibefs_dev_write(dev, off, BLK(l->ig), VIBEFS_META_SIZE);
+	error = vibefs_dev_write(dev, off, BLK(l->ig),
+	    VIBEFS_SINO_BLOCKS * VIBEFS_META_SIZE);
+	off += VIBEFS_SINO_BLOCKS * VIBEFS_META_SIZE;
 	if (error == 0)
-		error = vibefs_dev_write(dev, off + VIBEFS_META_SIZE,
+		error = vibefs_dev_write(dev, off,
 		    BLK(l->rmap),
 		    (size_t)l->nrmap * VIBEFS_META_SIZE);
 	if (error == 0)
-		error = vibefs_dev_write(dev, off + (1 + (uint64_t)l->nrmap) *
+		error = vibefs_dev_write(dev, off + (uint64_t)l->nrmap *
 		    VIBEFS_META_SIZE, BLK(l->devs),
 		    (size_t)l->ndevs * VIBEFS_META_SIZE);
+	if (error == 0)
+		error = vibefs_dev_write(dev, off + ((uint64_t)l->nrmap +
+		    l->ndevs) * VIBEFS_META_SIZE, BLK(l->idx),
+		    (size_t)l->nidx * VIBEFS_META_SIZE);
 #undef BLK
 	return error;
 }
@@ -707,20 +724,21 @@ vibefs_mkfs(const struct vibefs_mkfs_params *p,
 	 * when there are two or more, and far from region 0 when there are
 	 * two or more regions. With a single region, it ends region 0.
 	 */
-	crit_n = 1 + l.nrmap + l.ndevs;
+	crit_n = VIBEFS_SINO_BLOCKS + l.nrmap + l.ndevs + l.nidx;
 	crit_dev = ndevs - 1;
 	crit_region = md[crit_dev].md_first_region +
 	    (uint32_t)md[crit_dev].md_nregions - 1;
 	crit_size = region_size(&md[crit_dev], md[crit_dev].md_nregions - 1,
 	    full);
 	/*
+	 * The block before the area takes copy B of map block 0.
 	 * crit_size < crit_n only guards the subtraction below: a last
 	 * region always holds more than 64 data blocks, so no size that
 	 * mkfs lays out can reach it.
 	 */
-	if (crit_size < crit_n ||
+	if (crit_size < crit_n + 1 ||
 	    (crit_region == 0 ? DIV_UP((uint64_t)l.jend, dpb) * dpb + dpb :
-	    1 + vibefs_bitmap_blocks(full)) > crit_size - crit_n) {
+	    1 + vibefs_bitmap_blocks(full)) > crit_size - crit_n - 1) {
 		error = ENOSPC;
 		snprintf(msg, msglen, "%s: last region too small for the "
 		    "second copy of the critical metadata",
@@ -768,7 +786,12 @@ vibefs_mkfs(const struct vibefs_mkfs_params *p,
 		}
 	}
 
-	r0_build(meta, &l, p, &meta_uuid, members, ndevs, md, &now);
+	error = r0_build(meta, &l, p, &meta_uuid, members, ndevs, md, &now,
+	    vibefs_baddr(crit_region, crit_start - 1));
+	if (error != 0) {
+		snprintf(msg, msglen, "out of memory");
+		goto out;
+	}
 
 	/* Every region: header and bitmap; region 0 also its metadata. */
 	for (d = 0; d < ndevs; d++) {
@@ -785,17 +808,18 @@ vibefs_mkfs(const struct vibefs_mkfs_params *p,
 				vibefs_region_img_mark(&ri, l.start,
 				    l.jend - l.start);
 			if (r == crit_region)
-				vibefs_region_img_mark(&ri, crit_start,
-				    crit_n);
+				vibefs_region_img_mark(&ri, crit_start - 1,
+				    crit_n + 1);
 			if (r == 0)
 				vibefs_region_img_finish(&ri, &meta_uuid,
-				    VIBEFS_INODE_GROUP - l.nused,
-				    vibefs_baddr(0, l.igleaf));
+				    VIBEFS_INODE_GROUP -
+				    VIBEFS_INO_RESERVED - l.nused, 0);
 			else
 				vibefs_region_img_finish(&ri, &meta_uuid, 0, 0);
 			vibefs_region_img_count(&ri, &nfree, &largest);
 			r0_account(meta, &l, r, d, size, pos, nfree,
-			    r == 0 ? VIBEFS_INODE_GROUP - l.nused : 0,
+			    r == 0 ? VIBEFS_INODE_GROUP -
+			    VIBEFS_INO_RESERVED - l.nused : 0,
 			    largest);
 			total += size;
 			nfree_all += nfree;
@@ -837,8 +861,27 @@ vibefs_mkfs(const struct vibefs_mkfs_params *p,
 		io_fail(error, "write", devs[crit_dev], msg, msglen);
 		goto out;
 	}
+	/* Copy B of map block 0, next to the second copy. */
+	{
+		struct vibefs_imap_block *ib = (struct vibefs_imap_block *)
+		    (void *)(meta + (size_t)(l.imap - l.start) *
+		    VIBEFS_META_SIZE);
+
+		/* Copy A is written: its buffer makes copy B. */
+		vibefs_le64_set(&ib->ib_hdr.h_self,
+		    vibefs_baddr(crit_region, crit_start - 1));
+		vibefs_hdr_seal(ib, seed);
+		error = vibefs_dev_write(devs[crit_dev],
+		    md[crit_dev].md_part_off + (crit_pos - 1) *
+		    VIBEFS_META_SIZE, ib, VIBEFS_META_SIZE);
+		if (error != 0) {
+			io_fail(error, "write", devs[crit_dev], msg, msglen);
+			goto out;
+		}
+	}
 	for (d = 0; d < ndevs; d++) {
 		error = vibefs_dev_flush(devs[d]);
+
 		if (error != 0) {
 			io_fail(error, "flush", devs[d], msg, msglen);
 			goto out;
@@ -880,7 +923,7 @@ vibefs_mkfs(const struct vibefs_mkfs_params *p,
 		res->mr_nregions = (uint32_t)nregions;
 		res->mr_total_blocks = total;
 		res->mr_free_blocks = nfree_all;
-		res->mr_root = slot_ino(&l, SLOT_ROOT);
+		res->mr_root = VIBEFS_SINO_ROOT;
 		res->mr_journal_blocks = l.njrnl;
 	}
 	error = 0;

@@ -161,32 +161,14 @@ vibefs_baddr_block(vibefs_baddr_t a)
 	return (uint32_t)a;
 }
 
-/* The block inside a region takes the 29 bits above the 3-bit slot. */
-#define VIBEFS_INO_BLOCK_MAX	((1u << 29) - 1)
-
-static inline vibefs_ino_t
-vibefs_ino(uint32_t region, uint32_t block, unsigned slot)
-{
-	return (uint64_t)region << 32 | (uint64_t)block << 3 | (slot & 7u);
-}
-
-static inline uint32_t
-vibefs_ino_region(vibefs_ino_t ino)
-{
-	return (uint32_t)(ino >> 32);
-}
-
-static inline uint32_t
-vibefs_ino_block(vibefs_ino_t ino)
-{
-	return (uint32_t)ino >> 3;
-}
-
-static inline unsigned
-vibefs_ino_slot(vibefs_ino_t ino)
-{
-	return (unsigned)(ino & 7u);
-}
+/*
+ * An inode number is a position in the inode file, not a place on disk:
+ * the inode map says where each chunk of 64 inodes is (vibefs_imap.h).
+ * Of the address, the number only fixes the slot in the block.
+ */
+#define VIBEFS_INO_SLOT(ino)	((unsigned)((ino) % VIBEFS_INODES_PER_BLOCK))
+/* The first inode of the block that holds ino. */
+#define VIBEFS_INO_FIRST(ino)	((ino) - VIBEFS_INO_SLOT(ino))
 
 /*
  * Common header of every 4 KiB metadata block except inode blocks (A.2).
@@ -218,6 +200,7 @@ struct vibefs_hdr {
 #define VIBEFS_T_DEVICES	18
 #define VIBEFS_T_LOGS		19
 #define VIBEFS_T_NODES		20
+#define VIBEFS_T_IMAP_INDEX	21	/* system file: the map index */
 
 /* h_specific of label member blocks (A.5). */
 struct vibefs_hdr_members {
@@ -283,7 +266,9 @@ struct vibefs_sb {
 	vibefs_le64_t	sb_nodes;
 	vibefs_le64_t	sb_heartbeat;
 	vibefs_le64_t	sb_quotas;		/* reserved */
-	uint8_t		sb_reserved2[16];
+	/* The inode file (see vibefs_imap.h). */
+	vibefs_le64_t	sb_inode_chunk0;	/* first block of chunk 0 */
+	vibefs_le64_t	sb_imap;		/* inode of the map index */
 
 	/* State. */
 	vibefs_le32_t	sb_state;		/* VIBEFS_SB_* */
@@ -494,6 +479,14 @@ struct vibefs_node_entry {
 #define VIBEFS_NODES_PER_BLOCK \
 	(VIBEFS_PAYLOAD_SIZE / sizeof(struct vibefs_node_entry))
 
+/* Entry k of the map index: where the two copies of map block k are. */
+struct vibefs_imap_idx {
+	vibefs_le64_t	ix_a;		/* 0 = no map block */
+	vibefs_le64_t	ix_b;
+};
+#define VIBEFS_IMAP_IDX_PER_BLOCK \
+	(VIBEFS_PAYLOAD_SIZE / sizeof(struct vibefs_imap_idx))
+
 struct vibefs_sysfile_block {
 	struct vibefs_hdr sf_hdr;		/* specific: vibefs_hdr_sysfile */
 	union {
@@ -503,6 +496,7 @@ struct vibefs_sysfile_block {
 		struct vibefs_dev_entry dev[63];
 		struct vibefs_log_entry log[63];
 		struct vibefs_node_entry node[31];
+		struct vibefs_imap_idx imap[252];
 	} sf_u;
 };
 
@@ -678,8 +672,28 @@ struct vibefs_ino_dir {
 	uint8_t		id_data[312];
 };
 
-/* The inode map (format 2; see vibefs_imap.h). */
+/* The inode map (see vibefs_imap.h). */
 #define VIBEFS_IMAP_PER_BLOCK	126
+/*
+ * System inodes, at fixed numbers in chunk 0 (region 0). Inode 0 is
+ * "none" and inode 1 is kept free.
+ */
+#define VIBEFS_SINO_RMAP	2
+#define VIBEFS_SINO_FSUM	3
+#define VIBEFS_SINO_DEVS	4
+#define VIBEFS_SINO_SUBVOLS	5
+#define VIBEFS_SINO_ORPHANS	6
+#define VIBEFS_SINO_LOGS	7
+#define VIBEFS_SINO_NODES	8
+#define VIBEFS_SINO_HB		9
+#define VIBEFS_SINO_ROOT	10	/* root directory of subvolume 0 */
+#define VIBEFS_SINO_IMAP	11	/* the index of the inode map */
+#define VIBEFS_SINO_JOURNAL	12
+/* Blocks of chunk 0 with system inodes: all of them are critical. */
+#define VIBEFS_SINO_BLOCKS	2
+/* Blocks of the map index made by newfs: 2 million inodes each. */
+#define VIBEFS_IMAP_IDX_BLOCKS	16
+
 
 struct vibefs_imap_ent {
 	vibefs_le64_t	ie_addr;	/* first block of the chunk; 0 = none */
@@ -880,7 +894,8 @@ VIBEFS_OFF(vibefs_sb, sb_logs, 208);
 VIBEFS_OFF(vibefs_sb, sb_nodes, 216);
 VIBEFS_OFF(vibefs_sb, sb_heartbeat, 224);
 VIBEFS_OFF(vibefs_sb, sb_quotas, 232);
-VIBEFS_OFF(vibefs_sb, sb_reserved2, 240);
+VIBEFS_OFF(vibefs_sb, sb_inode_chunk0, 240);
+VIBEFS_OFF(vibefs_sb, sb_imap, 248);
 VIBEFS_OFF(vibefs_sb, sb_state, 256);
 VIBEFS_OFF(vibefs_sb, sb_ndisks, 260);
 VIBEFS_OFF(vibefs_sb, sb_nregions, 264);

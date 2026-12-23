@@ -923,6 +923,7 @@ fo_rblocks(struct fop *fo, vibefs_baddr_t addr, uint64_t fb, uint32_t n,
 static vibefs_baddr_t
 fo_goal(struct fop *fo, uint64_t ufb)
 {
+	vibefs_baddr_t ia;
 	struct ext p;
 
 	if (ufb > 0 && em_find(fo, ufb - 1, &p) == 0)
@@ -930,11 +931,12 @@ fo_goal(struct fop *fo, uint64_t ufb)
 	if (fo->fo_ic->ic_di.i_format != VIBEFS_IFMT_INLINE &&
 	    (em_find(fo, 0, &p) == 0 || em_next(fo, 0, &p) == 0))
 		return p.addr + p.len;
-	if (vibefs_alloc_crowded(fo->fo_ix->ix_alloc,
-	    vibefs_ino_region(fo->fo_ic->ic_num)))
+	/* Next to the inode. */
+	if (vibefs_fs_ino_addr(fo->fo_ix->ix_fs, fo->fo_ic->ic_num,
+	    &ia) != 0 || vibefs_alloc_crowded(fo->fo_ix->ix_alloc,
+	    vibefs_baddr_region(ia)))
 		return 0;
-	return vibefs_baddr(vibefs_ino_region(fo->fo_ic->ic_num),
-	    vibefs_ino_block(fo->fo_ic->ic_num));
+	return ia;
 }
 
 /* A run of whole data blocks, as many as can be had up to want. */

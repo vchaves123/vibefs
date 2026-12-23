@@ -89,6 +89,7 @@ struct vibefs_crit_ext {
 enum {
 	VIBEFS_CRIT_RMAP,
 	VIBEFS_CRIT_DEVS,
+	VIBEFS_CRIT_IMAP,	/* the index of the inode map */
 	VIBEFS_CRIT_NFILES
 };
 
@@ -103,6 +104,7 @@ struct vibefs_crit_file {
 #define VIBEFS_CRIT_K_INODES	0
 #define VIBEFS_CRIT_K_RMAP	1
 #define VIBEFS_CRIT_K_DEVS	2
+#define VIBEFS_CRIT_K_IMAP	3
 
 /*
  * Where the copy is and what it covers; part of struct vibefs_fs.
@@ -124,7 +126,8 @@ struct vibefs_crit {
 	uint32_t	cr_dev;		/* disk of the area */
 	uint64_t	cr_pos;		/* its first block on that disk */
 	uint32_t	cr_blocks;	/* blocks of the area */
-	vibefs_baddr_t	cr_ino_addr;	/* block of the system inodes */
+	/* The VIBEFS_SINO_BLOCKS blocks of the system inodes. */
+	vibefs_baddr_t	cr_ino_addr;
 	struct vibefs_crit_file cr_file[VIBEFS_CRIT_NFILES];
 };
 

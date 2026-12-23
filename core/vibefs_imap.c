@@ -80,6 +80,21 @@ vibefs_imap_add_block(struct vibefs_imap *m)
 	return 0;
 }
 
+void
+vibefs_imap_remove_block(struct vibefs_imap *m)
+{
+	const struct vibefs_ichunk *blk;
+	uint32_t i;
+
+	if (m->im_nblocks == 0)
+		return;
+	blk = m->im_blk[m->im_nblocks - 1];
+	for (i = 0; i < VIBEFS_IMAP_PER_BLOCK; i++)
+		if (blk[i].ic_addr != 0)
+			return;
+	vibefs_os_free(m->im_blk[--m->im_nblocks], BLKBYTES);
+}
+
 uint64_t
 vibefs_imap_nchunks(const struct vibefs_imap *m)
 {

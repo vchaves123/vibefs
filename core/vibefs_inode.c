@@ -285,10 +285,9 @@ ic_validate(const struct vibefs_inode *di)
 static int
 ino_in_range(const struct vibefs_ictx *ix, vibefs_ino_t ino)
 {
-	uint32_t size = vibefs_fs_region_size(ix->ix_fs,
-	    vibefs_ino_region(ino));
+	vibefs_baddr_t addr;
 
-	return ino != 0 && size != 0 && vibefs_ino_block(ino) < size;
+	return vibefs_fs_ino_addr(ix->ix_fs, ino, &addr) == 0;
 }
 
 static int

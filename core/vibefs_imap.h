@@ -30,7 +30,7 @@
 #define VIBEFS_IMAP_H_
 
 /*
- * The inode map (format 2): where each chunk of the inode file is, and
+ * The inode map: where each chunk of the inode file is, and
  * which of its inodes are free. Inode i is in chunk i / 64, block
  * (i % 64) / 8 of the chunk, slot i % 8: the number never says where the
  * inode is, so a chunk can move to another region.
@@ -65,6 +65,8 @@ void	vibefs_imap_init(struct vibefs_imap *m);
 void	vibefs_imap_destroy(struct vibefs_imap *m);
 /* One more map block at the end, with no chunk. 0, ENOMEM or EFBIG. */
 int	vibefs_imap_add_block(struct vibefs_imap *m);
+/* Takes back the last map block, if it has no chunk. */
+void	vibefs_imap_remove_block(struct vibefs_imap *m);
 /* Chunks the map covers. */
 uint64_t vibefs_imap_nchunks(const struct vibefs_imap *m);
 /* Chunk c, or NULL past the end. */

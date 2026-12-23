@@ -53,6 +53,7 @@
 #include "vibefs_region.h"
 #include "vibefs_user.h"
 #include "vibefs_uuid.h"
+#include "vibefs_imap.h"
 
 #define PROG	"vibefsdebug"
 
@@ -62,13 +63,12 @@
 
 #define BA_FMT		"%u:%u"
 #define BA(a)		vibefs_baddr_region(a), vibefs_baddr_block(a)
-#define INO_FMT		"%u:%u.%u"
-#define INO(i)		vibefs_ino_region(i), vibefs_ino_block(i), \
-			vibefs_ino_slot(i)
+#define INO_FMT		"%llu"
+#define INO(i)		((unsigned long long)(i))
 
 static const char *const commands[] = {
 	"summary", "gpt", "label", "regions", "region", "inode", "block",
-	"igroups", "subvols", "devices", "heartbeat", "dir", "check", "critical", "journal", NULL
+	"chunks", "subvols", "devices", "heartbeat", "dir", "check", "critical", "journal", NULL
 };
 
 static void
@@ -85,7 +85,7 @@ usage(void)
 	    "  inode INO        an inode (INO: region:block.slot or number)\n"
 	    "  block ADDR [-x]  a metadata block (ADDR: region:block or\n"
 	    "                   number; -x: hex dump)\n"
-	    "  igroups N        inode groups of region N\n"
+	    "  chunks N         chunks of the inode file in region N\n"
 	    "  subvols          subvolume table\n"
 	    "  devices          device table\n"
 	    "  heartbeat        heartbeat slots\n"
@@ -268,26 +268,7 @@ parse_baddr(const char *s, vibefs_baddr_t *out)
 static int
 parse_ino(const char *s, vibefs_ino_t *out)
 {
-	char buf[64], *colon, *dot;
-	uint64_t r, b, sl;
-
-	if (strlen(s) >= sizeof(buf))
-		return EINVAL;
-	strcpy(buf, s);
-	colon = strchr(buf, ':');
-	if (colon == NULL)
-		return parse_num(buf, UINT64_MAX, out);
-	*colon = '\0';
-	dot = strchr(colon + 1, '.');
-	if (dot == NULL)
-		return EINVAL;
-	*dot = '\0';
-	if (parse_num(buf, UINT32_MAX, &r) != 0 ||
-	    parse_num(colon + 1, VIBEFS_INO_BLOCK_MAX, &b) != 0 ||
-	    parse_num(dot + 1, VIBEFS_INODES_PER_BLOCK - 1, &sl) != 0)
-		return EINVAL;
-	*out = vibefs_ino((uint32_t)r, (uint32_t)b, (unsigned)sl);
-	return 0;
+	return parse_num(s, UINT64_MAX, out);
 }
 
 static void
@@ -670,8 +651,6 @@ cmd_region(struct vibefs_fs *fs, uint32_t r)
 	    vibefs_le32_get(&rh->rh_free_inodes));
 	printf("header.largest_free: %u\n",
 	    vibefs_le32_get(&rh->rh_largest_free));
-	printf("header.igroup_root: " BA_FMT "\n",
-	    BA(vibefs_le64_get(&rh->rh_igroup_root)));
 	/* Used blocks as ranges. */
 	for (b = 0; b <= ri.ri_size; b++) {
 		used = b < ri.ri_size ? vibefs_bitmap_test(ri.ri_bm, b) : -1;
@@ -795,6 +774,22 @@ cmd_inode(struct vibefs_fs *fs, vibefs_ino_t num)
 	return EX_OK;
 }
 
+static vibefs_ino_t
+block_first_ino(const struct vibefs_fs *fs, vibefs_baddr_t addr)
+{
+	const struct vibefs_ichunk *ch;
+	uint64_t c, n = vibefs_imap_nchunks(&fs->fs_imap);
+
+	for (c = 0; c < n; c++) {
+		ch = vibefs_imap_chunk(&fs->fs_imap, c);
+		if (ch->ic_addr != 0 && addr >= ch->ic_addr &&
+		    addr - ch->ic_addr < VIBEFS_ICHUNK_BLOCKS)
+			return c * VIBEFS_ICHUNK_INODES + (addr -
+			    ch->ic_addr) * VIBEFS_INODES_PER_BLOCK;
+	}
+	return 0;
+}
+
 static int
 cmd_block(struct vibefs_fs *fs, vibefs_baddr_t addr, int hex)
 {
@@ -823,11 +818,13 @@ cmd_block(struct vibefs_fs *fs, vibefs_baddr_t addr, int hex)
 	printf("block: " BA_FMT "\n", BA(addr));
 	printf("kind: %s\n", magic_name(magic));
 	if (magic == VIBEFS_MAGIC_INODE) {
+		/* The inode file says which numbers this block holds. */
+		vibefs_ino_t first = block_first_ino(fs, addr);
+
 		for (i = 0; i < VIBEFS_INODES_PER_BLOCK; i++) {
 			const struct vibefs_inode *ino = (const void *)(buf +
 			    i * VIBEFS_INODE_SIZE);
-			vibefs_ino_t num = vibefs_ino(vibefs_baddr_region(addr),
-			    vibefs_baddr_block(addr), i);
+			vibefs_ino_t num = first + i;
 
 			chk = vibefs_inode_check(ino, fs->fs_seed, num);
 			printf("inode: slot=%u check=%s mode=%06o\n", i,
@@ -923,88 +920,36 @@ pr_bad(void *arg, vibefs_baddr_t addr, int chk, const char *why)
 }
 
 static int
-ig_rec(void *arg, uint64_t key, const uint8_t *rec, unsigned size)
+cmd_chunks(struct vibefs_fs *fs, uint32_t r)
 {
-	struct prw *w = arg;
-	struct vibefs_igroup_rec ig;
-	uint64_t m;
-	unsigned nfree = 0;
-
-	if (size != sizeof(ig)) {
-		printf("bad_record: key=%llu size=%u\n",
-		    (unsigned long long)key, size);
-		w->bad++;
-		return 0;
-	}
-	memcpy(&ig, rec, sizeof(ig));
-	for (m = vibefs_le64_get(&ig.ig_free); m != 0; m &= m - 1)
-		nfree++;
-	printf("group: block=%llu first=" INO_FMT " free=%u free_mask=%#018llx"
-	    "\n", (unsigned long long)key,
-	    INO(vibefs_ino(w->region, (uint32_t)key, 0)), nfree,
-	    (unsigned long long)vibefs_le64_get(&ig.ig_free));
-	w->count++;
-	return 0;
-}
-
-static int
-cmd_igroups(struct vibefs_fs *fs, uint32_t r)
-{
-	struct vibefs_region_img ri;
-	struct vibefs_bt_ctx c;
-	struct vibefs_bt_visit v;
-	struct prw w;
-	const struct vibefs_fs_disk *fd;
-	const struct vibefs_rmap_entry *e;
-	vibefs_baddr_t root;
-	int chk, error;
+	const struct vibefs_ichunk *ch;
+	uint64_t c, n = vibefs_imap_nchunks(&fs->fs_imap), m;
+	unsigned count = 0, nfree;
 
 	if (r >= fs->fs_nregions) {
 		fprintf(stderr, PROG ": region %u: the file system has %u\n",
 		    r, fs->fs_nregions);
 		return EX_FAIL;
 	}
-	e = &fs->fs_rmap[r];
-	if (vibefs_le32_get(&e->rm_dev) >= fs->fs_ndisks ||
-	    e->rm_state == VIBEFS_REGION_UNUSED) {
-		fprintf(stderr, PROG ": region %u: not in use\n", r);
-		return EX_FAIL;
-	}
-	fd = &fs->fs_disks[vibefs_le32_get(&e->rm_dev)];
-	if (vibefs_region_img_read(&ri, fd->fd_dev, fd->fd_part_off +
-	    vibefs_le64_get(&e->rm_pos) * VIBEFS_META_SIZE, r, fs->fs_full,
-	    &fs->fs_meta, &chk) != 0) {
-		fprintf(stderr, PROG ": region %u: read error\n", r);
-		return EX_FAIL;
-	}
-	if (chk != VIBEFS_CHK_OK) {
-		fprintf(stderr, PROG ": region %u: header: %s\n", r,
-		    vibefs_chk_str(chk));
-		vibefs_region_img_free(&ri);
-		return EX_FAIL;
-	}
-	root = vibefs_le64_get(&ri.ri_hdr->rh_igroup_root);
-	vibefs_region_img_free(&ri);
 	printf("region: %u\n", r);
-	printf("root: " BA_FMT "\n", BA(root));
-	memset(&w, 0, sizeof(w));
-	w.fs = fs;
-	w.region = r;
-	if (root != 0) {
-		vibefs_fs_bt_ctx(fs, &c, vibefs_baddr(r, 0),
-		    VIBEFS_T_INODE_GROUPS);
-		memset(&v, 0, sizeof(v));
-		v.bv_rec = ig_rec;
-		v.bv_bad = pr_bad;
-		v.bv_arg = &w;
-		error = vibefs_bt_walk_block(&c, root, &v);
-		if (error != 0) {
-			fprintf(stderr, PROG ": %s\n", strerror(error));
-			return EX_FAIL;
-		}
+	for (c = 0; c < n; c++) {
+		ch = vibefs_imap_chunk(&fs->fs_imap, c);
+		if (ch->ic_addr == 0 || vibefs_baddr_region(ch->ic_addr) != r)
+			continue;
+		nfree = 0;
+		for (m = ch->ic_free; m != 0; m &= m - 1)
+			nfree++;
+		printf("chunk: number=%llu block=%u first=%llu free=%u "
+		    "free_mask=%#018llx epoch=%u\n", (unsigned long long)c,
+		    vibefs_baddr_block(ch->ic_addr),
+		    (unsigned long long)(c * VIBEFS_ICHUNK_INODES), nfree,
+		    (unsigned long long)ch->ic_free, ch->ic_epoch);
+		count++;
 	}
-	printf("groups: %u\n", w.count);
-	return w.bad ? EX_FAIL : EX_OK;
+	printf("chunks: %u\n", count);
+	if (fs->fs_imap_lost != 0)
+		printf("map_blocks_lost: %u\n", fs->fs_imap_lost);
+	return fs->fs_imap_lost != 0 ? EX_FAIL : EX_OK;
 }
 
 /* Reads a system file inode from a superblock root. */
@@ -1526,7 +1471,7 @@ main(int argc, char **argv)
 			    args[0]);
 			return EX_FAIL;
 		}
-	} else if (strcmp(cmd, "region") == 0 || strcmp(cmd, "igroups") == 0) {
+	} else if (strcmp(cmd, "region") == 0 || strcmp(cmd, "chunks") == 0) {
 		if (nargs != 1)
 			usage();
 		if (parse_num(args[0], UINT32_MAX, &v) != 0) {
@@ -1593,8 +1538,8 @@ main(int argc, char **argv)
 		rc = cmd_inode(fs, addr);
 	else if (strcmp(cmd, "block") == 0)
 		rc = cmd_block(fs, addr, flag);
-	else if (strcmp(cmd, "igroups") == 0)
-		rc = cmd_igroups(fs, (uint32_t)addr);
+	else if (strcmp(cmd, "chunks") == 0)
+		rc = cmd_chunks(fs, (uint32_t)addr);
 	else if (strcmp(cmd, "subvols") == 0)
 		rc = cmd_subvols(fs);
 	else if (strcmp(cmd, "devices") == 0)

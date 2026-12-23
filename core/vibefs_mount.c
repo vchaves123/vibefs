@@ -1064,6 +1064,18 @@ mount_rw_enter(struct vibefs_mount *m, int flags, int *uncleanp, int *labeledp,
 			vibefs_os_log(VIBEFS_LOG_WARN, "mount: journal "
 			    "replayed: %u blocks", replayed);
 		m->mnt_replayed = replayed;
+		if (replayed != 0) {
+			/* The replay may have put newer map blocks in place. */
+			error = vibefs_fs_imap_load(m->mnt_fs, msg, msglen);
+			if (error != 0)
+				return error;
+		}
+	}
+	if (m->mnt_fs->fs_imap_lost != 0) {
+		snprintf(msg, msglen, "%u block(s) of the inode map are bad "
+		    "in both copies: mount read-only and run vibefsck",
+		    m->mnt_fs->fs_imap_lost);
+		return EIO;
 	}
 	return 0;
 }

@@ -591,9 +591,9 @@ Os passos 2 e 3 acima não existem. Sem eles, a vaga tem de ser uma região **in
 
 Um journal por nó (a tabela de logs já tem uma entrada por servidor), cada um numa região própria, de preferência em discos diferentes, para não disputarem a mesma fila. Sem um trecho contíguo livre em `node add`: primeiro uma região vazia, depois um journal menor (até 32 MiB), por último a relocação.
 
-### Arquivo de inodes (formato 2, em implementação)
+### Arquivo de inodes (em implementação)
 
-Decidido em 23/12/2026: o número do inode deixa de ser um endereço. Ele passa a ser a **posição num arquivo de inodes**, e os blocos desse arquivo podem mudar de região sem mudar número nenhum. O formato 1 não é mantido (projeto experimental, sem usuários).
+Decidido em 23/12/2026: o número do inode deixa de ser um endereço. Ele passa a ser a **posição num arquivo de inodes**, e os blocos desse arquivo podem mudar de região sem mudar número nenhum. Este é o único formato: o desenho anterior, em que o número era o endereço, não é mantido nem lido (projeto experimental, sem usuários).
 
 **Número e chunk.** Inode `i`: chunk `i/64`, bloco `(i%64)/8` dentro do chunk, slot `i%8`. Um chunk são 64 inodes em 8 blocos contíguos (32 KiB), dentro de uma região, em qualquer região. O índice 0 é "nenhum" e o 1 fica reservado (raiz no FUSE).
 

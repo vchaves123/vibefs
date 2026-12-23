@@ -38,6 +38,7 @@
 
 #include "vibefs_crit.h"
 #include "vibefs_fsread.h"
+#include "vibefs_imap.h"
 #include "vibefs_label.h"
 #include "vibefs_meta.h"
 #include "vibefs_os.h"
@@ -48,11 +49,15 @@ static const struct {
 	uint16_t	type;
 	uint16_t	entsize;
 	uint16_t	perblock;
+	unsigned	kind;
 } files[VIBEFS_CRIT_NFILES] = {
 	{ "region map", VIBEFS_T_REGION_MAP, sizeof(struct vibefs_rmap_entry),
-	  VIBEFS_RMAP_PER_BLOCK },
+	  VIBEFS_RMAP_PER_BLOCK, VIBEFS_CRIT_K_RMAP },
 	{ "device table", VIBEFS_T_DEVICES, sizeof(struct vibefs_dev_entry),
-	  VIBEFS_DEVS_PER_BLOCK },
+	  VIBEFS_DEVS_PER_BLOCK, VIBEFS_CRIT_K_DEVS },
+	{ "inode map index", VIBEFS_T_IMAP_INDEX,
+	  sizeof(struct vibefs_imap_idx), VIBEFS_IMAP_IDX_PER_BLOCK,
+	  VIBEFS_CRIT_K_IMAP },
 };
 
 const char *
@@ -65,6 +70,8 @@ vibefs_crit_kind_str(unsigned kind)
 		return "region map";
 	case VIBEFS_CRIT_K_DEVS:
 		return "device table";
+	case VIBEFS_CRIT_K_IMAP:
+		return "inode map index";
 	default:
 		return "unknown";
 	}
@@ -119,28 +126,28 @@ vibefs_crit_get(const struct vibefs_fs *fs, uint32_t i,
     struct vibefs_crit_blk *cb)
 {
 	const struct vibefs_crit *c = &fs->fs_crit;
-	uint32_t nr;
+	unsigned k;
 
 	if (!c->cr_on || i >= c->cr_blocks)
 		return EINVAL;
 	cb->cb_mirror = i;
-	if (i == 0) {
+	if (i < VIBEFS_SINO_BLOCKS) {
 		cb->cb_kind = VIBEFS_CRIT_K_INODES;
-		cb->cb_index = 0;
-		cb->cb_addr = c->cr_ino_addr;
+		cb->cb_index = i;
+		cb->cb_addr = c->cr_ino_addr + i;
 		return 0;
 	}
-	nr = c->cr_file[VIBEFS_CRIT_RMAP].cf_nblocks;
-	if (i - 1 < nr) {
-		cb->cb_kind = VIBEFS_CRIT_K_RMAP;
-		cb->cb_index = i - 1;
-		return file_addr(&c->cr_file[VIBEFS_CRIT_RMAP], i - 1,
-		    &cb->cb_addr) == 0 ? 0 : EINVAL;
+	i -= VIBEFS_SINO_BLOCKS;
+	for (k = 0; k < VIBEFS_CRIT_NFILES; k++) {
+		if (i < c->cr_file[k].cf_nblocks) {
+			cb->cb_kind = files[k].kind;
+			cb->cb_index = i;
+			return file_addr(&c->cr_file[k], i, &cb->cb_addr) == 0 ?
+			    0 : EINVAL;
+		}
+		i -= c->cr_file[k].cf_nblocks;
 	}
-	cb->cb_kind = VIBEFS_CRIT_K_DEVS;
-	cb->cb_index = i - 1 - nr;
-	return file_addr(&c->cr_file[VIBEFS_CRIT_DEVS], i - 1 - nr,
-	    &cb->cb_addr) == 0 ? 0 : EINVAL;
+	return EINVAL;
 }
 
 /* Is addr a critical block? Fills in *cb if so. */
@@ -148,12 +155,14 @@ static int
 crit_find(const struct vibefs_crit *c, vibefs_baddr_t addr,
     struct vibefs_crit_blk *cb)
 {
+	uint32_t base = VIBEFS_SINO_BLOCKS;
 	unsigned k, i;
 
-	if (addr == c->cr_ino_addr) {
+	if (addr >= c->cr_ino_addr &&
+	    addr - c->cr_ino_addr < VIBEFS_SINO_BLOCKS) {
 		cb->cb_kind = VIBEFS_CRIT_K_INODES;
-		cb->cb_index = 0;
-		cb->cb_mirror = 0;
+		cb->cb_index = (uint32_t)(addr - c->cr_ino_addr);
+		cb->cb_mirror = cb->cb_index;
 		cb->cb_addr = addr;
 		return 1;
 	}
@@ -167,14 +176,13 @@ crit_find(const struct vibefs_crit *c, vibefs_baddr_t addr,
 			if (addr < e->ce_addr || addr - e->ce_addr >= e->ce_len)
 				continue;
 			fb = e->ce_off + (addr - e->ce_addr);
-			cb->cb_kind = k == VIBEFS_CRIT_RMAP ?
-			    VIBEFS_CRIT_K_RMAP : VIBEFS_CRIT_K_DEVS;
+			cb->cb_kind = files[k].kind;
 			cb->cb_index = (uint32_t)fb;
-			cb->cb_mirror = (uint32_t)(1 + fb + (k == VIBEFS_CRIT_DEVS ?
-			    c->cr_file[VIBEFS_CRIT_RMAP].cf_nblocks : 0));
+			cb->cb_mirror = base + (uint32_t)fb;
 			cb->cb_addr = addr;
 			return 1;
 		}
+		base += f->cf_nblocks;
 	}
 	return 0;
 }
@@ -198,15 +206,15 @@ unit_check(const struct vibefs_fs *fs, const struct vibefs_crit_blk *cb,
 		const struct vibefs_inode *ino =
 		    (const struct vibefs_inode *)(const void *)raw + u;
 
-		chk = vibefs_inode_check(ino, fs->fs_seed, vibefs_ino(
-		    vibefs_baddr_region(cb->cb_addr),
-		    vibefs_baddr_block(cb->cb_addr), u));
+		chk = vibefs_inode_check(ino, fs->fs_seed,
+		    (vibefs_ino_t)cb->cb_index * VIBEFS_INODES_PER_BLOCK + u);
 		if (chk == VIBEFS_CHK_OK)
 			*ver = vibefs_le64_get(&ino->i_version);
 		return chk;
 	}
-	k = cb->cb_kind == VIBEFS_CRIT_K_RMAP ? VIBEFS_CRIT_RMAP :
-	    VIBEFS_CRIT_DEVS;
+	for (k = 0; k < VIBEFS_CRIT_NFILES - 1; k++)
+		if (files[k].kind == cb->cb_kind)
+			break;
 	f = &fs->fs_crit.cr_file[k];
 	sf = (const struct vibefs_sysfile_block *)(const void *)raw;
 	chk = vibefs_hdr_check(raw, fs->fs_seed, VIBEFS_MAGIC_SYSFILE,
@@ -487,7 +495,7 @@ decode_file(const struct vibefs_fs *fs, const uint8_t *best, unsigned k,
 	unsigned n, i;
 
 	ino = (const struct vibefs_inode *)(const void *)best +
-	    vibefs_ino_slot(num);
+	    VIBEFS_INO_SLOT(num);
 	n = vibefs_le16_get(&ino->i_u.ext.ie_count);
 	size = vibefs_le64_get(&ino->i_size);
 	if (ino->i_format != VIBEFS_IFMT_EXTENTS || n < 1 ||
@@ -537,8 +545,9 @@ vibefs_crit_init(struct vibefs_fs *fs, char *msg, size_t msglen)
 	vibefs_ino_t ino[VIBEFS_CRIT_NFILES];
 	uint32_t dev = vibefs_le32_get(&sb->sb_crit_dev);
 	uint32_t blocks = vibefs_le32_get(&sb->sb_crit_blocks);
-	uint64_t pos = vibefs_le64_get(&sb->sb_crit_pos), part;
-	unsigned k;
+	uint64_t pos = vibefs_le64_get(&sb->sb_crit_pos), part, want;
+	vibefs_baddr_t ino_addr;
+	unsigned b, k;
 	int error = 0;
 
 	memset(c, 0, sizeof(*c));
@@ -546,18 +555,20 @@ vibefs_crit_init(struct vibefs_fs *fs, char *msg, size_t msglen)
 	c->cr_lock_on = 1;
 	ino[VIBEFS_CRIT_RMAP] = vibefs_le64_get(&sb->sb_region_map);
 	ino[VIBEFS_CRIT_DEVS] = vibefs_le64_get(&sb->sb_devices);
-	if (ino[VIBEFS_CRIT_RMAP] == 0 ||
-	    vibefs_ino_region(ino[VIBEFS_CRIT_RMAP]) != 0) {
-		snprintf(msg, msglen, "region map: inode not in region 0");
+	ino[VIBEFS_CRIT_IMAP] = vibefs_le64_get(&sb->sb_imap);
+	/* System inodes have fixed numbers, all in chunk 0 of region 0. */
+	if (ino[VIBEFS_CRIT_RMAP] != VIBEFS_SINO_RMAP ||
+	    ino[VIBEFS_CRIT_DEVS] != VIBEFS_SINO_DEVS ||
+	    ino[VIBEFS_CRIT_IMAP] != VIBEFS_SINO_IMAP) {
+		snprintf(msg, msglen, "superblock: bad system inode numbers");
 		return EBADMSG;
 	}
-	if (vibefs_ino_block(ino[VIBEFS_CRIT_RMAP]) >= fs->fs_full) {
-		snprintf(msg, msglen, "region map: inode outside region 0");
-		return EBADMSG;
-	}
-	if (ino[VIBEFS_CRIT_DEVS] == 0 ||
-	    vibefs_ino_region(ino[VIBEFS_CRIT_DEVS]) != 0) {
-		snprintf(msg, msglen, "device table: inode not in region 0");
+	ino_addr = vibefs_le64_get(&sb->sb_inode_chunk0);
+	if (vibefs_baddr_region(ino_addr) != 0 ||
+	    vibefs_baddr_block(ino_addr) == 0 ||
+	    vibefs_baddr_block(ino_addr) > fs->fs_full - VIBEFS_ICHUNK_BLOCKS) {
+		snprintf(msg, msglen, "superblock: inode chunk 0 outside "
+		    "region 0");
 		return EBADMSG;
 	}
 	if (blocks == 0) {
@@ -583,61 +594,61 @@ vibefs_crit_init(struct vibefs_fs *fs, char *msg, size_t msglen)
 	c->cr_dev = dev;
 	c->cr_pos = pos;
 	c->cr_blocks = blocks;
-	c->cr_ino_addr = vibefs_baddr(0, vibefs_ino_block(ino[VIBEFS_CRIT_RMAP]));
+	c->cr_ino_addr = ino_addr;
 
 	l = vibefs_os_alloc(sizeof(*l));
 	if (l == NULL) {
 		snprintf(msg, msglen, "out of memory");
 		return ENOMEM;
 	}
-	cb.cb_kind = VIBEFS_CRIT_K_INODES;
-	cb.cb_index = 0;
-	cb.cb_mirror = 0;
-	cb.cb_addr = c->cr_ino_addr;
-	look_nl(fs, &cb, l);
-	if (l->cl_err[0] != 0 && l->cl_err[1] != 0) {
-		if (l->cl_err[0] == ENXIO && l->cl_err[1] == ENXIO) {
-			error = ENXIO;
-			snprintf(msg, msglen, "missing disk %u holds region 0, "
-			    "and disk %u its second copy", fs->fs_r0_dev, dev);
-		} else {
-			error = l->cl_err[0] != ENXIO ? l->cl_err[0] :
-			    l->cl_err[1];
-			snprintf(msg, msglen, "region map: read failed (errno "
-			    "%d)", error);
+	for (b = 0; b < VIBEFS_SINO_BLOCKS; b++) {
+		cb.cb_kind = VIBEFS_CRIT_K_INODES;
+		cb.cb_index = b;
+		cb.cb_mirror = b;
+		cb.cb_addr = c->cr_ino_addr + b;
+		look_nl(fs, &cb, l);
+		if (l->cl_err[0] != 0 && l->cl_err[1] != 0) {
+			if (l->cl_err[0] == ENXIO && l->cl_err[1] == ENXIO) {
+				error = ENXIO;
+				snprintf(msg, msglen, "missing disk %u holds "
+				    "region 0, and disk %u its second copy",
+				    fs->fs_r0_dev, dev);
+			} else {
+				error = l->cl_err[0] != ENXIO ? l->cl_err[0] :
+				    l->cl_err[1];
+				snprintf(msg, msglen, "region map: read failed "
+				    "(errno %d)", error);
+			}
+			goto out;
 		}
-		goto out;
-	}
-	for (k = 0; k < VIBEFS_CRIT_NFILES; k++) {
-		unsigned slot = vibefs_ino_slot(ino[k]);
+		for (k = 0; k < VIBEFS_CRIT_NFILES; k++) {
+			unsigned slot = VIBEFS_INO_SLOT(ino[k]);
 
-		c->cr_file[k].cf_ino = ino[k];
-		if (vibefs_baddr(vibefs_ino_region(ino[k]),
-		    vibefs_ino_block(ino[k])) != c->cr_ino_addr) {
-			error = EBADMSG;
-			snprintf(msg, msglen, "%s: inode not in the block of "
-			    "the system inodes", files[k].name);
-			goto out;
+			if (ino[k] / VIBEFS_INODES_PER_BLOCK != b)
+				continue;
+			c->cr_file[k].cf_ino = ino[k];
+			if (l->cl_state[slot] == VIBEFS_CRIT_LOST) {
+				error = EBADMSG;
+				snprintf(msg, msglen, "%s inode: damaged in "
+				    "both copies (%s)", files[k].name,
+				    vibefs_chk_str(
+				    l->cl_chk[l->cl_win[slot]][slot]));
+				goto out;
+			}
+			error = decode_file(fs, l->cl_best, k, &c->cr_file[k],
+			    msg, msglen);
+			if (error != 0)
+				goto out;
 		}
-		if (l->cl_state[slot] == VIBEFS_CRIT_LOST) {
-			error = EBADMSG;
-			snprintf(msg, msglen, "%s inode: damaged in both "
-			    "copies (%s)", files[k].name,
-			    vibefs_chk_str(l->cl_chk[l->cl_win[slot]][slot]));
-			goto out;
-		}
-		error = decode_file(fs, l->cl_best, k, &c->cr_file[k], msg,
-		    msglen);
-		if (error != 0)
-			goto out;
 	}
-	if ((uint64_t)c->cr_file[VIBEFS_CRIT_RMAP].cf_nblocks +
-	    c->cr_file[VIBEFS_CRIT_DEVS].cf_nblocks + 1 != blocks) {
+	want = VIBEFS_SINO_BLOCKS;
+	for (k = 0; k < VIBEFS_CRIT_NFILES; k++)
+		want += c->cr_file[k].cf_nblocks;
+	if (want != blocks) {
 		error = EBADMSG;
 		snprintf(msg, msglen, "superblock: the second copy has %u "
 		    "blocks, the critical metadata %llu", blocks,
-		    (unsigned long long)c->cr_file[VIBEFS_CRIT_RMAP].cf_nblocks +
-		    c->cr_file[VIBEFS_CRIT_DEVS].cf_nblocks + 1);
+		    (unsigned long long)want);
 		goto out;
 	}
 	c->cr_on = 1;
@@ -696,7 +707,8 @@ vibefs_crit_overlaps(struct vibefs_fs *fs, vibefs_baddr_t addr, uint32_t n)
 
 	vibefs_rwlock_rdlock(&fs->fs_crit.cr_lock);
 	if (c->cr_on) {
-		if (c->cr_ino_addr >= addr && c->cr_ino_addr - addr < n)
+		if (addr < c->cr_ino_addr + VIBEFS_SINO_BLOCKS &&
+		    c->cr_ino_addr < addr + n)
 			hit = 1;
 		for (k = 0; k < VIBEFS_CRIT_NFILES && !hit; k++) {
 			const struct vibefs_crit_file *f = &c->cr_file[k];
