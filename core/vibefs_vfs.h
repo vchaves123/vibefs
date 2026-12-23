@@ -507,7 +507,8 @@ int	vibefs_vfs_unmap(struct vibefs_vfs *v, struct vibefs_ic *ic,
 uint32_t vibefs_vfs_data_unit(struct vibefs_vfs *v);
 /* vibefs_ic_remap and vibefs_ic_forget (vibefs_inode.h). */
 int	vibefs_vfs_remap(struct vibefs_vfs *v, struct vibefs_ic *ic,
-	    uint64_t off, size_t len, size_t *mapped, int *inlined);
+	    uint64_t off, size_t len, int stored, size_t *mapped,
+	    int *inlined);
 void	vibefs_vfs_forget(struct vibefs_vfs *v, struct vibefs_ic *ic);
 /*
  * Data of [off, off + len), aligned to the data block, will never be on the

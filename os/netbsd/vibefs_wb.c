@@ -343,7 +343,7 @@ vibefs_wb_gop_write(struct vnode *vp, struct vm_page **pgs, int npages,
 	size_t n, mapped;
 	const uint8_t *p;
 	vaddr_t kva;
-	bool stopping;
+	bool stopping, stored;
 	int error = 0, inlined = 0;
 
 	mutex_enter(&wb->wb_lock);
@@ -410,8 +410,12 @@ vibefs_wb_gop_write(struct vnode *vp, struct vm_page **pgs, int npages,
 		goto out;
 	mapend = (uint64_t)off + n;
 	r->r_wanted = 1;
-	error = vibefs_vfs_remap(nm->nm_vfs, ic, (uint64_t)off, n, &mapped,
-	    &inlined);
+	/* As genfs does: a file mapped for writing may have been stored into. */
+	mutex_enter(vp->v_interlock);
+	stored = (vp->v_iflag & VI_WRMAP) != 0;
+	mutex_exit(vp->v_interlock);
+	error = vibefs_vfs_remap(nm->nm_vfs, ic, (uint64_t)off, n, stored,
+	    &mapped, &inlined);
 	if (error == 0 && mapped < n)
 		error = ENOSPC;
 	if (error != 0)

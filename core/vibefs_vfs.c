@@ -1744,7 +1744,7 @@ vibefs_vfs_map(struct vibefs_vfs *v, const struct vibefs_cred *cr,
 
 int
 vibefs_vfs_remap(struct vibefs_vfs *v, struct vibefs_ic *ic, uint64_t off,
-    size_t len, size_t *mapped, int *inlined)
+    size_t len, int stored, size_t *mapped, int *inlined)
 {
 	int error, tries;
 
@@ -1754,7 +1754,8 @@ vibefs_vfs_remap(struct vibefs_vfs *v, struct vibefs_ic *ic, uint64_t off,
 		gate_enter_w(v);
 		error = check_writable(v);
 		if (error == 0)
-			error = vibefs_ic_remap(ic, off, len, mapped, inlined);
+			error = vibefs_ic_remap(ic, off, len, stored, mapped,
+			    inlined);
 		error = done(v, error, 1);
 		gate_leave(v);
 		if (error != ENOSPC || tries != 0 || vibefs_vfs_sync(v) != 0)

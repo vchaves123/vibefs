@@ -289,6 +289,21 @@ ok env TZ=UTC touch -t 200001020304.05 "$MNT/same"
 ok dd if=/dev/null of="$MNT/same" bs=1 seek=4 count=0
 out 4 stat -f %z "$MNT/same"
 n=$((n + 1)); [ "$(stat -f %m "$MNT/same")" -gt 946782245 ] || fail "a cut to the same size did not move mtime"
+# Writing back later does not move the times of a write: make compares them.
+# The puffs of rump keeps them itself and gives the mtime back with a setattr,
+# which moves the ctime.
+tf=%Fm
+[ -n "$NATIVE" ] && tf='%Fm %Fc'
+ok dd if=/dev/zero of="$MNT/old" bs=64k count=4
+ok dd if=/dev/zero of="$MNT/tiny" bs=10 count=1
+sleep 1
+ok dd if=/dev/zero of="$MNT/new" bs=64k count=4
+t0=$(stat -f "$tf" "$MNT/old" "$MNT/tiny" "$MNT/new")
+sleep 1
+ok sync
+sleep 3
+out "$t0" stat -f "$tf" "$MNT/old" "$MNT/tiny" "$MNT/new"
+ok rm "$MNT/old" "$MNT/tiny" "$MNT/new"
 # A directory has its links: . and .., and one per directory inside.
 ok mkdir "$MNT/lk" "$MNT/lk/s"
 out 3 stat -f %l "$MNT/lk"
@@ -437,6 +452,7 @@ ok "$H" coherence "$MNT/coh"
 # time back to the file system with setattr, which sets the change time, as
 # every setattr does. The driver is not the one that changes the times.)
 [ -n "$NATIVE" ] && ok "$H" mapro "$MNT/mapro"
+[ -n "$NATIVE" ] && ok "$H" mapw "$MNT/mapw"
 ok "$H" sock "$MNT/sock"
 ok "$H" bigoff "$MNT/bigoff"
 ok "$H" fh "$MNT"

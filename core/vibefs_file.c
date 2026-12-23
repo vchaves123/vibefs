@@ -2437,7 +2437,7 @@ map_collect(struct fop *fo, uint64_t sfb, uint64_t efb, struct vibefs_prset *s)
 /* The map of a file that is not inline any more; ic_io and ic_lock held. */
 static int
 ic_map_locked(struct fop *fo, uint64_t off, uint64_t end, int remap,
-    size_t *mapped)
+    int stored, size_t *mapped)
 {
 	struct vibefs_ic *ic = fo->fo_ic;
 	struct vibefs_prset add = { NULL, 0, 0 };
@@ -2484,12 +2484,15 @@ ic_map_locked(struct fop *fo, uint64_t off, uint64_t end, int remap,
 			goto out;
 	}
 	/*
-	 * Writing back does not undo a modification time that was set after
-	 * the write (cp -p, tar); a new write does.
+	 * The times are those of the write, set when it mapped: writing back
+	 * does not change them, or a file written first could end up newer
+	 * than one written after it. Only pages stored into through a mapping
+	 * may not have been seen yet; and even then a modification time that
+	 * was set after the write stays (cp -p, tar).
 	 */
 	if (!remap)
 		ic->ic_mtime_set = 0;
-	if (!remap || !ic->ic_mtime_set)
+	if (!remap || (stored && !ic->ic_mtime_set))
 		touch_mc(ic);
 	error = fo_commit(fo);
 	if (error != 0)
@@ -2508,7 +2511,7 @@ out:
 
 static int
 ic_map_common(struct vibefs_ic *ic, uint64_t off, size_t len, int clamp,
-    size_t *mapped, int *inlined)
+    int stored, size_t *mapped, int *inlined)
 {
 	struct fop fo;
 	uint64_t size;
@@ -2548,7 +2551,7 @@ ic_map_common(struct vibefs_ic *ic, uint64_t off, size_t len, int clamp,
 		if (error != 0)
 			goto out;
 	}
-	error = ic_map_locked(&fo, off, off + len, clamp, mapped);
+	error = ic_map_locked(&fo, off, off + len, clamp, stored, mapped);
 out:
 	vibefs_mutex_unlock(&ic->ic_lock);
 	fo_close(&fo);
@@ -2562,14 +2565,14 @@ int
 vibefs_ic_map(struct vibefs_ic *ic, uint64_t off, size_t len, size_t *mapped,
     int *inlined)
 {
-	return ic_map_common(ic, off, len, 0, mapped, inlined);
+	return ic_map_common(ic, off, len, 0, 0, mapped, inlined);
 }
 
 int
-vibefs_ic_remap(struct vibefs_ic *ic, uint64_t off, size_t len,
+vibefs_ic_remap(struct vibefs_ic *ic, uint64_t off, size_t len, int stored,
     size_t *mapped, int *inlined)
 {
-	return ic_map_common(ic, off, len, 1, mapped, inlined);
+	return ic_map_common(ic, off, len, 1, stored, mapped, inlined);
 }
 
 void

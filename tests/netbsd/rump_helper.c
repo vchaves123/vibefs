@@ -466,6 +466,48 @@ cmd_mapro(const char *path)
 }
 
 /*
+ * Stores through a mapping move the mtime: the first one by its fault, one
+ * into a page already written back by the writing back (only the module:
+ * see mapro).
+ */
+static int
+cmd_mapw(const char *path)
+{
+	const size_t len = (size_t)pagesz();
+	unsigned char *map;
+	struct stat a, b;
+	int fd, pass;
+
+	fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+	if (fd < 0)
+		die("open %s: %s", path, strerror(errno));
+	if (ftruncate(fd, (off_t)len) != 0)
+		die("ftruncate: %s", strerror(errno));
+	map = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (map == MAP_FAILED)
+		die("mmap: %s", strerror(errno));
+	for (pass = 0; pass < 2; pass++) {
+		if (fstat(fd, &a) != 0)
+			die("fstat: %s", strerror(errno));
+		(void)sleep(2);
+		map[pass] = 'x';
+		if (msync(map, len, MS_SYNC) != 0)
+			die("msync: %s", strerror(errno));
+		if (fsync(fd) != 0)
+			die("fsync: %s", strerror(errno));
+		if (fstat(fd, &b) != 0)
+			die("fstat: %s", strerror(errno));
+		if (b.st_mtimespec.tv_sec <= a.st_mtimespec.tv_sec)
+			die("a store did not move the mtime (pass %d)", pass);
+	}
+	if (munmap(map, len) != 0)
+		die("munmap: %s", strerror(errno));
+	(void)close(fd);
+	(void)unlink(path);
+	return 0;
+}
+
+/*
  * A Unix domain socket bound to a name in the file system: bind(2) makes the
  * name with VOP_CREATE and a type of VSOCK, so the name must be a socket
  * (S_IFSOCK), and a connect(2) to it must reach the listening socket (a
@@ -619,6 +661,7 @@ main(int argc, char *argv[])
 		{ "bigoff", cmd_bigoff },
 		{ "fh", cmd_fh },
 		{ "mapro", cmd_mapro },
+		{ "mapw", cmd_mapw },
 		{ "sock", cmd_sock },
 	};
 	size_t i;

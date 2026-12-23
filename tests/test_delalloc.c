@@ -656,9 +656,16 @@ h_resume(void *arg)
 	hook_stopped--;
 }
 
+static int
+same_time(const struct vibefs_timespec *a, const struct vibefs_timespec *b)
+{
+	return a->ts_sec == b->ts_sec && a->ts_nsec == b->ts_nsec;
+}
+
 static void
 test_hooks(void)
 {
+	struct vibefs_vattr a, b;
 	struct vibefs_mount *m;
 	struct vibefs_ic *ic;
 	char msg[128];
@@ -678,12 +685,37 @@ test_hooks(void)
 	CHECK(!vibefs_mount_frozen(m));
 	vibefs_mount_set_data_hooks(m, NULL, NULL, NULL, NULL);
 
+	/*
+	 * Writing back keeps the times of the write, unless the page may
+	 * have been stored into through a mapping; a time set by hand stays.
+	 */
+	ic = mkfile("t");
+	CHECK(map(ic, 0, unit, 0) == unit);
+	vibefs_vfs_getattr(V, ic, &a);
+	(void)usleep(20000);
+	CHECK(vibefs_vfs_remap(V, ic, 0, unit, 0, &mapped, &inlined) == 0);
+	vibefs_vfs_getattr(V, ic, &b);
+	CHECK(same_time(&a.va_mtime, &b.va_mtime));
+	CHECK(same_time(&a.va_ctime, &b.va_ctime));
+	CHECK(vibefs_vfs_remap(V, ic, 0, unit, 1, &mapped, &inlined) == 0);
+	vibefs_vfs_getattr(V, ic, &b);
+	CHECK(!same_time(&a.va_mtime, &b.va_mtime));
+	vibefs_ic_keep_mtime(ic);
+	(void)usleep(20000);
+	CHECK(vibefs_vfs_remap(V, ic, 0, unit, 1, &mapped, &inlined) == 0);
+	vibefs_vfs_getattr(V, ic, &a);
+	CHECK(same_time(&a.va_mtime, &b.va_mtime));
+	vibefs_vfs_forget(V, ic);
+	CHECK(vibefs_vfs_put(V, ic) == 0);
+
 	/* remap never makes the file longer; forget gives up the memory. */
 	ic = mkfile("a");
 	CHECK(map(ic, 0, 2 * unit, 0) == 2 * unit);
-	CHECK(vibefs_vfs_remap(V, ic, unit, 4 * unit, &mapped, &inlined) == 0);
+	CHECK(vibefs_vfs_remap(V, ic, unit, 4 * unit, 0, &mapped,
+	    &inlined) == 0);
 	CHECK(mapped == unit && size_of(ic) == 2 * unit);
-	CHECK(vibefs_vfs_remap(V, ic, 8 * unit, unit, &mapped, &inlined) == 0);
+	CHECK(vibefs_vfs_remap(V, ic, 8 * unit, unit, 0, &mapped,
+	    &inlined) == 0);
 	CHECK(mapped == 0 && size_of(ic) == 2 * unit);
 	CHECK(vibefs_ictx_pending(ic->ic_ix) == 1);
 	vibefs_vfs_forget(V, ic);

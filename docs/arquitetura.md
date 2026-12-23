@@ -850,6 +850,7 @@ Uma gravação de dado que falha por erro de disco, ou um "concluir" que falha p
 - `mmap`: página lida entra somente leitura; o primeiro armazenamento falha, faz o "mapear" ali e libera a escrita. Sem espaço, o processo recebe um sinal e nada se perde.
 - Truncar e furar buraco gravam e descartam as páginas do trecho antes de tirar os blocos.
 - Congelar: a parada tem duas fases. Primeiro não começa mais nenhuma "seção de modificação" (truncar, furar, falha de escrita, gravação que espera) e a gravação preguiçosa é recusada; depois que as seções em andamento acabam, nada mais é enviado e se espera o que está em voo.
+- Os tempos são os da escrita: a gravação por trás não muda `mtime` nem `ctime`, senão um arquivo gravado antes poderia ficar mais novo que um gravado depois (o `make` recompilaria). A exceção é o arquivo mapeado para escrita (`VI_WRMAP`), como no FFS: um armazenamento numa página já liberada não gera falha, e só a gravação o revela.
 - O `mtime` posto à mão depois de um `write` (`cp -p`, `tar`) não é desfeito pela gravação por trás.
 - rump: o `write` e a gravação por trás são os mesmos; `mmap` não passa pelo p2k. O rump não limpa a marca de "página em gravação" nem resuja a página recusada, e o módulo faz isso.
 
