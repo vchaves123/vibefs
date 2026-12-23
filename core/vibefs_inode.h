@@ -235,6 +235,16 @@ int	vibefs_ic_read(struct vibefs_ic *ic, uint64_t off, void *buf,
 	    size_t len, size_t *done);
 int	vibefs_ic_write(struct vibefs_ic *ic, uint64_t off, const void *buf,
 	    size_t len, size_t *done);
+/* The CIO flag of the inode. */
+int	vibefs_ic_cio(struct vibefs_ic *ic);
+/*
+ * Concurrent overwrite: off and len multiple of 4096, over written blocks
+ * inside the size on the disk. Runs beside other such writes and reads of
+ * the same file; the order of two that overlap is not defined. EAGAIN: not
+ * such a write, use vibefs_ic_write.
+ */
+int	vibefs_ic_write_shared(struct vibefs_ic *ic, uint64_t off,
+	    const void *buf, size_t len);
 /*
  * Writes at the end of the file, whatever the size is when the write
  * starts (O_APPEND): the size is read with the lock that keeps other

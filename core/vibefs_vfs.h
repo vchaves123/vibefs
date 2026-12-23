@@ -270,6 +270,7 @@ struct vibefs_vattr {
 	uint64_t	va_blocks;	/* 512-byte units */
 	uint32_t	va_blksize;	/* preferred I/O: the data block */
 	uint32_t	va_flags;	/* VIBEFS_UF_*, VIBEFS_SF_* */
+	int		va_cio;		/* the CIO flag of the inode */
 	struct vibefs_timespec va_atime, va_mtime, va_ctime, va_btime;
 };
 
@@ -519,6 +520,16 @@ int	vibefs_vfs_lose(struct vibefs_vfs *v, struct vibefs_ic *ic,
 uint64_t vibefs_vfs_reserved(struct vibefs_vfs *v);
 /* Nonzero once data was lost: fsync, sync and close say so too. */
 int	vibefs_vfs_data_error(struct vibefs_vfs *v);
+/*
+ * Concurrent I/O (R27): vibefs_ic_write_shared, with the checks of a write
+ * (EAGAIN: write it with vibefs_vfs_write), and the flag of a file or
+ * directory, which new files of a directory inherit.
+ */
+int	vibefs_vfs_write_shared(struct vibefs_vfs *v,
+	    const struct vibefs_cred *cr, struct vibefs_ic *ic, uint64_t off,
+	    const void *buf, size_t len);
+int	vibefs_vfs_set_cio(struct vibefs_vfs *v,
+	    const struct vibefs_cred *cr, struct vibefs_ic *ic, int on);
 int	vibefs_vfs_write(struct vibefs_vfs *v, const struct vibefs_cred *cr,
 	    struct vibefs_vfile *f, int64_t off, const void *buf, size_t len,
 	    unsigned ioflags, size_t *done);

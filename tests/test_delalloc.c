@@ -33,6 +33,7 @@
  */
 
 #include <errno.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -211,6 +212,11 @@ map(struct vibefs_ic *ic, uint64_t off, size_t len, int want)
 	CHECK(!inlined);
 	return mapped;
 }
+
+struct cio_arg {
+	struct vibefs_ic *ic;
+	unsigned	t;
+};
 
 static void
 written(void *arg, int error)
@@ -831,6 +837,94 @@ test_forced(void)
 	end();
 }
 
+#define CIO_THREADS	4
+#define CIO_BLOCKS	256	/* of each thread */
+
+static void *
+cio_writer(void *arg)
+{
+	struct vibefs_ic *ic = ((struct cio_arg *)arg)->ic;
+	unsigned t = ((struct cio_arg *)arg)->t, i, r;
+	uint8_t p[2 * BS];
+
+	for (r = 0; r < 3; r++)
+		for (i = 0; i + 2 <= CIO_BLOCKS; i += 2) {
+			uint64_t off = (uint64_t)(t * CIO_BLOCKS + i) * BS;
+
+			fill(p, sizeof(p), off, r + t);
+			CHECK(vibefs_vfs_write_shared(V, &ROOT, ic, off, p,
+			    sizeof(p)) == 0);
+		}
+	return NULL;
+}
+
+/* Writes under the shared lock: what they accept and what they leave. */
+static void
+test_concurrent(void)
+{
+	size_t len = (size_t)CIO_THREADS * CIO_BLOCKS * BS, done = 0;
+	uint8_t *p = malloc(len), *q = malloc(len);
+	struct cio_arg arg[CIO_THREADS];
+	pthread_t th[CIO_THREADS];
+	struct vibefs_vfile *f = NULL;
+	struct vibefs_ic *ic;
+	unsigned t;
+
+	begin("cio", 64);
+	ic = mkfile("db");
+	CHECK(vibefs_vfs_open(V, &ROOT, ic, VIBEFS_OPEN_WRITE |
+	    VIBEFS_OPEN_READ, &f) == 0);
+	/* A hole, past the end, unaligned: not this kind of write. */
+	fill(p, len, 0, 9);
+	CHECK(vibefs_vfs_write_shared(V, &ROOT, ic, 0, p, BS) == EAGAIN);
+	CHECK(vibefs_vfs_write(V, &ROOT, f, 0, p, len, 0, &done) == 0 &&
+	    done == len);
+	CHECK(vibefs_vfs_write_shared(V, &ROOT, ic, len, p, BS) == EAGAIN);
+	CHECK(vibefs_vfs_write_shared(V, &ROOT, ic, 512, p, BS) == EAGAIN);
+	CHECK(vibefs_vfs_write_shared(V, &ROOT, ic, 0, p, 512) == EAGAIN);
+	/* Each thread its own part of the file, all at once. */
+	for (t = 0; t < CIO_THREADS; t++) {
+		arg[t].ic = ic;
+		arg[t].t = t;
+		CHECK(pthread_create(&th[t], NULL, cio_writer, &arg[t]) == 0);
+	}
+	for (t = 0; t < CIO_THREADS; t++)
+		CHECK(pthread_join(th[t], NULL) == 0);
+	for (t = 0; t < CIO_THREADS; t++)
+		fill(p + (size_t)t * CIO_BLOCKS * BS, (size_t)CIO_BLOCKS * BS,
+		    (uint64_t)t * CIO_BLOCKS * BS, 2 + t);
+	CHECK(vibefs_vfs_read(V, f, 0, q, len, &done) == 0 && done == len);
+	CHECK(memcmp(p, q, len) == 0);
+	CHECK(size_of(ic) == len);
+	/* The flag, and the files that a directory with it makes. */
+	CHECK(vibefs_vfs_set_cio(V, &ROOT, ic, 1) == 0);
+	CHECK(vibefs_vfs_set_cio(V, &ROOT, root, 1) == 0);
+	{
+		struct vibefs_vattr a;
+		struct vibefs_ic *in = mkfile("inherits");
+
+		vibefs_vfs_getattr(V, ic, &a);
+		CHECK(a.va_cio);
+		vibefs_vfs_getattr(V, in, &a);
+		CHECK(a.va_cio);
+		CHECK(vibefs_vfs_put(V, in) == 0);
+	}
+	CHECK(vibefs_vfs_set_cio(V, &ROOT, root, 0) == 0);
+	CHECK(vibefs_vfs_close(V, f) == 0);
+	CHECK(vibefs_vfs_put(V, ic) == 0);
+	vunmount();
+	vmount(0);
+	ic = look("db");
+	CHECK(vibefs_vfs_open(V, &ROOT, ic, VIBEFS_OPEN_READ, &f) == 0);
+	CHECK(vibefs_vfs_read(V, f, 0, q, len, &done) == 0 && done == len);
+	CHECK(memcmp(p, q, len) == 0);
+	CHECK(vibefs_vfs_close(V, f) == 0);
+	CHECK(vibefs_vfs_put(V, ic) == 0);
+	end();
+	free(p);
+	free(q);
+}
+
 int
 main(void)
 {
@@ -847,5 +941,6 @@ main(void)
 	test_full();
 	test_error();
 	test_forced();
+	test_concurrent();
 	return TEST_DONE("test_delalloc");
 }

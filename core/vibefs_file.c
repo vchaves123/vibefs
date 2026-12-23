@@ -1587,6 +1587,98 @@ done:
 }
 
 int
+vibefs_ic_cio(struct vibefs_ic *ic)
+{
+	int on;
+
+	vibefs_mutex_lock(&ic->ic_lock);
+	on = (vibefs_le32_get(&ic->ic_di.i_iflags) & VIBEFS_IF_CIO) != 0;
+	vibefs_mutex_unlock(&ic->ic_lock);
+	return on;
+}
+
+/*
+ * Are all the blocks of [fb, efb) mapped and written? ic_lock held.
+ */
+static int
+all_written(struct fop *fo, uint64_t fb, uint64_t efb)
+{
+	struct ext e;
+	int error;
+
+	while (fb < efb) {
+		error = em_find(fo, fb, &e);
+		if (error == ENOENT || (error == 0 &&
+		    (e.flags & VIBEFS_EXT_UNWRITTEN)))
+			return EAGAIN;
+		if (error != 0)
+			return error;
+		fb = e.off + e.len;
+	}
+	return 0;
+}
+
+int
+vibefs_ic_write_shared(struct vibefs_ic *ic, uint64_t off, const void *buf,
+    size_t len)
+{
+	const uint8_t *src = buf;
+	uint64_t fb, efb, stop;
+	struct fop fo;
+	struct ext e;
+	int error;
+
+	error = file_check(ic, 1);
+	if (error != 0 || len == 0)
+		return error;
+	if (off % BSIZE != 0 || len % BSIZE != 0 ||
+	    off > (uint64_t)INT64_MAX || len > (uint64_t)INT64_MAX - off)
+		return EAGAIN;
+	/* Shared: with readers and with the other writers of this kind. */
+	vibefs_rwlock_rdlock(&ic->ic_io);
+	error = fo_open(&fo, ic);
+	if (error != 0) {
+		vibefs_rwlock_unlock(&ic->ic_io);
+		return error;
+	}
+	fb = off >> BSHIFT;
+	efb = (off + len) >> BSHIFT;
+	vibefs_mutex_lock(&ic->ic_lock);
+	/*
+	 * Only an overwrite of written blocks inside the size on the disk,
+	 * with nothing of them pending: it changes neither the map nor the
+	 * size, and nothing that does can run (ic_io is not exclusive).
+	 */
+	if (ic->ic_di.i_format == VIBEFS_IFMT_INLINE ||
+	    off + len > vibefs_le64_get(&ic->ic_di.i_size) ||
+	    prs_find(&ic->ic_pr, fb, efb) != NULL)
+		error = EAGAIN;
+	else
+		error = all_written(&fo, fb, efb);
+	while (error == 0 && fb < efb) {
+		error = em_find(&fo, fb, &e);
+		if (error != 0)
+			break;
+		stop = e.off + e.len < efb ? e.off + e.len : efb;
+		vibefs_mutex_unlock(&ic->ic_lock);
+		error = fo_wblocks(&fo, 0, e.addr + (fb - e.off), fb,
+		    (uint32_t)(stop - fb), fb << BSHIFT, stop << BSHIFT,
+		    src + ((fb << BSHIFT) - off));
+		vibefs_mutex_lock(&ic->ic_lock);
+		fb = stop;
+	}
+	if (error == 0) {
+		touch_mc(ic);
+		ic->ic_mtime_set = 0;
+		error = fo_commit(&fo);
+	}
+	vibefs_mutex_unlock(&ic->ic_lock);
+	fo_close(&fo);
+	vibefs_rwlock_unlock(&ic->ic_io);
+	return error;
+}
+
+int
 vibefs_ic_write(struct vibefs_ic *ic, uint64_t off, const void *buf,
     size_t len, size_t *done)
 {

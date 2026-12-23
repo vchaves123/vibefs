@@ -779,6 +779,7 @@ vibefs_vfs_getattr(struct vibefs_vfs *v, struct vibefs_ic *node,
 	    a.ia_blocks * (BLK / 512);
 	va->va_blksize = v->vv_mnt->mnt_fs->fs_dpb * BLK;
 	va->va_flags = a.ia_flags;
+	va->va_cio = (a.ia_iflags & VIBEFS_IF_CIO) != 0;
 	va->va_atime = a.ia_atime;
 	va->va_mtime = a.ia_mtime;
 	va->va_ctime = a.ia_ctime;
@@ -1857,6 +1858,55 @@ vibefs_vfs_write(struct vibefs_vfs *v, const struct vibefs_cred *cr,
 
 	gate_enter_w(v);
 	error = op_write(v, cr, f, off, buf, len, ioflags, donep);
+	gate_leave(v);
+	return error;
+}
+
+int
+vibefs_vfs_write_shared(struct vibefs_vfs *v, const struct vibefs_cred *cr,
+    struct vibefs_ic *ic, uint64_t off, const void *buf, size_t len)
+{
+	struct vibefs_iattr a;
+	int error;
+
+	gate_enter_w(v);
+	error = check_writable(v);
+	if (error == 0) {
+		vibefs_ic_getattr(ic, &a);
+		if (a.ia_flags & IMMUTABLE)
+			error = EPERM;
+		else if ((a.ia_flags & APPENDONLY) || (!cr->vc_super &&
+		    (a.ia_mode & (S_ISUID_BIT | S_ISGID_BIT))))
+			error = EAGAIN;	/* vibefs_vfs_write sees to it */
+		else
+			error = vibefs_ic_write_shared(ic, off, buf, len);
+		if (error != EAGAIN)
+			error = done(v, error, 1);
+	}
+	gate_leave(v);
+	return error;
+}
+
+int
+vibefs_vfs_set_cio(struct vibefs_vfs *v, const struct vibefs_cred *cr,
+    struct vibefs_ic *ic, int on)
+{
+	struct vibefs_iattr a, cur;
+	int error;
+
+	memset(&a, 0, sizeof(a));
+	a.ia_iflags = on ? VIBEFS_IF_CIO : 0;
+	gate_enter_w(v);
+	error = check_writable(v);
+	if (error == 0) {
+		vibefs_ic_getattr(ic, &cur);
+		if ((!cr->vc_super && cr->vc_uid != cur.ia_uid) ||
+		    (cur.ia_flags & IMMUTABLE))
+			error = EPERM;
+		else
+			error = done(v, vibefs_ic_setattr(ic,
+			    VIBEFS_IA_IFLAGS, &a), 1);
+	}
 	gate_leave(v);
 	return error;
 }
