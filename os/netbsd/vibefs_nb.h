@@ -174,6 +174,8 @@ int	vibefs_wb_gop_write(struct vnode *, struct vm_page **, int, int);
 void	vibefs_wb_wait(struct vnode *);	/* no page under writeback */
 void	vibefs_wb_running_wait(struct vibefs_wb *);
 bool	vibefs_wb_stopped(struct vibefs_wb *);
+void	vibefs_wb_drain(struct vibefs_wb *, int);
+bool	vibefs_wb_draining(struct vibefs_wb *);
 void	vibefs_wb_mod_enter(struct vibefs_wb *);
 void	vibefs_wb_mod_exit(struct vibefs_wb *);
 

@@ -956,6 +956,9 @@ setattr_common(struct vibefs_vfs *v, const struct vibefs_cred *cr,
 
 	gate_enter_w(v);
 	error = setattr_common_ng(v, cr, node, sa, fwrite);
+	if (error == 0 &&
+	    (sa->sa_mask & (VIBEFS_VA_MTIME | VIBEFS_VA_MTIME_NOW)))
+		vibefs_ic_keep_mtime(node);
 	gate_leave(v);
 	return error;
 }
@@ -1774,6 +1777,32 @@ data_failed(struct vibefs_vfs *v)
 	v->vv_dataerr = EIO;
 	vibefs_mutex_unlock(&v->vv_lock);
 	vibefs_vfs_fail(v, EIO);
+}
+
+int
+vibefs_vfs_lose(struct vibefs_vfs *v, struct vibefs_ic *ic, uint64_t off,
+    uint64_t len, int why)
+{
+	int error;
+
+	/* A full disk loses the data but does not fail the file system. */
+	if (why == ENOSPC) {
+		vibefs_mutex_lock(&v->vv_lock);
+		if (v->vv_dataerr == 0)
+			v->vv_dataerr = ENOSPC;
+		vibefs_mutex_unlock(&v->vv_lock);
+	} else
+		data_failed(v);
+	gate_enter_w(v);
+	error = vibefs_ic_unmap(ic, off, len, UINT64_MAX);
+	gate_leave(v);
+	return vibefs_vfs_errno(error);
+}
+
+uint64_t
+vibefs_vfs_reserved(struct vibefs_vfs *v)
+{
+	return vibefs_ictx_reserved(v->vv_ix);
 }
 
 int

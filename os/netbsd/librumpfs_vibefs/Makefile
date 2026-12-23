@@ -28,6 +28,9 @@ SRCS=		vibefs_vfsops.c vibefs_vnops.c vibefs_os_nb.c vibefs_wb.c \
 CPPFLAGS+=	-I${VIBEFS}/os/netbsd/include -I${VIBEFS}/os/netbsd -I${VIBEFS}/os/netbsd/uapi \
 		-I${VIBEFS}/core
 CPPFLAGS+=	-DVIBEFS_KERNEL
+# Served to the host through p2k (vibefs_vnops.c); the rump Makefiles do
+# not define _RUMPKERNEL on every architecture.
+CPPFLAGS+=	-DVIBEFS_RUMP
 
 # The core is C11 and has no trouble with these, but it is not written
 # in the style of the kernel tree; what is turned off here is style, not

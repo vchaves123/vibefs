@@ -309,6 +309,12 @@ ok chflags nouappnd "$MNT/ap"
 ok sh -c "printf ZZ | dd of=$MNT/ap bs=2 count=1 conv=notrunc"
 out "ZZse
 more" cat "$MNT/ap"
+# On the disk too, not only in a cache of the host.
+umountfs
+mountfs
+out "ZZse
+more" cat "$MNT/ap"
+out 10 stat -f %z "$MNT/ap"
 ok chflags uchg "$MNT/ap"
 nowrite rm "$MNT/ap"
 nowrite sh -c "echo x >> $MNT/ap"

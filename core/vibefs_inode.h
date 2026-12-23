@@ -324,6 +324,10 @@ uint32_t vibefs_ictx_data_unit(const struct vibefs_ictx *ix);	/* bytes */
 int	vibefs_ic_remap(struct vibefs_ic *ic, uint64_t off, size_t len,
 	    size_t *mapped, int *inlined);
 void	vibefs_ic_forget(struct vibefs_ic *ic);
+/* The mtime was set by hand: writing back keeps it. */
+void	vibefs_ic_keep_mtime(struct vibefs_ic *ic);
+/* Metadata blocks promised to pending data. */
+uint64_t vibefs_ictx_reserved(struct vibefs_ictx *ix);
 int	vibefs_ic_unmap(struct vibefs_ic *ic, uint64_t off, uint64_t len,
 	    uint64_t oldsize);
 unsigned vibefs_ictx_pending(struct vibefs_ictx *ix);

@@ -121,6 +121,7 @@ int	vibefs_alloc_blocks(struct vibefs_alloc *a, vibefs_baddr_t goal,
 int	vibefs_alloc_room(struct vibefs_alloc *a);
 int	vibefs_alloc_resv_add(struct vibefs_alloc *a, uint64_t n);
 void	vibefs_alloc_resv_sub(struct vibefs_alloc *a, uint64_t n);
+uint64_t vibefs_alloc_resv(struct vibefs_alloc *a);
 int	vibefs_alloc_wants_commit(struct vibefs_alloc *a);
 /*
  * The free blocks of each region 0..nreg-1, counting what waits for the

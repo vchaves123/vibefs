@@ -1385,6 +1385,17 @@ vibefs_alloc_resv_add(struct vibefs_alloc *a, uint64_t n)
 	return ENOSPC;
 }
 
+uint64_t
+vibefs_alloc_resv(struct vibefs_alloc *a)
+{
+	uint64_t n;
+
+	vibefs_mutex_lock(&a->a_pend_lock);
+	n = a->a_resv;
+	vibefs_mutex_unlock(&a->a_pend_lock);
+	return n;
+}
+
 void
 vibefs_alloc_resv_sub(struct vibefs_alloc *a, uint64_t n)
 {

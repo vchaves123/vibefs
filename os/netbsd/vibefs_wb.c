@@ -78,6 +78,7 @@ struct vibefs_wb {
 	unsigned	wb_mod;		/* modify sections */
 	LIST_HEAD(, wb_req) wb_reqs;	/* in flight */
 	struct workqueue *wb_done;
+	unsigned	wb_drain;	/* flushes of the whole mount under way */
 	uint32_t	wb_unit;	/* bytes of a data block */
 	uint8_t		*wb_zero;	/* one data block of zeros */
 };
@@ -91,6 +92,7 @@ struct wb_req {
 	struct buf	*r_bp;		/* of the pages */
 	uint64_t	r_ustart, r_uend;	/* data blocks held */
 	uint64_t	r_cend;		/* what to conclude ends here */
+	int		r_wanted;	/* there is data to write */
 	uint8_t		*r_bounce;	/* the page at the end of the file */
 	unsigned	r_refs;		/* pieces in flight, and the sender */
 	unsigned	r_error;	/* of the writes: the first one */
@@ -115,14 +117,47 @@ wb_piece_done(void *arg, int error)
 	}
 }
 
-/* Waits for the data blocks of the request to be free, and takes them. */
+/*
+ * The pages of a write are given back with its result. The kernel takes
+ * their writeback mark off and, for ENOMEM, makes them dirty again; the
+ * version of a rump kernel does neither.
+ */
 static void
-wb_data_enter(struct vibefs_wb *wb, struct wb_req *r)
+wb_pages_result(struct vm_page **pgs, int npages, int error)
+{
+#ifdef VIBEFS_RUMP
+	struct uvm_object *uobj = pgs[0]->uobject;
+	int i;
+
+	rw_enter(uobj->vmobjlock, RW_WRITER);
+	for (i = 0; i < npages; i++) {
+		uvm_obj_page_clear_writeback(pgs[i]);
+		if (error == ENOMEM)
+			uvm_pagemarkdirty(pgs[i], UVM_PAGE_STATUS_DIRTY);
+	}
+	rw_exit(uobj->vmobjlock);
+#else
+	(void)pgs;
+	(void)npages;
+	(void)error;
+#endif
+}
+
+/*
+ * Waits for the data blocks of the request to be free, and takes them. A
+ * lazy write does not wait for a thaw: false, and nothing is taken.
+ */
+static bool
+wb_data_enter(struct vibefs_wb *wb, struct wb_req *r, bool lazy)
 {
 	struct wb_req *o;
 
 	mutex_enter(&wb->wb_lock);
 again:
+	if (lazy && wb->wb_stop != 0) {
+		mutex_exit(&wb->wb_lock);
+		return false;
+	}
 	if (wb->wb_closed != 0) {
 		cv_wait(&wb->wb_cv, &wb->wb_lock);
 		goto again;
@@ -136,6 +171,7 @@ again:
 	}
 	LIST_INSERT_HEAD(&wb->wb_reqs, r, r_link);
 	mutex_exit(&wb->wb_lock);
+	return true;
 }
 
 /* Ends a request: conclude, then the pages. */
@@ -157,10 +193,26 @@ wb_finish(struct wb_req *r)
 		}
 		if (error == 0)
 			error = e;
+	} else if (r->r_wanted && error != 0 && error != ENOMEM) {
+		/*
+		 * Nothing whole was sent, and these pages will not come
+		 * again: the loss is remembered for fsync and close.
+		 */
+		while (vibefs_vfs_lose(vfs, VTOVN(vp)->vn_ic, r->r_ustart,
+		    r->r_uend - r->r_ustart, error) == ENOMEM)
+			kpause("vibefsmem", false, 1, NULL);
 	}
 	if (r->r_bounce != NULL)
 		kmem_free(r->r_bounce, PAGE_SIZE);
 	r->r_bp->b_error = error;
+#ifdef VIBEFS_RUMP
+	for (e = 0; e < r->r_bp->b_bufsize >> PAGE_SHIFT; e++) {
+		struct vm_page *pg = uvm_pageratop(
+		    (vaddr_t)r->r_bp->b_data + ((vaddr_t)e << PAGE_SHIFT));
+
+		wb_pages_result(&pg, 1, error);
+	}
+#endif
 	uvm_aio_aiodone(r->r_bp);
 
 	mutex_enter(&wb->wb_lock);
@@ -308,6 +360,7 @@ vibefs_wb_gop_write(struct vnode *vp, struct vm_page **pgs, int npages,
 	    || curlwp == uvm.pagedaemon_lwp
 #endif
 	    ) {
+		wb_pages_result(pgs, npages, ENOMEM);
 		uvm_aio_aiodone_pages(pgs, npages, true, ENOMEM);
 		return ENOMEM;
 	}
@@ -323,7 +376,17 @@ vibefs_wb_gop_write(struct vnode *vp, struct vm_page **pgs, int npages,
 	r->r_refs = 1;
 	r->r_ustart = rounddown2((uint64_t)off, (uint64_t)wb->wb_unit);
 	r->r_uend = roundup2((uint64_t)off + len, (uint64_t)wb->wb_unit);
-	wb_data_enter(wb, r);
+	if (!wb_data_enter(wb, r, lazy)) {
+		/* A stop began since the check above. */
+		kmem_free(r, sizeof(*r));
+		mutex_enter(vp->v_interlock);
+		if (--vp->v_numoutput == 0)
+			cv_broadcast(&vp->v_cv);
+		mutex_exit(vp->v_interlock);
+		wb_pages_result(pgs, npages, ENOMEM);
+		uvm_aio_aiodone_pages(pgs, npages, true, ENOMEM);
+		return ENOMEM;
+	}
 
 	kva = uvm_pagermapin(pgs, npages,
 	    UVMPAGER_MAPIN_WRITE | UVMPAGER_MAPIN_WAITOK);
@@ -346,6 +409,7 @@ vibefs_wb_gop_write(struct vnode *vp, struct vm_page **pgs, int npages,
 	if (n == 0)
 		goto out;
 	mapend = (uint64_t)off + n;
+	r->r_wanted = 1;
 	error = vibefs_vfs_remap(nm->nm_vfs, ic, (uint64_t)off, n, &mapped,
 	    &inlined);
 	if (error == 0 && mapped < n)
@@ -395,6 +459,18 @@ vibefs_wb_wait(struct vnode *vp)
 			return;
 		kpause("vibefswb", false, 1, NULL);
 	}
+}
+
+void
+vibefs_wb_drain(struct vibefs_wb *wb, int delta)
+{
+	atomic_add_int(&wb->wb_drain, delta);
+}
+
+bool
+vibefs_wb_draining(struct vibefs_wb *wb)
+{
+	return atomic_load_relaxed(&wb->wb_drain) != 0;
 }
 
 void
@@ -471,7 +547,10 @@ wb_flush(void *arg)
 {
 	struct vibefs_wb *wb = arg;
 
-	return vibefs_nb_flush_all(wb->wb_nm);
+	int error = vibefs_nb_flush_all(wb->wb_nm);
+
+	/* Data already lost to a full disk does not stop a freeze. */
+	return error == ENOSPC ? 0 : error;
 }
 
 int

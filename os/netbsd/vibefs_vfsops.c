@@ -397,18 +397,23 @@ vibefs_nb_flush_all(struct vibefs_nbmount *nm)
 	int error, allerror = 0;
 
 	/* No vnode lock: who holds one may be waiting for this. */
+	/* Writers hold back their write-behind, so that this ends. */
+	vibefs_wb_drain(nm->nm_wb, 1);
 	vfs_vnode_iterator_init(nm->nm_mp, &marker);
 	while ((vp = vfs_vnode_iterator_next(marker, vibefs_sync_selector,
 	    NULL)) != NULL) {
+		vibefs_wb_wait(vp);
 		rw_enter(vp->v_uobj.vmobjlock, RW_WRITER);
 		error = VOP_PUTPAGES(vp, 0, 0,
 		    PGO_ALLPAGES | PGO_CLEANIT | PGO_SYNCIO);
 		vibefs_wb_wait(vp);
 		if (error != 0)
 			allerror = error;
-		vrele(vp);
+		/* The caller may hold the lock of another vnode. */
+		vrele_async(vp);
 	}
 	vfs_vnode_iterator_destroy(marker);
+	vibefs_wb_drain(nm->nm_wb, -1);
 	error = vibefs_vfs_data_error(nm->nm_vfs);
 	return error != 0 ? error : allerror;
 }
@@ -450,6 +455,12 @@ vibefs_sync(struct mount *mp, int waitfor, kauth_cred_t cred)
 		if (error != 0)
 			allerror = error;
 	}
+	/*
+	 * Data that was lost is told by fsync and close. Here it would make
+	 * every unmount fail, and the pages of it are gone for good.
+	 */
+	if (vibefs_vfs_data_error(nm->nm_vfs) != 0)
+		return 0;
 	return allerror;
 }
 

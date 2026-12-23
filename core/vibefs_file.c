@@ -2251,30 +2251,56 @@ out:
  */
 
 /*
- * Does a write to the blocks [sfb, efb) leave something to conclude? Only
- * an overwrite of written blocks inside the size on the disk does not.
+ * What a write to the blocks [sfb, efb) adds to what is pending: the data
+ * blocks, and the ranges at most, of holes, unwritten blocks and blocks past
+ * the size on the disk that are not pending yet. A block that is written and
+ * inside that size is an overwrite and leaves nothing to conclude.
  */
 static int
-map_pends(struct fop *fo, uint64_t sfb, uint64_t efb, int *pends)
+map_new(struct fop *fo, uint64_t sfb, uint64_t efb, uint64_t *nd,
+    uint64_t *runs)
 {
-	uint64_t unit = ic_unit(fo->fo_ic), fb = sfb;
-	struct ext e;
+	struct vibefs_ic *ic = fo->fo_ic;
+	/* A block from this one on ends past the size on the disk. */
+	uint64_t dfb = vibefs_le64_get(&ic->ic_di.i_size) / ic_unit(ic) *
+	    fo->fo_ix->ix_dpb;
+	uint64_t fb = sfb, a, b, next, stop, n = 0;
+	const struct vibefs_prange *r;
+	struct ext e, nx;
 	int error;
 
-	*pends = 1;
-	if (efb > vibefs_le64_get(&fo->fo_ic->ic_di.i_size) / unit *
-	    fo->fo_ix->ix_dpb)
-		return 0;
+	*runs = 0;
 	while (fb < efb) {
+		a = fb;
 		error = em_find(fo, fb, &e);
-		if (error == ENOENT || (error == 0 &&
-		    (e.flags & VIBEFS_EXT_UNWRITTEN)))
-			return 0;
-		if (error != 0)
+		if (error == 0) {
+			next = e.off + e.len;
+			b = next < efb ? next : efb;
+			if (!(e.flags & VIBEFS_EXT_UNWRITTEN) && a < dfb)
+				a = dfb;
+		} else if (error == ENOENT) {
+			error = em_next(fo, fb, &nx);
+			if (error != 0 && error != ENOENT)
+				return error;
+			next = error == 0 && nx.off < efb ? nx.off : efb;
+			b = next;
+		} else
 			return error;
-		fb = e.off + e.len;
+		while (a < b) {
+			r = prs_find(&ic->ic_pr, a, b);
+			stop = r == NULL ? b : r->pr_start > a ?
+			    r->pr_start : a;
+			if (stop > a) {
+				n += stop - a;
+				(*runs)++;
+			}
+			if (r == NULL)
+				break;
+			a = r->pr_end;
+		}
+		fb = next;
 	}
-	*pends = 0;
+	*nd = n / fo->fo_ix->ix_dpb;
 	return 0;
 }
 
@@ -2310,30 +2336,29 @@ map_collect(struct fop *fo, uint64_t sfb, uint64_t efb, struct vibefs_prset *s)
 
 /* The map of a file that is not inline any more; ic_io and ic_lock held. */
 static int
-ic_map_locked(struct fop *fo, uint64_t off, uint64_t end, size_t *mapped)
+ic_map_locked(struct fop *fo, uint64_t off, uint64_t end, int remap,
+    size_t *mapped)
 {
 	struct vibefs_ic *ic = fo->fo_ic;
 	struct vibefs_prset add = { NULL, 0, 0 };
 	uint32_t dpb = fo->fo_ix->ix_dpb;
-	uint64_t unit = ic_unit(ic), sfb, efb, reached, stop, resv;
+	uint64_t unit = ic_unit(ic), sfb, efb, reached, stop, resv, nd, runs;
 	unsigned i;
 	int error, fill, pends, was = ic->ic_pr.ps_n != 0;
 
 	sfb = off / unit * dpb;
 	efb = roundup_u((end + BSIZE - 1) >> BSHIFT, dpb);
-	error = map_pends(fo, sfb, efb, &pends);
+	error = map_new(fo, sfb, efb, &nd, &runs);
 	if (error != 0)
 		return error;
+	pends = nd != 0;
 	if (pends) {
-		/*
-		 * Reserved before anything changes, as if the whole range
-		 * became one more pending range.
-		 */
+		/* Reserved before anything changes. */
 		error = prs_grow(&ic->ic_pr, 1);
 		if (error != 0)
 			return error;
-		resv = resv_for(ic, pend_blocks(ic) + (efb - sfb) / dpb,
-		    (uint64_t)ic->ic_pr.ps_n + 1);
+		resv = resv_for(ic, pend_blocks(ic) + nd,
+		    (uint64_t)ic->ic_pr.ps_n + runs);
 		if (resv > ic->ic_resv) {
 			error = vibefs_alloc_resv_add(fo->fo_ix->ix_alloc,
 			    resv - ic->ic_resv);
@@ -2358,7 +2383,14 @@ ic_map_locked(struct fop *fo, uint64_t off, uint64_t end, size_t *mapped)
 		if (error != 0)
 			goto out;
 	}
-	touch_mc(ic);
+	/*
+	 * Writing back does not undo a modification time that was set after
+	 * the write (cp -p, tar); a new write does.
+	 */
+	if (!remap)
+		ic->ic_mtime_set = 0;
+	if (!remap || !ic->ic_mtime_set)
+		touch_mc(ic);
 	error = fo_commit(fo);
 	if (error != 0)
 		goto out;
@@ -2416,7 +2448,7 @@ ic_map_common(struct vibefs_ic *ic, uint64_t off, size_t len, int clamp,
 		if (error != 0)
 			goto out;
 	}
-	error = ic_map_locked(&fo, off, off + len, mapped);
+	error = ic_map_locked(&fo, off, off + len, clamp, mapped);
 out:
 	vibefs_mutex_unlock(&ic->ic_lock);
 	fo_close(&fo);
@@ -2438,6 +2470,20 @@ vibefs_ic_remap(struct vibefs_ic *ic, uint64_t off, size_t len,
     size_t *mapped, int *inlined)
 {
 	return ic_map_common(ic, off, len, 1, mapped, inlined);
+}
+
+void
+vibefs_ic_keep_mtime(struct vibefs_ic *ic)
+{
+	vibefs_mutex_lock(&ic->ic_lock);
+	ic->ic_mtime_set = 1;
+	vibefs_mutex_unlock(&ic->ic_lock);
+}
+
+uint64_t
+vibefs_ictx_reserved(struct vibefs_ictx *ix)
+{
+	return vibefs_alloc_resv(ix->ix_alloc);
 }
 
 void

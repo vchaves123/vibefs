@@ -404,6 +404,15 @@ df_avail_kib() {
 ok "$MV" "$dev" "$MNT"
 out "$(df_avail_kib)" usage_avail_kib
 [ "$(df_avail_kib)" -gt 1000 ] || fail "a new file system has no space: $(df_avail_kib)"
+# A time set after a write stays when the data goes to the disk later (cp -p).
+ok dd if=/dev/urandom of="$MNT/old" bs=64k count=3
+ok env TZ=UTC touch -t 200001020304.05 "$MNT/old"
+ok sync
+ok sleep 2
+out 946782245 stat -f %m "$MNT/old"
+ok "$T.hlp" ren "$MNT/old" "$MNT/old2"
+out 946782245 stat -f %m "$MNT/old2"
+ok rm "$MNT/old2"
 ok "$T.hlp" fillstrict "$MNT/fill"
 out 0 df_avail_kib
 out 0 usage_avail_kib

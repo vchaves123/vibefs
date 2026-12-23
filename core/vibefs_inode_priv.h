@@ -71,6 +71,7 @@ struct vibefs_ic {
 	struct vibefs_prset ic_pr;
 	uint64_t	ic_msize;	/* 0, or a size ahead of i_size */
 	uint64_t	ic_resv;	/* blocks reserved for the tree */
+	int		ic_mtime_set;	/* mtime by hand since the last map */
 };
 
 struct vibefs_ictx {

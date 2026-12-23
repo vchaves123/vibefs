@@ -508,7 +508,16 @@ uint32_t vibefs_vfs_data_unit(struct vibefs_vfs *v);
 int	vibefs_vfs_remap(struct vibefs_vfs *v, struct vibefs_ic *ic,
 	    uint64_t off, size_t len, size_t *mapped, int *inlined);
 void	vibefs_vfs_forget(struct vibefs_vfs *v, struct vibefs_ic *ic);
-/* EIO once data was lost: fsync, sync, close and unmount say so too. */
+/*
+ * Data of [off, off + len), aligned to the data block, will never be on the
+ * disk, because of why: what is pending is dropped and the loss remembered.
+ * Any reason but a full disk fails the file system.
+ */
+int	vibefs_vfs_lose(struct vibefs_vfs *v, struct vibefs_ic *ic,
+	    uint64_t off, uint64_t len, int why);
+/* Blocks promised to pending data: writing it gives most of them back. */
+uint64_t vibefs_vfs_reserved(struct vibefs_vfs *v);
+/* Nonzero once data was lost: fsync, sync and close say so too. */
 int	vibefs_vfs_data_error(struct vibefs_vfs *v);
 int	vibefs_vfs_write(struct vibefs_vfs *v, const struct vibefs_cred *cr,
 	    struct vibefs_vfile *f, int64_t off, const void *buf, size_t len,
