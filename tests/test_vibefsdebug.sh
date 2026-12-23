@@ -216,7 +216,7 @@ cmp -s "$T.sum1" "$T.sum2" || fail "an image changed"
 # Damage: problems are exit 1, no label at all is exit 2.
 LB=$((MIB + (62 * 256 - 16) * 4096 + 300))	# backup label of $T.a
 LP=$((MIB + 16 * 4096 + 300))			# primary label
-RMAP=$((MIB + (256 + 13) * 4096 + 100))		# region map block
+RMAP=$((MIB + (256 + 29) * 4096 + 100))		# region map block
 poke "$T.a" $LB
 rc 1 $DBG "$T.a" check
 has 'problem: disk 0: backup label: bad checksum'
@@ -230,19 +230,19 @@ CP=$($DBG "$T.a" label | sed -n 's/^crit_pos: //p')
 RMAP2=$((MIB + (CP + 1) * 4096 + 100))		# its second copy
 poke "$T.a" $RMAP
 rc 1 $DBG "$T.a" check
-has 'problem: critical region map 0:13 (block): the original is bad'
+has 'problem: critical region map 0:29 (block): the original is bad'
 has 'the second copy is good'
 has 'problems: 2'
 rc 0 $DBG "$T.a" summary
 rc 0 $DBG "$T.a" regions
 rc 1 $DBG "$T.a" critical
-has 'block=1 kind="region map" addr=0:13 state=primary_bad'
+has 'block=1 kind="region map" addr=0:29 state=primary_bad'
 has 'unit=0 state=primary_bad original="bad checksum" second="ok"'
 has 'problems: 1'
 rc 0 $DBG "$T.a" critical -r
-has 'repaired: 1 of 3 blocks'
+has 'repaired: 1 of 19 blocks'
 has 'after:'
-has 'block=1 kind="region map" addr=0:13 state=ok'
+has 'block=1 kind="region map" addr=0:29 state=ok'
 has 'problems: 0'
 rc 1 $DBG "$T.a" check
 has 'problems: 1'
@@ -250,9 +250,9 @@ rc 0 $DBG "$T.a" critical
 # The second copy bad, then repaired too.
 poke "$T.a" $RMAP2
 rc 1 $DBG "$T.a" critical
-has 'block=1 kind="region map" addr=0:13 state=second_bad'
+has 'block=1 kind="region map" addr=0:29 state=second_bad'
 rc 0 $DBG "$T.a" critical -r
-has 'repaired: 1 of 3 blocks'
+has 'repaired: 1 of 19 blocks'
 rc 0 $DBG "$T.a" critical -r
 has 'problems: 0'
 # Both bad: the region map cannot be read.
