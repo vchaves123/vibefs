@@ -62,6 +62,7 @@ struct areg {
 	vibefs_mutex_t	r_lock;
 	uint32_t	r_size;		/* 4 KiB blocks */
 	int		r_active;	/* exists and is active */
+	int		r_draining;	/* takes nothing new, still frees */
 	int		r_loaded;	/* bitmap checked against the header */
 	int		r_bad;		/* cannot be used */
 	int		r_valid;	/* the counters below are known */
@@ -1337,6 +1338,18 @@ in_region(struct vibefs_alloc *a, uint32_t r)
 }
 
 /*
+ * May blocks and inodes of region r be given back? Also while a disk is
+ * being removed: nothing new goes there, but files are still deleted.
+ */
+static int
+may_free(struct vibefs_alloc *a, uint32_t r)
+{
+	struct areg *g = areg_at(a, r);
+
+	return g != NULL && (g->r_active || g->r_draining);
+}
+
+/*
  * The size of the reserve: 1/256 of the active regions, between 1 MiB and
  * 1 GiB, and never more than 1/8 of them (a small disk keeps a small
  * reserve). Enough for the new tree of a removal or of a repair of the
@@ -1588,7 +1601,7 @@ vibefs_alloc_free(struct vibefs_alloc *a, vibefs_baddr_t addr, uint32_t n,
 
 	if (n == 0)
 		return;
-	if (!in_region(a, r) || b < 1 + a->a_nbm || b >= areg_at(a, r)->r_size ||
+	if (!may_free(a, r) || b < 1 + a->a_nbm || b >= areg_at(a, r)->r_size ||
 	    n > areg_at(a, r)->r_size - b || (kind != VIBEFS_ALLOC_META &&
 	    kind != VIBEFS_ALLOC_DATA) || (kind == VIBEFS_ALLOC_DATA &&
 	    (b % a->a_dpb != 0 || n % a->a_dpb != 0))) {
@@ -1721,25 +1734,36 @@ index_block_write(struct vibefs_alloc *a, struct vibefs_sysfile_block *sf,
 	return vibefs_cache_write(a->a_cache, addr, sf);
 }
 
-/* A copy of the node at pair, into sf. */
+/* The newer of the two copies of the node at pair, into sf. */
 static int
 node_get(struct vibefs_alloc *a, const vibefs_baddr_t pair[2], unsigned level,
     struct vibefs_sysfile_block *sf)
 {
-	int i, error = EBADMSG;
+	struct vibefs_sysfile_block *other;
+	int i, error, have = 0, first = EBADMSG;
 
+	other = vibefs_os_alloc(sizeof(*other));
+	if (other == NULL)
+		return ENOMEM;
 	for (i = 0; i < 2; i++) {
 		error = vibefs_cache_read(a->a_cache, pair[i],
-		    VIBEFS_MAGIC_SYSFILE, sf);
+		    VIBEFS_MAGIC_SYSFILE, other);
 		/* The checksum was verified when it was read in. */
-		if (error == 0 && (vibefs_le16_get(&sf->sf_hdr.h_type) !=
+		if (error == 0 && (vibefs_le16_get(&other->sf_hdr.h_type) !=
 		    VIBEFS_T_IMAP_NODE ||
-		    vibefs_le16_get(&sf->sf_hdr.h_level) != level))
+		    vibefs_le16_get(&other->sf_hdr.h_level) != level))
 			error = EBADMSG;
-		if (error == 0)
-			break;
+		if (error != 0) {
+			first = error;
+			continue;
+		}
+		if (!have || vibefs_le64_get(&other->sf_hdr.h_version) >
+		    vibefs_le64_get(&sf->sf_hdr.h_version))
+			memcpy(sf, other, sizeof(*sf));
+		have = 1;
 	}
-	return error;
+	vibefs_os_free(other, sizeof(*other));
+	return have ? 0 : first;
 }
 
 /* A new node of the index with one entry. */
@@ -1777,7 +1801,7 @@ node_new(struct vibefs_alloc *a, const vibefs_baddr_t pair[2], unsigned level,
  * link that makes what hangs from it part of the index. a_imap_lock held.
  */
 static int
-index_set(struct vibefs_alloc *a, const struct vibefs_imap_path *p,
+index_put(struct vibefs_alloc *a, const struct vibefs_imap_path *p,
     unsigned depth, const vibefs_baddr_t child[2])
 {
 	struct vibefs_sysfile_block *sf = (struct vibefs_sysfile_block *)
@@ -1807,6 +1831,66 @@ index_set(struct vibefs_alloc *a, const struct vibefs_imap_path *p,
 	for (i = 0; i < 2 && error == 0; i++)
 		error = index_block_write(a, sf, pair[i]);
 	return error;
+}
+
+/* The entry depth levels below the root on the path p. a_imap_lock held. */
+static int
+index_get(struct vibefs_alloc *a, const struct vibefs_imap_path *p,
+    unsigned depth, vibefs_baddr_t out[2])
+{
+	struct vibefs_sysfile_block *sf = (struct vibefs_sysfile_block *)
+	    (void *)a->a_mapbuf;
+	vibefs_baddr_t at = a->a_imap_idx[p->root / VIBEFS_IMAP_IDX_PER_BLOCK];
+	const struct vibefs_imap_idx *ix;
+	vibefs_baddr_t pair[2];
+	unsigned d;
+	int error;
+
+	error = vibefs_cache_read(a->a_cache, at, VIBEFS_MAGIC_SYSFILE, sf);
+	if (error != 0)
+		return error;
+	ix = &sf->sf_u.imap[p->root % VIBEFS_IMAP_IDX_PER_BLOCK];
+	for (d = 0; d < depth; d++) {
+		pair[0] = vibefs_le64_get(&ix->ix_a);
+		pair[1] = vibefs_le64_get(&ix->ix_b);
+		error = node_get(a, pair, p->level - d, sf);
+		if (error != 0)
+			return error;
+		ix = &sf->sf_u.imap[p->slot[d]];
+	}
+	out[0] = vibefs_le64_get(&ix->ix_a);
+	out[1] = vibefs_le64_get(&ix->ix_b);
+	return 0;
+}
+
+/*
+ * index_put, undone if it fails half way. *stuck: it could not be undone,
+ * so what child names may be in the index and must not be freed.
+ */
+static int
+index_set(struct vibefs_alloc *a, const struct vibefs_imap_path *p,
+    unsigned depth, const vibefs_baddr_t child[2], int *stuck)
+{
+	vibefs_baddr_t old[2];
+	int error;
+
+	*stuck = 0;
+	error = index_get(a, p, depth, old);
+	if (error != 0)
+		return error;
+	error = index_put(a, p, depth, child);
+	if (error != 0)
+		*stuck = index_put(a, p, depth, old) != 0;
+	return error;
+}
+
+/* Is the node at depth d on the path p first used by this map block? */
+static int
+index_first_use(const struct vibefs_imap_path *p, unsigned d)
+{
+	while (d < p->level && p->slot[d] == 0)
+		d++;
+	return d == p->level;
 }
 
 /*
@@ -1865,7 +1949,7 @@ map_grow(struct vibefs_alloc *a, uint32_t near)
 	struct vibefs_imap_path p;
 	uint32_t k;
 	unsigned i, n = 0, nnew, d;
-	int error;
+	int error, stuck = 0;
 
 	memset(pair, 0, sizeof(pair));
 	vibefs_rwlock_rdlock(&fs->fs_imap_lock);
@@ -1907,9 +1991,15 @@ map_grow(struct vibefs_alloc *a, uint32_t near)
 			error = node_new(a, pair[i], p.level - d, p.slot[d],
 			    i == nnew ? pair[0] : pair[i + 1]);
 		}
+		/* Without a journal, on the disk before the link to them. */
+		if (error == 0)
+			error = vibefs_cache_barrier(a->a_cache, &pair[0][0],
+			    2 * (nnew + 1));
 		if (error == 0)
 			error = index_set(a, &p, p.level - nnew,
-			    nnew != 0 ? pair[1] : pair[0]);
+			    nnew != 0 ? pair[1] : pair[0], &stuck);
+		if (stuck)
+			n = 0;		/* leaked rather than reused */
 		if (error != 0) {
 			vibefs_rwlock_wrlock(&fs->fs_imap_lock);
 			vibefs_imap_remove_block(&fs->fs_imap);
@@ -1925,6 +2015,208 @@ undo:
 		vibefs_alloc_free(a, pair[i][1], 1, VIBEFS_ALLOC_META);
 	}
 	return error;
+}
+
+/*
+ * Map block k and the path to its entry; its two copies into loc.
+ * ENOENT: there is no map block k.
+ */
+static int
+map_block_at(struct vibefs_alloc *a, uint32_t k, struct vibefs_imap_path *p,
+    vibefs_baddr_t loc[2])
+{
+	struct vibefs_fs *fs = a->a_fs;
+	int error = ENOENT;
+
+	vibefs_rwlock_rdlock(&fs->fs_imap_lock);
+	if (k < fs->fs_imap.im_nblocks) {
+		loc[0] = fs->fs_imap_loc[k].il_a;
+		loc[1] = fs->fs_imap_loc[k].il_b;
+		vibefs_imap_path(fs->fs_imap_nroot, k, p);
+		error = 0;
+	}
+	vibefs_rwlock_unlock(&fs->fs_imap_lock);
+	return error;
+}
+
+uint32_t
+vibefs_alloc_map_blocks(struct vibefs_alloc *a, uint32_t r)
+{
+	struct vibefs_imap_path p;
+	vibefs_baddr_t loc[2], pair[2];
+	uint32_t k, n = 0;
+	unsigned d;
+	int i;
+
+	for (k = 0; map_block_at(a, k, &p, loc) == 0; k++) {
+		for (i = 0; i < 2; i++)
+			n += vibefs_baddr_region(loc[i]) == r;
+		vibefs_mutex_lock(&a->a_imap_lock);
+		for (d = 0; d < p.level; d++) {
+			if (!index_first_use(&p, d) ||
+			    index_get(a, &p, d, pair) != 0)
+				continue;
+			for (i = 0; i < 2; i++)
+				n += vibefs_baddr_region(pair[i]) == r;
+		}
+		vibefs_mutex_unlock(&a->a_imap_lock);
+	}
+	return n;
+}
+
+/*
+ * A block for something that leaves region from, not on a region of
+ * avoid[]; on another disk than the one of other if it can, and in a
+ * region already in use before an empty one, which a removal may want.
+ */
+static int
+move_target(struct vibefs_alloc *a, uint32_t from, const uint8_t *avoid,
+    vibefs_baddr_t other, vibefs_baddr_t *addr)
+{
+	struct vibefs_fs *fs = a->a_fs;
+	uint32_t r, got, nreg = areg_count(a);
+	unsigned d;
+	int pass, error;
+
+	d = vibefs_fs_region_dev(fs, vibefs_baddr_region(other), NULL);
+	for (pass = 0; pass < 4; pass++) {
+		for (r = 0; r < nreg; r++) {
+			if (r == from || avoid[r] || !in_region(a, r) ||
+			    (pass < 2 &&
+			    vibefs_fs_region_dev(fs, r, NULL) == d) ||
+			    (pass % 2 == 0 &&
+			    vibefs_alloc_region_empty(a, r, 0)))
+				continue;
+			error = vibefs_alloc_blocks(a, vibefs_baddr(r, 0), 1,
+			    1, VIBEFS_ALLOC_META, addr, &got);
+			if (error != 0)
+				continue;
+			if (vibefs_baddr_region(*addr) == r)
+				return 0;
+			vibefs_alloc_free(a, *addr, 1, VIBEFS_ALLOC_META);
+		}
+	}
+	return ENOSPC;
+}
+
+/* Copy i of map block k goes to addr, which is freed if it cannot. */
+static int
+map_copy_move(struct vibefs_alloc *a, uint32_t k,
+    const struct vibefs_imap_path *p, int i, vibefs_baddr_t addr)
+{
+	struct vibefs_fs *fs = a->a_fs;
+	vibefs_baddr_t pair[2], old;
+	int error, stuck = 0;
+
+	vibefs_mutex_lock(&a->a_imap_lock);
+	vibefs_rwlock_wrlock(&fs->fs_imap_lock);
+	old = i == 0 ? fs->fs_imap_loc[k].il_a : fs->fs_imap_loc[k].il_b;
+	if (i == 0)
+		fs->fs_imap_loc[k].il_a = addr;
+	else
+		fs->fs_imap_loc[k].il_b = addr;
+	pair[0] = fs->fs_imap_loc[k].il_a;
+	pair[1] = fs->fs_imap_loc[k].il_b;
+	vibefs_rwlock_unlock(&fs->fs_imap_lock);
+	error = map_write(a, k);
+	if (error == 0)
+		error = vibefs_cache_barrier(a->a_cache, pair, 2);
+	if (error == 0)
+		error = index_set(a, p, p->level, pair, &stuck);
+	if (error != 0 && !stuck) {
+		vibefs_rwlock_wrlock(&fs->fs_imap_lock);
+		if (i == 0)
+			fs->fs_imap_loc[k].il_a = old;
+		else
+			fs->fs_imap_loc[k].il_b = old;
+		vibefs_rwlock_unlock(&fs->fs_imap_lock);
+	}
+	vibefs_mutex_unlock(&a->a_imap_lock);
+	if (error == 0)
+		vibefs_alloc_free(a, old, 1, VIBEFS_ALLOC_META);
+	else if (!stuck)
+		vibefs_alloc_free(a, addr, 1, VIBEFS_ALLOC_META);
+	return error;
+}
+
+/* Copy i of the node at depth d on the path p goes to addr, or it is freed. */
+static int
+node_copy_move(struct vibefs_alloc *a, const struct vibefs_imap_path *p,
+    unsigned d, int i, vibefs_baddr_t addr)
+{
+	struct vibefs_sysfile_block *sf = (struct vibefs_sysfile_block *)
+	    (void *)a->a_mapbuf;
+	vibefs_baddr_t pair[2], old = 0;
+	int error, stuck = 0;
+
+	vibefs_mutex_lock(&a->a_imap_lock);
+	error = index_get(a, p, d, pair);
+	if (error == 0)
+		error = node_get(a, pair, p->level - d, sf);
+	if (error == 0)
+		error = index_block_write(a, sf, addr);
+	if (error == 0)
+		error = vibefs_cache_barrier(a->a_cache, &addr, 1);
+	if (error == 0) {
+		old = pair[i];
+		pair[i] = addr;
+		error = index_set(a, p, d, pair, &stuck);
+	}
+	vibefs_mutex_unlock(&a->a_imap_lock);
+	if (error == 0)
+		vibefs_alloc_free(a, old, 1, VIBEFS_ALLOC_META);
+	else if (!stuck)
+		vibefs_alloc_free(a, addr, 1, VIBEFS_ALLOC_META);
+	return error;
+}
+
+int
+vibefs_alloc_map_move(struct vibefs_alloc *a, uint32_t r,
+    const uint8_t *avoid, uint32_t *cursor)
+{
+	struct vibefs_imap_path p;
+	vibefs_baddr_t loc[2], pair[2], addr;
+	uint32_t k = *cursor;
+	unsigned d;
+	int i, error;
+
+	error = map_block_at(a, k, &p, loc);
+	if (error != 0)
+		return error;
+	/* The nodes first: the map block's entry is written in them. */
+	for (d = 0; d < p.level; d++) {
+		if (!index_first_use(&p, d))
+			continue;
+		for (i = 0; i < 2; i++) {
+			vibefs_mutex_lock(&a->a_imap_lock);
+			error = index_get(a, &p, d, pair);
+			vibefs_mutex_unlock(&a->a_imap_lock);
+			if (error != 0)
+				return error;
+			if (vibefs_baddr_region(pair[i]) != r)
+				continue;
+			error = move_target(a, r, avoid, pair[1 - i], &addr);
+			if (error != 0)
+				return error;
+			error = node_copy_move(a, &p, d, i, addr);
+			if (error != 0)
+				return error;
+		}
+	}
+	for (i = 0; i < 2; i++) {
+		if (vibefs_baddr_region(loc[i]) != r)
+			continue;
+		error = move_target(a, r, avoid, loc[1 - i], &addr);
+		if (error != 0)
+			return error;
+		error = map_copy_move(a, k, &p, i, addr);
+		if (error != 0)
+			return error;
+		/* Where the other copy has to stay away from. */
+		loc[i] = addr;
+	}
+	*cursor = k + 1;
+	return 0;
 }
 
 /*
@@ -2002,7 +2294,7 @@ chunk_usable(struct vibefs_alloc *a, uint32_t r, uint64_t c)
 
 /* An inode in region r, from chunk nc if it can be (0: anywhere). */
 static int
-inode_in(struct vibefs_alloc *a, uint32_t r, uint64_t nc,
+inode_in(struct vibefs_alloc *a, uint32_t r, uint64_t nc, uint64_t gen,
     struct vibefs_inode *out)
 {
 	struct vibefs_fs *fs = a->a_fs;
@@ -2010,7 +2302,7 @@ inode_in(struct vibefs_alloc *a, uint32_t r, uint64_t nc,
 	struct vibefs_ichunk saved;
 	const struct vibefs_ichunk *ch;
 	uint32_t goal = 0;
-	uint64_t c, n, gen;
+	uint64_t c, n;
 	vibefs_ino_t ino;
 	int error, ok = 0;
 
@@ -2022,9 +2314,6 @@ inode_in(struct vibefs_alloc *a, uint32_t r, uint64_t nc,
 		error = ENOSPC;
 		goto out;
 	}
-	error = next_gen(a, &gen);
-	if (error != 0)
-		goto out;
 	if (g->r_ifree == 0) {
 		/* Near the chunk asked for, or the last one used here. */
 		vibefs_mutex_lock(&a->a_imap_lock);
@@ -2096,6 +2385,16 @@ vibefs_alloc_inode(struct vibefs_alloc *a, vibefs_ino_t near,
 	uint32_t r, nr = NONE;
 	vibefs_baddr_t na;
 	int error = ENOSPC, hard = 0, grown;
+	uint64_t gen;
+
+	/*
+	 * Before any region lock: reserving a batch writes the labels, and
+	 * who holds their lock may be waiting for a region.
+	 */
+	error = next_gen(a, &gen);
+	if (error != 0)
+		return error;
+	error = ENOSPC;
 
 	if (near != 0 && vibefs_fs_ino_addr(a->a_fs, near, &na) == 0 &&
 	    vibefs_baddr_region(na) < nreg)
@@ -2105,7 +2404,7 @@ vibefs_alloc_inode(struct vibefs_alloc *a, vibefs_ino_t near,
 	while (r != NONE) {
 		for (grown = 0;; grown++) {
 			error = inode_in(a, r, r == nr ?
-			    near / VIBEFS_ICHUNK_INODES : 0, ino);
+			    near / VIBEFS_ICHUNK_INODES : 0, gen, ino);
 			if (error != EAGAIN || grown > 4)
 				break;
 			error = map_grow(a, r);
@@ -2174,7 +2473,7 @@ inode_free(struct vibefs_alloc *a, vibefs_ino_t ino, int written)
 	if (error != 0)
 		return error == ENOENT ? EINVAL : error;
 	r = vibefs_baddr_region(addr);
-	if (!in_region(a, r))
+	if (!may_free(a, r))
 		return EINVAL;
 	g = areg_at(a, r);
 	vibefs_mutex_lock(&g->r_lock);
@@ -2193,12 +2492,6 @@ inode_free(struct vibefs_alloc *a, vibefs_ino_t ino, int written)
 	/* The last inode in use of its chunk: the chunk goes. */
 	whole = c != 0 && vibefs_popcount64(ch->ic_free) ==
 	    VIBEFS_ICHUNK_INODES - 1;
-	if (!whole && written) {
-		/* The inode first: a failure leaves the map as it was. */
-		error = inode_blank(a, g, ino);
-		if (error != 0)
-			goto unlock;
-	}
 	vibefs_rwlock_wrlock(&fs->fs_imap_lock);
 	error = vibefs_imap_free(&fs->fs_imap, ino, &empty);
 	if (error == 0 && whole)
@@ -2208,6 +2501,21 @@ inode_free(struct vibefs_alloc *a, vibefs_ino_t ino, int written)
 		error = map_commit(a, c, &saved);
 	if (error != 0)
 		goto unlock;
+	/*
+	 * The inode after the map, both under a_imap_lock: if it cannot be
+	 * written the map is put back, and the inode stays in use.
+	 */
+	if (!whole && written) {
+		error = inode_blank(a, g, ino);
+		if (error != 0) {
+			vibefs_rwlock_wrlock(&fs->fs_imap_lock);
+			*ch = saved;
+			vibefs_rwlock_unlock(&fs->fs_imap_lock);
+			(void)map_write(a,
+			    (uint32_t)(c / VIBEFS_IMAP_PER_BLOCK));
+			goto unlock;
+		}
+	}
 	if (whole) {
 		g->r_ifree -= VIBEFS_INODE_GROUP - 1;
 		if (g->r_igcursor == c + 1)
@@ -2837,6 +3145,8 @@ vibefs_alloc_region_state(struct vibefs_alloc *a, uint32_t r, int state)
 	    g->r_active && !g->r_loaded)
 		(void)region_load(a, g, r);
 	g->r_active = state == VIBEFS_REGION_ACTIVE && g->r_size != 0 &&
+	    !g->r_bad;
+	g->r_draining = state == VIBEFS_REGION_DRAINING && g->r_size != 0 &&
 	    !g->r_bad;
 	if (state == VIBEFS_REGION_RETIRED) {
 		g->r_valid = 0;

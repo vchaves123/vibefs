@@ -108,6 +108,7 @@ struct vibefs_fs {
 	uint32_t	fs_imap_cap;		/* entries of fs_imap_loc */
 	uint32_t	fs_imap_max;		/* blocks the index can name */
 	uint32_t	fs_imap_nroot;		/* entries of the index file */
+	int		fs_imap_trunc;		/* a node of the index is bad */
 	uint32_t	fs_imap_lost;		/* map blocks bad in both copies */
 	/* Tests only: replaces the SipHash of directory names (NULL: SipHash). */
 	uint64_t	(*fs_dirhash_test)(const uint8_t *name, size_t len);

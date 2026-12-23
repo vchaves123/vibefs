@@ -570,8 +570,14 @@ vibefs_fs_ino_addr(struct vibefs_fs *fs, vibefs_ino_t ino,
 	}
 	vibefs_rwlock_rdlock(&fs->fs_imap_lock);
 	error = vibefs_imap_lookup(&fs->fs_imap, ino, addr);
-	if (error == 0 || c / VIBEFS_IMAP_PER_BLOCK >= fs->fs_imap.im_nblocks)
+	if (error == 0)
 		goto out;
+	if (c / VIBEFS_IMAP_PER_BLOCK >= fs->fs_imap.im_nblocks) {
+		/* Past a bad node of the index nothing can be said. */
+		if (fs->fs_imap_trunc)
+			error = EIO;
+		goto out;
+	}
 	if (fs->fs_imap_loc[c / VIBEFS_IMAP_PER_BLOCK].il_version == 0)
 		error = EIO;
 out:
@@ -591,6 +597,7 @@ imap_drop_all(struct vibefs_fs *fs)
 	fs->fs_imap_max = 0;
 	fs->fs_imap_nroot = 0;
 	fs->fs_imap_lost = 0;
+	fs->fs_imap_trunc = 0;
 }
 
 int
@@ -799,6 +806,16 @@ vibefs_fs_imap_load(struct vibefs_fs *fs, char *msg, size_t msglen)
 			have = i;
 		}
 		error = imap_entry(fs, sf, &path, work, k, &end);
+		/*
+		 * A node torn by a stop may be whole in the journal, which
+		 * is replayed later: the map ends here for now.
+		 */
+		if (error != 0 && error != ENOMEM) {
+			fs->fs_imap_trunc = 1;
+			fs->fs_imap_lost++;
+			error = 0;
+			break;
+		}
 		if (error == 0 && !end)
 			error = imap_load_block(fs, k, b);
 		if (error != 0) {

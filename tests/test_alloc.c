@@ -51,6 +51,7 @@
 #include "vibefs_test.h"
 #include "t_ino.h"
 #include "vibefs_imap.h"
+#include "vibefs_fsck.h"
 #include "vibefs_testimg.h"
 
 #define ROOT_INO	VIBEFS_SINO_ROOT
@@ -2208,6 +2209,163 @@ test_map_tree(void)
 	vibefs_imap_test_fan = 0;
 }
 
+/* The pair of the first index node, with 2 direct entries and nodes of 3. */
+static void
+first_node(vibefs_baddr_t pair[2])
+{
+	struct vibefs_fs *fs = fs_open();
+	struct vibefs_sysfile_block sf;
+	struct vibefs_inode in;
+	vibefs_baddr_t at = 0;
+	int chk;
+
+	pair[0] = pair[1] = 0;
+	CHECK(fs != NULL);
+	if (fs == NULL)
+		return;
+	CHECK(vibefs_fs_read_inode(fs, VIBEFS_SINO_IMAP, &in, &chk) == 0 &&
+	    vibefs_fs_bmap(fs, &in, 0, &at, NULL) == 0 &&
+	    vibefs_fs_read(fs, at, &sf) == 0);
+	pair[0] = vibefs_le64_get(&sf.sf_u.imap[2].ix_a);
+	pair[1] = vibefs_le64_get(&sf.sf_u.imap[2].ix_b);
+	vibefs_fs_close(fs);
+}
+
+static void
+quiet_report(void *arg, const char *line)
+{
+	(void)arg;
+	(void)line;
+}
+
+/* vibefs_fsck with repairs; 0 when the file system is consistent after. */
+static int
+repair_copies(void)
+{
+	struct vibefs_fsck_args a;
+	struct vibefs_fsck_result r;
+	char msg[256];
+
+	memset(&a, 0, sizeof(a));
+	a.fa_report = quiet_report;
+	return vibefs_fsck(ti.dev, (unsigned)ti.n, &a, &r, msg, sizeof(msg));
+}
+
+/*
+ * A node of the index bad in both copies: not mounted for writing, but
+ * read-only what comes before it is there, and the checker says so. A bad
+ * copy of a map block is rewritten from the good one by a repair.
+ */
+static void
+test_map_damage(void)
+{
+	enum { N = 20000 };
+	static vibefs_ino_t ino[N];
+	struct vibefs_mount *m;
+	struct vibefs_fs *fs;
+	vibefs_baddr_t node[2], a = 0;
+	uint64_t gen;
+	unsigned i;
+
+	vibefs_imap_test_direct = 2;
+	vibefs_imap_test_fan = 3;
+	timg_make(&ti, "alloc-mapdmg", 1, 600 * TI_MIB, 0);
+	CHECK(mnt(0, 0, 0, &m) == 0);
+	if (m != NULL) {
+		for (i = 0; i < N; i++)
+			if (inode_new(m, i != 0 ? ino[i - 1] : 0, &ino[i],
+			    &gen) != 0)
+				break;
+		CHECK(i == N && m->mnt_fs->fs_imap.im_nblocks == 3);
+		for (i = 0; i < N; i++)
+			if (vibefs_alloc_free_inode(m->mnt_alloc, ino[i]) != 0)
+				break;
+		CHECK(vibefs_unmount(m) == 0);
+	}
+	first_node(node);
+	CHECK(node[0] != 0 && node[1] != 0);
+	damage_block(node[0], 300);
+	damage_block(node[1], 300);
+	m = NULL;
+	CHECK(mnt(0, 0, 0, &m) != 0 && m == NULL);
+	if (m != NULL)
+		vibefs_mount_drop(m);
+	CHECK(mnt(VIBEFS_MNT_RDONLY, 0, 0, &m) == 0);
+	if (m != NULL)
+		CHECK(vibefs_unmount(m) == 0);
+	CHECK(fs_problems(0) > 0);
+	damage_block(node[0], 300);
+	damage_block(node[1], 300);
+	CHECK(fs_problems(0) == 0);
+
+	/* One copy of a node, then of a map block: the repair rewrites it. */
+	damage_block(node[1], 300);
+	CHECK(fs_problems(0) == 1);
+	CHECK(repair_copies() == 0);
+	CHECK(fs_problems(0) == 0);
+	fs = fs_open();
+	CHECK(fs != NULL);
+	if (fs != NULL) {
+		a = fs->fs_imap_loc[0].il_a;
+		vibefs_fs_close(fs);
+	}
+	damage_block(a, 300);
+	CHECK(fs_problems(0) == 1);
+	CHECK(repair_copies() == 0);
+	CHECK(fs_problems(0) == 0);
+	timg_close(&ti);
+	vibefs_imap_test_direct = 0;
+	vibefs_imap_test_fan = 0;
+}
+
+/*
+ * A region being drained takes nothing new, but what is deleted there is
+ * given back: a disk is removed with the file system in use.
+ */
+static void
+test_drain_free(void)
+{
+	struct vibefs_mount *m;
+	struct vibefs_alloc *a;
+	struct vibefs_alloc_stats s0;
+	vibefs_baddr_t x = 0, y = 0;
+	vibefs_ino_t ino[2];
+	uint64_t gen;
+	uint32_t got, r;
+
+	timg_make(&ti, "alloc-drain", 1, 600 * TI_MIB, 0);
+	CHECK(mnt(0, 0, 0, &m) == 0);
+	if (m == NULL) {
+		timg_close(&ti);
+		return;
+	}
+	a = m->mnt_alloc;
+	CHECK(vibefs_mount_sync(m) == 0);
+	s0 = stats(m);
+	CHECK(inode_new(m, 0, &ino[0], &gen) == 0);
+	r = reg(m, ino[0]);
+	CHECK(inode_new(m, ino[0], &ino[1], &gen) == 0);
+	CHECK(vibefs_alloc_blocks(a, vibefs_baddr(r, 1000), 8, 8, META, &x,
+	    &got) == 0 && vibefs_baddr_region(x) == r);
+	CHECK(vibefs_mount_sync(m) == 0);
+	CHECK(vibefs_alloc_region_state(a, r, VIBEFS_REGION_DRAINING) == 0);
+	CHECK(vibefs_alloc_blocks(a, x, 1, 1, META, &y, &got) == 0 &&
+	    vibefs_baddr_region(y) != r);
+	vibefs_alloc_free(a, y, 1, META);
+	vibefs_alloc_free(a, x, 8, META);
+	CHECK(vibefs_alloc_free_inode(a, ino[1]) == 0);
+	CHECK(vibefs_alloc_free_inode(a, ino[0]) == 0);
+	CHECK(vibefs_mount_sync(m) == 0);
+	CHECK(vibefs_mount_sync(m) == 0);
+	CHECK(vibefs_alloc_region_empty(a, r, 0));
+	CHECK(vibefs_alloc_region_state(a, r, VIBEFS_REGION_ACTIVE) == 0);
+	CHECK(stats(m).as_free_blocks == s0.as_free_blocks &&
+	    stats(m).as_free_inodes == s0.as_free_inodes);
+	CHECK(vibefs_unmount(m) == 0);
+	CHECK(fs_problems(0) == 0);
+	timg_close(&ti);
+}
+
 /*
  * A refused generation and an inode block that cannot be read leave the
  * map as it was.
@@ -2616,6 +2774,8 @@ main(void)
 	test_inode_near();
 	test_map_grow();
 	test_map_tree();
+	test_drain_free();
+	test_map_damage();
 	test_map_undo();
 	test_map_bad();
 	test_crash();

@@ -52,6 +52,7 @@ Todos foram confirmados, exceto o R10, adiado. "Formato desde a 1" significa que
 | R29 | Snapshots | Snapshot por storage: congelamento com prazo máximo e marca nos rótulos; vibefsctl recreate para montar cópias, inclusive na mesma máquina do original; detecção de duplicatas e de cópias incompletas | 1 (recreate, detecção, formato); 2 (congelamento) | Confirmado |
 | R30 | Disponibilidade | Sobreviver à desconexão de um disco: um erro de E/S persistente deixa o sistema só leitura; com o disco de volta, mesmo com outro nome de dispositivo, o sistema remonta e volta a ser usado | 1 (só leitura e remontagem com `vibefsdebug check`); 2 (replay do journal) | Confirmado |
 | R31 | Integridade | Metadados críticos da região 0 em duas cópias: num disco só, a segunda longe da primeira (no meio ou no fim do disco); com dois ou mais discos, em discos distintos. Um setor ruim nesses metadados, ou a perda do disco da região 0, não derruba o sistema | 1 | Confirmado |
+| R32 | Segurança | Resistente a imagem maliciosa: discos montados, verificados ou examinados podem ter sido adulterados para explorar o código. Todo campo lido do disco é validado antes do uso; nenhum conteúdo de disco pode corromper memória, derrubar o sistema, travá-lo em laço ou esgotar recursos | 1 e 2 | Confirmado (auditoria e fuzzing em andamento) |
 
 ## Princípios de design
 
@@ -63,6 +64,7 @@ Todos foram confirmados, exceto o R10, adiado. "Formato desde a 1" significa que
 - **Versão por bloco, não por log.** O replay é idempotente e continua seguro quando há vários logs, um por servidor.
 - **Núcleo portátil, sistema operacional só na borda.**
 - **Proteção contra falha de disco fica fora do sistema de arquivos:** RAID por hardware ou storage externo protegido. A exceção são os metadados críticos da região 0, que têm duas cópias (R31).
+- **O disco é dado hostil (R32).** CRC32C e SipHash detectam acidentes, não adulteração: quem monta a imagem recalcula todos. A segurança vem de validar cada campo (limites, contagens, níveis, endereços, ciclos, sobreposição), na leitura e a cada releitura do disco, sem asserção que o conteúdo consiga disparar.
 - **Os discos se bastam.** Nenhuma informação necessária para montar fica fora deles.
 
 ### Lições aproveitadas

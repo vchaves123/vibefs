@@ -616,7 +616,15 @@ check_region(struct ck *k, uint32_t r, struct span *sp, size_t *nsp)
 			problem(k, "region %u: bitmap block %u: reserved "
 			    "fields not zero", r, i);
 	}
-	k->rok[r] = 1;
+	/*
+	 * The bitmap is walked as far as the header says; what the blocks
+	 * in use were counted in only goes as far as the region.
+	 */
+	if (ri.ri_size > vibefs_fs_region_size(fs, r))
+		problem(k, "region %u: header says %u blocks, the region has "
+		    "%u", r, ri.ri_size, vibefs_fs_region_size(fs, r));
+	else
+		k->rok[r] = 1;
 	k->hfree[r] = vibefs_le32_get(&rh->rh_free_blocks);
 	k->hinodes[r] = vibefs_le32_get(&rh->rh_free_inodes);
 	k->hlargest[r] = vibefs_le32_get(&rh->rh_largest_free);
@@ -668,6 +676,31 @@ pass_regions(struct ck *k)
  */
 
 /*
+ * A repair writes the good copy of a map block or index node over the
+ * other one, at its address.
+ */
+static void
+copy_fix(struct ck *k, const void *good, vibefs_baddr_t to)
+{
+	uint8_t *blk;
+
+	if (k->opts == NULL || !k->opts->co_fixspace)
+		return;
+	blk = vibefs_os_alloc(VIBEFS_META_SIZE);
+	if (blk == NULL) {
+		k->error = ENOMEM;
+		return;
+	}
+	memcpy(blk, good, VIBEFS_META_SIZE);
+	vibefs_le64_set(&((struct vibefs_hdr *)(void *)blk)->h_self, to);
+	vibefs_hdr_seal(blk, k->fs->fs_seed);
+	if (vibefs_fs_write(k->fs, to, blk) != 0 ||
+	    vibefs_fs_flush(k->fs) != 0)
+		k->error = EIO;
+	vibefs_os_free(blk, VIBEFS_META_SIZE);
+}
+
+/*
  * The nodes of the index that map block m is the first to use: both
  * copies of each.
  */
@@ -693,6 +726,8 @@ check_index_nodes(struct ck *k, uint32_t m, struct vibefs_sysfile_block *sf)
 		return;		/* said when the index file was checked */
 	ix = &sf[0].sf_u.imap[p.root % VIBEFS_IMAP_IDX_PER_BLOCK];
 	for (d = 0; d < p.level; d++) {
+		int good[2] = { 0, 0 };
+
 		at[0] = vibefs_le64_get(&ix->ix_a);
 		at[1] = vibefs_le64_get(&ix->ix_b);
 		/* First use: all the slots from here down are 0. */
@@ -705,14 +740,27 @@ check_index_nodes(struct ck *k, uint32_t m, struct vibefs_sysfile_block *sf)
 			r = vibefs_fs_read(fs, at[chk], &sf[0]) == 0 ?
 			    vibefs_fs_imap_node_check(fs, &sf[0], at[chk],
 			    p.level - d) : -1;
+			good[chk] = r == VIBEFS_CHK_OK;
+			if (good[chk])
+				memcpy(&sf[1 + chk], &sf[0], sizeof(sf[0]));
 			if (r != VIBEFS_CHK_OK)
 				problem(k, "inode map index node, copy %d at "
 				    BA_FMT ": %s", chk, BA(at[chk]), r < 0 ?
 				    "cannot be read" : vibefs_chk_str(r));
 		}
+		if (good[0] && good[1] && memcmp(sf[1].sf_u.imap,
+		    sf[2].sf_u.imap, sizeof(sf[1].sf_u.imap)) != 0)
+			problem(k, "inode map index node at " BA_FMT ": the "
+			    "two copies differ", BA(at[0]));
+		else if (good[0] == good[1])
+			good[0] = good[1] = 0;	/* nothing to rewrite */
 		if (vibefs_fs_imap_node(fs, at, p.level - d, &sf[0],
 		    &node) != 0)
 			return;
+		if (good[0] || good[1]) {
+			k->nfixable++;
+			copy_fix(k, node, at[node == &sf[0] ? 1 : 0]);
+		}
 		memcpy(&sf[2], node, sizeof(sf[2]));
 		ix = &sf[2].sf_u.imap[p.slot[d]];
 	}
@@ -756,6 +804,13 @@ check_map_blocks(struct ck *k)
 		    memcmp(b[0].ib_ent, b[1].ib_ent, sizeof(b[0].ib_ent)) != 0)
 			problem(k, "inode map block %u: the two copies differ",
 			    i);
+		else if (chk[0] == VIBEFS_CHK_OK && chk[1] == VIBEFS_CHK_OK)
+			continue;
+		c = vibefs_imap_pick(&b[0], chk[0], &b[1], chk[1]);
+		if (c < 0)
+			continue;
+		k->nfixable++;
+		copy_fix(k, &b[c], at[1 - c]);
 	}
 out:
 	if (b != NULL)
@@ -846,6 +901,9 @@ pass_inodes(struct ck *k)
 	uint64_t c, n = vibefs_imap_nchunks(&fs->fs_imap);
 	uint32_t r;
 
+	if (fs->fs_imap_trunc)
+		problem(k, "inode map index: cannot be read past map block "
+		    "%u", fs->fs_imap.im_nblocks);
 	check_map_blocks(k);
 	ch = vibefs_imap_chunk(&fs->fs_imap, 0);
 	if (ch == NULL || ch->ic_addr !=

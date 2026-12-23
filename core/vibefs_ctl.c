@@ -2437,6 +2437,22 @@ rmv_mapfn(void *arg, uint32_t blk, struct vibefs_sysfile_block *sf)
 	return changed;
 }
 
+/*
+ * A sync in the middle of a removal, which holds the lock of the labels:
+ * let go of it meanwhile. The commit waits for the operations to leave
+ * their transactions, and one of them may be waiting for that lock.
+ */
+static int
+rmv_sync(struct vibefs_mount *m)
+{
+	int error;
+
+	vibefs_mount_label_unlock(m);
+	error = vibefs_mount_sync(m);
+	vibefs_mount_label_lock(m);
+	return error;
+}
+
 /* Takes the memory that the next rmv_install needs; 0 or ENOMEM. */
 static int
 rmv_reserve(struct rmv *v)
@@ -2694,7 +2710,7 @@ rmv_crit_place(struct rmv *v)
 
 found:
 	/* The blocks are taken in the commit before anything points to them. */
-	error = vibefs_mount_sync(v->m);
+	error = rmv_sync(v->m);
 	if (error != 0)
 		return error;
 	memset(nc, 0, sizeof(*nc));
@@ -2736,7 +2752,7 @@ found:
 		vibefs_alloc_free(v->alloc, old_addr, n, VIBEFS_ALLOC_META);
 		/* The free takes effect at the sync; only then the region closes. */
 		if (on_victim)
-			(void)vibefs_mount_sync(v->m);
+			(void)rmv_sync(v->m);
 		if (on_victim)
 			(void)vibefs_alloc_region_state(v->alloc, home,
 			    VIBEFS_REGION_DRAINING);
@@ -2919,7 +2935,7 @@ vibefs_mount_remove(struct vibefs_mount *m, const struct vibefs_remove_args *a,
 			(void)vibefs_alloc_region_state(alloc, r,
 			    VIBEFS_REGION_DRAINING);
 	drained = 1;
-	error = vibefs_mount_sync(m);
+	error = rmv_sync(m);
 	if (error != 0) {
 		setmsg(msg, msglen, "sync failed (errno %d)", error);
 		goto out;
@@ -2939,9 +2955,11 @@ vibefs_mount_remove(struct vibefs_mount *m, const struct vibefs_remove_args *a,
 		    vibefs_le32_get(&v.map[r].rm_dev) != d)
 			continue;
 		/* The second copy of the critical metadata goes elsewhere first. */
+		/* So do the blocks of the inode map and of its index. */
 		if (r == 0 || !vibefs_alloc_region_empty(alloc, r,
-		    crit_on_victim && r == crit_region ?
-		    fs->fs_crit.cr_blocks : 0))
+		    vibefs_alloc_map_blocks(alloc, r) +
+		    (crit_on_victim && r == crit_region ?
+		    fs->fs_crit.cr_blocks : 0)))
 			need[nneed++] = r;
 	}
 	if (nneed != 0) {
@@ -3007,13 +3025,44 @@ vibefs_mount_remove(struct vibefs_mount *m, const struct vibefs_remove_args *a,
 	if (crit_on_victim) {
 		error = rmv_crit_place(&v);
 		if (error == 0)
-			error = vibefs_mount_sync(m);
+			error = rmv_sync(m);
 		if (error != 0)
 			goto out;
 	}
 	for (i = 0; i < nneed; i++)
 		(void)vibefs_alloc_region_state(alloc, pairs[i].dst,
 		    VIBEFS_REGION_DRAINING);
+	/*
+	 * The inode map leaves the regions that are not copied whole, one
+	 * map block in each transaction.
+	 */
+	vibefs_mount_label_unlock(m);
+	for (r = 1; r < v.nr && error == 0; r++) {
+		uint32_t cursor = 0;
+
+		if (v.map[r].rm_state != VIBEFS_REGION_ACTIVE ||
+		    vibefs_le32_get(&v.map[r].rm_dev) != d)
+			continue;
+		for (i = 0; i < nneed && pairs[i].src != r; i++)
+			;
+		if (i < nneed || vibefs_alloc_map_blocks(alloc, r) == 0)
+			continue;
+		while (error == 0) {
+			vibefs_mount_txn_enter(m);
+			error = vibefs_alloc_map_move(alloc, r, v.avoid,
+			    &cursor);
+			vibefs_mount_txn_leave(m);
+		}
+		if (error == ENOENT)
+			error = 0;
+	}
+	vibefs_mount_label_lock(m);
+	if (error == 0)
+		error = rmv_sync(m);
+	if (error != 0) {
+		setmsg(msg, msglen, "moving the inode map: errno %d", error);
+		goto out;
+	}
 
 	/* 3. Each region with data takes the place of an empty one. */
 	for (i = 0; i < nneed; i++) {
@@ -3031,7 +3080,7 @@ vibefs_mount_remove(struct vibefs_mount *m, const struct vibefs_remove_args *a,
 			error = EBUSY;
 			goto thaw;
 		}
-		error = vibefs_mount_sync(m);
+		error = rmv_sync(m);
 		if (error == 0)
 			error = vibefs_fs_flush(fs);
 		if (error == 0 && !vibefs_alloc_region_empty(alloc, t, 0)) {
@@ -3064,7 +3113,7 @@ vibefs_mount_remove(struct vibefs_mount *m, const struct vibefs_remove_args *a,
 		 * record in the new one, or checkpoint a block into the place that
 		 * was just read.
 		 */
-		error = vibefs_mount_sync(m);
+		error = rmv_sync(m);
 		if (error != 0) {
 			setmsg(msg, msglen, "region map: errno %d", error);
 			goto thaw;
@@ -3166,7 +3215,7 @@ thaw:
 	/* 4. What is left of the disk holds nothing. */
 	rmv_freeze(m);
 	frozen = 1;
-	error = vibefs_mount_sync(m);
+	error = rmv_sync(m);
 	if (error != 0)
 		goto out;
 	error = rmv_reserve(&v);
@@ -3201,7 +3250,7 @@ thaw:
 	error = rmv_crit_place(&v);
 	if (error != 0)
 		goto out;
-	error = vibefs_mount_sync(m);
+	error = rmv_sync(m);
 	if (error != 0)
 		goto out;
 
@@ -3237,7 +3286,7 @@ thaw:
 	 * The device table goes to disk before the disk is erased: a stop
 	 * after the erase must not meet a table that still lists the disk.
 	 */
-	error = vibefs_mount_sync(m);
+	error = rmv_sync(m);
 	if (error != 0) {
 		setmsg(msg, msglen, "the device table could not be written "
 		    "(errno %d): the disk was not erased", error);

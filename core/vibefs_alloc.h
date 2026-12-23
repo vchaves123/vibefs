@@ -211,6 +211,17 @@ int	vibefs_alloc_region_extend(struct vibefs_alloc *a, uint32_t r,
 /* Nothing but the header, the bitmap and extra blocks is in use (after a sync). */
 int	vibefs_alloc_region_empty(struct vibefs_alloc *a, uint32_t r, uint32_t extra);
 
+/*
+ * Removing a disk: the blocks of the inode map and of its index that are
+ * in region r. The index node or map block copies of one map block at a
+ * time: *cursor starts at 0; ENOENT once past the last map block. They go
+ * to regions for which avoid[] is 0. The caller holds a transaction
+ * around each call and lets no other removal or grow run.
+ */
+uint32_t vibefs_alloc_map_blocks(struct vibefs_alloc *a, uint32_t r);
+int	vibefs_alloc_map_move(struct vibefs_alloc *a, uint32_t r,
+	    const uint8_t *avoid, uint32_t *cursor);
+
 /* For a B+ tree store (vibefs_cache_store_init): one metadata block. */
 int	vibefs_alloc_bt_alloc(void *a, vibefs_baddr_t hint,
 	    vibefs_baddr_t *addr);

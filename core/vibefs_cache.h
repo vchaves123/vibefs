@@ -167,6 +167,14 @@ int	vibefs_cache_sync(struct vibefs_cache *c);
  * holds, and holds only briefly (a copy of a region, the switch of the
  * topology: what the writer would put in the old place meanwhile).
  */
+/*
+ * Without a journal: the dirty blocks among the n of addrs are on the
+ * disk, and flushed, when this returns. For what has to be there before
+ * something points to it. With a journal the transaction does that and
+ * nothing is done.
+ */
+int	vibefs_cache_barrier(struct vibefs_cache *c,
+	    const vibefs_baddr_t *addrs, unsigned n);
 void	vibefs_cache_hold(struct vibefs_cache *c);
 void	vibefs_cache_release(struct vibefs_cache *c);
 void	vibefs_cache_set_synced(struct vibefs_cache *c,

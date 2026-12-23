@@ -738,6 +738,32 @@ vibefs_cache_sync(struct vibefs_cache *c)
 	return first;
 }
 
+int
+vibefs_cache_barrier(struct vibefs_cache *c, const vibefs_baddr_t *addrs,
+    unsigned n)
+{
+	struct cbuf *b;
+	unsigned i;
+	int error = 0;
+
+	if (c->c_journal != NULL)
+		return 0;
+	vibefs_mutex_lock(&c->c_flush);
+	vibefs_mutex_lock(&c->c_lock);
+	for (i = 0; i < n && error == 0; i++) {
+		while ((b = find(c, addrs[i])) != NULL &&
+		    (b->b_flags & B_WRITING))
+			vibefs_cond_wait(&c->c_cv, &c->c_lock);
+		if (b != NULL && b->b_dirty != 0)
+			error = write_one(c, b);
+	}
+	vibefs_mutex_unlock(&c->c_lock);
+	if (error == 0)
+		error = vibefs_fs_flush(c->c_fs);
+	vibefs_mutex_unlock(&c->c_flush);
+	return error;
+}
+
 void
 vibefs_cache_set_synced(struct vibefs_cache *c,
     void (*fn)(void *arg, uint64_t seq), void *arg)
