@@ -585,10 +585,123 @@ imap_drop_all(struct vibefs_fs *fs)
 	vibefs_imap_destroy(&fs->fs_imap);
 	if (fs->fs_imap_loc != NULL)
 		vibefs_os_free(fs->fs_imap_loc,
-		    fs->fs_imap_max * sizeof(*fs->fs_imap_loc));
+		    fs->fs_imap_cap * sizeof(*fs->fs_imap_loc));
 	fs->fs_imap_loc = NULL;
+	fs->fs_imap_cap = 0;
 	fs->fs_imap_max = 0;
+	fs->fs_imap_nroot = 0;
 	fs->fs_imap_lost = 0;
+}
+
+int
+vibefs_fs_imap_reserve(struct vibefs_fs *fs, uint32_t n)
+{
+	struct vibefs_imap_loc *loc;
+	uint32_t cap = fs->fs_imap_cap != 0 ? fs->fs_imap_cap : 64;
+
+	if (n <= fs->fs_imap_cap)
+		return 0;
+	while (cap < n)
+		cap = cap < UINT32_MAX / 2 ? cap * 2 : n;
+	loc = vibefs_os_alloc((size_t)cap * sizeof(*loc));
+	if (loc == NULL)
+		return ENOMEM;
+	if (fs->fs_imap_loc != NULL) {
+		memcpy(loc, fs->fs_imap_loc,
+		    (size_t)fs->fs_imap_cap * sizeof(*loc));
+		vibefs_os_free(fs->fs_imap_loc,
+		    (size_t)fs->fs_imap_cap * sizeof(*loc));
+	}
+	fs->fs_imap_loc = loc;
+	fs->fs_imap_cap = cap;
+	return 0;
+}
+
+int
+vibefs_fs_imap_node_check(struct vibefs_fs *fs,
+    const struct vibefs_sysfile_block *sf, vibefs_baddr_t self,
+    unsigned level)
+{
+	int chk;
+
+	chk = vibefs_hdr_check(sf, fs->fs_seed, VIBEFS_MAGIC_SYSFILE, self,
+	    &fs->fs_meta);
+	if (chk != VIBEFS_CHK_OK)
+		return chk;
+	if (vibefs_le64_get(&sf->sf_hdr.h_owner) != VIBEFS_SINO_IMAP ||
+	    vibefs_le16_get(&sf->sf_hdr.h_type) != VIBEFS_T_IMAP_NODE ||
+	    vibefs_le16_get(&sf->sf_hdr.h_level) != level)
+		return VIBEFS_CHK_FIELD;
+	return VIBEFS_CHK_OK;
+}
+
+int
+vibefs_fs_imap_node(struct vibefs_fs *fs, const vibefs_baddr_t at[2],
+    unsigned level, struct vibefs_sysfile_block *work,
+    struct vibefs_sysfile_block **out)
+{
+	uint64_t v, best = 0;
+	int i, error, first = EBADMSG;
+
+	*out = NULL;
+	for (i = 0; i < 2; i++) {
+		error = vibefs_fs_read(fs, at[i], &work[i]);
+		if (error != 0) {
+			if (error != EINVAL)
+				first = error;
+			continue;
+		}
+		if (vibefs_fs_imap_node_check(fs, &work[i], at[i], level) !=
+		    VIBEFS_CHK_OK)
+			continue;
+		v = vibefs_le64_get(&work[i].sf_hdr.h_version);
+		if (*out == NULL || v > best) {
+			*out = &work[i];
+			best = v;
+		}
+	}
+	return *out != NULL ? 0 : first;
+}
+
+/*
+ * The entry of map block k in the index, into fs_imap_loc[k]. root is the
+ * block of the index file that has the first entry of the path, work
+ * three blocks. *end: there is no such map block.
+ */
+static int
+imap_entry(struct vibefs_fs *fs, const struct vibefs_sysfile_block *root,
+    const struct vibefs_imap_path *p, struct vibefs_sysfile_block *work,
+    uint32_t k, int *end)
+{
+	const struct vibefs_imap_idx *ix;
+	struct vibefs_sysfile_block *node;
+	vibefs_baddr_t at[2];
+	unsigned d;
+	int error;
+
+	ix = &root->sf_u.imap[p->root % VIBEFS_IMAP_IDX_PER_BLOCK];
+	for (d = 0; ; d++) {
+		at[0] = vibefs_le64_get(&ix->ix_a);
+		at[1] = vibefs_le64_get(&ix->ix_b);
+		if (at[0] == 0) {
+			*end = 1;	/* map blocks have no gaps */
+			return 0;
+		}
+		if (d == p->level)
+			break;
+		error = vibefs_fs_imap_node(fs, at, p->level - d, work, &node);
+		if (error != 0)
+			return error;
+		/* The next read may use the other work block. */
+		memcpy(&work[2], node, sizeof(work[2]));
+		ix = &work[2].sf_u.imap[p->slot[d]];
+	}
+	error = vibefs_fs_imap_reserve(fs, k + 1);
+	if (error != 0)
+		return error;
+	fs->fs_imap_loc[k].il_a = at[0];
+	fs->fs_imap_loc[k].il_b = at[1];
+	return 0;
 }
 
 /* Block k of the map from its two copies; nothing but lost if both bad. */
@@ -624,8 +737,10 @@ vibefs_fs_imap_load(struct vibefs_fs *fs, char *msg, size_t msglen)
 	struct vibefs_imap_block *b = NULL;
 	vibefs_ino_t num = vibefs_le64_get(&fs->fs_sb.sb_imap);
 	vibefs_baddr_t addr;
+	struct vibefs_sysfile_block *work = NULL;
+	struct vibefs_imap_path path;
 	uint64_t nidx;
-	uint32_t i, j, k;
+	uint32_t i, k, have = UINT32_MAX;
 	int error, chk, end = 0;
 
 	imap_drop_all(fs);
@@ -647,55 +762,57 @@ vibefs_fs_imap_load(struct vibefs_fs *fs, char *msg, size_t msglen)
 		snprintf(msg, msglen, "inode map: bad size of the index");
 		return EBADMSG;
 	}
-	fs->fs_imap_max = (uint32_t)nidx * VIBEFS_IMAP_IDX_PER_BLOCK;
-	fs->fs_imap_loc = vibefs_os_alloc(fs->fs_imap_max *
-	    sizeof(*fs->fs_imap_loc));
+	fs->fs_imap_nroot = (uint32_t)nidx * VIBEFS_IMAP_IDX_PER_BLOCK;
+	fs->fs_imap_max = vibefs_imap_capacity(fs->fs_imap_nroot);
 	sf = vibefs_os_alloc(sizeof(*sf));
+	work = vibefs_os_alloc(3 * sizeof(*work));
 	b = vibefs_os_alloc(2 * sizeof(*b));
-	if (fs->fs_imap_loc == NULL || sf == NULL || b == NULL) {
+	if (sf == NULL || work == NULL || b == NULL) {
 		error = ENOMEM;
 		snprintf(msg, msglen, "out of memory");
 		goto out;
 	}
-	for (i = 0, k = 0; i < nidx && !end; i++) {
-		error = vibefs_fs_bmap(fs, &ino, i, &addr, NULL);
-		if (error == 0)
-			error = vibefs_fs_read(fs, addr, sf);
-		if (error == EINVAL || error == ENOENT)
-			error = EBADMSG;
-		if (error == 0) {
-			chk = vibefs_hdr_check(sf, fs->fs_seed,
-			    VIBEFS_MAGIC_SYSFILE, addr, &fs->fs_meta);
-			if (chk != VIBEFS_CHK_OK ||
-			    vibefs_le64_get(&sf->sf_hdr.h_owner) != num ||
-			    vibefs_le16_get(&sf->sf_hdr.h_type) !=
-			    VIBEFS_T_IMAP_INDEX)
+	for (k = 0; k < fs->fs_imap_max && !end; k++) {
+		vibefs_imap_path(fs->fs_imap_nroot, k, &path);
+		i = path.root / VIBEFS_IMAP_IDX_PER_BLOCK;
+		if (i != have) {
+			error = vibefs_fs_bmap(fs, &ino, i, &addr, NULL);
+			if (error == 0)
+				error = vibefs_fs_read(fs, addr, sf);
+			if (error == EINVAL || error == ENOENT)
 				error = EBADMSG;
-		}
-		if (error != 0) {
-			snprintf(msg, msglen, "inode map: block %u of the "
-			    "index cannot be read", i);
-			goto out;
-		}
-		for (j = 0; j < VIBEFS_IMAP_IDX_PER_BLOCK; j++, k++) {
-			const struct vibefs_imap_idx *ix = &sf->sf_u.imap[j];
-
-			if (vibefs_le64_get(&ix->ix_a) == 0) {
-				end = 1;	/* map blocks have no gaps */
-				break;
+			if (error == 0) {
+				chk = vibefs_hdr_check(sf, fs->fs_seed,
+				    VIBEFS_MAGIC_SYSFILE, addr, &fs->fs_meta);
+				if (chk != VIBEFS_CHK_OK ||
+				    vibefs_le64_get(&sf->sf_hdr.h_owner) !=
+				    num ||
+				    vibefs_le16_get(&sf->sf_hdr.h_type) !=
+				    VIBEFS_T_IMAP_INDEX)
+					error = EBADMSG;
 			}
-			fs->fs_imap_loc[k].il_a = vibefs_le64_get(&ix->ix_a);
-			fs->fs_imap_loc[k].il_b = vibefs_le64_get(&ix->ix_b);
-			error = imap_load_block(fs, k, b);
 			if (error != 0) {
-				snprintf(msg, msglen, "out of memory");
+				snprintf(msg, msglen, "inode map: block %u of "
+				    "the index cannot be read", i);
 				goto out;
 			}
+			have = i;
+		}
+		error = imap_entry(fs, sf, &path, work, k, &end);
+		if (error == 0 && !end)
+			error = imap_load_block(fs, k, b);
+		if (error != 0) {
+			snprintf(msg, msglen, error == ENOMEM ?
+			    "out of memory" :
+			    "inode map: a node of the index cannot be read");
+			goto out;
 		}
 	}
 out:
 	if (sf != NULL)
 		vibefs_os_free(sf, sizeof(*sf));
+	if (work != NULL)
+		vibefs_os_free(work, 3 * sizeof(*work));
 	if (b != NULL)
 		vibefs_os_free(b, 2 * sizeof(*b));
 	if (error != 0)

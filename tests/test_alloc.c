@@ -2167,6 +2167,48 @@ test_map_grow(void)
 }
 
 /*
+ * The same through the nodes of the index: with 2 entries for map blocks
+ * and nodes of 3, map blocks 2-4 hang from one level, 5-13 from two and
+ * the next ones from three.
+ */
+static void
+test_map_tree(void)
+{
+	enum { N = 126000 };
+	static vibefs_ino_t ino[N];
+	struct vibefs_mount *m;
+	uint64_t gen;
+	unsigned i;
+
+	vibefs_imap_test_direct = 2;
+	vibefs_imap_test_fan = 3;
+	timg_make(&ti, "alloc-maptree", 1, 600 * TI_MIB, 0);
+	CHECK(mnt(0, 0, 0, &m) == 0);
+	if (m != NULL) {
+		for (i = 0; i < N; i++)
+			if (inode_new(m, i != 0 ? ino[i - 1] : 0, &ino[i],
+			    &gen) != 0)
+				break;
+		CHECK(i == N && m->mnt_fs->fs_imap.im_nblocks == 16);
+		CHECK(vibefs_unmount(m) == 0);
+		CHECK(mnt(0, 0, 0, &m) == 0);
+	}
+	if (m != NULL) {
+		CHECK(m->mnt_fs->fs_imap.im_nblocks == 16);
+		for (i = 0; i < N; i++)
+			if (t_ino_addr(m->mnt_fs, ino[i]) == 0 ||
+			    vibefs_alloc_free_inode(m->mnt_alloc, ino[i]) != 0)
+				break;
+		CHECK(i == N);
+		CHECK(vibefs_unmount(m) == 0);
+		CHECK(fs_problems(0) == 0);
+	}
+	timg_close(&ti);
+	vibefs_imap_test_direct = 0;
+	vibefs_imap_test_fan = 0;
+}
+
+/*
  * A refused generation and an inode block that cannot be read leave the
  * map as it was.
  */
@@ -2573,6 +2615,7 @@ main(void)
 	test_inodes();
 	test_inode_near();
 	test_map_grow();
+	test_map_tree();
 	test_map_undo();
 	test_map_bad();
 	test_crash();

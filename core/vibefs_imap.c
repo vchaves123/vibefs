@@ -31,8 +31,60 @@
 #include "vibefs_os.h"
 
 #define BLKBYTES	(VIBEFS_IMAP_PER_BLOCK * sizeof(struct vibefs_ichunk))
-/* Map blocks whose inode numbers fit 32 bits of chunk: far enough. */
-#define NBLOCKS_MAX	(1u << 24)
+/* Map blocks counted in 32 bits: some 3 * 10^13 inodes. */
+#define NBLOCKS_MAX	(UINT32_MAX - 1)
+
+uint32_t vibefs_imap_test_direct, vibefs_imap_test_fan;
+
+static uint32_t
+fan_out(void)
+{
+	return vibefs_imap_test_fan != 0 ? vibefs_imap_test_fan :
+	    VIBEFS_IMAP_IDX_PER_BLOCK;
+}
+
+static uint32_t
+direct_of(uint32_t nroot)
+{
+	return vibefs_imap_test_direct != 0 ? vibefs_imap_test_direct :
+	    nroot - VIBEFS_IMAP_LEVELS;
+}
+
+uint32_t
+vibefs_imap_capacity(uint32_t nroot)
+{
+	uint64_t n = direct_of(nroot), span = 1;
+	unsigned l;
+
+	for (l = 0; l < VIBEFS_IMAP_LEVELS && n < NBLOCKS_MAX; l++) {
+		span *= fan_out();
+		n += span;
+	}
+	return n < NBLOCKS_MAX ? (uint32_t)n : NBLOCKS_MAX;
+}
+
+void
+vibefs_imap_path(uint32_t nroot, uint32_t k, struct vibefs_imap_path *p)
+{
+	uint32_t direct = direct_of(nroot), fan = fan_out();
+	uint64_t rest, span = fan;
+	unsigned l, d;
+
+	memset(p, 0, sizeof(*p));
+	if (k < direct) {
+		p->root = k;
+		return;
+	}
+	rest = k - direct;
+	for (l = 1; l < VIBEFS_IMAP_LEVELS && rest >= span; l++) {
+		rest -= span;
+		span *= fan;
+	}
+	p->root = direct + l - 1;
+	p->level = l;
+	for (d = l; d-- > 0; rest /= fan)
+		p->slot[d] = (uint32_t)(rest % fan);
+}
 
 void
 vibefs_imap_init(struct vibefs_imap *m)

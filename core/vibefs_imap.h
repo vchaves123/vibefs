@@ -48,6 +48,26 @@
 /* Inode 0 is "none" and 1 is kept for the root of FUSE: never free. */
 #define VIBEFS_INO_RESERVED	2
 
+/* Where the index entry of a map block is. */
+struct vibefs_imap_path {
+	uint32_t	root;		/* entry of the system file */
+	unsigned	level;		/* index nodes below it */
+	uint32_t	slot[VIBEFS_IMAP_LEVELS];	/* in each, top first */
+};
+
+/*
+ * Tests only, not 0: entries of the system file that name map blocks, and
+ * entries of a node. They change what is read from the disk, so they are
+ * set before the file system is made.
+ */
+extern uint32_t vibefs_imap_test_direct, vibefs_imap_test_fan;
+
+/* Map blocks that an index of nroot entries in its file can name. */
+uint32_t vibefs_imap_capacity(uint32_t nroot);
+/* The path to the entry of map block k, below the capacity. */
+void	vibefs_imap_path(uint32_t nroot, uint32_t k,
+	    struct vibefs_imap_path *p);
+
 struct vibefs_ichunk {
 	vibefs_baddr_t	ic_addr;	/* first block; 0 = no chunk */
 	uint64_t	ic_free;	/* bit n: inode n of the chunk */

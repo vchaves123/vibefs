@@ -201,6 +201,7 @@ struct vibefs_hdr {
 #define VIBEFS_T_LOGS		19
 #define VIBEFS_T_NODES		20
 #define VIBEFS_T_IMAP_INDEX	21	/* system file: the map index */
+#define VIBEFS_T_IMAP_NODE	22	/* a node of the map index */
 
 /* h_specific of label member blocks (A.5). */
 struct vibefs_hdr_members {
@@ -695,6 +696,15 @@ struct vibefs_ino_dir {
  * directory is in the second, so that changing it costs no double write.
  */
 #define VIBEFS_SINO_BLOCKS	1
+/*
+ * The map index is a tree shaped like the indirect pointers of the FFS.
+ * The entries of its system file name map blocks, but the last
+ * VIBEFS_IMAP_LEVELS of them name index nodes of 1, 2, ... levels, so it
+ * grows without moving what is there. A node is a block like those of
+ * the system file, type VIBEFS_T_IMAP_NODE, in two copies.
+ */
+#define VIBEFS_IMAP_LEVELS	7
+
 /* Blocks of the map index made by newfs: 2 million inodes each. */
 #define VIBEFS_IMAP_IDX_BLOCKS	16
 

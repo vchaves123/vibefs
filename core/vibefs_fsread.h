@@ -104,8 +104,10 @@ struct vibefs_fs {
 	 */
 	vibefs_rwlock_t	fs_imap_lock;
 	struct vibefs_imap fs_imap;
-	struct vibefs_imap_loc *fs_imap_loc;	/* fs_imap_max entries */
-	uint32_t	fs_imap_max;		/* entries of the map index */
+	struct vibefs_imap_loc *fs_imap_loc;	/* fs_imap_cap entries */
+	uint32_t	fs_imap_cap;		/* entries of fs_imap_loc */
+	uint32_t	fs_imap_max;		/* blocks the index can name */
+	uint32_t	fs_imap_nroot;		/* entries of the index file */
 	uint32_t	fs_imap_lost;		/* map blocks bad in both copies */
 	/* Tests only: replaces the SipHash of directory names (NULL: SipHash). */
 	uint64_t	(*fs_dirhash_test)(const uint8_t *name, size_t len);
@@ -118,6 +120,29 @@ struct vibefs_imap_loc {
 	vibefs_baddr_t	il_a, il_b;		/* its two copies */
 	uint64_t	il_version;		/* 0 = both copies bad */
 };
+
+/*
+ * Room for n entries in fs_imap_loc; fs_imap_lock held for writing. 0 or
+ * ENOMEM.
+ */
+int	vibefs_fs_imap_reserve(struct vibefs_fs *fs, uint32_t n);
+
+/*
+ * Checks a copy of a node of the map index read at self: VIBEFS_CHK_OK or
+ * what is wrong.
+ */
+int	vibefs_fs_imap_node_check(struct vibefs_fs *fs,
+	    const struct vibefs_sysfile_block *sf, vibefs_baddr_t self,
+	    unsigned level);
+
+/*
+ * The good copy, with the higher version, of the node at at[0] and at[1],
+ * using two blocks of work space. 0 and *out, EBADMSG if both are bad, or
+ * the error of the read.
+ */
+int	vibefs_fs_imap_node(struct vibefs_fs *fs, const vibefs_baddr_t at[2],
+	    unsigned level, struct vibefs_sysfile_block *work,
+	    struct vibefs_sysfile_block **out);
 
 /*
  * The block of inode ino. ENOENT: no inode has that number; EIO: the

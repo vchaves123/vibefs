@@ -667,23 +667,77 @@ pass_regions(struct ck *k)
  * Pass 3: the inode map and the inodes of its chunks.
  */
 
+/*
+ * The nodes of the index that map block m is the first to use: both
+ * copies of each.
+ */
+static void
+check_index_nodes(struct ck *k, uint32_t m, struct vibefs_sysfile_block *sf)
+{
+	struct vibefs_fs *fs = k->fs;
+	struct vibefs_imap_path p;
+	struct vibefs_inode ino;
+	struct vibefs_sysfile_block *node;
+	const struct vibefs_imap_idx *ix;
+	vibefs_baddr_t at[2], addr;
+	unsigned d, c;
+	int chk;
+
+	vibefs_imap_path(fs->fs_imap_nroot, m, &p);
+	if (p.level == 0)
+		return;
+	if (vibefs_fs_read_inode(fs, VIBEFS_SINO_IMAP, &ino, &chk) != 0 ||
+	    chk != VIBEFS_CHK_OK ||
+	    vibefs_fs_bmap(fs, &ino, p.root / VIBEFS_IMAP_IDX_PER_BLOCK,
+	    &addr, NULL) != 0 || vibefs_fs_read(fs, addr, &sf[0]) != 0)
+		return;		/* said when the index file was checked */
+	ix = &sf[0].sf_u.imap[p.root % VIBEFS_IMAP_IDX_PER_BLOCK];
+	for (d = 0; d < p.level; d++) {
+		at[0] = vibefs_le64_get(&ix->ix_a);
+		at[1] = vibefs_le64_get(&ix->ix_b);
+		/* First use: all the slots from here down are 0. */
+		for (c = d; c < p.level && p.slot[c] == 0; c++)
+			;
+		for (chk = 0; c == p.level && chk < 2; chk++) {
+			int r;
+
+			claim(k, at[chk], 1, "inode map index node", 0);
+			r = vibefs_fs_read(fs, at[chk], &sf[0]) == 0 ?
+			    vibefs_fs_imap_node_check(fs, &sf[0], at[chk],
+			    p.level - d) : -1;
+			if (r != VIBEFS_CHK_OK)
+				problem(k, "inode map index node, copy %d at "
+				    BA_FMT ": %s", chk, BA(at[chk]), r < 0 ?
+				    "cannot be read" : vibefs_chk_str(r));
+		}
+		if (vibefs_fs_imap_node(fs, at, p.level - d, &sf[0],
+		    &node) != 0)
+			return;
+		memcpy(&sf[2], node, sizeof(sf[2]));
+		ix = &sf[2].sf_u.imap[p.slot[d]];
+	}
+}
+
 /* The two copies of every block of the map, and their blocks. */
 static void
 check_map_blocks(struct ck *k)
 {
 	struct vibefs_fs *fs = k->fs;
 	struct vibefs_imap_block *b;
+	struct vibefs_sysfile_block *sf;
 	const struct vibefs_imap_loc *il;
 	vibefs_baddr_t at[2];
 	uint32_t i;
 	int c, chk[2];
 
 	b = vibefs_os_alloc(2 * sizeof(*b));
-	if (b == NULL) {
+	sf = vibefs_os_alloc(3 * sizeof(*sf));
+	if (b == NULL || sf == NULL) {
 		k->error = ENOMEM;
-		return;
+		goto out;
 	}
 	for (i = 0; i < fs->fs_imap.im_nblocks && k->error == 0; i++) {
+		check_index_nodes(k, i, sf);
 		il = &fs->fs_imap_loc[i];
 		at[0] = il->il_a;
 		at[1] = il->il_b;
@@ -703,7 +757,11 @@ check_map_blocks(struct ck *k)
 			problem(k, "inode map block %u: the two copies differ",
 			    i);
 	}
-	vibefs_os_free(b, 2 * sizeof(*b));
+out:
+	if (b != NULL)
+		vibefs_os_free(b, 2 * sizeof(*b));
+	if (sf != NULL)
+		vibefs_os_free(sf, 3 * sizeof(*sf));
 }
 
 /* The 64 inodes of chunk c, at addr, with the free mask of the map. */
@@ -1516,12 +1574,6 @@ check_journal(struct ck *k, const struct sysfile *sf)
 	vibefs_journal_close(j);
 }
 
-static uint32_t
-fs_imap_blocks(const struct vibefs_fs *fs)
-{
-	return fs->fs_imap.im_nblocks;
-}
-
 static void
 check_sysfile(struct ck *k, const struct sysfile *sf)
 {
@@ -1621,8 +1673,7 @@ check_sysfile(struct ck *k, const struct sysfile *sf)
 	else if (sf->type == VIBEFS_T_FREE_SUMMARY)
 		need = (k->nreg + sf->perblock - 1) / sf->perblock;
 	else if (sf->type == VIBEFS_T_IMAP_INDEX)
-		need = (fs_imap_blocks(k->fs) + sf->perblock - 1) /
-		    sf->perblock;
+		need = k->fs->fs_imap_nroot / sf->perblock;
 	else if (sf->type == VIBEFS_T_DEVICES)
 		need = (k->fs->fs_ndisks + sf->perblock - 1) / sf->perblock;
 	if (size / VIBEFS_META_SIZE < need)
