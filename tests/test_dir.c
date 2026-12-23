@@ -55,6 +55,8 @@
 #include "vibefs_siphash.h"
 
 #include "vibefs_test.h"
+#include "vibefs_imap.h"
+#include "t_ino.h"
 #include "vibefs_testimg.h"
 
 #define MS		1000000ull
@@ -179,6 +181,13 @@ free_blocks(struct vibefs_mount *m)
 	return st.as_free_blocks;
 }
 
+/* Blocks the inode map took since newfs: they are not given back. */
+static uint64_t
+map_blocks(struct vibefs_mount *m)
+{
+	return 2 * ((uint64_t)m->mnt_fs->fs_imap.im_nblocks - 1);
+}
+
 static uint64_t
 free_inodes(struct vibefs_mount *m)
 {
@@ -211,13 +220,13 @@ patch_inode(vibefs_ino_t ino, void (*fn)(struct vibefs_inode *, void *),
 	struct vibefs_fs *fs;
 	uint8_t *blk = malloc(BS);
 	struct vibefs_inode *di;
-	vibefs_baddr_t a = vibefs_baddr(vibefs_ino_region(ino),
-	    vibefs_ino_block(ino));
+	vibefs_baddr_t a;
 
 	CHECK(vibefs_fs_open(ti.dev, (unsigned)ti.n, &fs, msg,
 	    sizeof(msg)) == 0 && blk != NULL);
+	a = t_ino_addr(fs, ino);
 	CHECK(vibefs_fs_read(fs, a, blk) == 0);
-	di = (struct vibefs_inode *)(void *)(blk + vibefs_ino_slot(ino) *
+	di = (struct vibefs_inode *)(void *)(blk + VIBEFS_INO_SLOT(ino) *
 	    VIBEFS_INODE_SIZE);
 	fn(di, arg);
 	vibefs_inode_seal(di, fs->fs_seed);
@@ -933,7 +942,7 @@ test_tree(void)
 	a = attr(root);
 	CHECK(a.ia_format == VIBEFS_IFMT_DIRINLINE && a.ia_blocks == 0);
 	CHECK(check_now(m) == 0);
-	CHECK(free_blocks(m) == free0);
+	CHECK(free_blocks(m) + map_blocks(m) == free0);
 	/* Two names of 255 bytes do not fit inline; one does. */
 	{
 		char big1[255], big2[255];
@@ -967,7 +976,7 @@ test_tree(void)
 	CHECK(rmd(root, "sub") == 0);
 	CHECK(attr(root).ia_nlink == 2);
 	CHECK(check_now(m) == 0);
-	CHECK(free_blocks(m) == free0);
+	CHECK(free_blocks(m) + map_blocks(m) == free0);
 	put(root);
 	CHECK(vibefs_unmount(m) == 0);
 	CHECK(fs_problems() == 0);
@@ -3327,7 +3336,7 @@ test_damage(void)
 	    "is not its hash");
 	fx_build(&x);
 	dmg_entry("entry to a free inode", &x, "g", E_INO,
-	    vibefs_ino(1, 300, 3), NULL, "not in use");
+	    100000, NULL, "not in use");
 	fx_build(&x);
 	dmg_entry("entry to a system inode", &x, "g", E_INO, x.sys, NULL,
 	    "names a system inode");

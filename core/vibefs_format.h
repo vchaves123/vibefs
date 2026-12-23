@@ -679,18 +679,22 @@ struct vibefs_ino_dir {
  * "none" and inode 1 is kept free.
  */
 #define VIBEFS_SINO_RMAP	2
-#define VIBEFS_SINO_FSUM	3
-#define VIBEFS_SINO_DEVS	4
-#define VIBEFS_SINO_SUBVOLS	5
-#define VIBEFS_SINO_ORPHANS	6
-#define VIBEFS_SINO_LOGS	7
-#define VIBEFS_SINO_NODES	8
-#define VIBEFS_SINO_HB		9
-#define VIBEFS_SINO_ROOT	10	/* root directory of subvolume 0 */
-#define VIBEFS_SINO_IMAP	11	/* the index of the inode map */
+#define VIBEFS_SINO_DEVS	3
+#define VIBEFS_SINO_IMAP	4	/* the index of the inode map */
+#define VIBEFS_SINO_FSUM	5
+#define VIBEFS_SINO_SUBVOLS	6
+#define VIBEFS_SINO_ORPHANS	7
+#define VIBEFS_SINO_LOGS	8
+#define VIBEFS_SINO_NODES	9
+#define VIBEFS_SINO_HB		10
+#define VIBEFS_SINO_ROOT	11	/* root directory of subvolume 0 */
 #define VIBEFS_SINO_JOURNAL	12
-/* Blocks of chunk 0 with system inodes: all of them are critical. */
-#define VIBEFS_SINO_BLOCKS	2
+/*
+ * Blocks of chunk 0 that are critical: the first, which holds the inodes
+ * of the region map, the device table and the map index.  The root
+ * directory is in the second, so that changing it costs no double write.
+ */
+#define VIBEFS_SINO_BLOCKS	1
 /* Blocks of the map index made by newfs: 2 million inodes each. */
 #define VIBEFS_IMAP_IDX_BLOCKS	16
 

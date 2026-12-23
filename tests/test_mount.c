@@ -53,7 +53,7 @@
 #include "vibefs_test.h"
 #include "vibefs_testimg.h"
 
-#define ROOT_INO	vibefs_ino(0, 5, 0)
+#define ROOT_INO	VIBEFS_SINO_ROOT
 #define MS		1000000ull
 #define HOLD_NS		(20 * MS)	/* heartbeat of the holder */
 #define TAKE_NS		(100 * MS)	/* heartbeat of the one that tries */

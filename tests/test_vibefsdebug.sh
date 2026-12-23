@@ -122,42 +122,42 @@ has 'position: 15856'
 rc 0 $DBG "$T.a" regions
 has 'region: n=0 state=active disk=0 pos=256'
 rc 0 $DBG "$T.a" region 0
-has 'header.igroup_root: 0:12'
-has 'used: first=0 count=83'
+has 'header.free_inodes: 52'
+has 'used: first=0 count=99'
 rc 2 $DBG "$T.a" region 5
-rc 0 $DBG "$T.a" igroups 0
-has 'group: block=4 first=0:4.0 free=55'
+rc 0 $DBG "$T.a" chunks 0
+has 'chunk: number=0 block=4 first=0 free=52 '
 rc 0 $DBG "$T.a" subvols
-has 'subvol: id=0 root=0:5.0 .*name="root"'
+has 'subvol: id=0 root=11 .*name="root"'
 rc 0 $DBG "$T.a" devices
 has 'device: index=0 .*state=active'
 rc 0 $DBG "$T.a" heartbeat
 has 'slot: n=63 '
-rc 0 $DBG "$T.a" inode 0:5.0
+rc 0 $DBG "$T.a" inode 11
 has 'type: directory'
 has 'nlink: 2'
-has 'parent: 0:5.0'
-rc 0 $DBG "$T.a" inode 0:5.1
+has 'parent: 11'
+rc 0 $DBG "$T.a" inode 13
 has 'type: free'
-rc 0 $DBG "$T.a" inode 0:4.0
+rc 0 $DBG "$T.a" inode 2
 has 'format: 2 (extents)'
-has 'extent: off=0 addr=0:13 len=1'
-rc 2 $DBG "$T.a" inode 0:200.0
-rc 2 $DBG "$T.a" inode 9:4.0
-rc 0 $DBG "$T.a" dir 0:5.0
+has 'extent: off=0 addr=0:29 len=1'
+rc 2 $DBG "$T.a" inode 100000
+rc 2 $DBG "$T.a" inode 0:5
+rc 0 $DBG "$T.a" dir 11
 has 'entries: 0'
-rc 2 $DBG "$T.a" dir 0:4.0
+rc 2 $DBG "$T.a" dir 2
 rc 0 $DBG "$T.a" block 0:0
 has 'kind: region header'
 has 'check: ok'
 rc 0 $DBG "$T.a" block 0:4
 has 'inode: slot=7 check=ok'
 rc 0 $DBG "$T.a" block 0:12 -x
-has 'kind: tree node'
-has 'node_check: ok'
-has 'item: key=0x4 '
+has 'kind: inode map'
+has 'check: ok'
+has 'entry: n=0 addr=0:4 '
 has '^0ff0:'
-rc 0 $DBG "$T.a" block 0:14
+rc 0 $DBG "$T.a" block 0:30
 has 'kind: system file'
 rc 2 $DBG "$T.a" block 7:0
 rc 0 $DBG "$T.a" check
@@ -167,12 +167,13 @@ has 'problems: 0'
 # of the one region of this disk, and of the last disk with two.
 rc 0 $DBG "$T.a" label
 has 'crit_dev: 0'
-has 'crit_blocks: 3'
+has 'crit_blocks: 19'
 rc 0 $DBG "$T.a" critical
 has 'second_copy: disk=0 '
 has 'block=0 kind="system inodes" addr=0:4 state=ok'
-has 'block=1 kind="region map" addr=0:13 state=ok'
+has 'block=1 kind="region map" addr=0:29 state=ok'
 has 'block=2 kind="device table" '
+has 'block=3 kind="inode map index" addr=0:13 state=ok'
 has 'problems: 0'
 
 # Two disks, given in either order; one alone is not enough.

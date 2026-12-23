@@ -45,6 +45,7 @@
 #include "vibefs_label.h"
 #include "vibefs_meta.h"
 #include "vibefs_mkfs.h"
+#include "vibefs_imap.h"
 #include "vibefs_region.h"
 #include "vibefs_user.h"
 #include "vibefs_uuid.h"
@@ -112,15 +113,17 @@ read_block(struct vibefs_dev *dev, const struct disk *dk, uint64_t pos,
 	    VIBEFS_META_SIZE);
 }
 
-/* Reads an inode of region 0. */
+/* Reads a system inode: chunk 0 is where the superblock of the test says. */
+static uint64_t chunk0_block;
+
 static void
 read_inode(struct vibefs_dev *dev, const struct disk *dk, uint64_t r0pos,
     vibefs_ino_t ino, uint32_t seed, struct vibefs_inode *out)
 {
-	CHECK(vibefs_ino_region(ino) == 0);
-	CHECK(vibefs_dev_read(dev, dk->part_off + (r0pos +
-	    vibefs_ino_block(ino)) * VIBEFS_META_SIZE +
-	    vibefs_ino_slot(ino) * VIBEFS_INODE_SIZE, out,
+	CHECK(ino < VIBEFS_ICHUNK_INODES);
+	CHECK(vibefs_dev_read(dev, dk->part_off + (r0pos + chunk0_block +
+	    ino / VIBEFS_INODES_PER_BLOCK) * VIBEFS_META_SIZE +
+	    VIBEFS_INO_SLOT(ino) * VIBEFS_INODE_SIZE, out,
 	    sizeof(*out)) == 0);
 	CHECK(vibefs_inode_check(out, seed, ino) == VIBEFS_CHK_OK);
 }
@@ -213,7 +216,7 @@ static void
 check_fs(struct img *im, const struct vibefs_mkfs_params *p,
     const struct vibefs_mkfs_result *res, uint32_t sector)
 {
-	static uint8_t blk[VIBEFS_META_SIZE];
+	static uint8_t blk[VIBEFS_META_SIZE], fblk_map[VIBEFS_META_SIZE];
 	struct disk dk[MAXDISKS];
 	struct vibefs_sb sb0, sb, sbb;
 	struct vibefs_inode ino, inos[VIBEFS_INODE_GROUP];
@@ -303,7 +306,10 @@ check_fs(struct img *im, const struct vibefs_mkfs_params *p,
 	r0pos = vibefs_le64_get(&sb0.sb_region0_pos);
 	CHECK(r0pos == align);
 
-	/* System inodes: one group of region 0, slots 0 to 7 in order. */
+	/* System inodes: fixed numbers in chunk 0 of region 0. */
+	CHECK(vibefs_baddr_region(vibefs_le64_get(&sb0.sb_inode_chunk0)) == 0);
+	chunk0_block = vibefs_baddr_block(vibefs_le64_get(&sb0.sb_inode_chunk0));
+	CHECK(vibefs_le64_get(&sb0.sb_imap) == VIBEFS_SINO_IMAP);
 	sys[0] = vibefs_le64_get(&sb0.sb_region_map);
 	sys[1] = vibefs_le64_get(&sb0.sb_free_summary);
 	sys[2] = vibefs_le64_get(&sb0.sb_devices);
@@ -312,9 +318,15 @@ check_fs(struct img *im, const struct vibefs_mkfs_params *p,
 	sys[5] = vibefs_le64_get(&sb0.sb_logs);
 	sys[6] = vibefs_le64_get(&sb0.sb_nodes);
 	sys[7] = vibefs_le64_get(&sb0.sb_heartbeat);
-	for (s = 0; s < 8; s++)
-		CHECK(sys[s] == sys[0] + (uint64_t)s);
-	CHECK(vibefs_ino_slot(sys[0]) == 0);
+	{
+		static const unsigned want[8] = { VIBEFS_SINO_RMAP,
+		    VIBEFS_SINO_FSUM, VIBEFS_SINO_DEVS, VIBEFS_SINO_SUBVOLS,
+		    VIBEFS_SINO_ORPHANS, VIBEFS_SINO_LOGS,
+		    VIBEFS_SINO_NODES, VIBEFS_SINO_HB };
+
+		for (s = 0; s < 8; s++)
+			CHECK(sys[s] == want[s]);
+	}
 
 	/* Free summary and device table, read first for the regions. */
 	read_inode(d0, &dk[0], r0pos, sys[1], seed, &ino);
@@ -326,7 +338,8 @@ check_fs(struct img *im, const struct vibefs_mkfs_params *p,
 	/* The second copy of the critical metadata: last disk. */
 	CHECK(vibefs_le32_get(&sb0.sb_crit_dev) == (uint32_t)im->n - 1);
 	CHECK(vibefs_le32_get(&sb0.sb_crit_blocks) ==
-	    1 + (res->mr_nregions + 125) / 126 + ndv);
+	    VIBEFS_SINO_BLOCKS + (res->mr_nregions + 125) / 126 + ndv +
+	    VIBEFS_IMAP_IDX_BLOCKS);
 	CHECK(read_block(d0, &dk[0], r0pos + dvblk, blk) == 0);
 	check_sysfile_block(sf, seed, &meta, dvblk, 0, sys[2],
 	    VIBEFS_T_DEVICES, 64, 63);
@@ -391,7 +404,8 @@ check_fs(struct img *im, const struct vibefs_mkfs_params *p,
 			 */
 			CHECK(nf == size - 1 - ri.ri_nbm -
 			    (r == res->mr_nregions - 1 ?
-			    1 + n + ndv : 0));
+			    VIBEFS_SINO_BLOCKS + n + ndv +
+			    VIBEFS_IMAP_IDX_BLOCKS + 1 : 0));
 			CHECK(vibefs_le32_get(&ri.ri_hdr->rh_free_inodes) == 0);
 			CHECK(vibefs_le64_get(&ri.ri_hdr->rh_igroup_root) == 0);
 		}
@@ -407,7 +421,7 @@ check_fs(struct img *im, const struct vibefs_mkfs_params *p,
 		CHECK(vibefs_le32_get(&fe->fs_free_blocks) == nf);
 		CHECK(vibefs_le32_get(&fe->fs_largest_free) == largest);
 		CHECK(vibefs_le32_get(&fe->fs_free_inodes) ==
-		    (r == 0 ? 55u : 0u));
+		    (r == 0 ? 52u : 0u));
 	}
 	CHECK(total == res->mr_total_blocks);
 	CHECK(nfree == res->mr_free_blocks);
@@ -415,37 +429,72 @@ check_fs(struct img *im, const struct vibefs_mkfs_params *p,
 	for (d = 0; d < im->n; d++)
 		CHECK(dk[d].part_blocks - 16 - prev_end[d] < full);
 
-	/* The inode group: all 64 inodes valid, slots 9 to 63 free. */
-	CHECK(vibefs_dev_read(d0, dk[0].part_off + (r0pos +
-	    vibefs_ino_block(sys[0])) * VIBEFS_META_SIZE, inos,
-	    sizeof(inos)) == 0);
+	/* Chunk 0: all 64 inodes valid, 2 to 11 in use. */
+	CHECK(vibefs_dev_read(d0, dk[0].part_off + (r0pos + chunk0_block) *
+	    VIBEFS_META_SIZE, inos, sizeof(inos)) == 0);
 	for (s = 0; s < VIBEFS_INODE_GROUP; s++) {
-		/* Slot 7 of one block plus 1 is slot 0 of the next. */
-		CHECK(vibefs_inode_check(&inos[s], seed, sys[0] + (uint64_t)s)
+		CHECK(vibefs_inode_check(&inos[s], seed, (uint64_t)s)
 		    == VIBEFS_CHK_OK);
 		CHECK(vibefs_le64_get(&inos[s].i_gen) == 1);
-		if (s >= 9)
+		if (s < VIBEFS_INO_RESERVED || s > VIBEFS_SINO_ROOT)
 			CHECK(vibefs_le16_get(&inos[s].i_mode) == 0);
+		else
+			CHECK(vibefs_le16_get(&inos[s].i_mode) != 0);
 	}
-
-	/* Region 0: inode group tree with the group, 55 free inodes. */
 	CHECK(read_block(d0, &dk[0], r0pos, &rh) == 0);
-	CHECK(vibefs_le32_get(&rh.rh_free_inodes) == 55);
-	CHECK(read_block(d0, &dk[0], r0pos +
-	    vibefs_baddr_block(vibefs_le64_get(&rh.rh_igroup_root)), blk) == 0);
-	CHECK(vibefs_baddr_region(vibefs_le64_get(&rh.rh_igroup_root)) == 0);
-	CHECK(vibefs_hdr_check(bt, seed, VIBEFS_MAGIC_BTNODE,
-	    vibefs_le64_get(&rh.rh_igroup_root), &meta) == VIBEFS_CHK_OK);
-	CHECK(vibefs_le16_get(&bt->bt_hdr.h_type) == VIBEFS_T_INODE_GROUPS);
-	CHECK(vibefs_le64_get(&bt->bt_hdr.h_owner) == vibefs_baddr(0, 0));
-	CHECK(vibefs_le16_get(&hn->hn_nitems) == 1);
-	CHECK(vibefs_le64_get(&bt->bt_u.items[0].it_key) ==
-	    vibefs_ino_block(sys[0]));
-	CHECK(vibefs_le16_get(&bt->bt_u.items[0].it_size) == 8);
-	CHECK(vibefs_le16_get(&bt->bt_u.items[0].it_off) == 4088);
-	CHECK(vibefs_le16_get(&hn->hn_data_start) == 4088);
-	CHECK(vibefs_le64_get((const vibefs_le64_t *)(blk + 4088)) ==
-	    ~0x1ffull);
+	CHECK(vibefs_le32_get(&rh.rh_free_inodes) == 52);
+	CHECK(vibefs_le64_get(&rh.rh_igroup_root) == 0);
+
+	/* The inode map: both copies of block 0, chunk 0 and no other. */
+	read_inode(d0, &dk[0], r0pos, VIBEFS_SINO_IMAP, seed, &ino);
+	{
+		uint32_t idx, nidx;
+		vibefs_baddr_t at[2];
+		struct vibefs_imap_block *ib = (struct vibefs_imap_block *)blk;
+		unsigned c, e;
+
+		check_sys_vector(&ino, &idx, &nidx);
+		CHECK(nidx == VIBEFS_IMAP_IDX_BLOCKS);
+		CHECK(read_block(d0, &dk[0], r0pos + idx, blk) == 0);
+		check_sysfile_block(sf, seed, &meta, idx, 0, VIBEFS_SINO_IMAP,
+		    VIBEFS_T_IMAP_INDEX, sizeof(struct vibefs_imap_idx),
+		    VIBEFS_IMAP_IDX_PER_BLOCK);
+		at[0] = vibefs_le64_get(&sf->sf_u.imap[0].ix_a);
+		at[1] = vibefs_le64_get(&sf->sf_u.imap[0].ix_b);
+		CHECK(at[0] != 0 && at[1] != 0 && at[0] != at[1]);
+		CHECK(vibefs_le64_get(&sf->sf_u.imap[1].ix_a) == 0);
+		/* The second copy is on the last disk. */
+		for (c = 0; c < 2; c++) {
+			d = c == 0 ? 0 : im->n - 1;
+			CHECK(read_block(d0, &dk[0], r0pos, &rh) == 0);
+			{
+				const struct vibefs_rmap_entry *rm;
+				uint32_t rr = vibefs_baddr_region(at[c]);
+
+				read_inode(d0, &dk[0], r0pos, VIBEFS_SINO_RMAP,
+				    seed, &ino);
+				check_sys_vector(&ino, &block, &n);
+				CHECK(read_block(d0, &dk[0], r0pos + block +
+				    rr / 126, fblk_map) == 0);
+				rm = &((struct vibefs_sysfile_block *)
+				    (void *)fblk_map)->sf_u.rmap[rr % 126];
+				CHECK(vibefs_le32_get(&rm->rm_dev) ==
+				    (uint32_t)d);
+				CHECK(read_block(im->dev[d], &dk[d],
+				    vibefs_le64_get(&rm->rm_pos) +
+				    vibefs_baddr_block(at[c]), blk) == 0);
+			}
+			CHECK(vibefs_imap_check(ib, 0, at[c], seed, &meta) ==
+			    VIBEFS_CHK_OK);
+			CHECK(vibefs_le64_get(&ib->ib_ent[0].ie_addr) ==
+			    vibefs_le64_get(&sb0.sb_inode_chunk0));
+			CHECK(vibefs_le64_get(&ib->ib_ent[0].ie_free) ==
+			    ~(uint64_t)0xfff);
+			for (e = 1; e < VIBEFS_IMAP_PER_BLOCK; e++)
+				CHECK(vibefs_le64_get(&ib->ib_ent[e].ie_addr) ==
+				    0);
+		}
+	}
 
 	/* Subvolume table: one leaf, subvolume 0 "root". */
 	read_inode(d0, &dk[0], r0pos, sys[3], seed, &ino);
@@ -467,7 +516,7 @@ check_fs(struct img *im, const struct vibefs_mkfs_params *p,
 	    vibefs_le16_get(&bt->bt_u.items[0].it_off));
 	root = vibefs_le64_get(&sv->sv_root);
 	CHECK(root == res->mr_root);
-	CHECK(root == sys[0] + 8);
+	CHECK(root == VIBEFS_SINO_ROOT);
 	CHECK(sv->sv_state == VIBEFS_SUBVOL_ACTIVE);
 	CHECK(sv->sv_namelen == 4);
 	CHECK(memcmp(sv + 1, "root", 4) == 0);
@@ -781,12 +830,10 @@ corruption(void)
 	/* An inode copied to another slot. */
 	CHECK(vibefs_dev_read(im.dev[0], r0 + 4 * VIBEFS_META_SIZE, &ino,
 	    sizeof(ino)) == 0);
-	CHECK(vibefs_inode_check(&ino, seed, vibefs_ino(0, 4, 0)) ==
-	    VIBEFS_CHK_OK);
-	CHECK(vibefs_inode_check(&ino, seed, vibefs_ino(0, 5, 1)) ==
-	    VIBEFS_CHK_SELF);
+	CHECK(vibefs_inode_check(&ino, seed, 0) == VIBEFS_CHK_OK);
+	CHECK(vibefs_inode_check(&ino, seed, 9) == VIBEFS_CHK_SELF);
 	ino.i_reserved1[3] ^= 1;
-	CHECK(vibefs_inode_check(&ino, seed, vibefs_ino(0, 4, 0)) ==
+	CHECK(vibefs_inode_check(&ino, seed, 0) ==
 	    VIBEFS_CHK_CRC);
 
 	/* A flipped bit in a region header. */

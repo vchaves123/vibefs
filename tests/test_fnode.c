@@ -380,7 +380,7 @@ test_export(void)
 	CHECK(vibefs_ftab_count(T) == 1);
 	/* An inode that does not exist, ids that are not inodes. */
 	ic = NULL;
-	CHECK(vibefs_ftab_get(T, vibefs_ino(1, 500, 3), &ic) != 0 && ic == NULL);
+	CHECK(vibefs_ftab_get(T, 100000, &ic) != 0 && ic == NULL);
 	CHECK(vibefs_ftab_get(T, 0, &ic) == ESTALE);
 	CHECK(vibefs_ftab_get(T, 1, &ic) == 0 && vibefs_vfs_put(V, ic) == 0);
 	CHECK(vibefs_ftab_get(T, 5, &ic) != 0);

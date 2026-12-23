@@ -221,6 +221,8 @@ magic_name(uint32_t m)
 		return "inode";
 	case VIBEFS_MAGIC_HEARTBEAT:
 		return "heartbeat";
+	case VIBEFS_MAGIC_IMAP:
+		return "inode map";
 	default:
 		return "unknown";
 	}
@@ -892,6 +894,20 @@ cmd_block(struct vibefs_fs *fs, vibefs_baddr_t addr, int hex)
 			    (const void *)h->h_specific;
 
 			printf("first: %u\n", vibefs_le32_get(&hb->hb_first));
+		} else if (magic == VIBEFS_MAGIC_IMAP) {
+			const struct vibefs_imap_block *ib = (const void *)buf;
+
+			for (i = 0; i < VIBEFS_IMAP_PER_BLOCK; i++) {
+				const struct vibefs_imap_ent *e = &ib->ib_ent[i];
+
+				if (vibefs_le64_get(&e->ie_addr) == 0)
+					continue;
+				printf("entry: n=%u addr=" BA_FMT
+				    " free_mask=%#018llx epoch=%u\n", i,
+				    BA(vibefs_le64_get(&e->ie_addr)),
+				    (unsigned long long)vibefs_le64_get(
+				    &e->ie_free), vibefs_le32_get(&e->ie_epoch));
+			}
 		}
 	}
 	if (hex)

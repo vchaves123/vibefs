@@ -52,7 +52,10 @@
 
 #define SCRATCH		1000		/* first scratch block */
 #define NSCRATCH	6000
-#define ROOT_INO	vibefs_ino(0, 5, 0)
+#define ROOT_INO	VIBEFS_SINO_ROOT
+#define RS		VIBEFS_INO_SLOT(VIBEFS_SINO_ROOT)
+/* Inode k of the block of the root, which is block 5 of region 0. */
+#define BLK5_INO(k)	(VIBEFS_INODES_PER_BLOCK + (k))
 #define OWNER		0x777
 
 static struct timg ti;
@@ -215,7 +218,7 @@ test_inodes(void)
 	struct vibefs_cache *c = cache_new(64, 0, 0);
 	struct vibefs_inode a, b, disk[VIBEFS_INODES_PER_BLOCK];
 	struct vibefs_inode before[VIBEFS_INODES_PER_BLOCK];
-	vibefs_ino_t ino3 = vibefs_ino(0, 5, 3);
+	vibefs_ino_t ino3 = BLK5_INO(VIBEFS_INO_SLOT(VIBEFS_SINO_ROOT) + 1);
 	uint64_t v0;
 	int chk;
 
@@ -235,24 +238,26 @@ test_inodes(void)
 
 	/* Only the changed inode moves: new version, sealed. */
 	CHECK(vibefs_fs_read(fs, vibefs_baddr(0, 5), disk) == 0);
-	CHECK(vibefs_inode_check(&disk[0], fs->fs_seed, ROOT_INO) ==
+	CHECK(vibefs_inode_check(&disk[RS], fs->fs_seed, ROOT_INO) ==
 	    VIBEFS_CHK_OK);
-	CHECK(vibefs_le64_get(&disk[0].i_version) == v0 + 1);
-	CHECK(vibefs_le32_get(&disk[0].i_uid) == 4242);
-	CHECK(memcmp(&disk[1], &before[1], 7 * sizeof(disk[0])) == 0);
+	CHECK(vibefs_le64_get(&disk[RS].i_version) == v0 + 1);
+	CHECK(vibefs_le32_get(&disk[RS].i_uid) == 4242);
+	CHECK(memcmp(&disk[0], &before[0], RS * sizeof(disk[0])) == 0);
+	CHECK(memcmp(&disk[RS + 1], &before[RS + 1],
+	    (7 - RS) * sizeof(disk[0])) == 0);
 	CHECK(vibefs_cache_read(c, vibefs_baddr(0, 5), VIBEFS_MAGIC_BTNODE,
 	    disk) == EINVAL);
 	vibefs_cache_destroy(c);
 
 	/* One damaged inode does not hide the others of its block. */
-	disk[3].i_reserved1[0] ^= 1;
+	disk[RS + 1].i_reserved1[0] ^= 1;
 	CHECK(vibefs_fs_write(fs, vibefs_baddr(0, 5), disk) == 0);
 	c = cache_new(64, 0, 0);
 	CHECK(vibefs_cache_read_inode(c, ino3, &a) == EBADMSG);
-	CHECK(vibefs_cache_read_inode(c, vibefs_ino(0, 5, 2), &a) == 0);
+	CHECK(vibefs_cache_read_inode(c, BLK5_INO(0), &a) == 0);
 	/* Writing it whole repairs it. */
-	disk[3].i_reserved1[0] ^= 1;
-	CHECK(vibefs_cache_write_inode(c, ino3, &disk[3]) == 0);
+	disk[RS + 1].i_reserved1[0] ^= 1;
+	CHECK(vibefs_cache_write_inode(c, ino3, &disk[RS + 1]) == 0);
 	CHECK(vibefs_cache_read_inode(c, ino3, &a) == 0);
 	CHECK(vibefs_cache_sync(c) == 0);
 	CHECK(vibefs_fs_read_inode(fs, ino3, &a, &chk) == 0 &&
@@ -489,7 +494,7 @@ work(void *arg)
 	struct worker *wk = arg;
 	uint8_t w[VIBEFS_META_SIZE], r[VIBEFS_META_SIZE];
 	struct vibefs_inode ino;
-	vibefs_ino_t in = vibefs_ino(0, 5, 4 + wk->id);
+	vibefs_ino_t in = BLK5_INO(4 + wk->id);
 	uint32_t i, round, b;
 
 	for (round = 0; round < 4; round++) {
@@ -544,7 +549,7 @@ test_threads(void)
 	CHECK(vibefs_cache_sync(c) == 0);
 	vibefs_cache_destroy(c);
 	for (i = 0; i < NTHREADS; i++) {
-		CHECK(vibefs_fs_read_inode(fs, vibefs_ino(0, 5, 4 + i), &ino,
+		CHECK(vibefs_fs_read_inode(fs, BLK5_INO(4 + i), &ino,
 		    &chk) == 0 && chk == VIBEFS_CHK_OK);
 		CHECK(vibefs_le32_get(&ino.i_gid) == i * 100 + 3);
 	}

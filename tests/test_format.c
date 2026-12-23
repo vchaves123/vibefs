@@ -135,24 +135,18 @@ test_addresses(void)
 	CHECK(vibefs_baddr_region(a) == 0x12345678);
 	CHECK(vibefs_baddr_block(a) == 0x9abcdef0);
 
-	ino = vibefs_ino(UINT32_MAX, VIBEFS_INO_BLOCK_MAX, 7);
-	CHECK(ino == UINT64_MAX);
-	CHECK(vibefs_ino_region(ino) == UINT32_MAX);
-	CHECK(vibefs_ino_block(ino) == VIBEFS_INO_BLOCK_MAX);
-	CHECK(vibefs_ino_slot(ino) == 7);
-
-	ino = vibefs_ino(3, 1000, 5);
-	CHECK(vibefs_ino_region(ino) == 3);
-	CHECK(vibefs_ino_block(ino) == 1000);
-	CHECK(vibefs_ino_slot(ino) == 5);
-
 	/* Zero is "none": it is the header of region 0, never pointed to. */
 	CHECK(vibefs_baddr(0, 0) == 0);
-	CHECK(vibefs_ino(0, 0, 0) == 0);
 
-	/* The largest region (64 GiB) fits in the inode number. */
-	CHECK((1ull << (VIBEFS_REGION_SHIFT_MAX - VIBEFS_META_SHIFT)) - 1 <=
-	    VIBEFS_INO_BLOCK_MAX);
+	/* The number only gives the slot in the block of the inode. */
+	ino = 1000 * VIBEFS_INODES_PER_BLOCK + 5;
+	CHECK(VIBEFS_INO_SLOT(ino) == 5);
+	CHECK(VIBEFS_INO_FIRST(ino) == ino - 5);
+	CHECK(VIBEFS_INO_SLOT(UINT64_MAX) == VIBEFS_INODES_PER_BLOCK - 1);
+	CHECK(VIBEFS_SINO_IMAP <
+	    VIBEFS_SINO_BLOCKS * VIBEFS_INODES_PER_BLOCK);
+	CHECK(VIBEFS_SINO_ROOT >=
+	    VIBEFS_SINO_BLOCKS * VIBEFS_INODES_PER_BLOCK);
 }
 
 static void

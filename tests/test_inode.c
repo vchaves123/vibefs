@@ -56,9 +56,10 @@
 #include "vibefs_siphash.h"
 
 #include "vibefs_test.h"
+#include "t_ino.h"
 #include "vibefs_testimg.h"
 
-#define ROOT_INO	vibefs_ino(0, 5, 0)
+#define ROOT_INO	VIBEFS_SINO_ROOT
 #define MS		1000000ull
 #define KIB		1024ull
 #define MIB		(1ull << 20)
@@ -184,8 +185,7 @@ patch_inode(vibefs_ino_t ino, void (*fn)(struct vibefs_inode *, void *),
 	struct vibefs_fs *fs = fs_open();
 	uint8_t *blk = malloc(BS);
 	struct vibefs_inode *di;
-	vibefs_baddr_t a = vibefs_baddr(vibefs_ino_region(ino),
-	    vibefs_ino_block(ino));
+	vibefs_baddr_t a = t_ino_addr(fs, ino);
 
 	CHECK(fs != NULL && blk != NULL);
 	if (fs == NULL || blk == NULL) {
@@ -195,7 +195,7 @@ patch_inode(vibefs_ino_t ino, void (*fn)(struct vibefs_inode *, void *),
 		return;
 	}
 	CHECK(vibefs_fs_read(fs, a, blk) == 0);
-	di = (struct vibefs_inode *)(void *)(blk + vibefs_ino_slot(ino) *
+	di = (struct vibefs_inode *)(void *)(blk + VIBEFS_INO_SLOT(ino) *
 	    VIBEFS_INODE_SIZE);
 	fn(di, arg);
 	vibefs_inode_seal(di, fs->fs_seed);
@@ -596,7 +596,7 @@ test_basic(void)
 	b.ia_mtime.ts_sec = -5;
 	b.ia_mtime.ts_nsec = 999999999;
 	b.ia_btime.ts_sec = 77;
-	b.ia_parent = vibefs_ino(1, 2, 3);
+	b.ia_parent = 100000;
 	b.ia_subvol = 9;
 	CHECK(vibefs_ic_setattr(ic, VIBEFS_IA_MODE | VIBEFS_IA_UID |
 	    VIBEFS_IA_GID | VIBEFS_IA_FLAGS | VIBEFS_IA_IFLAGS |
@@ -775,12 +775,11 @@ test_get_errors(void)
 	    &m->mnt_fs->fs_sb.sb_region_map), &x) == EPERM);
 	/* No such inode. */
 	CHECK(vibefs_ic_get(m->mnt_ictx, 0, &x) == EINVAL);
-	CHECK(vibefs_ic_get(m->mnt_ictx, vibefs_ino(99, 8, 0), &x) == EINVAL);
-	CHECK(vibefs_ic_get(m->mnt_ictx, vibefs_ino(0, 0x1fffffff, 0), &x) ==
+	CHECK(vibefs_ic_get(m->mnt_ictx, 100000, &x) == EINVAL);
+	CHECK(vibefs_ic_get(m->mnt_ictx, (vibefs_ino_t)1 << 60, &x) ==
 	    EINVAL);
 	/* A free slot of a group in use. */
-	CHECK(vibefs_ic_get(m->mnt_ictx, vibefs_ino(vibefs_ino_region(ino),
-	    vibefs_ino_block(ino), 7), &x) == ENOENT);
+	CHECK(vibefs_ic_get(m->mnt_ictx, ino + 7, &x) == ENOENT);
 	CHECK(vibefs_ictx_count(m->mnt_ictx) == 0);
 	CHECK(vibefs_unmount(m) == 0);
 	CHECK(fs_problems() == 0);
@@ -790,11 +789,10 @@ test_get_errors(void)
 	blk = malloc(BS);
 	CHECK(fs != NULL && blk != NULL);
 	if (fs != NULL && blk != NULL) {
-		vibefs_baddr_t a = vibefs_baddr(vibefs_ino_region(ino),
-		    vibefs_ino_block(ino));
+		vibefs_baddr_t a = t_ino_addr(fs, ino);
 
 		CHECK(vibefs_fs_read(fs, a, blk) == 0);
-		blk[vibefs_ino_slot(ino) * VIBEFS_INODE_SIZE + 100] ^= 0x40;
+		blk[VIBEFS_INO_SLOT(ino) * VIBEFS_INODE_SIZE + 100] ^= 0x40;
 		CHECK(vibefs_fs_write(fs, a, blk) == 0);
 	}
 	free(blk);
@@ -1968,9 +1966,9 @@ test_orphans(void)
 	CHECK(vibefs_ic_get(m->mnt_ictx, ino3, &ic3) == 0);
 	CHECK(vibefs_orphan_set(m->mnt_ictx, ino3, VIBEFS_ORPHAN_DELETE, 0) ==
 	    0);			/* it has a link */
-	CHECK(vibefs_orphan_set(m->mnt_ictx, vibefs_ino(0, 5, 0),
+	CHECK(vibefs_orphan_set(m->mnt_ictx, VIBEFS_SINO_ROOT,
 	    VIBEFS_ORPHAN_TRUNCATE, 0) == 0);	/* a directory */
-	CHECK(vibefs_orphan_set(m->mnt_ictx, vibefs_ino(0, 6, 7),
+	CHECK(vibefs_orphan_set(m->mnt_ictx, 63,
 	    VIBEFS_ORPHAN_DELETE, 0) == 0);	/* not in use */
 	CHECK(vibefs_orphan_set(m->mnt_ictx, vibefs_le64_get(
 	    &m->mnt_fs->fs_sb.sb_region_map), VIBEFS_ORPHAN_DELETE, 0) == 0);
@@ -2293,8 +2291,7 @@ test_eio(void)
 	CHECK(vibefs_mount_sync(m) == 0);
 	{
 		struct vibefs_fs *fs = m->mnt_fs;
-		vibefs_baddr_t ib = vibefs_baddr(vibefs_ino_region(ino),
-		    vibefs_ino_block(ino));
+		vibefs_baddr_t ib = t_ino_addr(fs, ino);
 		uint64_t lo = phys(fs, ib);
 
 		wdev_set_read_fail(ti.w[0], 1, lo, lo + BS);

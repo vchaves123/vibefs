@@ -231,7 +231,7 @@ r0_plan(struct r0_layout *l, uint32_t start, uint32_t nregions,
 	l->njrnl = njrnl;
 	l->jend = b + njrnl;
 	l->nused = (njrnl != 0 ? VIBEFS_SINO_JOURNAL + 1 :
-	    VIBEFS_SINO_IMAP + 1) - VIBEFS_INO_RESERVED;
+	    VIBEFS_SINO_ROOT + 1) - VIBEFS_INO_RESERVED;
 }
 
 /* Header of block i of a vector system file. */

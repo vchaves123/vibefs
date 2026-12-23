@@ -32,10 +32,10 @@
  *
  * Most cases use one image of 64 MiB with 512-byte sectors: partition
  * at 1 MiB, region 0 at position 256. Region 0 holds, in order: header
- * (0), bitmap (1-3), inode group (4-11), inode group tree leaf (12),
- * region map (13), free summary (14), device table (15), subvolume leaf
- * (16), log table (17), node table (18), heartbeat (19-82). The root
- * directory is inode 0:5.0, the first after the system inodes.
+ * (0), bitmap (1-3), chunk 0 of the inode file (4-11), inode map block
+ * (12), map index (13-28), region map (29), free summary (30), device
+ * table (31), subvolume leaf (32), log table (33), node table (34),
+ * heartbeat (35-98). The root directory is inode 11, in block 5.
  */
 
 #include <errno.h>
@@ -48,6 +48,7 @@
 #include "vibefs_check.h"
 #include "vibefs_crc.h"
 #include "vibefs_fsread.h"
+#include "vibefs_imap.h"
 #include "vibefs_label.h"
 #include "vibefs_meta.h"
 #include "vibefs_mkfs.h"
@@ -61,16 +62,16 @@
 #define MAXDISKS	3
 #define R0		(MIB + 256 * VIBEFS_META_SIZE)	/* region 0, bytes */
 #define B_IGROUP	4
-#define B_IGLEAF	12
-#define B_RMAP		13
-#define B_FSUM		14
-#define B_DEVS		15
-#define B_SVLEAF	16
-#define B_LAST		82			/* last metadata block */
-#define ROOT_INO	vibefs_ino(0, 5, 0)
-#define DIR_INO		vibefs_ino(0, 5, 1)
-#define FILE_INO	vibefs_ino(0, 5, 2)
-#define SPARE_INO	vibefs_ino(0, 5, 3)
+#define B_IMAP		12
+#define B_RMAP		29
+#define B_FSUM		30
+#define B_DEVS		31
+#define B_SVLEAF	32
+#define B_LAST		98			/* last metadata block */
+#define ROOT_INO	VIBEFS_SINO_ROOT
+#define DIR_INO		12
+#define FILE_INO	13
+#define SPARE_INO	14
 
 struct img {
 	int		n;
@@ -256,25 +257,32 @@ fsum_sync(void)
 	blk_write(B_FSUM, b);
 }
 
-/* Marks inode slots of the group (0-63) in use. */
+/* Marks inodes of chunk 0 in use, in both copies of its map block. */
 static void
-igroup_use(unsigned first, unsigned count)
+map_use(unsigned first, unsigned count)
 {
 	static uint8_t b[VIBEFS_META_SIZE];
-	struct vibefs_bt_node *n = (void *)b;
-	struct vibefs_igroup_rec rec;
-	uint8_t *p;
+	struct vibefs_imap_block *ib = (void *)b;
+	struct vibefs_fs *fs;
+	vibefs_baddr_t at[2];
 	uint64_t mask;
+	char msg[256];
+	int i;
 
-	blk_read(B_IGLEAF, b);
-	p = b + vibefs_le16_get(&n->bt_u.items[0].it_off);
-	memcpy(&rec, p, sizeof(rec));
-	mask = vibefs_le64_get(&rec.ig_free);
-	mask &= ~(((1ull << count) - 1) << first);
-	vibefs_le64_set(&rec.ig_free, mask);
-	memcpy(p, &rec, sizeof(rec));
-	vibefs_hdr_seal(b, im.seed);
-	blk_write(B_IGLEAF, b);
+	CHECK(vibefs_fs_open(im.dev, (unsigned)im.n, &fs, msg,
+	    sizeof(msg)) == 0);
+	at[0] = fs->fs_imap_loc[0].il_a;
+	at[1] = fs->fs_imap_loc[0].il_b;
+	for (i = 0; i < 2; i++) {
+		CHECK(vibefs_fs_read(fs, at[i], b) == 0);
+		mask = vibefs_le64_get(&ib->ib_ent[0].ie_free);
+		mask &= ~(((1ull << count) - 1) << first);
+		vibefs_le64_set(&ib->ib_ent[0].ie_free, mask);
+		vibefs_hdr_seal(b, im.seed);
+		CHECK(vibefs_fs_write(fs, at[i], b) == 0);
+	}
+	CHECK(vibefs_fs_flush(fs) == 0);
+	vibefs_fs_close(fs);
 	free_inodes_add(-(int)count);
 }
 
@@ -284,7 +292,6 @@ bitmap_edit(uint32_t first, uint32_t count, int used)
 {
 	struct vibefs_region_img ri;
 	uint32_t b, nfree;
-	vibefs_baddr_t igroot;
 	int chk;
 
 	CHECK(vibefs_region_img_read(&ri, im.dev[0], R0, 0, 65536, &im.meta,
@@ -293,7 +300,6 @@ bitmap_edit(uint32_t first, uint32_t count, int used)
 	if (chk != VIBEFS_CHK_OK)
 		return;
 	nfree = vibefs_le32_get(&ri.ri_hdr->rh_free_inodes);
-	igroot = vibefs_le64_get(&ri.ri_hdr->rh_igroup_root);
 	for (b = first; b < first + count; b++) {
 		uint8_t *byte = &ri.ri_bm[b / VIBEFS_BITMAP_BITS].
 		    bm_bits[(b % VIBEFS_BITMAP_BITS) / 8];
@@ -303,14 +309,14 @@ bitmap_edit(uint32_t first, uint32_t count, int used)
 		else
 			*byte &= (uint8_t)~(1u << (b % 8));
 	}
-	vibefs_region_img_finish(&ri, &im.meta, nfree, igroot);
+	vibefs_region_img_finish(&ri, &im.meta, nfree, 0);
 	CHECK(vibefs_region_img_write(&ri, im.dev[0], R0) == 0);
 	vibefs_region_img_free(&ri);
 }
 
 /*
- * Adds to the root directory a subdirectory "sub" (0:5.1) and a file
- * "f.txt" (0:5.2). The file is inline, or with ext_len > 0 has one
+ * Adds to the root directory a subdirectory "sub" (inode 12) and a file
+ * "f.txt" (inode 13). The file is inline, or with ext_len > 0 has one
  * extent at region 0 block ext_block.
  */
 struct pop {
@@ -321,7 +327,7 @@ struct pop {
 	unsigned	file_type;	/* in the entry */
 	int		bad_hash;	/* name changed after hashing */
 	vibefs_ino_t	file_ino;	/* entry points here */
-	int		spare;		/* 0:5.3 in use, named by nobody */
+	int		spare;		/* inode 14 in use, named by nobody */
 };
 
 static void
@@ -359,7 +365,7 @@ populate(const struct pop *o)
 {
 	static uint8_t b[VIBEFS_META_SIZE];
 	struct vibefs_inode *ino = (void *)b;
-	struct vibefs_inode *root = &ino[0], *dir = &ino[1], *file = &ino[2];
+	struct vibefs_inode *root = &ino[3], *dir = &ino[4], *file = &ino[5];
 	struct vibefs_sb sb;
 	uint8_t ents[2][128];
 	unsigned len[2], used;
@@ -416,15 +422,15 @@ populate(const struct pop *o)
 	vibefs_le32_set(&root->i_nlink, (uint32_t)o->root_nlink);
 
 	if (o->spare) {
-		ino[3] = *file;
-		vibefs_le64_set(&ino[3].i_ino, SPARE_INO);
-		vibefs_inode_seal(&ino[3], im.seed);
+		ino[6] = *file;
+		vibefs_le64_set(&ino[6].i_ino, SPARE_INO);
+		vibefs_inode_seal(&ino[6], im.seed);
 	}
 	vibefs_inode_seal(root, im.seed);
 	vibefs_inode_seal(dir, im.seed);
 	vibefs_inode_seal(file, im.seed);
 	blk_write(5, b);
-	igroup_use(9, o->spare ? 3 : 2);
+	map_use(DIR_INO, o->spare ? 3 : 2);
 	if (o->ext_len > 0 && o->ext_block > B_LAST) {
 		bitmap_edit(o->ext_block, (uint32_t)o->ext_len, 1);
 		fsum_sync();
@@ -501,8 +507,8 @@ damaged_tree(void)
 	populate(&o);
 	CHECK(run_check() == 0);
 	CHECK(nproblems == 2);
-	CHECK(found("inode 0:5.2: nlink 2, named by 1 entries"));
-	CHECK(found("directory 0:5.0: nlink 2, expected 3"));
+	CHECK(found("inode 13: nlink 2, named by 1 entries"));
+	CHECK(found("directory 11: nlink 2, expected 3"));
 	img_close();
 
 	/* The entry says directory, the inode is a file. */
@@ -531,8 +537,8 @@ damaged_tree(void)
 	o.file_ino = SPARE_INO;
 	populate(&o);
 	CHECK(run_check() == 0);
-	CHECK(found("names inode 0:5.3, which is not in use"));
-	CHECK(found("inode 0:5.2: in use but not named by any directory"));
+	CHECK(found("names inode 14, which is not in use"));
+	CHECK(found("inode 13: in use but not named by any directory"));
 	img_close();
 
 	/* An inode in use that nobody names. */
@@ -542,7 +548,7 @@ damaged_tree(void)
 	populate(&o);
 	CHECK(run_check() == 0);
 	CHECK(nproblems == 1);
-	CHECK(found("inode 0:5.3: in use but not named by any directory"));
+	CHECK(found("inode 14: in use but not named by any directory"));
 	img_close();
 
 	/* A file extent over the subvolume table leaf. */
@@ -552,7 +558,7 @@ damaged_tree(void)
 	o.ext_block = B_SVLEAF;
 	populate(&o);
 	CHECK(run_check() == 0);
-	CHECK(found("1 block(s) at 0:16 also used by another structure"));
+	CHECK(found("1 block(s) at 0:32 also used by another structure"));
 	img_close();
 
 	/* A file extent whose blocks the bitmap says are free. */
@@ -618,9 +624,9 @@ damaged_fs(void)
 
 	/* A flipped bit in an inode. */
 	img_small();
-	flip(R0 + 5 * VIBEFS_META_SIZE + 100, 0x04);
+	flip(R0 + 5 * VIBEFS_META_SIZE + 3 * VIBEFS_INODE_SIZE + 100, 0x04);
 	CHECK(run_check() == 0);
-	CHECK(found("inode 0:5.0: bad checksum"));
+	CHECK(found("inode 11: bad checksum"));
 	img_close();
 
 	/* Two blocks swapped. */
@@ -631,9 +637,9 @@ damaged_fs(void)
 	blk_write(B_DEVS, a);
 	CHECK(run_check() == 0);
 	CHECK(nproblems == 2);
-	CHECK(found("free summary: block 0 (0:14): wrong own address"));
+	CHECK(found("free summary: block 0 (0:30): wrong own address"));
 	/* The device table is read from its second copy (R31). */
-	CHECK(found("critical device table 0:15 (block): the original is bad "
+	CHECK(found("critical device table 0:31 (block): the original is bad "
 	    "(wrong own address); the second copy is good"));
 	img_close();
 
@@ -641,7 +647,7 @@ damaged_fs(void)
 	img_small();
 	bitmap_edit(B_SVLEAF, 1, 0);
 	CHECK(run_check() == 0);
-	CHECK(found("region 0: blocks 16-16 used but marked free"));
+	CHECK(found("region 0: blocks 32-32 used but marked free"));
 	CHECK(found("free summary: entry 0 differs from the region header"));
 	img_close();
 
@@ -662,16 +668,17 @@ damaged_fs(void)
 	blk_write(0, a);
 	CHECK(run_check() == 0);
 	CHECK(nproblems == 2);
-	CHECK(found("region 0: header says 56 free inodes, the inode groups "
-	    "have 55"));
+	CHECK(found("region 0: header says 53 free inodes, the inode map "
+	    "has 52"));
 	CHECK(found("free summary: entry 0 differs from the region header"));
 	img_close();
 
-	/* The inode group tree leaf. */
+	/* The first copy of the inode map block: the other one serves. */
 	img_small();
-	flip(R0 + B_IGLEAF * VIBEFS_META_SIZE + 2000, 0x80);
+	flip(R0 + B_IMAP * VIBEFS_META_SIZE + 2000, 0x80);
 	CHECK(run_check() == 0);
-	CHECK(found("region 0: inode group tree node 0:12: "));
+	CHECK(nproblems == 1);
+	CHECK(found("inode map block 0, copy 0 at 0:12: "));
 	img_close();
 
 	/* Labels and partition tables. */
@@ -696,7 +703,7 @@ damaged_fs(void)
 	flip(R0 + B_RMAP * VIBEFS_META_SIZE + 100, 0x01);
 	CHECK(run_check() == 0);
 	CHECK(nproblems == 1);
-	CHECK(found("critical region map 0:13 (block): the original is bad "
+	CHECK(found("critical region map 0:29 (block): the original is bad "
 	    "(bad checksum); the second copy is good"));
 	img_close();
 

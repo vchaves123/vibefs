@@ -67,6 +67,7 @@
 #include "vibefs_crit.h"
 #include "vibefs_dir.h"
 #include "vibefs_fsread.h"
+#include "vibefs_imap.h"
 #include "vibefs_inode.h"
 #include "vibefs_meta.h"
 #include "vibefs_mount.h"
@@ -244,6 +245,9 @@ damage(struct vibefs_fs *fs, uint32_t i, int c, int kind, int unit)
 			wdev_set_read_fail(ti.w[d], 1, off, off + BS);
 		return;
 	}
+	/* In the inode block, aim at an inode that opening needs. */
+	if (i == 0 && unit < 0 && kind == DM_FLIP)
+		lo = VIBEFS_SINO_RMAP * 512;
 	raw_read(d, off, b);
 	if (kind == DM_FLIP)
 		b[lo + 100] ^= 0xff;
@@ -324,6 +328,7 @@ region_home(struct vibefs_fs *fs)
 static void
 t_layout(const struct cfg *c)
 {
+	uint32_t ni;
 	struct vibefs_fs *fs;
 	struct vibefs_crit_blk cb;
 	uint32_t home, i, nr, nd;
@@ -335,8 +340,9 @@ t_layout(const struct cfg *c)
 	    VIBEFS_RMAP_PER_BLOCK;
 	nd = ((uint32_t)c->n + VIBEFS_DEVS_PER_BLOCK - 1) /
 	    VIBEFS_DEVS_PER_BLOCK;
-	CHECK(vibefs_crit_count(fs) == 1 + nr + nd);
-	CHECK(vibefs_le32_get(&fs->fs_sb.sb_crit_blocks) == 1 + nr + nd);
+	CHECK(vibefs_crit_count(fs) == 1 + nr + nd + VIBEFS_IMAP_IDX_BLOCKS);
+	CHECK(vibefs_le32_get(&fs->fs_sb.sb_crit_blocks) ==
+	    1 + nr + nd + VIBEFS_IMAP_IDX_BLOCKS);
 	CHECK(vibefs_le32_get(&fs->fs_sb.sb_crit_dev) == (uint32_t)c->n - 1);
 	CHECK(fs->fs_crit.cr_dev == (uint32_t)c->n - 1);
 
@@ -364,14 +370,16 @@ t_layout(const struct cfg *c)
 	/* What the area covers, in order. */
 	CHECK(vibefs_crit_get(fs, 0, &cb) == 0);
 	CHECK(cb.cb_kind == VIBEFS_CRIT_K_INODES);
-	CHECK(cb.cb_addr == vibefs_baddr(0, vibefs_ino_block(
-	    vibefs_le64_get(&fs->fs_sb.sb_region_map))));
+	CHECK(cb.cb_addr == vibefs_le64_get(&fs->fs_sb.sb_inode_chunk0));
 	for (i = 1; i < vibefs_crit_count(fs); i++) {
 		CHECK(vibefs_crit_get(fs, i, &cb) == 0);
 		CHECK(cb.cb_mirror == i);
+		ni = VIBEFS_IMAP_IDX_BLOCKS;
+		nd = vibefs_crit_count(fs) - 1 - nr - ni;
 		CHECK(cb.cb_kind == (i <= nr ? VIBEFS_CRIT_K_RMAP :
-		    VIBEFS_CRIT_K_DEVS));
-		CHECK(cb.cb_index == (i <= nr ? i - 1 : i - 1 - nr));
+		    i <= nr + nd ? VIBEFS_CRIT_K_DEVS : VIBEFS_CRIT_K_IMAP));
+		CHECK(cb.cb_index == (i <= nr ? i - 1 : i <= nr + nd ?
+		    i - 1 - nr : i - 1 - nr - nd));
 		CHECK(vibefs_baddr_region(cb.cb_addr) == 0);
 	}
 	CHECK(vibefs_crit_get(fs, vibefs_crit_count(fs), &cb) == EINVAL);
@@ -491,7 +499,10 @@ t_both(const struct cfg *c)
 			vibefs_fs_close(fs);
 
 			error = open_fs(&fs);
-			if (cb.cb_kind == VIBEFS_CRIT_K_DEVS) {
+			/* Index blocks past the last one used are not read. */
+			if (cb.cb_kind == VIBEFS_CRIT_K_DEVS ||
+			    (cb.cb_kind == VIBEFS_CRIT_K_IMAP &&
+			    cb.cb_index > 0)) {
 				/* Needed only by tools: opens. */
 				CHECK(error == 0);
 				if (error != 0)
@@ -1609,7 +1620,7 @@ t_sysino(const struct cfg *c)
 
 			memcpy(blk, orig, BS);
 			ino = (struct vibefs_inode *)(void *)blk +
-			    vibefs_ino_slot(inos[k]);
+			    VIBEFS_INO_SLOT(inos[k]);
 			e = &ino->i_u.ext.ie_ext[0];
 			nb = vibefs_le64_get(&ino->i_size) / BS;
 			a = vibefs_le64_get(&e->e_addr);
@@ -1692,7 +1703,7 @@ t_sysino(const struct cfg *c)
 		}
 		/* Damaged in both copies. */
 		for (cp = 0; cp < 2; cp++)
-			damage(fs, 0, cp, DM_ZERO, (int)vibefs_ino_slot(inos[k]));
+			damage(fs, 0, cp, DM_ZERO, (int)VIBEFS_INO_SLOT(inos[k]));
 		f2 = NULL;
 		msg[0] = '\0';
 		error = open_fs(&f2);
@@ -1713,60 +1724,33 @@ t_sbino(const struct cfg *c)
 {
 	struct vibefs_fs *fs;
 	uint64_t rino, dino;
-	uint32_t blk, full;
-	unsigned rs, ds;
 	int error;
 
 	CHECK(open_fs(&fs) == 0);
 	rino = vibefs_le64_get(&fs->fs_sb.sb_region_map);
 	dino = vibefs_le64_get(&fs->fs_sb.sb_devices);
-	full = fs->fs_full;
 	vibefs_fs_close(fs);
-	blk = vibefs_ino_block(rino);
-	rs = vibefs_ino_slot(rino);
-	ds = vibefs_ino_slot(dino);
+	/* System inodes have fixed numbers: any other one is refused. */
+	{
+		const uint64_t bad[] = { 0, 1, dino, 1000, (uint64_t)1 << 40 };
+		unsigned b;
 
-	tamper_reset();
-	tamper.rino = 0;
-	error = tamper_run(c, &fs);
-	CHECK(error == EBADMSG);
-	CHECK(strstr(msg, "region map: inode not in region 0") != NULL);
+		for (b = 0; b < sizeof(bad) / sizeof(bad[0]); b++) {
+			tamper_reset();
+			tamper.rino = bad[b];
+			error = tamper_run(c, &fs);
+			CHECK(error == EBADMSG);
+			CHECK(strstr(msg, "bad system inode numbers") != NULL);
+		}
+		for (b = 0; b < sizeof(bad) / sizeof(bad[0]); b++) {
+			tamper_reset();
+			tamper.dino = bad[b] == dino ? rino : bad[b];
+			error = tamper_run(c, &fs);
+			CHECK(error == EBADMSG);
+			CHECK(strstr(msg, "bad system inode numbers") != NULL);
+		}
+	}
 
-	tamper_reset();
-	tamper.rino = vibefs_ino(1, blk, rs);
-	error = tamper_run(c, &fs);
-	CHECK(error == EBADMSG);
-	CHECK(strstr(msg, "region map: inode not in region 0") != NULL);
-
-	tamper_reset();
-	tamper.rino = vibefs_ino(0, full + 5, rs);
-	error = tamper_run(c, &fs);
-	CHECK(error == EBADMSG);
-	CHECK(strstr(msg, "region map: inode outside region 0") != NULL);
-
-	tamper_reset();
-	tamper.dino = 0;
-	error = tamper_run(c, &fs);
-	CHECK(error == EBADMSG);
-	CHECK(strstr(msg, "device table: inode not in region 0") != NULL);
-
-	tamper_reset();
-	tamper.dino = vibefs_ino(1, blk, ds);
-	error = tamper_run(c, &fs);
-	CHECK(error == EBADMSG);
-	CHECK(strstr(msg, "device table: inode not in region 0") != NULL);
-
-	/* In region 0 but not in the block of the other system inodes. */
-	tamper_reset();
-	tamper.dino = vibefs_ino(0, blk + 1, ds);
-	error = tamper_run(c, &fs);
-	CHECK(error == EBADMSG);
-	CHECK(strstr(msg, "not in the block of the system inodes") != NULL);
-	tamper_reset();
-	tamper.dino = vibefs_ino(0, full + 5, ds);
-	error = tamper_run(c, &fs);
-	CHECK(error == EBADMSG);
-	CHECK(strstr(msg, "not in the block of the system inodes") != NULL);
 }
 
 /*
@@ -1962,8 +1946,12 @@ t_multiext(const struct cfg *c)
 	CHECK(open_fs(&fs) == 0);
 	cr = &fs->fs_crit;
 	save = *cr;
-	n = vibefs_crit_count(fs);
-	CHECK(n == 3);
+	CHECK(vibefs_crit_count(fs) == 3 + VIBEFS_IMAP_IDX_BLOCKS);
+	/* Without the map index, which comes after these files. */
+	cr->cr_file[VIBEFS_CRIT_IMAP].cf_nblocks = 0;
+	cr->cr_file[VIBEFS_CRIT_IMAP].cf_next = 0;
+	n = 3;
+	cr->cr_blocks = n;
 	CHECK(vibefs_crit_get(fs, 1, &cb) == 0);
 	arm = cb.cb_addr;
 	adev_idx = n - 1;
@@ -2051,11 +2039,20 @@ static int
 edge_fits(uint64_t region, uint32_t full, uint64_t dpb, uint32_t hb,
     int with_copy)
 {
-	/* The same plan as mkfs: header and bitmap, inode group, ... */
+	/*
+	 * The same plan as mkfs, with one region and one disk: header and
+	 * bitmap, chunk 0, map block, map index, region map, free summary,
+	 * device table, three tables of one block, heartbeat.
+	 */
 	uint64_t end = 1 + vibefs_bitmap_blocks(full) +
-	    VIBEFS_INODE_GROUP_BLOCKS + 1 + 1 + 1 + 1 + 3 + hb;
+	    VIBEFS_INODE_GROUP_BLOCKS + 1 + VIBEFS_IMAP_IDX_BLOCKS +
+	    1 + 1 + 1 + 3 + hb;
+	/* The second copy: inode block, region map, devices, map index. */
+	unsigned copy = VIBEFS_SINO_BLOCKS + 1 + 1 + VIBEFS_IMAP_IDX_BLOCKS;
 
-	return DIV_UP(end, dpb) * dpb + dpb + (with_copy ? 3 : 0) <= region;
+	/* The other copy of the map block goes right before it. */
+	return DIV_UP(end, dpb) * dpb + dpb + (with_copy ? copy + 1 : 0) <=
+	    region;
 }
 
 static void

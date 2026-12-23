@@ -48,6 +48,7 @@
 #include "vibefs_vfs.h"
 
 #include "vibefs_test.h"
+#include "t_ino.h"
 #include "vibefs_testimg.h"
 
 #define MS		1000000ull
@@ -976,7 +977,8 @@ inode_disk(struct vibefs_ic *ic)
 
 	vibefs_ic_getattr(ic, &a);
 	return vibefs_fs_region_dev(vibefs_vfs_mount_of(V)->mnt_fs,
-	    vibefs_ino_region(a.ia_ino), NULL);
+	    vibefs_baddr_region(t_ino_addr(vibefs_vfs_mount_of(V)->mnt_fs,
+	    a.ia_ino)), NULL);
 }
 
 static struct vibefs_ic *

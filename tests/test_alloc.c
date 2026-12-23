@@ -49,9 +49,11 @@
 #include "vibefs_region.h"
 
 #include "vibefs_test.h"
+#include "t_ino.h"
+#include "vibefs_imap.h"
 #include "vibefs_testimg.h"
 
-#define ROOT_INO	vibefs_ino(0, 5, 0)
+#define ROOT_INO	VIBEFS_SINO_ROOT
 #define MS		1000000ull
 #define META		VIBEFS_ALLOC_META
 #define DATA		VIBEFS_ALLOC_DATA
@@ -246,6 +248,27 @@ damage_block(vibefs_baddr_t addr, unsigned off)
 	free(buf);
 }
 
+/* The region of the chunk of an inode in use. */
+static uint32_t
+reg(struct vibefs_mount *m, vibefs_ino_t ino)
+{
+	return vibefs_baddr_region(t_ino_addr(m->mnt_fs, ino));
+}
+
+/* The block of an inode, as the map on the disk has it. */
+static vibefs_baddr_t
+disk_ino_addr(vibefs_ino_t ino)
+{
+	struct vibefs_fs *fs = fs_open();
+	vibefs_baddr_t a = 0;
+
+	if (fs == NULL)
+		return 0;
+	a = t_ino_addr(fs, ino);
+	vibefs_fs_close(fs);
+	return a;
+}
+
 /* Version of an inode on the disk; 0 if unreadable. */
 static uint64_t
 disk_version(vibefs_ino_t ino)
@@ -297,24 +320,6 @@ blk_off(vibefs_baddr_t addr)
 		    vibefs_baddr_block(addr)) * VIBEFS_META_SIZE;
 	vibefs_fs_close(fs);
 	return off;
-}
-
-/* Root of the inode group tree of region r, on the disk; 0 if none. */
-static vibefs_baddr_t
-disk_igroot(uint32_t r)
-{
-	struct vibefs_fs *fs = fs_open();
-	struct vibefs_region_img ri;
-	vibefs_baddr_t root = 0;
-
-	if (fs == NULL)
-		return 0;
-	if (region_read(fs, r, &ri) == VIBEFS_CHK_OK) {
-		root = vibefs_le64_get(&ri.ri_hdr->rh_igroup_root);
-		vibefs_region_img_free(&ri);
-	}
-	vibefs_fs_close(fs);
-	return root;
 }
 
 /* The free summary inode. */
@@ -727,8 +732,7 @@ test_regions(void)
 	vibefs_alloc_free(a, runs[n], lens[n], META);
 
 	/* No room for an inode group in it either. */
-	CHECK(inode_new(m, vibefs_ino(best, 100, 0), &ino, &gen) == 0 &&
-	    vibefs_ino_region(ino) == second);
+	CHECK(inode_new(m, 0, &ino, &gen) == 0 && reg(m, ino) == second);
 	CHECK(vibefs_alloc_free_inode(a, ino) == 0);
 
 	for (i = 0; i < n; i++)
@@ -858,30 +862,28 @@ test_inodes(void)
 
 	/* A new directory: the region with the most free blocks. */
 	CHECK(inode_new(m, 0, &inos[0], &gens[0]) == 0);
-	r = vibefs_ino_region(inos[0]);
+	r = reg(m, inos[0]);
 	CHECK(r != 0 && gens[0] == g0 && label_gen() == g0 + 8);
 	CHECK(stats(m).as_free_inodes == s0.as_free_inodes + 63);
-	first = vibefs_ino_block(inos[0]);
+	first = (uint32_t)(inos[0] / VIBEFS_ICHUNK_INODES);
 	for (i = 1; i < 64; i++) {
 		CHECK(inode_new(m, inos[i - 1], &inos[i], &gens[i]) == 0);
-		CHECK(vibefs_ino_region(inos[i]) == r &&
-		    vibefs_ino_block(inos[i]) >= first &&
-		    vibefs_ino_block(inos[i]) < first +
-		    VIBEFS_INODE_GROUP_BLOCKS && inos[i] != inos[i - 1]);
+		CHECK(reg(m, inos[i]) == r &&
+		    inos[i] / VIBEFS_ICHUNK_INODES == first &&
+		    inos[i] != inos[i - 1]);
 		CHECK(gens[i] == gens[i - 1] + 1);
 	}
 	CHECK(label_gen() == g0 + 64);
 	/* The group is full: another one. */
 	CHECK(inode_new(m, inos[63], &inos[64], &gens[64]) == 0);
-	CHECK(vibefs_ino_region(inos[64]) == r &&
-	    (vibefs_ino_block(inos[64]) < first ||
-	    vibefs_ino_block(inos[64]) >= first + VIBEFS_INODE_GROUP_BLOCKS));
+	CHECK(reg(m, inos[64]) == r &&
+	    inos[64] / VIBEFS_ICHUNK_INODES != first);
 	CHECK(stats(m).as_free_inodes == s0.as_free_inodes + 63);
 	CHECK(label_gen() == g0 + 72);
 
-	/* Near the root: its group in region 0. */
+	/* Near the root: its chunk in region 0. */
 	CHECK(inode_new(m, ROOT_INO, &inos[65], &gens[65]) == 0);
-	CHECK(vibefs_ino_region(inos[65]) == 0);
+	CHECK(reg(m, inos[65]) == 0);
 
 	/* The free form keeps the generation; twice is refused. */
 	CHECK(vibefs_alloc_free_inode(a, inos[10]) == 0);
@@ -889,9 +891,9 @@ test_inodes(void)
 	    vibefs_le16_get(&in.i_mode) == 0 &&
 	    vibefs_le64_get(&in.i_gen) == gens[10]);
 	CHECK(vibefs_alloc_free_inode(a, inos[10]) == EINVAL);
-	CHECK(vibefs_alloc_free_inode(a, vibefs_ino(r, first + 200, 0)) ==
+	CHECK(vibefs_alloc_free_inode(a, 100000) ==
 	    EINVAL);
-	CHECK(vibefs_alloc_free_inode(a, vibefs_ino(MAXREG + 40, 9, 0)) ==
+	CHECK(vibefs_alloc_free_inode(a, (vibefs_ino_t)1 << 40) ==
 	    EINVAL);
 	/* Taken again, with a new generation and a newer version. */
 	CHECK(vibefs_alloc_inode(a, inos[11], &in) == 0 &&
@@ -1111,8 +1113,8 @@ test_crash(void)
 		vibefs_mount_drop(m);
 	CHECK(label_state() == VIBEFS_SB_DIRTY);
 	sino = summary_ino();
-	damage_block(vibefs_baddr(vibefs_ino_region(sino), vibefs_ino_block(
-	    sino)), vibefs_ino_slot(sino) * VIBEFS_INODE_SIZE + 100);
+	damage_block(disk_ino_addr(sino),
+	    VIBEFS_INO_SLOT(sino) * VIBEFS_INODE_SIZE + 100);
 	CHECK(mnt(VIBEFS_MNT_FORCE, 0, 0, &m) != 0 && m == NULL);
 	CHECK(label_state() == VIBEFS_SB_DIRTY);
 	timg_close(&ti);
@@ -1415,7 +1417,7 @@ model_inode(void)
 		near = ROOT_INO;
 		break;
 	case 2:
-		near = vibefs_ino(MAXREG + 3, 40, 1);	/* no such region */
+		near = (vibefs_ino_t)1 << 40;	/* no such inode */
 		break;
 	default:
 		if (md.ninos > 0)
@@ -1425,8 +1427,8 @@ model_inode(void)
 	CHECK(error == 0);
 	if (error != 0)
 		return;
-	if (near != 0 && vibefs_ino_region(near) < md.nreg)
-		CHECK(vibefs_ino_region(ino) == vibefs_ino_region(near));
+	if (near != 0 && near < ((vibefs_ino_t)1 << 40))
+		CHECK(reg(md.m, ino) == reg(md.m, near));
 	if (md.have_gen)
 		CHECK(gen == md.last_gen + 1);
 	md.last_gen = gen;
@@ -1768,9 +1770,10 @@ test_sync_partial(void)
 	sb = summary_block(0);
 	CHECK(sb != 0);
 	vibefs_cache_forget(m->mnt_cache, sb);
-	CHECK(vibefs_cache_read_inode(m->mnt_cache, vibefs_ino(
-	    vibefs_baddr_region(sb), vibefs_baddr_block(sb), 0), &in) ==
-	    EBADMSG);
+	CHECK(vibefs_imap_place(&m->mnt_fs->fs_imap, 100, sb) == 0);
+	CHECK(vibefs_cache_read_inode(m->mnt_cache,
+	    100 * VIBEFS_ICHUNK_INODES, &in) == EBADMSG);
+	CHECK(vibefs_imap_drop(&m->mnt_fs->fs_imap, 100) == 0);
 
 	/* The flush fails, but the cache is synced all the same. */
 	CHECK(vibefs_mount_sync(m) == EINVAL);
@@ -2026,9 +2029,8 @@ test_tie(void)
 }
 
 /*
- * A region makes an inode group only with room for the group and a
- * tree of full height: with fewer free blocks an inode near it goes to
- * another region, even if the group alone would fit.
+ * A new chunk needs its 8 blocks in a row: with fewer free, an inode
+ * near one of the region goes to another region.
  */
 static void
 test_group_need(void)
@@ -2036,8 +2038,8 @@ test_group_need(void)
 	struct vibefs_mount *m;
 	struct vibefs_alloc *a;
 	vibefs_baddr_t fill;
-	vibefs_ino_t ino[2] = { 0, 0 };
-	uint32_t got, size;
+	vibefs_ino_t ino[66];
+	uint32_t got, size, i;
 	uint64_t gen;
 
 	timg_make(&ti, "alloc-gneed", 1, 600 * TI_MIB, 0);
@@ -2049,42 +2051,46 @@ test_group_need(void)
 	a = m->mnt_alloc;
 	size = vibefs_fs_region_size(m->mnt_fs, 1);
 	CHECK(size == m->mnt_fs->fs_full);
+	/* A chunk of region 1, all taken: blocks 4-11. */
+	CHECK(inode_new(m, 0, &ino[0], &gen) == 0 && reg(m, ino[0]) == 1);
+	for (i = 1; i < 64; i++)
+		CHECK(inode_new(m, ino[i - 1], &ino[i], &gen) == 0);
 	CHECK(vibefs_alloc_blocks(a, vibefs_baddr(1, 0), size, 1, META, &fill,
-	    &got) == 0 && fill == vibefs_baddr(1, 4) && got == size - 4);
+	    &got) == 0 && fill == vibefs_baddr(1, 12) && got == size - 12);
 
-	/* 16 free: a group (8 blocks) fits, the group and its tree (26) not. */
-	vibefs_alloc_free(a, vibefs_baddr(1, 100), 16, META);
+	/* 7 free: no chunk fits. */
+	vibefs_alloc_free(a, vibefs_baddr(1, 100), 7, META);
 	CHECK(stats(m).as_pending == 0);
-	CHECK(inode_new(m, vibefs_ino(1, 100, 0), &ino[0], &gen) == 0 &&
-	    vibefs_ino_region(ino[0]) != 1);
+	CHECK(inode_new(m, ino[0], &ino[64], &gen) == 0 &&
+	    reg(m, ino[64]) != 1);
 
-	/* 26 free: just enough, the group is made in region 1. */
-	vibefs_alloc_free(a, vibefs_baddr(1, 116), 10, META);
+	/* 8 free: just enough, the chunk is made in region 1. */
+	vibefs_alloc_free(a, vibefs_baddr(1, 107), 1, META);
 	CHECK(stats(m).as_pending == 0);
-	CHECK(inode_new(m, vibefs_ino(1, 100, 0), &ino[1], &gen) == 0 &&
-	    vibefs_ino_region(ino[1]) == 1);
+	CHECK(inode_new(m, ino[0], &ino[65], &gen) == 0 &&
+	    reg(m, ino[65]) == 1);
 
-	CHECK(vibefs_alloc_free_inode(a, ino[0]) == 0);
-	CHECK(vibefs_alloc_free_inode(a, ino[1]) == 0);
-	vibefs_alloc_free(a, fill, 96, META);
-	vibefs_alloc_free(a, vibefs_baddr(1, 126), size - 126, META);
+	for (i = 0; i < 66; i++)
+		CHECK(vibefs_alloc_free_inode(a, ino[i]) == 0);
+	vibefs_alloc_free(a, vibefs_baddr(1, 12), 88, META);
+	vibefs_alloc_free(a, vibefs_baddr(1, 108), size - 108, META);
 	CHECK(vibefs_unmount(m) == 0);
 	CHECK(fs_problems(0) == 0);
 	timg_close(&ti);
 }
 
 /*
- * Near an inode outside every group: not the group below it, which may
- * be far away, but the group the cursor names.
+ * Near an inode: its chunk, when that has room; when it is full, the
+ * chunk the cursor of the region names.
  */
 static void
 test_inode_near(void)
 {
 	struct vibefs_mount *m;
 	struct vibefs_alloc *a;
-	vibefs_ino_t ino[65], x;
-	uint64_t gen, ga, gb;
-	uint32_t r, i;
+	vibefs_ino_t ino[65], x, y;
+	uint64_t gen;
+	uint32_t i;
 
 	timg_make(&ti, "alloc-near", 1, 600 * TI_MIB, 0);
 	CHECK(mnt(0, 8, 0, &m) == 0);
@@ -2094,25 +2100,22 @@ test_inode_near(void)
 	}
 	a = m->mnt_alloc;
 
-	/* Group A filled, then group B with one inode taken. */
+	/* Chunk A filled, then chunk B with one inode taken. */
 	CHECK(inode_new(m, 0, &ino[0], &gen) == 0);
-	r = vibefs_ino_region(ino[0]);
-	ga = vibefs_ino_block(ino[0]);
 	for (i = 1; i < 65; i++)
 		CHECK(inode_new(m, ino[i - 1], &ino[i], &gen) == 0);
-	gb = vibefs_ino_block(ino[64]);
-	CHECK(vibefs_ino_region(ino[64]) == r && vibefs_ino_slot(ino[64]) == 0);
-	CHECK(gb >= ga + VIBEFS_INODE_GROUP_BLOCKS);
+	CHECK(reg(m, ino[64]) == reg(m, ino[0]) && ino[64] % 64 == 0 &&
+	    ino[64] / 64 != ino[0] / 64);
 
-	/* One inode of A freed: the cursor names A, B still has 63. */
+	/* One inode of A freed: the cursor names A. */
 	CHECK(vibefs_alloc_free_inode(a, ino[0]) == 0);
+	CHECK(inode_new(m, ino[64], &x, &gen) == 0 && x / 64 == ino[64] / 64);
+	CHECK(vibefs_alloc_free_inode(a, ino[1]) == 0);
+	CHECK(inode_new(m, ino[2], &y, &gen) == 0 && y / 64 == ino[2] / 64);
+	CHECK(vibefs_alloc_free_inode(a, x) == 0);
+	CHECK(vibefs_alloc_free_inode(a, y) == 0);
 
-	/* Just past B, in no group: A through the cursor, not B below. */
-	CHECK(inode_new(m, vibefs_ino(r, gb + VIBEFS_INODE_GROUP_BLOCKS, 0),
-	    &x, &gen) == 0);
-	CHECK(x == ino[0]);
-
-	for (i = 0; i < 65; i++)
+	for (i = 2; i < 65; i++)
 		CHECK(vibefs_alloc_free_inode(a, ino[i]) == 0);
 	CHECK(vibefs_unmount(m) == 0);
 	CHECK(fs_problems(0) == 0);
@@ -2120,119 +2123,154 @@ test_inode_near(void)
 }
 
 /*
- * The last inode of a group freed while the region header cannot be
- * written: the header on the disk may still name the group and the tree
- * leaf, so both stay in use (lost) and the labels stay dirty.
+ * The map grows past one block and keeps its blocks; the chunks that
+ * empty give theirs back.
  */
 static void
-test_tree_held(void)
+test_map_grow(void)
 {
+	enum { N = 9000 };
+	static vibefs_ino_t ino[N];
 	struct vibefs_mount *m;
-	struct vibefs_alloc_stats s0, s1;
-	vibefs_baddr_t root;
-	vibefs_ino_t ino;
+	struct vibefs_alloc_stats s0;
 	uint64_t gen;
-	uint32_t r;
+	unsigned i;
 
-	timg_make(&ti, "alloc-held", 1, 600 * TI_MIB, 0);
+	timg_make(&ti, "alloc-mapgrow", 1, 600 * TI_MIB, 0);
 	CHECK(mnt(0, 0, 0, &m) == 0);
 	if (m == NULL) {
 		timg_close(&ti);
 		return;
 	}
 	s0 = stats(m);
-	/* A new group in a region with no other: its tree is one leaf. */
-	CHECK(inode_new(m, 0, &ino, &gen) == 0);
-	r = vibefs_ino_region(ino);
-	CHECK(r != 0 && stats(m).as_free_inodes == s0.as_free_inodes + 63);
-	CHECK(vibefs_mount_sync(m) == 0);
-	CHECK(vibefs_mount_sync(m) == 0);
-	CHECK(stats(m).as_pending == 0);
-	root = disk_igroot(r);
-	CHECK(root != 0 && vibefs_baddr_region(root) == r);
-	CHECK(disk_bit(r, vibefs_baddr_block(root)) == 1);
-
-	/* The header, clean, leaves the cache and is damaged on the disk. */
-	vibefs_cache_forget(m->mnt_cache, vibefs_baddr(r, 0));
-	damage_block(vibefs_baddr(r, 0), 300);
-
-	/* Last inode of the group: neither the group nor the leaf is freed. */
-	CHECK(vibefs_alloc_free_inode(m->mnt_alloc, ino) == 0);
-	s1 = stats(m);
-	CHECK(s1.as_pending == 0 &&
-	    s1.as_lost == VIBEFS_INODE_GROUP_BLOCKS + 1);
-
-	/* Repaired: the header goes at the next sync; the blocks stay used. */
-	damage_block(vibefs_baddr(r, 0), 300);
-	CHECK(vibefs_mount_sync(m) == 0);
-	CHECK(vibefs_mount_sync(m) == 0);
-	CHECK(stats(m).as_pending == 0);
-	CHECK(disk_bit(r, vibefs_baddr_block(root)) == 1);
-	CHECK(disk_bit(r, vibefs_ino_block(ino)) == 1);
-	CHECK(vibefs_unmount(m) == EIO);
-	CHECK(label_state() == VIBEFS_SB_DIRTY);
-	CHECK(fs_problems(1) == 0);
-	timg_close(&ti);
-}
-
-/*
- * The inode group tree of a region cannot be read when a new group goes
- * in: the tree may be half changed, so the region is not used again in
- * this mount (even though it is loaded), the new group is lost, the
- * inode comes from another region and the labels stay dirty.
- */
-static void
-test_tree_bad(void)
-{
-	struct vibefs_mount *m;
-	struct vibefs_alloc *a;
-	struct vibefs_alloc_stats s;
-	vibefs_baddr_t root, x;
-	vibefs_ino_t ino[65];
-	uint32_t r, got, i;
-	uint64_t gen;
-	vibefs_baddr_t y;
-
-	timg_make(&ti, "alloc-treebad", 1, 600 * TI_MIB, 0);
+	CHECK(m->mnt_fs->fs_imap.im_nblocks == 1);
+	for (i = 0; i < N; i++)
+		if (inode_new(m, i != 0 ? ino[i - 1] : 0, &ino[i], &gen) != 0)
+			break;
+	CHECK(i == N && m->mnt_fs->fs_imap.im_nblocks == 2);
+	CHECK(vibefs_unmount(m) == 0);
 	CHECK(mnt(0, 0, 0, &m) == 0);
 	if (m == NULL) {
 		timg_close(&ti);
 		return;
 	}
-	a = m->mnt_alloc;
-	/* One group, all 64 inodes taken. */
-	CHECK(inode_new(m, 0, &ino[0], &gen) == 0);
-	r = vibefs_ino_region(ino[0]);
-	for (i = 1; i < 64; i++)
-		CHECK(inode_new(m, ino[i - 1], &ino[i], &gen) == 0 &&
-		    vibefs_ino_region(ino[i]) == r);
+	CHECK(m->mnt_fs->fs_imap.im_nblocks == 2);
+	for (i = 0; i < N; i++)
+		CHECK(vibefs_alloc_free_inode(m->mnt_alloc, ino[i]) == 0);
 	CHECK(vibefs_mount_sync(m) == 0);
 	CHECK(vibefs_mount_sync(m) == 0);
-	root = disk_igroot(r);
-	CHECK(root != 0);
-	CHECK(vibefs_alloc_blocks(a, vibefs_baddr(r, 7000), 1, 1, META, &y,
-	    &got) == 0 && y == vibefs_baddr(r, 7000));
+	CHECK(stats(m).as_free_inodes == s0.as_free_inodes &&
+	    stats(m).as_free_blocks == s0.as_free_blocks - 2);
+	CHECK(vibefs_unmount(m) == 0);
+	CHECK(fs_problems(0) == 0);
+	timg_close(&ti);
+}
 
-	/* The leaf, out of the cache, no longer checks. */
-	vibefs_cache_forget(m->mnt_cache, root);
-	damage_block(root, 300);
-	CHECK(inode_new(m, ino[63], &ino[64], &gen) == 0 &&
-	    vibefs_ino_region(ino[64]) != r);
-	s = stats(m);
-	CHECK(s.as_damaged == 1 && s.as_lost == VIBEFS_INODE_GROUP_BLOCKS);
-	/* Loaded, but bad: a goal there goes elsewhere. */
-	CHECK(vibefs_alloc_blocks(a, vibefs_baddr(r, 5000), 1, 1, META, &x,
-	    &got) == 0 && vibefs_baddr_region(x) != r);
-	vibefs_alloc_free(a, x, 1, META);
-	/* A block given back to the bad region is leaked, and said so. */
-	vibefs_alloc_free(a, y, 1, META);
-	s = stats(m);
-	CHECK(s.as_lost == VIBEFS_INODE_GROUP_BLOCKS + 1 && s.as_pending == 0);
-	CHECK(vibefs_alloc_free_inode(a, ino[64]) == 0);
-	CHECK(vibefs_unmount(m) == EIO);
-	CHECK(label_state() == VIBEFS_SB_DIRTY);
-	damage_block(root, 300);
-	CHECK(fs_problems(1) == 0);
+/*
+ * A refused generation and an inode block that cannot be read leave the
+ * map as it was.
+ */
+static void
+test_map_undo(void)
+{
+	struct vibefs_mount *m;
+	struct vibefs_alloc *a;
+	struct vibefs_alloc_stats s0;
+	struct vibefs_inode in;
+	vibefs_ino_t ino[11];
+	vibefs_baddr_t at;
+	uint64_t gen, off;
+	uint32_t i;
+
+	timg_make(&ti, "alloc-mapundo", 1, 600 * TI_MIB, 0);
+	CHECK(mnt(0, 8, 0, &m) == 0);
+	if (m == NULL) {
+		timg_close(&ti);
+		return;
+	}
+	a = m->mnt_alloc;
+	for (i = 0; i < 8; i++)
+		CHECK(inode_new(m, i != 0 ? ino[i - 1] : 0, &ino[i], &gen) ==
+		    0);
+	CHECK(vibefs_mount_sync(m) == 0);
+	CHECK(vibefs_mount_sync(m) == 0);
+	s0 = stats(m);
+
+	/* The ninth needs a new ceiling, and the labels refuse it. */
+	wdev_set_fail(ti.w[0], 1);
+	CHECK(vibefs_alloc_inode(a, ino[7], &in) != 0);
+	wdev_set_fail(ti.w[0], 0);
+	CHECK(stats(m).as_damaged == 0 && stats(m).as_lost == 0);
+	CHECK(stats(m).as_free_inodes == s0.as_free_inodes);
+	for (i = 8; i < 11; i++)
+		CHECK(inode_new(m, ino[i - 1], &ino[i], &gen) == 0 &&
+		    ino[i] == ino[i - 1] + 1);
+	CHECK(vibefs_mount_sync(m) == 0);
+	CHECK(vibefs_mount_sync(m) == 0);
+
+	/* Its inode block cannot be read to be written free. */
+	at = t_ino_addr(m->mnt_fs, ino[9]);
+	off = blk_off(at);
+	CHECK(off != 0);
+	vibefs_cache_forget(m->mnt_cache, at);
+	s0 = stats(m);
+	wdev_set_read_fail(ti.w[0], 1, off, off + VIBEFS_META_SIZE);
+	CHECK(vibefs_alloc_free_inode(a, ino[9]) != 0);
+	wdev_set_read_fail(ti.w[0], 0, 0, 0);
+	CHECK(stats(m).as_damaged == 0 && stats(m).as_lost == 0);
+	CHECK(stats(m).as_free_inodes == s0.as_free_inodes);
+	for (i = 0; i < 11; i++)
+		CHECK(vibefs_alloc_free_inode(a, ino[i]) == 0);
+	CHECK(vibefs_unmount(m) == 0);
+	CHECK(fs_problems(0) == 0);
+	timg_close(&ti);
+}
+
+/*
+ * One bad copy of a map block is served by the other; with both bad the
+ * file system is not mounted for writing.
+ */
+static void
+test_map_bad(void)
+{
+	struct vibefs_mount *m;
+	struct vibefs_fs *fs;
+	vibefs_baddr_t a = 0, b = 0;
+	vibefs_ino_t ino;
+	uint64_t gen;
+
+	timg_make(&ti, "alloc-mapbad", 1, 600 * TI_MIB, 0);
+	CHECK(mnt(0, 0, 0, &m) == 0);
+	if (m == NULL) {
+		timg_close(&ti);
+		return;
+	}
+	CHECK(inode_new(m, 0, &ino, &gen) == 0);
+	CHECK(vibefs_unmount(m) == 0);
+	fs = fs_open();
+	CHECK(fs != NULL);
+	if (fs != NULL) {
+		a = fs->fs_imap_loc[0].il_a;
+		b = fs->fs_imap_loc[0].il_b;
+		vibefs_fs_close(fs);
+	}
+	damage_block(a, 300);
+	CHECK(mnt(0, 0, 0, &m) == 0);
+	if (m != NULL)
+		CHECK(vibefs_unmount(m) == 0);
+	damage_block(b, 300);
+	m = NULL;
+	CHECK(mnt(0, 0, 0, &m) != 0 && m == NULL);
+	if (m != NULL)
+		vibefs_mount_drop(m);
+	damage_block(b, 300);
+	damage_block(a, 300);
+	CHECK(mnt(0, 0, 0, &m) == 0);
+	if (m != NULL) {
+		CHECK(vibefs_alloc_free_inode(m->mnt_alloc, ino) == 0);
+		CHECK(vibefs_unmount(m) == 0);
+	}
+	CHECK(fs_problems(0) == 0);
 	timg_close(&ti);
 }
 
@@ -2317,7 +2355,7 @@ test_region_eio(void)
 	CHECK(vibefs_alloc_blocks(a, vibefs_baddr(1, 1000), 4, 4, META, &y,
 	    &got) == 0 && vibefs_baddr_region(y) != 1);
 	CHECK(vibefs_alloc_inode(a, 0, &in) == 0 &&
-	    vibefs_ino_region(vibefs_le64_get(&in.i_ino)) != 1);
+	    reg(m, vibefs_le64_get(&in.i_ino)) != 1);
 	wdev_set_read_fail(ti.w[0], 0, 0, 0);
 
 	/* It reads again: not damaged, it is used. */
@@ -2367,174 +2405,6 @@ test_header_eio(void)
 	CHECK(stats(m).as_free_blocks == s0.as_free_blocks);
 	CHECK(vibefs_unmount(m) == 0);
 	CHECK(fs_problems(0) == 0);
-	timg_close(&ti);
-}
-
-/*
- * The labels cannot take a new generation batch after the inode group
- * tree was changed: the change is taken back, and the region follows
- * the tree it has now, not the one the change released. Same when the
- * inode cannot be written as free.
- */
-static void
-test_undo_root(void)
-{
-	struct vibefs_mount *m;
-	struct vibefs_alloc *a;
-	struct vibefs_inode in;
-	vibefs_ino_t ino[12];
-	vibefs_baddr_t root;
-	uint64_t gen;
-	uint32_t r, i;
-	uint64_t off;
-
-	timg_make(&ti, "alloc-undo", 1, 600 * TI_MIB, 0);
-	CHECK(mnt(0, 8, 0, &m) == 0);
-	if (m == NULL) {
-		timg_close(&ti);
-		return;
-	}
-	a = m->mnt_alloc;
-	CHECK(inode_new(m, 0, &ino[0], &gen) == 0);
-	r = vibefs_ino_region(ino[0]);
-	for (i = 1; i < 8; i++)
-		CHECK(inode_new(m, ino[i - 1], &ino[i], &gen) == 0 &&
-		    vibefs_ino_region(ino[i]) == r);
-	CHECK(vibefs_mount_sync(m) == 0);
-	CHECK(vibefs_mount_sync(m) == 0);
-
-	/* The ninth needs a new ceiling, and the labels refuse it. */
-	wdev_set_fail(ti.w[0], 1);
-	CHECK(vibefs_alloc_inode(a, ino[7], &in) != 0);
-	wdev_set_fail(ti.w[0], 0);
-	CHECK(stats(m).as_damaged == 0 && stats(m).as_lost == 0);
-	CHECK(vibefs_mount_sync(m) == 0);
-	CHECK(vibefs_mount_sync(m) == 0);
-	root = disk_igroot(r);
-	CHECK(root != 0 && disk_bit(r, vibefs_baddr_block(root)) == 1);
-	for (i = 8; i < 11; i++)
-		CHECK(inode_new(m, ino[i - 1], &ino[i], &gen) == 0 &&
-		    vibefs_ino_region(ino[i]) == r);
-	CHECK(vibefs_mount_sync(m) == 0);
-	CHECK(vibefs_mount_sync(m) == 0);
-	root = disk_igroot(r);
-	CHECK(root != 0 && disk_bit(r, vibefs_baddr_block(root)) == 1);
-
-	/* Its inode block cannot be read to be written free. */
-	off = blk_off(vibefs_baddr(r, vibefs_ino_block(ino[9])));
-	CHECK(off != 0);
-	vibefs_cache_forget(m->mnt_cache, vibefs_baddr(r,
-	    vibefs_ino_block(ino[9])));
-	wdev_set_read_fail(ti.w[0], 1, off, off + VIBEFS_META_SIZE);
-	CHECK(vibefs_alloc_free_inode(a, ino[9]) != 0);
-	wdev_set_read_fail(ti.w[0], 0, 0, 0);
-	CHECK(stats(m).as_damaged == 0 && stats(m).as_lost == 0);
-	CHECK(vibefs_mount_sync(m) == 0);
-	CHECK(vibefs_mount_sync(m) == 0);
-	root = disk_igroot(r);
-	CHECK(root != 0 && disk_bit(r, vibefs_baddr_block(root)) == 1);
-	for (i = 0; i < 11; i++)
-		CHECK(vibefs_alloc_free_inode(a, ino[i]) == 0);
-	CHECK(vibefs_unmount(m) == 0);
-	CHECK(fs_problems(0) == 0);
-	timg_close(&ti);
-}
-
-/*
- * The inode group tree of a region cannot be read for now when a new
- * group goes in: that is a passing error. Nothing was changed, the new
- * group goes back, the region is not given up, and a later call uses it.
- */
-static void
-test_tree_eio(void)
-{
-	struct vibefs_mount *m;
-	struct vibefs_alloc_stats s;
-	vibefs_baddr_t root;
-	vibefs_ino_t ino[66];
-	uint64_t gen;
-	uint32_t r, i;
-	uint64_t off;
-
-	timg_make(&ti, "alloc-treeeio", 1, 600 * TI_MIB, 0);
-	CHECK(mnt(0, 0, 0, &m) == 0);
-	if (m == NULL) {
-		timg_close(&ti);
-		return;
-	}
-	/* One group, all 64 inodes taken. */
-	CHECK(inode_new(m, 0, &ino[0], &gen) == 0);
-	r = vibefs_ino_region(ino[0]);
-	for (i = 1; i < 64; i++)
-		CHECK(inode_new(m, ino[i - 1], &ino[i], &gen) == 0 &&
-		    vibefs_ino_region(ino[i]) == r);
-	CHECK(vibefs_mount_sync(m) == 0);
-	CHECK(vibefs_mount_sync(m) == 0);
-	root = disk_igroot(r);
-	CHECK(root != 0);
-	off = blk_off(root);
-	CHECK(off != 0);
-
-	vibefs_cache_forget(m->mnt_cache, root);
-	wdev_set_read_fail(ti.w[0], 1, off, off + VIBEFS_META_SIZE);
-	CHECK(inode_new(m, ino[63], &ino[64], &gen) == 0 &&
-	    vibefs_ino_region(ino[64]) != r);
-	wdev_set_read_fail(ti.w[0], 0, 0, 0);
-	s = stats(m);
-	CHECK(s.as_damaged == 0 && s.as_lost == 0);
-	/* It reads again: the region is used. */
-	CHECK(inode_new(m, ino[63], &ino[65], &gen) == 0 &&
-	    vibefs_ino_region(ino[65]) == r);
-	CHECK(vibefs_alloc_free_inode(m->mnt_alloc, ino[64]) == 0);
-	CHECK(vibefs_alloc_free_inode(m->mnt_alloc, ino[65]) == 0);
-	for (i = 0; i < 64; i++)
-		CHECK(vibefs_alloc_free_inode(m->mnt_alloc, ino[i]) == 0);
-	CHECK(vibefs_unmount(m) == 0);
-	CHECK(label_state() == VIBEFS_SB_CLEAN);
-	CHECK(fs_problems(0) == 0);
-	timg_close(&ti);
-}
-
-/*
- * The inode group tree of a region is damaged on the disk when the
- * region is first used: it is counted, so the unmount does not say
- * clean.
- */
-static void
-test_load_bad(void)
-{
-	struct vibefs_mount *m;
-	vibefs_baddr_t root;
-	vibefs_ino_t ino;
-	uint64_t gen;
-	uint32_t r;
-
-	timg_make(&ti, "alloc-loadbad", 1, 600 * TI_MIB, 0);
-	CHECK(mnt(0, 0, 0, &m) == 0);
-	if (m == NULL) {
-		timg_close(&ti);
-		return;
-	}
-	CHECK(inode_new(m, 0, &ino, &gen) == 0);
-	r = vibefs_ino_region(ino);
-	CHECK(vibefs_mount_sync(m) == 0);
-	CHECK(vibefs_mount_sync(m) == 0);
-	root = disk_igroot(r);
-	CHECK(root != 0);
-	CHECK(vibefs_unmount(m) == 0);
-	damage_block(root, 300);
-	CHECK(mnt(0, 0, 0, &m) == 0);
-	if (m == NULL) {
-		timg_close(&ti);
-		return;
-	}
-	CHECK(vibefs_alloc_free_inode(m->mnt_alloc, ino) == ENOSPC);
-	CHECK(stats(m).as_damaged == 1 && stats(m).as_lost == 0 &&
-	    stats(m).as_pending == 0);
-	CHECK(vibefs_unmount(m) == EIO);
-	CHECK(label_state() == VIBEFS_SB_DIRTY);
-	damage_block(root, 300);
-	CHECK(fs_problems(1) == 0);
 	timg_close(&ti);
 }
 
@@ -2702,16 +2572,14 @@ main(void)
 	test_enospc();
 	test_inodes();
 	test_inode_near();
-	test_tree_held();
-	test_tree_bad();
+	test_map_grow();
+	test_map_undo();
+	test_map_bad();
 	test_crash();
 	test_bits_undo();
 	test_region_eio();
 	test_header_eio();
 	test_one_region();
-	test_undo_root();
-	test_tree_eio();
-	test_load_bad();
 	test_short_run();
 	test_gen64();
 	test_sumfields();

@@ -58,6 +58,7 @@
 #include "vibefs_vfs.h"
 
 #include "vibefs_test.h"
+#include "t_ino.h"
 #include "vibefs_testimg.h"
 
 #define MS		1000000ull
@@ -2259,9 +2260,9 @@ test_ebadmsg(void)
 	/* Damage the inode on the disk without fixing its checksum. */
 	CHECK(vibefs_fs_open(ti.dev, (unsigned)ti.n, &fs, msg, sizeof(msg)) ==
 	    0);
-	a = vibefs_baddr(vibefs_ino_region(ino), vibefs_ino_block(ino));
+	a = t_ino_addr(fs, ino);
 	CHECK(blk != NULL && vibefs_fs_read(fs, a, blk) == 0);
-	di = (struct vibefs_inode *)(void *)(blk + vibefs_ino_slot(ino) *
+	di = (struct vibefs_inode *)(void *)(blk + VIBEFS_INO_SLOT(ino) *
 	    VIBEFS_INODE_SIZE);
 	patch_bad(di, NULL);
 	CHECK(vibefs_fs_write(fs, a, blk) == 0);
@@ -2442,8 +2443,7 @@ put_fail_case(int by_close)
 	if (by_close)
 		P(f);
 	/* The block of the inode is out of the cache, and cannot be read. */
-	vibefs_cache_forget(m->mnt_cache, vibefs_baddr(vibefs_ino_region(ino),
-	    vibefs_ino_block(ino)));
+	vibefs_cache_forget(m->mnt_cache, t_ino_addr(m->mnt_fs, ino));
 	wdev_set_read_fail(ti.w[0], 1, 0, UINT64_MAX);
 	if (by_close)
 		e = vibefs_vfs_close(V, of);
