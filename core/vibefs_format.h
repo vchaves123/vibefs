@@ -133,6 +133,7 @@ struct vibefs_time16 {
 #define VIBEFS_MAGIC_BITMAP	VIBEFS_MAGIC4('V', 'B', 'M', 'P')
 #define VIBEFS_MAGIC_BTNODE	VIBEFS_MAGIC4('V', 'B', 'T', 'N')
 #define VIBEFS_MAGIC_SYSFILE	VIBEFS_MAGIC4('V', 'S', 'Y', 'S')
+#define VIBEFS_MAGIC_IMAP	VIBEFS_MAGIC4('V', 'I', 'M', 'P')
 #define VIBEFS_MAGIC_INODE	VIBEFS_MAGIC4('V', 'I', 'N', 'O')
 #define VIBEFS_MAGIC_HEARTBEAT	VIBEFS_MAGIC4('V', 'H', 'B', 'T')
 
@@ -211,6 +212,7 @@ struct vibefs_hdr {
 #define VIBEFS_T_ORPHANS	5
 #define VIBEFS_T_XATTR		6	/* reserved */
 #define VIBEFS_T_DEADLIST	7	/* reserved, snapshots */
+#define VIBEFS_T_IMAP		8	/* block of the inode map */
 #define VIBEFS_T_REGION_MAP	16
 #define VIBEFS_T_FREE_SUMMARY	17
 #define VIBEFS_T_DEVICES	18
@@ -676,6 +678,22 @@ struct vibefs_ino_dir {
 	uint8_t		id_data[312];
 };
 
+/* The inode map (format 2; see vibefs_imap.h). */
+#define VIBEFS_IMAP_PER_BLOCK	126
+
+struct vibefs_imap_ent {
+	vibefs_le64_t	ie_addr;	/* first block of the chunk; 0 = none */
+	vibefs_le64_t	ie_free;	/* bit n: inode n of the chunk free */
+	vibefs_le32_t	ie_epoch;	/* raised when placed or moved */
+	vibefs_le32_t	ie_flags;
+	uint8_t		ie_reserved[8];
+};
+
+struct vibefs_imap_block {
+	struct vibefs_hdr ib_hdr;	/* owner: number of the map block */
+	struct vibefs_imap_ent ib_ent[VIBEFS_IMAP_PER_BLOCK];
+};
+
 #define VIBEFS_INO_EXTENTS_MAX	13
 #define VIBEFS_INO_ROOT_PTRS	19
 
@@ -1064,6 +1082,9 @@ VIBEFS_OFF(vibefs_inode, i_xattr_root, 136);
 VIBEFS_OFF(vibefs_inode, i_snap_epoch, 144);
 VIBEFS_OFF(vibefs_inode, i_subvol, 152);
 VIBEFS_OFF(vibefs_inode, i_reserved1, 156);
+_Static_assert(sizeof(struct vibefs_imap_ent) == 32, "imap entry");
+_Static_assert(sizeof(struct vibefs_imap_block) == VIBEFS_META_SIZE,
+    "imap block");
 VIBEFS_OFF(vibefs_inode, i_u, VIBEFS_INODE_HDR_SIZE);
 
 VIBEFS_SIZE(vibefs_mbr_part, 16);

@@ -90,13 +90,13 @@ VFS_LDFLAGS=	$(SAN)
 CORE_HDRS=	core/vibefs_endian.h core/vibefs_format.h core/vibefs_crc.h \
 		core/vibefs_siphash.h core/vibefs_os.h core/vibefs_uuid.h \
 		core/vibefs_meta.h core/vibefs_gpt.h core/vibefs_label.h \
-		core/vibefs_region.h core/vibefs_mkfs.h core/vibefs_btree.h \
+		core/vibefs_imap.h core/vibefs_region.h core/vibefs_mkfs.h core/vibefs_btree.h \
 		core/vibefs_fsread.h core/vibefs_check.h core/vibefs_cache.h \
 		core/vibefs_mount.h core/vibefs_alloc.h core/vibefs_inode.h \
 		core/vibefs_inode_priv.h core/vibefs_dir.h core/vibefs_vfs.h \
 		core/vibefs_crit.h core/vibefs_ctl.h core/vibefs_journal.h core/vibefs_fsck.h \
 		core/vibefs_subvol.h
-CORE_SRCS=	core/vibefs_crc.c core/vibefs_siphash.c core/vibefs_uuid.c \
+CORE_SRCS=	core/vibefs_crc.c core/vibefs_imap.c core/vibefs_siphash.c core/vibefs_uuid.c \
 		core/vibefs_meta.c core/vibefs_gpt.c core/vibefs_label.c \
 		core/vibefs_region.c core/vibefs_mkfs.c core/vibefs_btree.c \
 		core/vibefs_btwrite.c core/vibefs_fsread.c core/vibefs_check.c \
@@ -117,13 +117,13 @@ LIBS=		-pthread
 # Test programs, one per source file in tests/. Each one is linked with
 # all of LIB_SRCS.
 TESTS=		test_platform test_format test_crc test_siphash test_os_user \
-		test_uuid test_mkfs test_check test_btree test_cache test_mount \
+		test_uuid test_imap test_mkfs test_check test_btree test_cache test_mount \
 		test_alloc test_inode test_dir test_vfs test_model test_crit \
 		test_ctl test_fnode test_remount test_journal test_fsck test_shrink test_subvol \
 		test_delalloc
 TEST_PROGS=	$(BUILD)/test_platform $(BUILD)/test_format \
 		$(BUILD)/test_crc $(BUILD)/test_siphash $(BUILD)/test_os_user \
-		$(BUILD)/test_uuid $(BUILD)/test_mkfs $(BUILD)/test_check \
+		$(BUILD)/test_uuid $(BUILD)/test_imap $(BUILD)/test_mkfs $(BUILD)/test_check \
 		$(BUILD)/test_btree $(BUILD)/test_cache $(BUILD)/test_mount \
 		$(BUILD)/test_alloc $(BUILD)/test_inode $(BUILD)/test_dir \
 		$(BUILD)/test_vfs $(BUILD)/test_model $(BUILD)/test_crit \
@@ -205,6 +205,12 @@ $(BUILD)/test_os_user: tests/test_os_user.c $(TEST_DEPS)
 $(BUILD)/test_uuid: tests/test_uuid.c $(TEST_DEPS)
 	@mkdir -p $(BUILD)
 	$(CC) $(VFS_CFLAGS) $(CFLAGS) -o $@ tests/test_uuid.c $(LIB_SRCS) \
+	    $(VFS_LDFLAGS) $(LDFLAGS) $(LIBS)
+	$(SANMARK) $@
+
+$(BUILD)/test_imap: tests/test_imap.c $(TEST_DEPS)
+	@mkdir -p $(BUILD)
+	$(CC) $(VFS_CFLAGS) $(CFLAGS) -o $@ tests/test_imap.c $(LIB_SRCS) \
 	    $(VFS_LDFLAGS) $(LDFLAGS) $(LIBS)
 	$(SANMARK) $@
 
