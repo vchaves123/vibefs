@@ -335,6 +335,21 @@ mkdir "$M/spec"
 ok "fifo, socket, devices, symlinks" "$STRESS" special "$M/spec"
 ok "times" "$STRESS" times "$M/times"
 
+# Direct and concurrent I/O: O_DIRECT, then the flag of a directory, which
+# new files take.
+ok "build cio test" ${CC:-cc} -D_GNU_SOURCE -O1 -Wall -Wextra -o "$T/cio" \
+    tests/netbsd/cio_vibefs.c -lpthread
+ok "direct writes of many threads" "$T/cio" write "$M/dio-db"
+mkdir "$M/cio"
+ok "cio on" "$B/vibefsctl" cio on "$M/cio"
+ok "writes under the flag" "$T/cio" write "$M/cio/db"
+eq "the flag is inherited" "$M/cio/db: cio on" \
+    "$("$B/vibefsctl" cio status "$M/cio/db")"
+eq "and stays there" "$M/dio-db: cio off" \
+    "$("$B/vibefsctl" cio status "$M/dio-db")"
+ok "cio off" "$B/vibefsctl" cio off "$M/cio/db"
+eq "off" "$M/cio/db: cio off" "$("$B/vibefsctl" cio status "$M/cio/db")"
+
 # rename2
 echo a >"$M/r1"; echo b >"$M/r2"
 eq "noreplace to an existing name" EEXIST "$("$STRESS" rename2 noreplace "$M/r1" "$M/r2")"
@@ -458,6 +473,9 @@ find "$M" -type f ! -path '*/stress/*' ! -path '*/dio' -exec sha256sum {} + 2>/d
     sed "s|$M||" | sort >"$T/sums.after"
 ok "same files after the remount" cmp "$T/sums.before" "$T/sums.after"
 eq "big file after the remount" "$sha_big" "$(sha256sum "$M/big" | cut -d' ' -f1)"
+eq "the flag after the remount" "$M/cio: cio on" \
+    "$("$B/vibefsctl" cio status "$M/cio")"
+ok "data written past the cache" "$T/cio" check "$M/cio/db"
 ok "the stress tree can be removed" rm -r "$M/stress"
 ok "free space is returned" rm -r "$M/small" "$M/a2" "$M/big" "$M/fsx.1"
 ok "fusermount3 -u again" do_umount "$M"

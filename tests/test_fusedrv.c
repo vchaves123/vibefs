@@ -228,6 +228,15 @@ fuse_reply_lseek(fuse_req_t req, off_t off)
 	return answered(req, K_LSEEK);
 }
 
+int
+fuse_reply_ioctl(fuse_req_t req, int result, const void *buf, size_t size)
+{
+	(void)result;
+	(void)buf;
+	(void)size;
+	return answered(req, K_NONE);
+}
+
 /*
  * Directory entries, as libfuse packs them: the size of an entry is known
  * with no buffer, and an entry that does not fit is not written. This

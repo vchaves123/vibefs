@@ -42,6 +42,7 @@
 #include <string.h>
 
 #include "vibefs_fuse.h"
+#include "vibefs_ioc.h"
 
 /* The kernel's file types are the ones of the format. */
 _Static_assert(S_IFMT == VIBEFS_S_IFMT && S_IFREG == VIBEFS_S_IFREG &&
@@ -66,6 +67,7 @@ _Static_assert(sizeof(gid_t) == sizeof(uint32_t), "gid_t");
 struct vibefs_fuse_handle {
 	struct vibefs_fuse_handle *hd_prev, *hd_next;
 	struct vibefs_vfile *hd_file;
+	int		hd_cio;	/* aligned overwrites run side by side */
 };
 
 /*
@@ -264,6 +266,38 @@ handle_of(const struct fuse_file_info *fi)
  * it (NULL: the layer allocates it).
  */
 static int
+handle_cio(struct vibefs_fuse *vx, struct vibefs_ic *ic)
+{
+	struct vibefs_vattr va;
+
+	vibefs_vfs_getattr(vx->vx_vfs, ic, &va);
+	return va.va_cio;
+}
+
+/*
+ * What the kernel does with its cache for this open. We are the only writer
+ * of the file system: the cache stays, but for O_DIRECT. A CIO file also
+ * leaves the cache where that lets its writes run side by side (libfuse
+ * 3.15 on); elsewhere the kernel writes one at a time either way, and a
+ * file past the cache cannot be mapped shared.
+ */
+static void
+open_cache(struct fuse_file_info *fi)
+{
+#if FUSE_VERSION >= FUSE_MAKE_VERSION(3, 15)
+	if (handle_of(fi)->hd_cio) {
+		fi->direct_io = 1;
+		fi->parallel_direct_writes = 1;
+		return;
+	}
+#endif
+	if (fi->flags & O_DIRECT)
+		fi->direct_io = 1;
+	else
+		fi->keep_cache = 1;
+}
+
+static int
 handle_attach(struct vibefs_fuse *vx, const struct vibefs_cred *cr,
     struct vibefs_ic *ic, unsigned oflags, struct vibefs_fuse_handle *h,
     struct vibefs_vfile *spare, struct fuse_file_info *fi)
@@ -280,6 +314,7 @@ handle_attach(struct vibefs_fuse *vx, const struct vibefs_cred *cr,
 		vibefs_os_free(h, sizeof(*h));
 		return error;
 	}
+	h->hd_cio = !(oflags & VIBEFS_OPEN_APPEND) && handle_cio(vx, ic);
 	vibefs_mutex_lock(&vx->vx_hd_lock);
 	h->hd_next = vx->vx_handles;
 	if (h->hd_next != NULL)
@@ -369,6 +404,8 @@ op_init(void *userdata, struct fuse_conn_info *conn)
 
 	if (vx->vx_export && (conn->capable & FUSE_CAP_EXPORT_SUPPORT))
 		conn->want |= FUSE_CAP_EXPORT_SUPPORT;
+	if (conn->capable & FUSE_CAP_IOCTL_DIR)
+		conn->want |= FUSE_CAP_IOCTL_DIR;
 	/* The writer is the kernel only through the caller's write(2). */
 	conn->want &= ~(unsigned)FUSE_CAP_WRITEBACK_CACHE;
 	if (conn->max_write > (1u << 20) || conn->max_write == 0)
@@ -809,10 +846,7 @@ op_open(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi)
 		return;
 	}
 	/* We are the only writer of the file system: the cache stays. */
-	if (fi->flags & O_DIRECT)
-		fi->direct_io = 1;
-	else
-		fi->keep_cache = 1;
+	open_cache(fi);
 	if (fuse_reply_open(req, fi) != 0)
 		(void)handle_close(vx, handle_of(fi));
 }
@@ -914,10 +948,7 @@ op_create(fuse_req_t req, fuse_ino_t parent, const char *name, mode_t mode,
 		fuse_reply_err(req, error);
 		return;
 	}
-	if (fi->flags & O_DIRECT)
-		fi->direct_io = 1;
-	else
-		fi->keep_cache = 1;
+	open_cache(fi);
 	fill_entry(vx, id, &va, &e);
 	if (fuse_reply_create(req, &e, fi) != 0) {
 		(void)handle_close(vx, handle_of(fi));
@@ -965,6 +996,20 @@ op_write(fuse_req_t req, fuse_ino_t ino, const char *buf, size_t size,
 
 	(void)ino;
 	(void)rq_init(req, &q, 0);
+	/* CIO: beside the other writes of the file, when it can. */
+	if (handle_of(fi)->hd_cio && off >= 0) {
+		error = vibefs_vfs_write_shared(vx->vx_vfs, &q.rq_cred,
+		    vibefs_vfs_file_node(handle_of(fi)->hd_file),
+		    (uint64_t)off, buf, size);
+		if (error == 0) {
+			fuse_reply_write(req, size);
+			return;
+		}
+		if (error != EAGAIN) {
+			fuse_reply_err(req, error);
+			return;
+		}
+	}
 	error = vibefs_vfs_write(vx->vx_vfs, &q.rq_cred,
 	    handle_of(fi)->hd_file, off, buf, size, 0, &done);
 	if (error != 0 && done == 0)
@@ -1367,6 +1412,55 @@ op_lseek(fuse_req_t req, fuse_ino_t ino, off_t off, int whence,
 		fuse_reply_lseek(req, (off_t)res);
 }
 
+/*
+ * The CIO flag (vibefs_ioc.h), on a file or a directory: the inode is
+ * what counts, so the handle is not used.
+ */
+static void
+op_ioctl(fuse_req_t req, fuse_ino_t ino, unsigned int cmd, void *arg,
+    struct fuse_file_info *fi, unsigned flags, const void *in_buf,
+    size_t in_bufsz, size_t out_bufsz)
+{
+	struct vibefs_fuse *vx = vx_of(req);
+	struct vibefs_vattr va;
+	struct vibefs_ic *ic;
+	struct rq q;
+	int error, on = 0;
+
+	(void)arg;
+	(void)fi;
+	(void)flags;
+	if (!(cmd == VIBEFSIOC_GCIO && out_bufsz >= sizeof(on)) &&
+	    !(cmd == (unsigned)VIBEFSIOC_SCIO && in_bufsz >= sizeof(on))) {
+		fuse_reply_err(req, ENOTTY);
+		return;
+	}
+	error = vibefs_ftab_get(vx->vx_ftab, ino, &ic);
+	if (error != 0) {
+		fuse_reply_err(req, error);
+		return;
+	}
+	if (cmd == VIBEFSIOC_GCIO) {
+		vibefs_vfs_getattr(vx->vx_vfs, ic, &va);
+		on = va.va_cio;
+	} else {
+		memcpy(&on, in_buf, sizeof(on));
+		error = rq_init(req, &q, 1);
+		if (error == 0) {
+			error = vibefs_vfs_set_cio(vx->vx_vfs, &q.rq_cred, ic,
+			    on != 0);
+			rq_done(&q);
+		}
+	}
+	unref(vx, ic);
+	if (error != 0)
+		fuse_reply_err(req, error);
+	else if (cmd == VIBEFSIOC_GCIO)
+		fuse_reply_ioctl(req, 0, &on, sizeof(on));
+	else
+		fuse_reply_ioctl(req, 0, NULL, 0);
+}
+
 static const struct fuse_lowlevel_ops vibefs_ops = {
 	.init		= op_init,
 	.lookup		= op_lookup,
@@ -1398,6 +1492,7 @@ static const struct fuse_lowlevel_ops vibefs_ops = {
 	.fallocate	= op_fallocate,
 	.readdirplus	= op_readdirplus,
 	.lseek		= op_lseek,
+	.ioctl		= op_ioctl,
 };
 
 const struct fuse_lowlevel_ops *

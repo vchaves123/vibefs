@@ -45,6 +45,7 @@
 #include <sys/sysctl.h>
 #include <sys/statvfs.h>
 #endif
+#include <sys/ioctl.h>
 #include <sys/types.h>
 
 #include <ctype.h>
@@ -61,6 +62,7 @@
 
 #include "vibefs_alloc.h"
 #include "vibefs_ctl.h"
+#include "vibefs_ioc.h"
 #include "vibefs_ctlsock.h"
 #include "vibefs_fsread.h"
 #include "vibefs_meta.h"
@@ -93,6 +95,7 @@ usage(void)
 	    "       " PROG " subvol [-s socket] create|delete|list [MOUNTPOINT] [name]\n"
 	    "       " PROG " recreate [-Nfp] [-n name] [-S sector] disk ...\n"
 	    "       " PROG " usage [-p] [-S sector] [-s socket] mountpoint | disk ...\n"
+	    "       " PROG " cio on|off|status path ...\n"
 	    "       " PROG " help\n");
 	exit(2);
 }
@@ -157,6 +160,10 @@ help(void)
 	    "    storage; the copy carries a freeze mark with the text of -l.\n"
 	    "    thaw --force removes the mark of an original that went down\n"
 	    "    frozen; never use it on a copy (recreate does that).\n\n"
+	    "cio on|off|status path ...\n"
+	    "    The CIO flag of files and directories of a mounted file system:\n"
+	    "    aligned overwrites of a file with it run side by side, past the\n"
+	    "    cache. New files of a directory with the flag get it.\n\n"
 	    "trim [-p] [-S sector] [-s socket] mountpoint | disk ...\n"
 	    "    TRIM of all the free space, for SSDs and thin LUNs (the mount\n"
 	    "    option discard does it as files are removed). Mounted: asked of\n"
@@ -1993,6 +2000,36 @@ cmd_freeze(int argc, char **argv, int thaw)
  * A mounted file system is asked, through its control channel; disks that
  * are not mounted are mounted here for the time of the TRIM.
  */
+/*
+ * The CIO flag of files and directories of a mounted file system, by ioctl
+ * (vibefs_ioc.h). New files of a directory with the flag get it.
+ */
+static int
+cmd_cio(int argc, char **argv)
+{
+	int i, fd, on, status, failed = 0;
+
+	if (argc < 3 || (strcmp(argv[1], "on") != 0 &&
+	    strcmp(argv[1], "off") != 0 && strcmp(argv[1], "status") != 0))
+		usage();
+	status = strcmp(argv[1], "status") == 0;
+	for (i = 2; i < argc; i++) {
+		on = strcmp(argv[1], "on") == 0;
+		fd = open(argv[i], O_RDONLY | O_NONBLOCK);
+		if (fd < 0 || ioctl(fd, status ? VIBEFSIOC_GCIO :
+		    VIBEFSIOC_SCIO, &on) != 0) {
+			fprintf(stderr, PROG ": %s: %s\n", argv[i],
+			    errno == ENOTTY ? "not on a Vibe FS mount" :
+			    strerror(errno));
+			failed = 1;
+		} else if (status)
+			printf("%s: cio %s\n", argv[i], on ? "on" : "off");
+		if (fd >= 0)
+			(void)close(fd);
+	}
+	return failed;
+}
+
 static int
 cmd_trim(int argc, char **argv)
 {
@@ -2100,6 +2137,8 @@ main(int argc, char **argv)
 		return cmd_freeze(argc, argv, 0);
 	if (strcmp(argv[0], "thaw") == 0)
 		return cmd_freeze(argc, argv, 1);
+	if (strcmp(argv[0], "cio") == 0)
+		return cmd_cio(argc, argv);
 	if (strcmp(argv[0], "trim") == 0)
 		return cmd_trim(argc, argv);
 	if (strcmp(argv[0], "usage") == 0)
