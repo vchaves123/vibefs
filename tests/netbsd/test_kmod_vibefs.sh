@@ -168,6 +168,7 @@ ok cc -O1 -Wall -o "$T.hlp" "$D/rump_helper.c"
 ok cc -O1 -Wall -o "$T.cch" "$D/cache_helper.c"
 ok cc -O1 -Wall -Wextra -o "$T.ffl" "$D/fsync_fail.c"
 ok cc -O1 -Wall -Wextra -o "$T.mm" "$D/mmap_vibefs.c" -lpthread
+ok cc -O1 -Wall -Wextra -o "$T.cio" "$D/cio_vibefs.c" -lpthread
 ok "$B/newfs_vibefs" -n kmodtest -M -c 160m "$IMG"
 dmesg >"$T.dmesg0"
 
@@ -690,9 +691,25 @@ for b in 4k 64k; do
 	ok "$MV" "$dev" "$MNT"
 	ok "$T.mm" write "$MNT"
 	ok "$T.mm" full "$MNT"
+	# O_DIRECT alone, then the flag of a directory, which new files
+	# take, then the mount option.
+	ok "$T.cio" write "$MNT/db"
+	ok mkdir "$MNT/cio"
+	ok "$B/vibefsctl" cio on "$MNT/cio"
+	ok "$T.cio" write "$MNT/cio/db"
+	"$B/vibefsctl" cio status "$MNT/cio/db" "$MNT/db" >"$T.out" ||
+	    fail "cio status"
+	grep -q "cio/db: cio on" "$T.out" || fail "the flag is not inherited"
+	grep -q "/db: cio off" "$T.out" || fail "the flag spread"
+	ok umount "$MNT"
+	ok "$MV" -o cio "$dev" "$MNT"
+	ok "$T.cio" write "$MNT/db3"
 	ok umount "$MNT"
 	ok "$MV" "$dev" "$MNT"
 	ok "$T.mm" check "$MNT"
+	ok "$T.cio" check "$MNT/db"
+	ok "$T.cio" check "$MNT/cio/db"
+	ok "$T.cio" check "$MNT/db3"
 	ok umount "$MNT"
 	vnd_detach_all
 	ok "$B/vibefsdebug" "$T.mmimg" check

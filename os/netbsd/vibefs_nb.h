@@ -80,6 +80,7 @@ struct vibefs_nbmount {
 	kmutex_t	nm_ctllock;	/* nm_devs and nm_ndevs, vfs.vibefs.ctl */
 	vibefs_ino_t	nm_rootino;
 	int		nm_degraded;	/* mounted with disks missing: read-only */
+	int		nm_cio;		/* -o cio: as if every file had the flag */
 	/*
 	 * A change to read-only is in progress (set and read with atomic
 	 * operations, no lock): files are not opened for writing meanwhile.

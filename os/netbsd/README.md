@@ -74,7 +74,8 @@ monta exatamente a lista que recebe.
 
 Opções: `ro`, `degraded`, `force`, `sysvgroups` (arquivo novo toma o grupo de
 quem cria, não o do diretório), `noscan`, `dev=`, `cache=MiB`, `subvol=N`,
-`sector=N` e as do `mount(8)` (`noatime`, `relatime`...).
+`sector=N`, `cio` (todo arquivo com I/O concorrente; por arquivo, use
+`vibefsctl cio on`) e as do `mount(8)` (`noatime`, `relatime`...).
 
 ## Testar (como root, no NetBSD)
 

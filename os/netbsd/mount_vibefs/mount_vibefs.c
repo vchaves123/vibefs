@@ -69,6 +69,7 @@
 #define ALTF_DEGRADED	VIBEFS_ARG_DEGRADED
 #define ALTF_FORCE	VIBEFS_ARG_FORCE
 #define ALTF_SYSVGROUPS	VIBEFS_ARG_SYSVGROUPS
+#define ALTF_CIO	VIBEFS_ARG_CIO
 #define ALTF_NOSCAN	0x100
 
 static const struct mntopt mopts[] = {
@@ -83,6 +84,7 @@ static const struct mntopt mopts[] = {
 	{ "degraded", 0, ALTF_DEGRADED, 1 },
 	{ "force", 0, ALTF_FORCE, 1 },
 	{ "sysvgroups", 0, ALTF_SYSVGROUPS, 1 },
+	{ "cio", 0, ALTF_CIO, 1 },
 	{ "scan", 1, ALTF_NOSCAN, 1 },
 	{ NULL, 0, 0, 0 }
 };
@@ -98,7 +100,7 @@ usage(void)
 	(void)fprintf(stderr, "usage: %s [-o options] device [device ...] "
 	    "node\n", getprogname());
 	(void)fprintf(stderr, "options: ro, noatime, relatime, degraded, "
-	    "force, sysvgroups, noscan,\n\tdev=PATH, cache=MiB, subvol=N|NAME, "
+	    "force, sysvgroups, cio, noscan,\n\tdev=PATH, cache=MiB, subvol=N|NAME, "
 	    "sector=N, and those of mount(8)\n");
 	exit(1);
 }

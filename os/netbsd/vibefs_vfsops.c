@@ -649,6 +649,7 @@ vibefs_nb_mount(struct mount *mp, const char *path, void *data, size_t *data_len
 	nm->nm_sector = args->va_sector;
 	nm->nm_mp = mp;
 	nm->nm_degraded = (args->va_flags & VIBEFS_ARG_DEGRADED) != 0;
+	nm->nm_cio = (args->va_flags & VIBEFS_ARG_CIO) != 0;
 	nm->nm_ndevs = args->va_ndevs;
 	nm->nm_devs = kmem_zalloc(nm->nm_ndevs * sizeof(*nm->nm_devs),
 	    KM_SLEEP);

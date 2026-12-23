@@ -62,7 +62,8 @@
 #define VIBEFS_ARG_SYSVGROUPS	0x04	/* new files take the group of the
 					   caller, not of the directory (the
 					   NetBSD way) */
-#define VIBEFS_ARG_MASK		0x07
+#define VIBEFS_ARG_CIO		0x08	/* concurrent I/O on every file */
+#define VIBEFS_ARG_MASK		0x0f
 
 struct vibefs_args {
 	const char *const *va_devs;	/* va_ndevs paths, block devices

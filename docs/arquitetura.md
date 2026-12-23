@@ -766,19 +766,22 @@ Ordem de escrita:
 
 **DIO (`O_DIRECT`)**
 
-- NetBSD: `genfs_directio`, como no FFS. Pedidos alinhados vão direto entre a memória do processo e o disco; desalinhados caem no caminho com cache. Antes de cada E/S direta, as páginas em cache do trecho são gravadas e descartadas.
-- Escrita direta em espaço novo: blocos alocados antes da E/S e marcados como "não escritos"; o extent só vira "escrito" numa transação depois que a E/S termina, o que mantém o modo ordenado.
-- FUSE: opção `direct_io` do libfuse; o daemon grava no disco também com `O_DIRECT`.
+- NetBSD: o módulo não usa `genfs_directio`, que depende de `VOP_BMAP` e `VOP_STRATEGY` (o Vibe FS faz a E/S pela camada de dispositivo do núcleo). O pedido passa por um buffer do kernel direto para o núcleo, sem ficar em páginas; há uma cópia. Antes de escrever, as páginas em cache do trecho são gravadas e descartadas (em unidades de bloco de dados inteiro), e nenhuma falha de página cria outra no meio (`genfs_node_wrlock`); na escrita concorrente, que não toma essa trava, cada pedaço gravado tem as páginas lidas no meio do caminho descartadas.
+- Pedidos desalinhados seguem o mesmo caminho; o núcleo lê e regrava os blocos parciais. Na leitura, um trecho que tenha páginas em memória é lido delas, sem gravar nada antes: elas têm o dado mais novo, e forçar a gravação prenderia a leitura durante um freeze.
+- Espaço novo: como na escrita sem cache, o dado vai para o disco antes da transação que o torna visível (modo ordenado).
+- FUSE: opção `direct_io` do libfuse por abertura com `O_DIRECT`; o daemon grava no disco antes de responder.
 - Cluster: melhor caso, sem coerência de cache a manter.
 
 **CIO (Concurrent I/O)**
 
-DIO sem a trava exclusiva de escrita do inode: várias threads gravam em trechos diferentes do mesmo arquivo ao mesmo tempo, coordenadas pela aplicação (tipicamente um banco de dados).
+DIO sem a trava exclusiva: várias threads gravam em trechos diferentes do mesmo arquivo ao mesmo tempo, coordenadas pela aplicação (tipicamente um banco de dados). A ordem de duas escritas que se sobrepõem não é definida.
 
-- Cada inode tem duas travas: uma de E/S, que pode ser compartilhada, e outra para a árvore de extents e o tamanho. Escrita normal pega a de E/S exclusiva; escrita CIO pega a de E/S compartilhada.
-- Alocar, estender o arquivo ou converter um extent "não escrito" pega a trava da árvore só durante esse passo curto; a E/S continua paralela.
-- Com o arquivo pré-alocado (`posix_fallocate`), as escritas quase nunca tocam a árvore e o paralelismo é total.
-- Ativação: opção de montagem `-o cio`, para o sistema de arquivos inteiro, ou flag `CIO` no inode, ligada com `vibefsctl` em arquivos ou diretórios; arquivos novos herdam a flag do diretório.
+- Cada inode tem duas travas: a de E/S, que pode ser compartilhada, e a da árvore de extents e do tamanho.
+- A escrita concorrente (`vibefs_ic_write_shared`) vale só para **sobrescrita alinhada em 4 KiB de blocos já escritos, dentro do tamanho em disco, sem nada pendente**: pega a trava de E/S compartilhada e a da árvore só nos passos curtos. Ela não aloca, não estende e não converte extents; qualquer outro caso volta (`EAGAIN`) pelo caminho normal, com a trava de E/S exclusiva. Arquivos só de acréscimo, imutáveis ou com setuid/setgid também vão pelo caminho normal.
+- Com o arquivo pré-alocado **e já preenchido** (bancos de dados fazem isso), todas as escritas são concorrentes. Um `posix_fallocate` sozinho não basta: a primeira escrita de cada bloco converte o extent e é serializada.
+- NetBSD: o `vn_write` chama o `write` com a trava do vnode exclusiva. Para um arquivo CIO, a escrita alinhada dentro do arquivo solta essa trava enquanto o dado vai para o disco, protegida por `fstrans` contra desmontagem forçada e `revoke`, e a retoma no fim. A trava também guarda a posição do descritor, por isso ela só é solta em escrita **posicional** (`pwrite`/`pwritev`, o que os bancos de dados usam): o módulo a reconhece porque nenhum descritor de escrita do processo para o arquivo está na posição do pedido. Um `write` comum, e um `pwrite` que coincida com essa posição, ficam com a trava e são serializados. Só com `O_DIRECT`, sem CIO, a trava fica: é DIO, serializado como no FFS.
+- Linux (FUSE): o daemon grava em paralelo, mas quem libera escritas paralelas no mesmo arquivo é o kernel, com `FOPEN_PARALLEL_DIRECT_WRITES` (libfuse 3.15 ou mais novo). Nas versões anteriores (a 3.10 do Oracle Linux 9, por exemplo) o kernel continua serializando por inode, e o flag não tira o arquivo do cache: isso não traria ganho e impediria `mmap` compartilhado. Com libfuse 3.15 ou mais novo, um arquivo CIO é aberto com `direct_io` e **não aceita `MAP_SHARED`** (salvo kernels que permitam `mmap` com `direct_io`).
+- Ativação: `-o cio` no `mount_vibefs` do NetBSD (o sistema de arquivos inteiro) ou o flag `CIO` no inode, com `vibefsctl cio on|off|status caminho...` em arquivos ou diretórios; arquivos novos herdam o flag do diretório. Só o dono ou o superusuário muda o flag. A ferramenta usa um `ioctl` (`vibefs_ioc.h`), igual no módulo e no FUSE. No FUSE o flag vale a partir da próxima abertura, e não há `-o cio`.
 - Formato: só um bit nas flags internas do inode.
 
 ### Caminho de escrita com cache
@@ -853,11 +856,6 @@ Uma gravação de dado que falha por erro de disco, ou um "concluir" que falha p
 
 - Um `msync` síncrono iniciado durante um congelamento segura as páginas dele ocupadas até o descongelamento; ler essas páginas espera.
 - Armazenar por `mmap` numa página já liberada para escrita, depois de um `utimes`, não atualiza o `mtime`.
-
-**DIO e CIO (ainda não implementados)**
-
-- **DIO:** os três passos em sequência, dentro da chamada, com as mesmas regras de ordem e de erro. Antes, as páginas do trecho são gravadas e descartadas.
-- **CIO:** DIO com a trava de E/S compartilhada. "Mapear" e "concluir" travam o inode por pouco tempo; vale R4.
 
 **Como está o núcleo**
 

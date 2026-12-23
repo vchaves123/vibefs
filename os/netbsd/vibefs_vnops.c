@@ -57,6 +57,9 @@
 #include <sys/buf.h>
 #include <sys/dirent.h>
 #include <sys/errno.h>
+#include <sys/file.h>
+#include <sys/filedesc.h>
+#include <sys/fstrans.h>
 #include <sys/fcntl.h>
 #include <sys/file.h>
 #include <sys/kauth.h>
@@ -83,6 +86,7 @@
 #include <uvm/uvm_pager.h>
 
 #include "vibefs_nb.h"
+#include "vibefs_ioc.h"
 
 /* The most a read or a write moves through the core in one call. */
 #define VIBEFS_NB_CHUNK		(1024 * 1024)
@@ -1350,6 +1354,69 @@ vibefs_close(void *v)
 /* Pages dirtied by write(2) since a writer flushed: all mounts. */
 static volatile unsigned long vibefs_nb_dirtied;
 
+/*
+ * Does a read or write of the file bypass the page cache: asked for by
+ * O_DIRECT, or concurrent I/O by the mount or by the flag of the file.
+ */
+static bool
+vibefs_is_cio(struct vnode *vp)
+{
+	return VFSTOVIBEFS(vp->v_mount)->nm_cio ||
+	    vibefs_ic_cio(VTOVN(vp)->vn_ic);
+}
+
+/* The CIO flag of a file or directory (vibefs_ioc.h). */
+static int
+vibefs_ioctl(void *v)
+{
+	struct vop_ioctl_args /* {
+		struct vnode *a_vp;
+		u_long a_command;
+		void *a_data;
+		int a_fflag;
+		kauth_cred_t a_cred;
+	} */ *ap = v;
+	struct vnode *vp = ap->a_vp;
+	struct vibefs_nbcred nc;
+	struct vibefs_vattr a;
+	int *on = ap->a_data;
+	int error;
+
+	if (ap->a_command != VIBEFSIOC_GCIO && ap->a_command != VIBEFSIOC_SCIO)
+		return ENOTTY;
+	/* Unlocked here: a revoke or a forced unmount must not pass. */
+	error = vn_lock(vp, LK_SHARED);
+	if (error != 0)
+		return error;
+	if (ap->a_command == VIBEFSIOC_GCIO) {
+		vibefs_vfs_getattr(NVFS(vp), VTOVN(vp)->vn_ic, &a);
+		*on = a.va_cio;
+	} else {
+		vibefs_nb_cred(ap->a_cred, &nc);
+		error = vibefs_vfs_set_cio(NVFS(vp), &nc.nc_cred,
+		    VTOVN(vp)->vn_ic, *on != 0);
+	}
+	VOP_UNLOCK(vp);
+	return error;
+}
+
+/* Is any page of [off, off + n) of the file in memory? */
+static bool
+vibefs_has_pages(struct vnode *vp, off_t off, size_t n)
+{
+	struct uvm_object *uobj = &vp->v_uobj;
+	const off_t end = round_page(off + (off_t)n);
+	bool found = false;
+	off_t o;
+
+	rw_enter(uobj->vmobjlock, RW_WRITER);
+	if (uobj->uo_npages != 0)
+		for (o = trunc_page(off); o < end && !found; o += PAGE_SIZE)
+			found = uvm_pagelookup(uobj, o) != NULL;
+	rw_exit(uobj->vmobjlock);
+	return found;
+}
+
 static int
 vibefs_read(void *v)
 {
@@ -1364,6 +1431,9 @@ vibefs_read(void *v)
 	const int advice = IO_ADV_DECODE(ap->a_ioflag);
 	const size_t want = uio->uio_resid;
 	struct vibefs_vfile *f;
+	uint8_t *dbuf = NULL;
+	size_t dsize = 0;
+	bool direct;
 	int error = 0;
 
 	if (vp->v_type == VDIR)
@@ -1375,6 +1445,7 @@ vibefs_read(void *v)
 	if (uio->uio_resid == 0)
 		return 0;
 
+	direct = (ap->a_ioflag & IO_DIRECT) != 0 || vibefs_is_cio(vp);
 	/*
 	 * Through the page cache: a page changed through a mapping is data of
 	 * the file and is found there, and a page read once is not read from
@@ -1394,6 +1465,29 @@ vibefs_read(void *v)
 			n = (size_t)(size - off);
 		if ((uint64_t)n > (uint64_t)(VIBEFS_NB_OFFMAX - off))
 			n = (size_t)(VIBEFS_NB_OFFMAX - off);
+		/*
+		 * Past the cache, but for a piece with pages: they hold the
+		 * newest data, and writing them first would wait out a
+		 * freeze.
+		 */
+		if (direct && !vibefs_has_pages(vp, off, n)) {
+			size_t got = 0;
+
+			if (dbuf == NULL) {
+				dsize = VIBEFS_NB_CHUNK;
+				dbuf = kmem_alloc(dsize, KM_SLEEP);
+			}
+			/* A page already written may still be concluding. */
+			vibefs_wb_wait(vp);
+			error = vibefs_nb_coreread(vp, off, dbuf, n, &got);
+			if (error == 0 && got < n)
+				memset(dbuf + got, 0, n - got);
+			if (error == 0)
+				error = uiomove(dbuf, n, uio);
+			if (error != 0)
+				break;
+			continue;
+		}
 		if (advice != UVM_ADV_RANDOM)
 			vibefs_pages_ahead(vp, trunc_page(off),
 			    round_page(off + (off_t)n));
@@ -1402,6 +1496,8 @@ vibefs_read(void *v)
 		if (error != 0)
 			break;
 	}
+	if (dbuf != NULL)
+		kmem_free(dbuf, dsize);
 	/* A read that moved bytes and then failed is short; the error shows next. */
 	if (error != 0 && uio->uio_resid < want && error != EINTR &&
 	    error != ERESTART)
@@ -1420,20 +1516,27 @@ static int
 vibefs_write_inline(struct vnode *vp, struct vibefs_cred *cr, off_t off,
     const void *buf, size_t n, unsigned ioflags, size_t *donep)
 {
+	const off_t unit = (off_t)vibefs_vfs_data_unit(NVFS(vp));
+	const off_t lo = off - off % unit;
+	const off_t hi = (off + (off_t)n + unit - 1) / unit * unit;
+	struct vibefs_wb *wb = VFSTOVIBEFS(vp->v_mount)->nm_wb;
 	int error;
 
 	*donep = 0;
-	/* Pages of this range, mapped or not, would be stale. */
-	error = vibefs_pages_flush(vp, off, (off_t)n, PGO_FREE);
-	if (error != 0)
-		return error;
-	error = vibefs_nb_corewrite(vp, cr, off, buf, n, ioflags, donep);
 	/*
-	 * A page that a fault read between the flush and the write holds the
-	 * old data: it goes, unwritten.
+	 * Pages of this range, mapped or not, would be stale. No fault makes
+	 * one, or takes blocks for one, until the data is written: a page
+	 * read meanwhile would hold the old data, and a store would leave
+	 * blocks pending under the write.
 	 */
-	(void)vibefs_pages_flush(vp, off, (off_t)n,
-	    PGO_FREE | VIBEFS_PGO_NOCLEAN);
+	vibefs_wb_mod_enter(wb);
+	genfs_node_wrlock(vp);
+	error = vibefs_pages_flush(vp, lo, hi - lo, PGO_FREE);
+	if (error == 0)
+		error = vibefs_nb_corewrite(vp, cr, off, buf, n, ioflags,
+		    donep);
+	genfs_node_unlock(vp);
+	vibefs_wb_mod_exit(wb);
 	return error;
 }
 
@@ -1494,6 +1597,152 @@ vibefs_write_undo(struct vnode *vp, off_t off, size_t len, off_t oldsize)
 	    (uint64_t)(hi - lo), (uint64_t)oldsize);
 	vibefs_vfs_getattr(NVFS(vp), VTOVN(vp)->vn_ic, &a);
 	uvm_vnp_setsize(vp, (voff_t)a.va_size);
+}
+
+/*
+ * Concurrent I/O: aligned overwrites inside the file, with the vnode
+ * unlocked while the data goes, so that other writers (and readers) of the
+ * same file run beside them. A piece that turns out not to be an overwrite
+ * of written blocks goes the usual way, under the lock. The order of two
+ * writes that overlap is not defined, as for any concurrent I/O.
+ */
+/* The size, for an append: the attributes are large for this stack. */
+static off_t __noinline
+vibefs_end_of_file(struct vnode *vp)
+{
+	struct vibefs_vattr a;
+
+	vibefs_vfs_getattr(NVFS(vp), VTOVN(vp)->vn_ic, &a);
+	return (off_t)a.va_size;
+}
+
+/*
+ * uiomove(9) from the caller; on a failure nothing counts as taken, or a
+ * write of several buffers would report bytes that never reach the disk.
+ */
+static int
+vibefs_copy_in(void *buf, size_t n, struct uio *uio)
+{
+	const size_t resid = uio->uio_resid;
+	const off_t off = uio->uio_offset;
+	int error;
+
+	error = uiomove(buf, n, uio);
+	if (error != 0) {
+		uio->uio_offset = off;
+		uio->uio_resid = resid;
+	}
+	return error;
+}
+
+/*
+ * May the write at off give up the vnode lock? vn_write(9) keeps the offset
+ * of a descriptor right only with that lock: a write(2), which starts at
+ * that offset, has to keep it, or two of them on one descriptor would write
+ * at the same place. A pwrite(2) has an offset of its own. The two look the
+ * same here, so: yes only when the process has the file open for writing
+ * and none of those descriptors stands at off. A write of the kernel itself
+ * (no descriptor) keeps the lock too.
+ */
+static bool __noinline
+vibefs_positional(struct vnode *vp, off_t off)
+{
+	filedesc_t *fdp = curlwp->l_fd;
+	fdtab_t *dt;
+	bool found = false;
+	u_int i;
+
+	mutex_enter(&fdp->fd_lock);
+	dt = fdp->fd_dt;
+	for (i = 0; i < dt->dt_nfiles; i++) {
+		fdfile_t *ff = dt->dt_ff[i];
+		file_t *fp = ff != NULL ? ff->ff_file : NULL;
+
+		/*
+		 * One being closed has no file here any more, but the call
+		 * that uses it may be this one: keep the lock.
+		 */
+		if (ff != NULL && (ff->ff_refcnt & FR_CLOSING) != 0) {
+			found = false;
+			break;
+		}
+		if (fp == NULL || fp->f_type != DTYPE_VNODE ||
+		    fp->f_vnode != vp || !(fp->f_flag & FWRITE))
+			continue;
+		found = fp->f_offset != off;
+		if (!found)
+			break;
+	}
+	mutex_exit(&fdp->fd_lock);
+	return found;
+}
+
+/* Not inline: the frame of vibefs_write is on the deepest stack. */
+static int __noinline
+vibefs_write_concurrent(struct vnode *vp, struct uio *uio,
+    struct vibefs_cred *cr, size_t *totalp)
+{
+	struct mount *mp = vp->v_mount;
+	const off_t start = uio->uio_offset;
+	const size_t all = uio->uio_resid;
+	size_t bufsize = all < VIBEFS_NB_CHUNK ? all : VIBEFS_NB_CHUNK;
+	uint8_t *buf;
+	int error;
+
+	error = vibefs_pages_flush(vp, start, (off_t)all, PGO_FREE);
+	if (error != 0)
+		return error;
+	buf = kmem_alloc(bufsize, KM_SLEEP);
+	/* Unmount and revoke wait for this, without the vnode lock. */
+	fstrans_start(mp);
+	VOP_UNLOCK(vp);
+	while (error == 0 && uio->uio_resid > 0) {
+		size_t n = uio->uio_resid < bufsize ? uio->uio_resid : bufsize;
+		off_t off = uio->uio_offset;
+		size_t done = 0;
+
+		error = vibefs_copy_in(buf, n, uio);
+		if (error != 0)
+			break;
+		error = vibefs_vfs_write_shared(NVFS(vp), cr, VTOVN(vp)->vn_ic,
+		    (uint64_t)off, buf, n);
+		if (error == 0) {
+			done = n;
+			/*
+			 * A fault may have read the old data while it was
+			 * being replaced: that page goes. Only what was
+			 * written: elsewhere a page may hold a store.
+			 */
+			(void)vibefs_pages_flush(vp, off, (off_t)n,
+			    PGO_FREE | VIBEFS_PGO_NOCLEAN);
+		} else if (error == EAGAIN) {
+			int tries = 0;
+
+			(void)vn_lock(vp, LK_EXCLUSIVE | LK_RETRY);
+			/* The file may have been cut meanwhile. */
+			if (off > vp->v_size)
+				vibefs_pages_zerotail(vp);
+			do {
+				error = vibefs_write_inline(vp, cr, off, buf,
+				    n, 0, &done);
+			} while (done == 0 &&
+			    vibefs_room(mp, error, &tries));
+			if (done > 0 &&
+			    (uint64_t)off + done > (uint64_t)vp->v_size)
+				uvm_vnp_setsize(vp, off + (off_t)done);
+			VOP_UNLOCK(vp);
+		}
+		*totalp += done;
+		if (done < n) {
+			uio->uio_offset -= (off_t)(n - done);
+			uio->uio_resid += (ssize_t)(n - done);
+			break;
+		}
+	}
+	(void)vn_lock(vp, LK_EXCLUSIVE | LK_RETRY);
+	fstrans_done(mp);
+	kmem_free(buf, bufsize);
+	return error;
 }
 
 /*
@@ -1568,12 +1817,12 @@ vibefs_write(void *v)
 	int ioflag = ap->a_ioflag;
 	struct vibefs_nbmount *nm = VFSTOVIBEFS(vp->v_mount);
 	struct vibefs_nbcred nc;
-	struct vibefs_vattr a;
 	uint8_t *buf;
 	size_t bufsize, done, mapped;
 	size_t total = 0;
 	off_t start;
 	off_t oldsize;
+	bool cio, direct;
 	unsigned ioflags = 0;
 	int error = 0, inlined;
 
@@ -1587,8 +1836,7 @@ vibefs_write(void *v)
 		ioflag |= IO_SYNC;
 	if (ioflag & IO_APPEND) {
 		ioflags |= VIBEFS_IO_APPEND;
-		vibefs_vfs_getattr(NVFS(vp), VTOVN(vp)->vn_ic, &a);
-		uio->uio_offset = (off_t)a.va_size;
+		uio->uio_offset = vibefs_end_of_file(vp);
 	}
 	if (uio->uio_offset < 0)
 		return EINVAL;
@@ -1604,6 +1852,18 @@ vibefs_write(void *v)
 	vibefs_nb_cred(ap->a_cred, &nc);
 	bufsize = uio->uio_resid < VIBEFS_NB_CHUNK ? uio->uio_resid :
 	    VIBEFS_NB_CHUNK;
+	cio = vibefs_is_cio(vp);
+	direct = cio || (ioflag & IO_DIRECT) != 0;
+	if (cio && !(ioflag & IO_APPEND) &&
+	    ((uio->uio_offset | (off_t)uio->uio_resid) & PAGE_MASK) == 0 &&
+	    uio->uio_offset <= vp->v_size &&
+	    (uint64_t)uio->uio_resid <=
+	    (uint64_t)(vp->v_size - uio->uio_offset) &&
+	    vibefs_positional(vp, uio->uio_offset)) {
+		error = vibefs_write_concurrent(vp, uio, &nc.nc_cred, &total);
+		buf = NULL;
+		goto written;
+	}
 	buf = kmem_alloc(bufsize, KM_SLEEP);
 	while (uio->uio_resid > 0) {
 		size_t n = uio->uio_resid < bufsize ? uio->uio_resid : bufsize;
@@ -1622,14 +1882,23 @@ vibefs_write(void *v)
 			vibefs_pages_zerotail(vp);
 		if ((uint64_t)n > (uint64_t)(VIBEFS_NB_OFFMAX - off))
 			n = (size_t)(VIBEFS_NB_OFFMAX - off);
-		error = uiomove(buf, n, uio);
+		error = vibefs_copy_in(buf, n, uio);
 		if (error != 0)
 			break;
 		done = 0;
-		/* Blocks and size first: ENOSPC shows here. */
+		/*
+		 * Direct: as an inline file, past the cache. Else blocks and
+		 * size first: ENOSPC shows here.
+		 */
 		oldsize = vp->v_size;
-		error = vibefs_vfs_map(NVFS(vp), &nc.nc_cred, VTOVN(vp)->vn_ic,
-		    (uint64_t)off, n, &mapped, &inlined);
+		if (direct) {
+			mapped = n;
+			inlined = 1;
+			error = 0;
+		} else
+			error = vibefs_vfs_map(NVFS(vp), &nc.nc_cred,
+			    VTOVN(vp)->vn_ic, (uint64_t)off, n, &mapped,
+			    &inlined);
 		if (error == 0 && inlined) {
 			int tries = 0;
 
@@ -1686,7 +1955,8 @@ vibefs_write(void *v)
 			if ((uint64_t)off + done > (uint64_t)vp->v_size)
 				uvm_vnp_setsize(vp, off + (off_t)done);
 			/* A MiB finished: it goes to the disk now. */
-			if ((off >> 20) != ((off + (off_t)done) >> 20) &&
+			if (!direct &&
+			    (off >> 20) != ((off + (off_t)done) >> 20) &&
 			    !vibefs_wb_draining(nm->nm_wb)) {
 				rw_enter(vp->v_uobj.vmobjlock, RW_WRITER);
 				(void)VOP_PUTPAGES(vp,
@@ -1694,12 +1964,15 @@ vibefs_write(void *v)
 				    (off + (off_t)done) & ~(off_t)0xfffff,
 				    PGO_CLEANIT);
 			}
-			vibefs_write_throttle(nm, done);
+			if (!direct)
+				vibefs_write_throttle(nm, done);
 		}
 		if (error != 0 || done < n)
 			break;
 	}
-	kmem_free(buf, bufsize);
+written:
+	if (buf != NULL)
+		kmem_free(buf, bufsize);
 	/*
 	 * Fewer bytes than asked are a short write; the error shows next. Not
 	 * when the disk is full: there the error goes now, with the bytes that
@@ -2443,7 +2716,7 @@ static const struct vnodeopv_entry_desc vibefs_vnodeop_entries[] = {
 	{ &vop_write_desc,		vibefs_write },
 	{ &vop_fallocate_desc,		vibefs_fallocate },
 	{ &vop_fdiscard_desc,		vibefs_fdiscard },
-	{ &vop_ioctl_desc,		genfs_enoioctl },
+	{ &vop_ioctl_desc,		vibefs_ioctl },
 	{ &vop_fcntl_desc,		genfs_fcntl },
 	{ &vop_poll_desc,		genfs_poll },
 	{ &vop_kqfilter_desc,		genfs_kqfilter },
