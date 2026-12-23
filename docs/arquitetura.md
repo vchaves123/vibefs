@@ -712,6 +712,21 @@ O WAPBL do NetBSD (`vfs_wapbl.c`) serve de estudo sobre integração com o buffe
 - A árvore B+ usa o cache pela interface de blocos da árvore; ao liberar um bloco, ele sai do cache antes de voltar ao alocador.
 - Na fase 1, sem journal, uma queda pode deixar os metadados incoerentes. O rótulo sujo avisa disso, e `vibefsdebug check` confere o sistema.
 
+#### Tamanho dinâmico do cache (desenho, não implementado)
+
+Os 64 MiB fixos são pouco para um sistema com milhões de arquivos em uso (cada inode ocupa 512 bytes no disco: 10 milhões de inodes são 5 GiB). O tamanho passa a seguir o uso, entre um piso e um teto.
+
+- **Por montagem.** Cada ponto de montagem tem o seu piso e o seu teto. Não há teto geral: os tetos se somam, e a conta da memória de várias montagens é do operador.
+- **Cresce com o uso.** O cache começa vazio e cresce conforme os blocos são lidos, até o teto. O tamanho do sistema de arquivos não entra na conta: arquivos que ninguém usa não ocupam memória.
+- **Opções de montagem.** `cachemin=` e `cachemax=`. Um número puro é em MiB; com `%`, é porcentagem da RAM total, convertida na montagem. Padrões: `cachemin=64` e `cachemax=10%` (pontos de partida, a confirmar medindo). `cachemin` maior que `cachemax` recusa a montagem com uma mensagem. O `cache=N` de hoje continua valendo, como tamanho fixo (piso e teto iguais a N).
+- **Máquina pequena.** O piso padrão também precisa de um limite proporcional à RAM.
+- **Encolhe sob pressão.** Quando o sistema pede memória, saem os blocos limpos menos úteis, até o piso; os alterados são gravados antes de sair. O piso não é alocado na montagem: só diz até onde a pressão pode fazer o cache descer. O cache de metadados cede depois do cache de dados.
+- **Envelhecimento (opcional).** Liberar blocos sem uso há horas, sem passar do piso, pela thread que já grava os sujos. Serve sobretudo ao FUSE e a quem quer o consumo baixo depois de um pico.
+- **Ver e mudar.** O `vibefsctl` mostra, por montagem, o uso, o piso, o teto e os acertos do cache, e muda o teto sem desmontar.
+- **Memória fixa ou não.** No NetBSD o cache é memória do kernel e nunca vai para o swap. No FUSE é memória do processo e pode ir; travá-la (`mlock`) é uma decisão em aberto.
+- **Substituição.** Hoje é LRU, que um `find` ou um backup esvazia. O candidato é o 2Q (fila de experiência mais LRU principal); S3-FIFO, SIEVE e CLOCK-Pro são alternativas. O ARC foi patenteado pela IBM (US 6.996.676, listada como expirada). Antes de escolher, conferir a situação de patentes.
+- **Relacionado.** O CRC32C é calculado em software, byte a byte; a instrução do processador (SSE4.2, ARMv8) reduz o custo de cada leitura e gravação de metadados sem mudar o formato.
+
 ### Montagem e desmontagem
 
 Na montagem:
