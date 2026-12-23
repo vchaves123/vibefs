@@ -920,6 +920,111 @@ vibefs_fs_bmap(struct vibefs_fs *fs, const struct vibefs_inode *ino,
 	}
 }
 
+/* Does the region of entry a start before that of b on the disks? */
+static int
+region_before(const struct vibefs_rmap_entry *map, uint32_t a, uint32_t b)
+{
+	uint32_t da = vibefs_le32_get(&map[a].rm_dev);
+	uint32_t db = vibefs_le32_get(&map[b].rm_dev);
+
+	if (da != db)
+		return da < db;
+	return vibefs_le64_get(&map[a].rm_pos) <
+	    vibefs_le64_get(&map[b].rm_pos);
+}
+
+static void
+region_sift(const struct vibefs_rmap_entry *map, uint32_t *at, uint32_t i,
+    uint32_t n)
+{
+	uint32_t c, t;
+
+	while (i < n / 2) {
+		c = 2 * i + 1;
+		if (c + 1 < n && region_before(map, at[c], at[c + 1]))
+			c++;
+		if (!region_before(map, at[i], at[c]))
+			break;
+		t = at[i];
+		at[i] = at[c];
+		at[c] = t;
+		i = c;
+	}
+}
+
+/*
+ * Everything that addresses a disk or sizes memory comes from the region
+ * map, and the disk may have been made to attack: each entry has to be a
+ * region that can exist, the regions may not share blocks, and region 0
+ * has to be the one the superblock named.
+ */
+static int
+check_rmap(struct vibefs_fs *fs, const struct vibefs_rmap_entry *map,
+    uint32_t n, char *msg, size_t msglen)
+{
+	uint32_t least = 1 + vibefs_bitmap_blocks(fs->fs_full);
+	uint32_t i, m = 0, dev, size, t, *at;
+	uint64_t pos, end;
+	int error = 0;
+
+	at = vibefs_os_alloc((size_t)n * sizeof(*at));
+	if (at == NULL) {
+		snprintf(msg, msglen, "out of memory");
+		return ENOMEM;
+	}
+	for (i = 0; i < n; i++) {
+		size = vibefs_le32_get(&map[i].rm_size);
+		if (map[i].rm_state > VIBEFS_REGION_RETIRED ||
+		    size > fs->fs_full)
+			goto bad;
+		if (map[i].rm_state == VIBEFS_REGION_UNUSED ||
+		    map[i].rm_state == VIBEFS_REGION_RETIRED)
+			continue;
+		dev = vibefs_le32_get(&map[i].rm_dev);
+		pos = vibefs_le64_get(&map[i].rm_pos);
+		if (dev >= fs->fs_ndisks || size < least ||
+		    pos < VIBEFS_REGIONS_START)
+			goto bad;
+		/* A missing disk has no size, only positions that exist. */
+		end = fs->fs_disks[dev].fd_dev != NULL ?
+		    fs->fs_disks[dev].fd_part_blocks :
+		    UINT64_MAX / VIBEFS_META_SIZE;
+		if (pos > end || size > end - pos)
+			goto bad;
+		at[m++] = i;
+	}
+	for (i = m / 2; i-- > 0;)
+		region_sift(map, at, i, m);
+	for (i = m; i > 1; i--) {
+		t = at[0];
+		at[0] = at[i - 1];
+		at[i - 1] = t;
+		region_sift(map, at, 0, i - 1);
+	}
+	for (i = 1; i < m; i++)
+		if (vibefs_le32_get(&map[at[i - 1]].rm_dev) ==
+		    vibefs_le32_get(&map[at[i]].rm_dev) &&
+		    vibefs_le64_get(&map[at[i - 1]].rm_pos) +
+		    vibefs_le32_get(&map[at[i - 1]].rm_size) >
+		    vibefs_le64_get(&map[at[i]].rm_pos)) {
+			i = at[i];
+			goto bad;
+		}
+	i = 0;
+	if ((map[0].rm_state != VIBEFS_REGION_ACTIVE &&
+	    map[0].rm_state != VIBEFS_REGION_DRAINING) ||
+	    vibefs_le32_get(&map[0].rm_dev) != fs->fs_r0_dev ||
+	    vibefs_le64_get(&map[0].rm_pos) != fs->fs_r0_pos)
+		goto bad;
+	goto out;
+bad:
+	snprintf(msg, msglen, "region map: entry %u cannot be right", i);
+	error = EBADMSG;
+out:
+	vibefs_os_free(at, (size_t)n * sizeof(*at));
+	return error;
+}
+
 /* Loads the region map; EBADMSG with a message if it is damaged. */
 static int
 load_rmap(struct vibefs_fs *fs, char *msg, size_t msglen)
@@ -995,6 +1100,9 @@ load_rmap(struct vibefs_fs *fs, char *msg, size_t msglen)
 		    i * VIBEFS_RMAP_PER_BLOCK + k < n; k++)
 			rmap[i * VIBEFS_RMAP_PER_BLOCK + k] = sf->sf_u.rmap[k];
 	}
+	error = check_rmap(fs, rmap, n, msg, msglen);
+	if (error != 0)
+		goto out;
 	fs->fs_rmap = rmap;
 	fs->fs_nregions = n;
 	rmap = NULL;
@@ -1156,7 +1264,8 @@ vibefs_fs_open_flags(struct vibefs_dev *const *devs, unsigned ndevs,
 	fs->fs_r0_dev = vibefs_le32_get(&sb->sb_region0_dev);
 	fs->fs_r0_pos = vibefs_le64_get(&sb->sb_region0_pos);
 	if (fs->fs_r0_dev >= fs->fs_ndisks ||
-	    vibefs_le32_get(&sb->sb_nregions) == 0) {
+	    vibefs_le32_get(&sb->sb_nregions) == 0 ||
+	    vibefs_le32_get(&sb->sb_nregions) > VIBEFS_NREGIONS_MAX) {
 		error = EBADMSG;
 		snprintf(msg, msglen, "superblock: bad region 0 or region "
 		    "count");

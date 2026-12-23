@@ -120,7 +120,9 @@ vibefs_journal_open(struct vibefs_fs *fs, struct vibefs_journal **jp)
 	tab = blk;
 	lino = vibefs_le64_get(&tab->sf_u.log[0].l_ino);
 	size = vibefs_le64_get(&tab->sf_u.log[0].l_size);
-	if (lino == 0 || size < 8) {
+	/* The log sizes what is allocated to replay it. */
+	if (lino == 0 || size < 8 ||
+	    size > VIBEFS_LOG_MAX / VIBEFS_META_SIZE) {
 		error = EBADMSG;
 		goto out;
 	}
@@ -131,7 +133,9 @@ vibefs_journal_open(struct vibefs_fs *fs, struct vibefs_journal **jp)
 		error = vibefs_fs_bmap(fs, ino, 0, &base, &contig);
 	if (error != 0)
 		goto out;
-	if (contig < size || vibefs_baddr_region(base) != 0) {
+	if (contig < size || vibefs_baddr_region(base) != 0 ||
+	    vibefs_baddr_block(base) > vibefs_fs_region_size(fs, 0) ||
+	    size > vibefs_fs_region_size(fs, 0) - vibefs_baddr_block(base)) {
 		error = EBADMSG;
 		goto out;
 	}

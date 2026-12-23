@@ -664,7 +664,7 @@ vibefs_mkfs(const struct vibefs_mkfs_params *p,
 			goto out;
 		md[d].md_first_region = (uint32_t)nregions;
 		nregions += md[d].md_nregions;
-		if (nregions >= UINT32_MAX) {
+		if (nregions > VIBEFS_NREGIONS_MAX) {
 			error = EINVAL;
 			snprintf(msg, msglen, "too many regions; use larger "
 			    "regions");

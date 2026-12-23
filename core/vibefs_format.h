@@ -118,6 +118,12 @@ struct vibefs_time16 {
 #define VIBEFS_LABEL_SIZE	(VIBEFS_LABEL_BLOCKS * VIBEFS_META_SIZE)
 #define VIBEFS_LABEL_PRIMARY	16		/* at 64 KiB */
 #define VIBEFS_REGIONS_START	256		/* first region at 1 MiB */
+/*
+ * Most regions a file system can have, retired ones included: 4 PiB with
+ * regions of 1 GiB, 256 PiB with the largest. What is on a disk past it is
+ * not believed (the region map and the allocator are sized by it).
+ */
+#define VIBEFS_NREGIONS_MAX	(1u << 22)
 #define VIBEFS_REGION_ALIGN_BYTES (1ull << 20)	/* or data block, if larger */
 
 /*

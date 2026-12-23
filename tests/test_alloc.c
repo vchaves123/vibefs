@@ -2209,6 +2209,88 @@ test_map_tree(void)
 	vibefs_imap_test_fan = 0;
 }
 
+/*
+ * R32: an entry of the region map that cannot be right, sealed with a good
+ * checksum as who made the image would, is refused at open.
+ */
+static void
+test_hostile_rmap(void)
+{
+	static const struct {
+		unsigned entry;
+		uint32_t dev, size;
+		uint64_t pos;
+		unsigned state, field;
+	} bad[] = {
+		{ 1, 0, UINT32_MAX, 0, 0, 1 },	/* larger than a region */
+		{ 1, 0, 3, 0, 0, 1 },		/* no room for its bitmap */
+		{ 1, 7, 0, 0, 0, 0 },		/* no such disk */
+		{ 1, 0, 0, UINT64_MAX - 100, 0, 2 },	/* wraps */
+		{ 1, 0, 0, 8, 0, 2 },		/* over the label */
+		{ 1, 0, 0, 1u << 20, 0, 2 },	/* past the disk */
+		{ 1, 0, 0, 256, 0, 2 },		/* over region 0 */
+		{ 1, 0, 0, 0, 9, 3 },		/* no such state */
+		{ 0, 0, 0, 512, 0, 2 },		/* region 0 elsewhere */
+		{ 0, 0, 0, 0, VIBEFS_REGION_RETIRED, 3 },
+	};
+	struct vibefs_sysfile_block sf, orig;
+	struct vibefs_rmap_entry *e;
+	struct vibefs_inode in;
+	struct vibefs_fs *fs;
+	vibefs_baddr_t at = 0;
+	uint32_t seed = 0;
+	unsigned i;
+	int chk;
+
+	timg_make(&ti, "alloc-hostile", 1, 600 * TI_MIB, 0);
+	fs = fs_open();
+	CHECK(fs != NULL);
+	if (fs == NULL)
+		return;
+	seed = fs->fs_seed;
+	CHECK(vibefs_fs_read_inode(fs, VIBEFS_SINO_RMAP, &in, &chk) == 0 &&
+	    vibefs_fs_bmap(fs, &in, 0, &at, NULL) == 0 &&
+	    vibefs_fs_read(fs, at, &orig) == 0 && fs->fs_nregions >= 2);
+	vibefs_fs_close(fs);
+	for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+		memcpy(&sf, &orig, sizeof(sf));
+		e = &sf.sf_u.rmap[bad[i].entry];
+		if (bad[i].field == 0)
+			vibefs_le32_set(&e->rm_dev, bad[i].dev);
+		else if (bad[i].field == 1)
+			vibefs_le32_set(&e->rm_size, bad[i].size);
+		else if (bad[i].field == 2)
+			vibefs_le64_set(&e->rm_pos, bad[i].pos);
+		else
+			e->rm_state = (uint8_t)bad[i].state;
+		vibefs_hdr_seal(&sf, seed);
+		fs = fs_open();
+		CHECK(fs != NULL);
+		if (fs == NULL)
+			return;
+		CHECK(vibefs_fs_write(fs, at, &sf) == 0 &&
+		    vibefs_fs_flush(fs) == 0);
+		vibefs_fs_close(fs);
+		fs = fs_open();
+		CHECK(fs == NULL);
+		if (fs != NULL) {
+			fprintf(stderr, "hostile entry %u accepted\n", i);
+			vibefs_fs_close(fs);
+		}
+		/* The good map back, written through the disk. */
+		timg_close(&ti);
+		timg_make(&ti, "alloc-hostile", 1, 600 * TI_MIB, 0);
+		fs = fs_open();
+		CHECK(fs != NULL);
+		if (fs == NULL)
+			return;
+		seed = fs->fs_seed;
+		CHECK(vibefs_fs_read(fs, at, &orig) == 0);
+		vibefs_fs_close(fs);
+	}
+	timg_close(&ti);
+}
+
 /* The pair of the first index node, with 2 direct entries and nodes of 3. */
 static void
 first_node(vibefs_baddr_t pair[2])
@@ -2776,6 +2858,7 @@ main(void)
 	test_map_tree();
 	test_drain_free();
 	test_map_damage();
+	test_hostile_rmap();
 	test_map_undo();
 	test_map_bad();
 	test_crash();

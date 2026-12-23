@@ -375,6 +375,7 @@ region_load(struct vibefs_alloc *a, struct areg *g, uint32_t r)
 	error = vibefs_cache_read(a->a_cache, vibefs_baddr(r, 0),
 	    VIBEFS_MAGIC_REGION, g->r_hb);
 	if (error == 0 && vibefs_le32_get(&rh->rh_size) < g->r_size &&
+	    vibefs_le32_get(&rh->rh_size) >= 1 + a->a_nbm &&
 	    vibefs_le32_get(&rh->rh_region) == r &&
 	    vibefs_le32_get(&rh->rh_bitmap_blocks) == a->a_nbm &&
 	    rh->rh_state == VIBEFS_REGION_ACTIVE) {
