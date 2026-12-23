@@ -691,7 +691,7 @@ Portar para outro sistema operacional significa escrever só a camada de SO e a 
 | Parte | Quem cuida |
 | --- | --- |
 | Cache de metadados e journal | O núcleo, com cache próprio, igual em todos os sistemas |
-| Cache de dados | O sistema operacional: page cache do kernel no FUSE; no NetBSD, na fase 1, E/S direta pelo núcleo e páginas só para `mmap` e `exec` (UBC completo no módulo do kernel, ver "Driver NetBSD") |
+| Cache de dados | O sistema operacional: page cache do kernel no FUSE; no NetBSD, `write` e `mmap` pelo UBC com gravação por trás (ver "Caminho de escrita com cache") |
 | Vnodes | `vcache` do NetBSD, com o número do inode (64 bits) como chave |
 | Travas | Por inode, por região e do journal, dentro do núcleo; desenhadas para virar tokens na fase 3 |
 
@@ -760,7 +760,7 @@ Ordem de escrita:
 
 **mmap**
 
-- NetBSD: vem do UBC/genfs (no `rump_vibefs` da fase 1, só as páginas mapeadas passam pelo UBC; ver "Driver NetBSD"). Em `MAP_SHARED` com escrita, o bloco é alocado na falha de página; buracos e extents "não escritos" já são tratados pelo formato.
+- NetBSD: vem do UBC/genfs (o `rump_vibefs`, pelo p2k, não tem `mmap` próprio). Em `MAP_SHARED` com escrita, o bloco é alocado na falha de página; buracos e extents "não escritos" já são tratados pelo formato.
 - FUSE: pelo page cache do kernel Linux.
 - Cluster: revogar um empréstimo também invalida páginas mapeadas. Funciona, mas dois nós gravando via mmap no mesmo trecho ficam disputando e ficam lentos.
 
@@ -781,9 +781,9 @@ DIO sem a trava exclusiva de escrita do inode: várias threads gravam em trechos
 - Ativação: opção de montagem `-o cio`, para o sistema de arquivos inteiro, ou flag `CIO` no inode, ligada com `vibefsctl` em arquivos ou diretórios; arquivos novos herdam a flag do diretório.
 - Formato: só um bit nas flags internas do inode.
 
-### Caminho de escrita com cache (desenho; ainda não implementado)
+### Caminho de escrita com cache
 
-Hoje o `write` grava o dado no disco antes de voltar (ver "Camada de inodes" e "Driver NetBSD"). Este é o desenho para o dado passar pelo cache de páginas e descer depois. Decisão (22/12/2026): aceita-se que, numa queda, o dado recente sem `fsync` se perca, como no FFS e no ext4. Vale primeiro para o módulo do NetBSD (e o rump). No FUSE nada muda: o `writeback_cache` segue desligado e o `vibefs_ic_write` continua como está.
+No NetBSD (módulo e rump) o dado passa pelo cache de páginas e desce depois. Decisão (22/12/2026): aceita-se que, numa queda, o dado recente sem `fsync` se perca, como no FFS e no ext4. No FUSE nada muda: o `writeback_cache` segue desligado e o `vibefs_ic_write` continua como está.
 
 **O que continua garantido**
 
@@ -807,7 +807,7 @@ O inode passa a ter dois tamanhos: o de memória, que `stat` e `read` usam, e o 
 
 - **R1. Commit não espera dado.** Um extent só vira "escrito" depois que a E/S terminou, e o flush dos discos antes do log (já existente) leva esse dado à mídia antes de o mapa ser confirmado.
 - **R2. Blocos só são liberados sem E/S em voo.** Truncar, apagar, furar buraco e o desfazer de um "mapear" primeiro descartam as páginas do trecho e esperam a E/S já enviada, com o "concluir"; só então tiram os blocos do mapa. A liberação adiada até o commit não basta: uma escrita atrasada poderia cair num bloco já reutilizado, e um "concluir" atrasado marcaria como escrito um extent novo.
-- **R3. Cópia de região é uma barreira para o dado.** Remover disco, diminuir e congelar seguem esta ordem: (1) fechar o envio de gravações de dado (o `syncer` pula a montagem, o `pagedaemon` recebe `ENOMEM` sem esperar, o `write` fica parado); (2) esperar toda a E/S e os "concluir"; (3) só então congelar as operações de metadados (`vibefs_mount_freeze`) e sincronizar; (4) copiar e trocar o mapa; (5) reabrir. Páginas ainda sujas são gravadas depois, já pelo mapa novo, porque o endereço é consultado no envio. O núcleo não conhece as páginas: a montagem ganha dois ganchos do sistema operacional, "parar o dado" e "retomar".
+- **R3. Cópia de região é uma barreira para o dado.** Remover disco, diminuir e congelar seguem esta ordem: (1) fechar o envio de gravações de dado (o `syncer` pula a montagem, o `pagedaemon` recebe `ENOMEM` sem esperar, o `write` que espera fica parado); (2) esperar toda a E/S e os "concluir"; (3) só então congelar as operações de metadados (`vibefs_mount_freeze`) e sincronizar; (4) copiar e trocar o mapa; (5) reabrir. Páginas ainda sujas são gravadas depois, já pelo mapa novo, porque o endereço é consultado no envio. O núcleo não conhece as páginas: a montagem tem três ganchos do sistema operacional, "gravar o que está sujo", "parar o dado" e "retomar". O congelamento grava o sujo antes de parar.
 - **R4. A unidade de conversão é o bloco de dados.** Com bloco de dados maior que a página, a primeira gravação de um bloco "não escrito" grava o bloco inteiro (o que não está no cache vai como zeros). Duas gravações no mesmo bloco não convertido são serializadas **até a conversão**, para os zeros de uma não apagarem o dado da outra.
 - **R5. Os zeros depois do fim do arquivo** continuam sendo mantidos: a página parcial é gravada completada com zeros.
 
@@ -827,43 +827,51 @@ Na primeira versão o `sync` é o do sistema de arquivos inteiro, como hoje. Um 
 
 **Erros**
 
-Uma gravação de dado que falha, ou um "concluir" que falha por qualquer motivo que não se resolva repetindo (`ENOMEM` é repetido), dispara a falha de disco (R30) e o sistema passa a só leitura. O erro fica **guardado na montagem**, marcado antes de as páginas serem liberadas, e não depende de ainda haver páginas pendentes: a partir dele `fsync`, `fdatasync`, `sync`, `O_SYNC`, `close` e a desmontagem devolvem `EIO`. A conferência vem antes, e independe, do teste de "só leitura" (no NetBSD, uma página cuja gravação falhou fica limpa, e o `fsync` seguinte não acharia nada a fazer). Nenhum erro de gravação em segundo plano pode virar um `fsync` com sucesso. Isto vale para o **dado**, que se perde. Os metadados ficam no cache e são tentados de novo, como hoje: se o disco voltar, o `sync` seguinte os grava. Hoje o `fsync`, no NetBSD e no FUSE, devolve o resultado dessa tentativa. O `sync` da montagem no NetBSD ainda devolve 0 depois de uma falha, de propósito: um erro ali faria o `umount` comum falhar.
+Uma gravação de dado que falha por erro de disco, ou um "concluir" que falha por qualquer motivo que não se resolva repetindo (`ENOMEM` é repetido), dispara a falha de disco (R30) e o sistema passa a só leitura. O erro fica **guardado na montagem**, marcado antes de as páginas serem liberadas, e não depende de ainda haver páginas pendentes: a partir dele `fsync`, `fdatasync`, `sync`, `O_SYNC`, `close` devolvem `EIO`. A desmontagem funciona, porque recusá-la não traria o dado de volta. Se o dado se perde por disco cheio (só possível em casos de borda, já que o "mapear" reserva antes), o erro guardado é `ENOSPC` e o sistema continua gravável. A conferência vem antes, e independe, do teste de "só leitura" (no NetBSD, uma página cuja gravação falhou fica limpa, e o `fsync` seguinte não acharia nada a fazer). Nenhum erro de gravação em segundo plano pode virar um `fsync` com sucesso. Isto vale para o **dado**, que se perde. Os metadados ficam no cache e são tentados de novo, como hoje: se o disco voltar, o `sync` seguinte os grava. Hoje o `fsync`, no NetBSD e no FUSE, devolve o resultado dessa tentativa. O `sync` da montagem no NetBSD ainda devolve 0 depois de uma falha, de propósito: um erro ali faria o `umount` comum falhar.
 
 **Memória**
 
-- **O `pagedaemon` não grava.** Gravar exige consultar o mapa, o que toma travas do núcleo e pode ler metadados. A `gop_write` chamada por ele continua devolvendo `ENOMEM` e acorda uma thread de gravação do módulo, que tem buffers e zeros reservados de antemão.
-- **Limite de sujo.** Ao atravessar cada fronteira de 1 MiB numa escrita sequencial, a gravação do trecho anterior é disparada, como no FFS. Há um teto de páginas sujas e não concluídas por montagem, contado no `write` e na falha de escrita do `mmap`, folgado o bastante para a thread de gravação sempre ter memória; acima dele, quem suja espera (fora do portão).
+- **O `pagedaemon` não grava.** Gravar exige consultar o mapa, o que toma travas do núcleo e pode ler metadados. A `gop_write` chamada por ele devolve `ENOMEM` e as páginas continuam sujas.
+- **Limite de sujo.** Ao atravessar cada fronteira de 1 MiB numa escrita sequencial, a gravação do trecho anterior é disparada, como no FFS. O módulo conta as páginas sujadas pelo `write` e pela falha de escrita do `mmap`; ao passar de 1/16 da memória (no máximo 256 MiB), quem está sujando grava tudo da montagem antes de continuar. Durante uma gravação de tudo, o disparo de 1 MiB é suspenso, para ela ter fim.
 
-**mmap, DIO, CIO e o que falta**
+**Disco cheio e a reserva**
 
-- **mmap:** a falha de escrita faz o "mapear"; hoje a alocação acontece na hora de gravar, e um `ENOSPC` ali se perde.
+- A reserva é do pior caso e volta quase toda quando o dado desce. Por isso, antes de devolver `ENOSPC` (em `write`, `create`, `mkdir`, `mknod`, `symlink`, `link`, mudança de tamanho e `fallocate`), o módulo grava o que está pendente em todos os arquivos e tenta mais uma vez.
+- Só o que passa a ficar pendente é reservado: gravar por trás um bloco já reservado não pede reserva nova.
+
+**Como está o módulo do NetBSD**
+
+- `write`: "mapear" (tamanho e blocos), cópia por um buffer do kernel para as páginas (`ubc_uiomove`), disparo por MiB. `O_SYNC`, `O_DSYNC` e `-o sync` gravam o trecho e fazem o `sync`. O que não cabe no "mapear" no fim do disco vai pelo caminho direto antigo.
+- `gop_write`: consulta o mapa e envia sem esperar; uma thread do módulo faz o "concluir" e libera as páginas.
+- `mmap`: página lida entra somente leitura; o primeiro armazenamento falha, faz o "mapear" ali e libera a escrita. Sem espaço, o processo recebe um sinal e nada se perde.
+- Truncar e furar buraco gravam e descartam as páginas do trecho antes de tirar os blocos.
+- Congelar: a parada tem duas fases. Primeiro não começa mais nenhuma "seção de modificação" (truncar, furar, falha de escrita, gravação que espera) e a gravação preguiçosa é recusada; depois que as seções em andamento acabam, nada mais é enviado e se espera o que está em voo.
+- O `mtime` posto à mão depois de um `write` (`cp -p`, `tar`) não é desfeito pela gravação por trás.
+- rump: o `write` e a gravação por trás são os mesmos; `mmap` não passa pelo p2k. O rump não limpa a marca de "página em gravação" nem resuja a página recusada, e o módulo faz isso.
+
+**Limitações conhecidas**
+
+- Um `msync` síncrono iniciado durante um congelamento segura as páginas dele ocupadas até o descongelamento; ler essas páginas espera.
+- Armazenar por `mmap` numa página já liberada para escrita, depois de um `utimes`, não atualiza o `mtime`.
+
+**DIO e CIO (ainda não implementados)**
+
 - **DIO:** os três passos em sequência, dentro da chamada, com as mesmas regras de ordem e de erro. Antes, as páginas do trecho são gravadas e descartadas.
 - **CIO:** DIO com a trava de E/S compartilhada. "Mapear" e "concluir" travam o inode por pouco tempo; vale R4.
-- **Furar buraco:** R2; as pontas parciais são zeradas e o resto sai do mapa.
-- **Congelar (freeze):** R3, mais segurar `write` e falhas de escrita no portão.
-- **Arquivos inline** continuam como hoje: o dado está no inode e vai pelo journal. A passagem de inline para extents grava o bloco antes de mudar o inode.
-- **Leitura antecipada** não faz parte deste desenho.
 
-**Como está o núcleo (passo 1, feito)**
+**Como está o núcleo**
 
 - As operações são `vibefs_vfs_map`, `vibefs_ic_bmap`, `vibefs_vfs_conclude` e `vibefs_vfs_unmap` (`vibefs_inode.h`, `vibefs_vfs.h`).
 - "Concluir" vale por pedido de E/S, não por "mapear": cada inode guarda os trechos pendentes, que são os blocos não escritos ou que passam do tamanho em disco. Concluir um trecho que não está pendente não faz nada. Quando o conjunto esvazia, os dois tamanhos voltam a ser um.
 - A reserva de metadados é um contador da montagem, com folga sobre o pior caso; o `statfs` a conta como espaço reservado. Ela é prometida antes de qualquer mudança. O dado não toma o que está prometido; os metadados podem, por cima da reserva de remoção.
 - `unmap` desfaz um "mapear" que não vai ser gravado, e recebe o tamanho que o arquivo tinha antes.
 - Truncar e furar buraco descartam os trechos pendentes que levam. Um bloco cortado ao meio precisa ter sido concluído antes (`EBUSY`). O `write` antigo sobre um bloco pendente também dá `EBUSY`.
-- Com dado pendente, remover disco e remontar só para leitura respondem `EBUSY`. Os ganchos de R3 ainda não existem: a sobrescrita de bloco já escrito não fica pendente, e só eles a cobrem (passo 3).
+- Sem os ganchos do sistema operacional, remover disco e remontar só para leitura com dado pendente respondem `EBUSY`; com eles, o dado é gravado e parado antes.
 
 **Pontos em aberto**
 
 - Depois de uma queda, podem sobrar extents "não escritos" além do tamanho em disco: não vazam dado, mas ocupam espaço até o arquivo ser truncado ou apagado. Registrar o inode na lista de órfãos como "truncar" resolveria.
 - O custo de dividir e juntar extents no "concluir" não foi medido.
-
-**Ordem de implementação**
-
-1. Núcleo: "mapear" com reserva, "concluir", os dois tamanhos e o erro guardado, com testes e com o simulador de queda cortando antes de "concluir" (incluindo acréscimo pequeno, `fsync` e queda).
-2. Dispositivo: pedido de escrita assíncrono em `vibefs_dev`.
-3. Módulo: `VOP_WRITE` pelo UBC, `gop_write` nova e thread de gravação, `fsync`, truncar e os ganchos da barreira R3.
-4. Testes: `fsx` com mmap, truncar durante a gravação, disco cheio, bloco de dados grande, remover disco sob escrita, falha de disco com páginas sujas.
 
 ### Camada de operações (`core/vibefs_vfs.[ch]`)
 
@@ -993,7 +1001,7 @@ A camada de SO do NetBSD (`vibefs_os_nb.c`), as `vfsops` (`vibefs_vfsops.c`) e a
 - **Grupos.** No NetBSD vale a semântica BSD (o grupo do arquivo novo é o do diretório) por padrão; `-o sysvgroups` pede a do System V.
 - **Tempos.** `atime` estrito por padrão; `MNT_NOATIME` desliga e `MNT_RELATIME` liga o `relatime` do núcleo.
 - **Vnodes.** `vcache` com o número do inode como chave; `vfs_loadvnode` chama `vibefs_vfs_vget`. `v_tag` é `VT_NON`. Cada vnode guarda (`struct vibefs_node`) a referência do inode e dois arquivos abertos do núcleo, de leitura e de escrita, abertos na primeira vez com a credencial do superusuário (as verificações de permissão são do núcleo, em `VOP_ACCESS` e nas operações de nome; o `VOP_OPEN` só aplica a regra do só-acréscimo) e fechados no `reclaim`: quando uma mudança de flags obriga a abrir de novo o arquivo de escrita (só-acréscimo), o antigo vai para uma lista do nó (`vn_old`) e só é fechado no `reclaim`, porque o escritor de páginas usa o arquivo sem a trava do vnode. Trava `vn_iolock`, folha por nó, protege os dois ponteiros e a lista e fica acima das travas do núcleo na ordem (travas do VFS → `nm_namelock` → `vn_iolock` → soma → região → pendências → cache); é segurada durante o `vibefs_vfs_open`. A trava `nm_namelock` (leitura e escrita, uma por montagem) protege os nomes: `lookup`, `create`, `mkdir`, `mknod`, `symlink`, `link`, `remove` e `rmdir` a seguram compartilhada durante a chamada ao núcleo e a atualização do cache de nomes; `rename` a segura exclusiva, olha de novo os dois nomes (se são o mesmo arquivo, se é diretório) e só então decide e executa, e faz o `cache_purge` antes de soltá-la, de modo que um `lookup` concorrente nunca põe no cache um nome que o `rename` acabou de mover, e a regra BSD de dois nomes do mesmo arquivo age sobre o que os nomes são de fato. Nada que espere por trava de vnode é chamado com ela. Não se usa `kauth` para autorizar operações em vnodes, só para o `MOUNT_DEVICE`: o resultado de permissões é o do núcleo, igual ao FUSE (exceção: `link` pergunta ao `kauth` pelo `fs.hardlink.otheruser` do sistema).
-- **Caminho de dados (desvio do plano UBC).** Leitura e escrita comuns vão direto ao núcleo (`vibefs_vfs_read`/`write`, em pedaços de 64 KiB, por um buffer), sem passar pelas páginas do UBC; as páginas só existem para `mmap` e `exec`. A `getpages` própria lê pelo núcleo e marca a página com estado desconhecido, a `putpages` é a do `genfs` e a `gop_write` é própria (limitada a `v_size`). Para manter o mapeado coerente: leitura direta antes grava as páginas sujas do trecho; escrita direta grava e descarta as páginas (`PGO_FREE`), grava no núcleo e descarta de novo, sem gravar, as do trecho (uma falha de página entre os dois passos releu o dado antigo e não pode regravá-lo por cima), e, ao crescer o arquivo, chama `uvm_vnp_setsize`; truncar grava todas as páginas, diminui `v_size` antes de cortar no núcleo (a `gop_write` nunca grava além de `v_size` nem do tamanho do núcleo, então não ressuscita o que o corte tirou; se o corte falha, `v_size` volta) e descarta, sem gravar, as páginas do novo fim em diante. Os deslocamentos são com sinal: um trecho que passaria de 2^63-1 é cortado no máximo (`EFBIG` se começa nele), e um intervalo cuja soma ou arredondamento estouraria vai "até o fim do arquivo" para o `VOP_PUTPAGES`. Uma leitura ou escrita direta que corre ao mesmo tempo que acessos pelo mapa ao mesmo trecho não tem ordem definida entre eles; a coerência plena seria a de um UBC completo. UBC com `VOP_BMAP` por extent e o tratamento de vários discos no `genfs` (o risco registrado abaixo) continuam fora da fase 1, também no módulo do kernel: o desvio custa uma cópia a mais por E/S e a coerência acima. Um truncamento ao tamanho que o arquivo já tem muda `mtime` e `ctime` (como o `O_TRUNC` de um arquivo vazio manda).
+- **Caminho de dados.** `read`, `write` e `mmap` passam pelas páginas do UBC; a `getpages` própria lê pelo núcleo, a `putpages` é a do `genfs` e a `gop_write` é própria e grava por trás (ver "Caminho de escrita com cache"). Os deslocamentos são com sinal: um trecho que passaria de 2^63-1 é cortado no máximo (`EFBIG` se começa nele), e um intervalo cuja soma ou arredondamento estouraria vai "até o fim do arquivo" para o `VOP_PUTPAGES`. Um truncamento ao tamanho que o arquivo já tem muda `mtime` e `ctime` (como o `O_TRUNC` de um arquivo vazio manda). O tratamento de vários discos no `genfs` continua fora: o envio é por `vibefs_dev`, não por `VOP_STRATEGY`.
 - **Nomes e outras diferenças do NetBSD.** `rename` de dois nomes do mesmo arquivo remove o nome antigo (regra BSD; o núcleo, como o POSIX, não faria nada); `symlink` com alvo vazio dá `ENAMETOOLONG`; o link simbólico nasce com `0777` menos a `umask`, como no FFS (o FUSE e o resto do núcleo usam `0777`, como no Linux); `readdir` devolve cookies; `RLIMIT_FSIZE` é do VFS genérico. Escrita curta depois de gravar alguns bytes devolve sucesso com o que foi gravado.
 - **`posix_fallocate` e furar buraco.** `VOP_FALLOCATE` chama `vibefs_vfs_fallocate` (extents não escritos, sem gravar zeros) e atualiza `v_size` se o arquivo cresceu. `VOP_FDISCARD` (`fdiscard`) grava e descarta as páginas do trecho, fura o buraco no núcleo e descarta de novo as páginas, sem gravá-las. `-o discard` liga o TRIM.
 - **`sync`.** O `vfs_sync` percorre os vnodes gravando as páginas (`FSYNC_LAZY`) e chama `vibefs_vfs_sync`, menos com `MNT_LAZY`; o `VOP_FSYNC` faz o mesmo para um vnode, exceto `FSYNC_LAZY` e `FSYNC_RECLAIM`.
@@ -1269,7 +1277,7 @@ Na fase 1, uma queda sem journal pode deixar o sistema de arquivos inconsistente
 - Canal de controle do `vibefsctl` no NetBSD (ioctl no ponto de montagem) e varredura automática fora do Linux.
 - Bateria do NetBSD contra o módulo do kernel: o framework é do rump; no kernel vale o `test_kmod_vibefs.sh`.
 - `pjdfstest`, `generic/` do `xfstests` e `fsstress` ainda não foram rodados (não estão instalados nas máquinas de desenvolvimento).
-- UBC completo (`bmap`, extents) no NetBSD: leitura e escrita vão direto pelo núcleo; as páginas só servem a `mmap` e `exec`. Sem cache de páginas para `read(2)`, uma leitura repetida de um arquivo de dados vai ao disco de novo (os metadados ficam no cache do núcleo). O benchmark do Enlightenment 16 (`docs/benchmark-e16.md`) mede o custo.
+- Cache de páginas no NetBSD: `read`, `write` e `mmap` pelo UBC, com gravação por trás (fase 2; a fase 1 gravava direto). O benchmark do Enlightenment 16 (`docs/benchmark-e16.md`) foi medido antes da gravação por trás.
 
 **Limites conhecidos.**
 

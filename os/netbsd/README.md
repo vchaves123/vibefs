@@ -122,9 +122,9 @@ zero.
   wedge ao mesmo tempo não é impedido. Monte só o `vnd0d`.
 - A bateria ATF `tests/fs/vfs` é do rump; no kernel vale o
   `test_rump_vibefs.sh` com `VIBEFS_NATIVE`.
-- Leitura e escrita são diretas pelo núcleo; as páginas só existem para mmap e
-  exec, também no módulo do kernel. UBC completo (bmap, extents) fica fora da
-  fase 1.
+- Leitura, escrita e mmap passam pelo cache de páginas, com gravação por trás:
+  sem fsync, o dado recente pode se perder numa queda, como no FFS. Ver
+  "Caminho de escrita com cache" na especificação.
 - `mount -u` de leitura e escrita para só leitura (e o contrário) funciona
   (`mount_vibefs -o update,ro`, `-o update,rw`; `IMNT_CAN_RWTORO`). Para só
   leitura, arquivo aberto para escrita ou apagado e aberto dá `EBUSY` (como o

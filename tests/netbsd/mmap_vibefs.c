@@ -34,14 +34,19 @@
  *
  * usage: mmap_vibefs write DIR	(leaves DIR/mm.bin and DIR/mm.end)
  *	  mmap_vibefs check DIR	(the same data, after a remount)
+ *	  mmap_vibefs full DIR	(a store into a hole with no room is a signal,
+ *				not data lost; the file system goes on)
  */
 
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 
 #include <err.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -148,6 +153,63 @@ race(void *arg)
 	return NULL;
 }
 
+#define HOLE	(64 * 1024 * 1024)
+
+static int
+full(const char *dir)
+{
+	static char buf[1 << 20];
+	uint8_t *map;
+	pid_t pid;
+	int fd, fill, status;
+	ssize_t r;
+	size_t i;
+
+	fd = open(path(dir, "mm.hole"), O_RDWR | O_CREAT | O_TRUNC, 0644);
+	if (fd < 0 || ftruncate(fd, HOLE) != 0)
+		err(1, "mm.hole");
+	fill = open(path(dir, "mm.fill"), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	if (fill < 0)
+		err(1, "mm.fill");
+	memset(buf, 'f', sizeof(buf));
+	for (i = sizeof(buf); i >= PG; i /= 2)
+		while ((r = write(fill, buf, i)) > 0)
+			continue;
+	if (errno != ENOSPC)
+		err(1, "filling");
+	close(fill);
+	sync();
+	pid = fork();
+	if (pid < 0)
+		err(1, "fork");
+	if (pid == 0) {
+		map = mapit(fd, HOLE);
+		for (i = 0; i < HOLE; i += PG)
+			map[i] = 1;
+		_exit(0);
+	}
+	if (waitpid(pid, &status, 0) != pid)
+		err(1, "waitpid");
+	if (!WIFSIGNALED(status) || (WTERMSIG(status) != SIGSEGV &&
+	    WTERMSIG(status) != SIGBUS))
+		errx(1, "storing with no room: status %#x", status);
+	/* Nothing was lost: the file system goes on. */
+	if (fsync(fd) != 0)
+		err(1, "fsync after the signal");
+	if (unlink(path(dir, "mm.fill")) != 0)
+		err(1, "unlink");
+	sync();
+	map = mapit(fd, HOLE);
+	map[HOLE - PG] = 5;
+	if (msync(map, HOLE, MS_SYNC) != 0 || fsync(fd) != 0)
+		err(1, "sync with room again");
+	if (pread(fd, buf, PG, HOLE - PG) != PG || buf[0] != 5)
+		errx(1, "the store with room is not there");
+	if (unlink(path(dir, "mm.hole")) != 0)
+		err(1, "unlink");
+	return 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -161,6 +223,8 @@ main(int argc, char **argv)
 	if (argc != 3)
 		errx(2, "usage: mmap_vibefs write|check dir");
 	dir = argv[2];
+	if (strcmp(argv[1], "full") == 0)
+		return full(dir);
 	if (strcmp(argv[1], "check") == 0) {
 		fd = open(path(dir, "mm.end"), O_RDONLY);
 		if (fd < 0 || read(fd, &end, sizeof(end)) != sizeof(end))

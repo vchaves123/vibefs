@@ -689,6 +689,7 @@ for b in 4k 64k; do
 	dev=$(vnd_attach "$T.mmimg") || fail "vnd"
 	ok "$MV" "$dev" "$MNT"
 	ok "$T.mm" write "$MNT"
+	ok "$T.mm" full "$MNT"
 	ok umount "$MNT"
 	ok "$MV" "$dev" "$MNT"
 	ok "$T.mm" check "$MNT"

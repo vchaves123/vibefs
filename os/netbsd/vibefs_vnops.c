@@ -403,6 +403,12 @@ vibefs_pages_done(struct vm_page **pgs, int n, int error, bool memwrite)
 			pg->flags |= PG_RELEASED;
 			continue;
 		}
+		/*
+		 * A page that was only read may be over a hole: the first
+		 * store through a mapping faults, and gets its blocks then.
+		 */
+		if ((pg->flags & PG_FAKE) != 0 && !memwrite)
+			pg->flags |= PG_RDONLY;
 		pg->flags &= ~PG_FAKE;
 		/* Only a write fault starts to track dirtiness. */
 		if (memwrite && uvm_pagegetdirty(pg) == UVM_PAGE_STATUS_CLEAN)
@@ -1729,6 +1735,78 @@ vibefs_write(void *v)
  * end are made here); the pages are written back by genfs_putpages and
  * this layer's gop_write, which never writes past the end of the file.
  */
+#ifndef VIBEFS_RUMP
+/*
+ * The first store through a mapping into pages that may have no blocks: the
+ * core gives them the blocks and reserves what recording the data takes,
+ * here, so that a full disk is an error of the store (a signal) and not
+ * data lost later. A modify section; the pages are read and busy before the
+ * map, and become writable only if all of them were mapped.
+ */
+static int
+vibefs_getpages_store(struct vnode *vp, struct vm_page **pgs, int *npagesp,
+    off_t origoffset)
+{
+	struct vibefs_nbmount *nm = VFSTOVIBEFS(vp->v_mount);
+	struct uvm_object *uobj = &vp->v_uobj;
+	struct vibefs_nbcred nc;
+	int i, error, npages, inlined, tries = 0;
+	size_t len, done, mapped;
+
+	vibefs_write_throttle(nm, (size_t)*npagesp << PAGE_SHIFT);
+	vibefs_nb_cred(kauth_cred_get(), &nc);
+again:
+	vibefs_wb_mod_enter(nm->nm_wb);
+	genfs_node_rdlock(vp);
+	/* Under the node lock the file is not cut. */
+	npages = *npagesp;
+	if (origoffset >= (off_t)round_page(vp->v_size)) {
+		genfs_node_unlock(vp);
+		vibefs_wb_mod_exit(nm->nm_wb);
+		return EINVAL;
+	}
+	if (npages > (int)((round_page(vp->v_size) - origoffset) >>
+	    PAGE_SHIFT))
+		npages = (int)((round_page(vp->v_size) - origoffset) >>
+		    PAGE_SHIFT);
+	rw_enter(uobj->vmobjlock, RW_WRITER);
+	uvn_findpages(uobj, origoffset, &npages, pgs, NULL, UFP_ALL);
+	rw_exit(uobj->vmobjlock);
+	error = vibefs_pages_fillruns(vp, pgs, npages, origoffset);
+	rw_enter(uobj->vmobjlock, RW_WRITER);
+	vibefs_pages_done(pgs, npages, error, false);
+	rw_exit(uobj->vmobjlock);
+	len = (size_t)npages << PAGE_SHIFT;
+	if ((off_t)len > vp->v_size - origoffset)
+		len = (size_t)(vp->v_size - origoffset);
+	for (done = 0; error == 0 && done < len; done += mapped) {
+		error = vibefs_vfs_map(NVFS(vp), &nc.nc_cred, VTOVN(vp)->vn_ic,
+		    (uint64_t)origoffset + done, len - done, &mapped,
+		    &inlined);
+		if (error == 0 && mapped == 0)
+			error = EIO;
+		if (error != 0 || inlined)
+			break;
+	}
+	rw_enter(uobj->vmobjlock, RW_WRITER);
+	if (error == 0) {
+		for (i = 0; i < npages; i++) {
+			pgs[i]->flags &= ~PG_RDONLY;
+			uvm_pagemarkdirty(pgs[i], UVM_PAGE_STATUS_DIRTY);
+		}
+		*npagesp = npages;
+	} else
+		uvm_page_unbusy(pgs, npages);
+	rw_exit(uobj->vmobjlock);
+	genfs_node_unlock(vp);
+	vibefs_wb_mod_exit(nm->nm_wb);
+	/* Room that pending data holds: with no page busy. */
+	if (vibefs_room(vp->v_mount, error, &tries))
+		goto again;
+	return error;
+}
+#endif
+
 static int
 vibefs_getpages(void *v)
 {
@@ -1794,6 +1872,15 @@ vibefs_getpages(void *v)
 		rw_exit(uobj->vmobjlock);
 		return 0;
 	}
+#ifndef VIBEFS_RUMP	/* no mappings through p2k, and its ubc says less */
+	if (memwrite && (ap->a_flags &
+	    (PGO_NOBLOCKALLOC | PGO_PASTEOF | PGO_OVERWRITE)) == 0) {
+		rw_exit(uobj->vmobjlock);
+		error = vibefs_getpages_store(vp, pgs, ap->a_count,
+		    origoffset);
+		return error;
+	}
+#endif
 	npages = orignpages;
 	/*
 	 * Never more pages than the file has (a window of the cache asks for a
@@ -1819,6 +1906,9 @@ vibefs_getpages(void *v)
 		error = vibefs_pages_fillruns(vp, pgs, npages, origoffset);
 	rw_enter(uobj->vmobjlock, RW_WRITER);
 	vibefs_pages_done(pgs, npages, error, memwrite);
+	if (memwrite && error == 0)
+		for (i = 0; i < npages; i++)
+			pgs[i]->flags &= ~PG_RDONLY;
 	if (overwrite)
 		for (i = 0; i < npages; i++)
 			uvm_pagemarkdirty(pgs[i], UVM_PAGE_STATUS_DIRTY);
