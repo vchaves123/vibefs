@@ -678,7 +678,7 @@ O que o código faz hoje, e onde se afasta do desenho acima (o desenho geral seg
 - **Log menor que o sujo.** Se há mais blocos sujos que o log comporta, o commit é partido em vários (um aviso no log do sistema); só nesse caso uma operação pode ficar dividida entre duas transações. Com o tamanho padrão (32 MiB, 8.000 blocos) não acontece.
 - **Montagem só leitura** não faz replay (não grava): se há transação confirmada e fora do lugar, recusa com `EBUSY` e a mensagem diz para montar uma vez para escrita ou rodar `vibefsdebug journal -r`. `vibefsdebug check` aponta a transação pendente.
 - **Sem journal.** Um sistema feito sem journal (`newfs_vibefs -j 0`, ou da fase 1) funciona como antes: o bit `LOG` não está ligado e nada disto vale.
-- **`newfs_vibefs -j tamanho`** (padrão 0,1%, de 32 MiB a 1 GiB; `0`, sem journal). O log é um inode de sistema (slot 9 do primeiro grupo da região 0) com uma só extensão em região 0, logo depois da área de batimento; a entrada 0 da tabela de logs aponta para ele.
+- **`newfs_vibefs -j tamanho`** (padrão 0,1%, de 32 MiB a 1 GiB e no máximo metade da região 0, ou seja, 512 MiB com regiões de 1 GiB; `0`, sem journal; um tamanho pedido que não cabe na região 0 é recusado). O log é um inode de sistema (slot 9 do primeiro grupo da região 0) com uma só extensão em região 0, logo depois da área de batimento; a entrada 0 da tabela de logs aponta para ele.
 
 ## Integração com sistemas operacionais
 

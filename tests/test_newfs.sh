@@ -136,6 +136,15 @@ has 'root owner:  1:2'
 has 'on 2 disk'
 has 'data block:  64.0 KiB'
 
+# Large file systems keep a journal: half of region 0, not none.
+yes $NEWFS -n big -c 1100g "$T.h"
+has 'journal: *512.0 MiB'
+rm -f "$T.h"
+# A journal asked for that does not fit region 0 is refused, and said.
+no $NEWFS -n x -r 256m -j 256m -c 1g "$T.h"
+has 'journal does not fit'
+absent "$T.h"
+
 # A failed -c removes the images it created.
 no $NEWFS -n x -r 256m -c 3m "$T.e" "$T.f"
 absent "$T.e"

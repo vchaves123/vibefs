@@ -93,7 +93,8 @@ struct vibefs_mkfs_result {
 
 /*
  * The default journal for a file system of total_blocks (4 KiB blocks):
- * 0.1%, from 32 MiB to 1 GiB.
+ * 0.1%, from 32 MiB to 1 GiB. vibefs_mkfs also keeps it within half of
+ * region 0, where the journal lives.
  */
 uint64_t vibefs_mkfs_journal_default(uint64_t total_blocks);
 

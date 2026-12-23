@@ -661,6 +661,19 @@ vibefs_mkfs(const struct vibefs_mkfs_params *p,
 			total += md[d].md_nfull * full + md[d].md_last_blocks;
 		jblocks = vibefs_mkfs_journal_default(total);
 		total = 0;
+		/*
+		 * The journal is one extent of region 0: on a large file
+		 * system it takes at most half of it, not all or nothing.
+		 */
+		if (jblocks > region_size(&md[0], 0, full) / 2) {
+			uint64_t half = region_size(&md[0], 0, full) / 2;
+			uint64_t least = VIBEFS_LOG_MIN / VIBEFS_META_SIZE;
+
+			if (half > least)
+				jblocks = half;
+			else if (jblocks > least)
+				jblocks = least;
+		}
 	}
 	dpb = 1ull << (p->mp_data_shift - VIBEFS_META_SHIFT);
 
@@ -678,8 +691,13 @@ vibefs_mkfs(const struct vibefs_mkfs_params *p,
 	if (DIV_UP((uint64_t)l.jend, dpb) * dpb + dpb >
 	    region_size(&md[0], 0, full)) {
 		error = ENOSPC;
-		snprintf(msg, msglen, "%s: first region too small for the "
-		    "system files", devs[0]->dv_name);
+		if (jblocks != 0)
+			snprintf(msg, msglen, "%s: the journal does not fit "
+			    "the first region; use a smaller journal or a "
+			    "larger region", devs[0]->dv_name);
+		else
+			snprintf(msg, msglen, "%s: first region too small "
+			    "for the system files", devs[0]->dv_name);
 		goto out;
 	}
 
