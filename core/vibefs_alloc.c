@@ -132,6 +132,10 @@ struct vibefs_alloc {
 	int		a_reserve_on;
 	uint64_t	a_reserve;
 	uint64_t	a_resv;		/* promised to pending data; a_pend_lock */
+	/* How full each disk was when last looked at; a_pend_lock. */
+	uint32_t	*a_bal;		/* free permille, a_bal_nd of them */
+	uint32_t	a_bal_nd, a_bal_left;
+	uint64_t	a_bal_room;	/* blocks to take before a new look */
 };
 
 /* Region r, NULL if there is no such region. */
@@ -1251,18 +1255,175 @@ synced(void *arg, uint64_t seq)
  */
 
 /*
- * The active region with the most free blocks, at least min.  A region
- * whose counters could not be read yet is the last resort: using it
- * reads them.
+ * Balance between disks, by the share of each that is free (not by bytes:
+ * a small disk is not passed over for being small). A new directory goes
+ * to the freest; the data of a new file stays with its directory until
+ * that disk is BAL_GAP fuller than the freest.
+ */
+#define BAL_GAP		100	/* permille */
+#define BAL_TTL		64	/* answers from one look at the disks */
+
+struct dsum {
+	uint64_t	free, size;
+	int		ok;	/* has a region that serves the request */
+};
+
+/*
+ * The sums of every disk, over the active regions whose counters are
+ * known, for vibefs_os_free; NULL: one disk, or no memory. ok: some region
+ * not in tried has min blocks free (or a free inode, with inodes).
+ */
+static struct dsum *
+disk_sums(struct vibefs_alloc *a, uint32_t min, int inodes,
+    const uint8_t *tried, uint32_t nreg, uint32_t *ndp)
+{
+	struct dsum *s;
+	struct areg *g;
+	uint32_t r, d, nd;
+
+	(void)vibefs_fs_region_dev(a->a_fs, 0, &nd);
+	if (nd < 2)
+		return NULL;
+	s = vibefs_os_alloc(nd * sizeof(*s));
+	if (s == NULL)
+		return NULL;
+	memset(s, 0, nd * sizeof(*s));
+	for (r = 0; r < nreg; r++) {
+		d = vibefs_fs_region_dev(a->a_fs, r, NULL);
+		if (d >= nd)
+			continue;
+		g = areg_at(a, r);
+		vibefs_mutex_lock(&g->r_lock);
+		if (g->r_active && !g->r_bad && g->r_valid) {
+			s[d].free += g->r_free;
+			s[d].size += g->r_size;
+			if ((tried == NULL || !((tried[r / 8] >> (r % 8)) & 1)) &&
+			    (g->r_free >= min || (inodes && g->r_ifree > 0)))
+				s[d].ok = 1;
+		}
+		vibefs_mutex_unlock(&g->r_lock);
+	}
+	*ndp = nd;
+	return s;
+}
+
+static uint32_t
+free_share(const struct dsum *s)
+{
+	return s->size == 0 ? 0 : (uint32_t)(s->free * 1000 / s->size);
+}
+
+/*
+ * The disk to allocate on; NONE: any. home (NONE: none) is kept while it
+ * can serve and no disk that can is BAL_GAP emptier.
+ */
+static uint32_t
+freest_disk(struct vibefs_alloc *a, uint32_t min, int inodes,
+    const uint8_t *tried, uint32_t nreg, uint32_t home)
+{
+	uint32_t d, nd = 0, best = NONE;
+	struct dsum *s;
+
+	s = disk_sums(a, min, inodes, tried, nreg, &nd);
+	if (s == NULL)
+		return NONE;
+	for (d = 0; d < nd; d++)
+		if (s[d].ok && (best == NONE ||
+		    free_share(&s[d]) > free_share(&s[best])))
+			best = d;
+	if (best != NONE && home < nd && s[home].ok &&
+	    free_share(&s[best]) < free_share(&s[home]) + BAL_GAP)
+		best = home;
+	vibefs_os_free(s, nd * sizeof(*s));
+	return best;
+}
+
+/* n blocks were taken, or the disks changed (n: UINT64_MAX). */
+static void
+bal_took(struct vibefs_alloc *a, uint64_t n)
+{
+	vibefs_mutex_lock(&a->a_pend_lock);
+	if (n >= a->a_bal_room)
+		a->a_bal_left = 0;
+	else
+		a->a_bal_room -= n;
+	vibefs_mutex_unlock(&a->a_pend_lock);
+}
+
+int
+vibefs_alloc_crowded(struct vibefs_alloc *a, uint32_t region)
+{
+	uint32_t d, i, nd, most = 0, mine, *share, *old;
+	uint32_t oldnd;
+	struct dsum *s;
+	uint64_t room = UINT64_MAX;
+	int crowded;
+
+	d = vibefs_fs_region_dev(a->a_fs, region, &nd);
+	if (nd < 2 || d >= nd)
+		return 0;
+	/* Looking at every region for every new file costs too much. */
+	vibefs_mutex_lock(&a->a_pend_lock);
+	if (a->a_bal_left > 0 && a->a_bal_nd == nd) {
+		a->a_bal_left--;
+		for (i = 0; i < nd; i++)
+			if (a->a_bal[i] > most)
+				most = a->a_bal[i];
+		crowded = most - a->a_bal[d] >= BAL_GAP;
+		vibefs_mutex_unlock(&a->a_pend_lock);
+		return crowded;
+	}
+	vibefs_mutex_unlock(&a->a_pend_lock);
+	s = disk_sums(a, 1, 0, NULL, areg_count(a), &nd);
+	if (s == NULL)
+		return 0;
+	share = vibefs_os_alloc(nd * sizeof(*share));
+	if (share == NULL || d >= nd) {
+		vibefs_os_free(s, nd * sizeof(*s));
+		if (share != NULL)
+			vibefs_os_free(share, nd * sizeof(*share));
+		return 0;
+	}
+	for (i = 0; i < nd; i++) {
+		share[i] = free_share(&s[i]);
+		/* 1% of the smallest disk. */
+		if (s[i].size != 0 && s[i].size / 100 < room)
+			room = s[i].size / 100;
+		if (share[i] > most)
+			most = share[i];
+	}
+	mine = share[d];
+	vibefs_os_free(s, nd * sizeof(*s));
+	vibefs_mutex_lock(&a->a_pend_lock);
+	old = a->a_bal;
+	oldnd = a->a_bal_nd;
+	a->a_bal = share;
+	a->a_bal_nd = nd;
+	a->a_bal_left = BAL_TTL;
+	a->a_bal_room = room;
+	vibefs_mutex_unlock(&a->a_pend_lock);
+	if (old != NULL)
+		vibefs_os_free(old, oldnd * sizeof(*old));
+	return most - mine >= BAL_GAP;
+}
+
+/*
+ * The active region with the most free blocks, at least min, on the disk
+ * freest_disk chooses (near: a region of the disk to keep to, NONE: none);
+ * elsewhere if that disk has none any more. A region whose counters could
+ * not be read yet is the last resort: using it reads them.
  */
 static uint32_t
 best_region(struct vibefs_alloc *a, uint32_t min, int inodes,
-    const uint8_t *tried, uint32_t nreg)
+    const uint8_t *tried, uint32_t nreg, uint32_t near)
 {
 	struct areg *g;
-	uint32_t r, best = NONE, most = 0, f, unknown = NONE;
+	uint32_t r, best = NONE, most = 0, f, unknown = NONE, d;
+	uint32_t any = NONE, anymost = 0;
 	int ok;
 
+	d = freest_disk(a, min, inodes, tried, nreg, near == NONE ? NONE :
+	    vibefs_fs_region_dev(a->a_fs, near, NULL));
 	for (r = 0; r < nreg; r++) {
 		if (tried != NULL && (tried[r / 8] >> (r % 8)) & 1)
 			continue;
@@ -1275,11 +1436,21 @@ best_region(struct vibefs_alloc *a, uint32_t min, int inodes,
 		    unknown == NONE)
 			unknown = r;
 		vibefs_mutex_unlock(&g->r_lock);
+		if (ok && d != NONE &&
+		    vibefs_fs_region_dev(a->a_fs, r, NULL) != d) {
+			if (any == NONE || f > anymost) {
+				any = r;
+				anymost = f;
+			}
+			ok = 0;
+		}
 		if (ok && (best == NONE || f > most)) {
 			best = r;
 			most = f;
 		}
 	}
+	if (best == NONE)
+		best = any;
 	return best != NONE ? best : unknown;
 }
 
@@ -1490,7 +1661,8 @@ vibefs_alloc_blocks(struct vibefs_alloc *a, vibefs_baddr_t goal,
 		}
 		r = goal != 0 && vibefs_baddr_region(goal) < nreg &&
 		    in_region(a, vibefs_baddr_region(goal)) ?
-		    vibefs_baddr_region(goal) : best_region(a, min, 0, NULL, nreg);
+		    vibefs_baddr_region(goal) : best_region(a, min, 0, NULL, nreg,
+		    goal != 0 ? vibefs_baddr_region(goal) : NONE);
 		while (r != NONE) {
 			g = areg_at(a, r);
 			vibefs_mutex_lock(&g->r_lock);
@@ -1513,7 +1685,8 @@ vibefs_alloc_blocks(struct vibefs_alloc *a, vibefs_baddr_t goal,
 				memset(tried, 0, tsize);
 			}
 			tried[r / 8] |= (uint8_t)(1u << (r % 8));
-			r = best_region(a, min, 0, tried, nreg);
+			r = best_region(a, min, 0, tried, nreg,
+			    goal != 0 ? vibefs_baddr_region(goal) : NONE);
 		}
 		if (r == NONE)
 			error = ENOSPC;
@@ -1525,6 +1698,7 @@ vibefs_alloc_blocks(struct vibefs_alloc *a, vibefs_baddr_t goal,
 	if (error == 0) {
 		*addr = vibefs_baddr(r, start);
 		*got = n;
+		bal_took(a, n);
 	}
 	return error;
 }
@@ -1802,7 +1976,7 @@ vibefs_alloc_inode(struct vibefs_alloc *a, vibefs_ino_t near,
 	int error = ENOSPC, hard = 0;
 
 	r = near != 0 && nr < nreg && in_region(a, nr) ? nr :
-	    best_region(a, GROUP_NEED, 1, NULL, nreg);
+	    best_region(a, GROUP_NEED, 1, NULL, nreg, near != 0 ? nr : NONE);
 	while (r != NONE) {
 		error = inode_in(a, r, r == nr && near != 0 ?
 		    vibefs_ino_block(near) : 0, ino);
@@ -1820,7 +1994,8 @@ vibefs_alloc_inode(struct vibefs_alloc *a, vibefs_ino_t near,
 			memset(tried, 0, tsize);
 		}
 		tried[r / 8] |= (uint8_t)(1u << (r % 8));
-		r = best_region(a, GROUP_NEED, 1, tried, nreg);
+		r = best_region(a, GROUP_NEED, 1, tried, nreg,
+		    near != 0 ? nr : NONE);
 	}
 	if (tried != NULL)
 		vibefs_os_free(tried, tsize);
@@ -2311,6 +2486,8 @@ vibefs_alloc_destroy(struct vibefs_alloc *a)
 	vibefs_mutex_destroy(&a->a_gen_lock);
 	vibefs_mutex_destroy(&a->a_sum_lock);
 	vibefs_mutex_destroy(&a->a_topo_lock);
+	if (a->a_bal != NULL)
+		vibefs_os_free(a->a_bal, a->a_bal_nd * sizeof(*a->a_bal));
 	vibefs_os_free(a, sizeof(*a));
 }
 
@@ -2428,6 +2605,7 @@ out:
 	vibefs_mutex_unlock(&a->a_sum_lock);
 	if (tab != NULL)
 		vibefs_os_free(tab, n * sizeof(*tab));
+	bal_took(a, UINT64_MAX);
 	return error;
 }
 
@@ -2477,6 +2655,7 @@ vibefs_alloc_region_extend(struct vibefs_alloc *a, uint32_t r,
 		reserve_set(a);
 out:
 	vibefs_mutex_unlock(&a->a_sum_lock);
+	bal_took(a, UINT64_MAX);
 	return error;
 }
 
@@ -2508,6 +2687,7 @@ vibefs_alloc_region_state(struct vibefs_alloc *a, uint32_t r, int state)
 	vibefs_mutex_unlock(&g->r_lock);
 	reserve_set(a);
 	vibefs_mutex_unlock(&a->a_sum_lock);
+	bal_took(a, UINT64_MAX);
 	return 0;
 }
 

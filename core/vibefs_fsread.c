@@ -162,6 +162,22 @@ vibefs_fs_region_info(const struct vibefs_fs *fs, uint32_t region,
 	return error;
 }
 
+uint32_t
+vibefs_fs_region_dev(const struct vibefs_fs *fs, uint32_t region,
+    uint32_t *ndisks)
+{
+	struct vibefs_fs *w = (struct vibefs_fs *)(uintptr_t)fs;
+	uint32_t d = UINT32_MAX;
+
+	vibefs_rwlock_rdlock(&w->fs_topo);
+	if (fs->fs_rmap != NULL && region < fs->fs_nregions)
+		d = vibefs_le32_get(&fs->fs_rmap[region].rm_dev);
+	if (ndisks != NULL)
+		*ndisks = fs->fs_ndisks;
+	vibefs_rwlock_unlock(&w->fs_topo);
+	return d;
+}
+
 int
 vibefs_fs_disk_present(const struct vibefs_fs *fs, uint32_t d)
 {

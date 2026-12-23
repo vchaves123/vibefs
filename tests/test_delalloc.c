@@ -925,6 +925,93 @@ test_concurrent(void)
 	free(q);
 }
 
+/* The disk of the first data block of a file, and of its inode. */
+static uint32_t
+data_disk(struct vibefs_ic *ic)
+{
+	vibefs_baddr_t addr = 0;
+	uint32_t n = 0, flags = 0;
+
+	CHECK(vibefs_ic_bmap(ic, 0, &addr, &n, &flags) == 0 && n > 0);
+	return vibefs_fs_region_dev(vibefs_vfs_mount_of(V)->mnt_fs,
+	    vibefs_baddr_region(addr), NULL);
+}
+
+static uint32_t
+inode_disk(struct vibefs_ic *ic)
+{
+	struct vibefs_iattr a;
+
+	vibefs_ic_getattr(ic, &a);
+	return vibefs_fs_region_dev(vibefs_vfs_mount_of(V)->mnt_fs,
+	    vibefs_ino_region(a.ia_ino), NULL);
+}
+
+static struct vibefs_ic *
+mkfile_of(const char *name, size_t len)
+{
+	struct vibefs_vfile *f = NULL;
+	uint8_t *p = malloc(len);
+	struct vibefs_ic *ic;
+	size_t done = 0;
+
+	ic = mkfile(name);
+	fill(p, len, 0, 3);
+	CHECK(vibefs_vfs_open(V, &ROOT, ic, VIBEFS_OPEN_WRITE, &f) == 0);
+	CHECK(vibefs_vfs_write(V, &ROOT, f, 0, p, len, 0, &done) == 0 &&
+	    done == len);
+	CHECK(vibefs_vfs_close(V, f) == 0);
+	free(p);
+	return ic;
+}
+
+/*
+ * Two disks: a new file stays with its directory while the disks are about
+ * as full; once one is much fuller, new directories and the data of new
+ * files go to the other.
+ */
+static void
+test_balance(void)
+{
+	struct vibefs_ic *ic, *dir = NULL;
+	uint32_t home;
+
+	timg_make(&ti, "balance", 2, 300 * MIB, 0);
+	vmount(0);
+	home = inode_disk(root);
+	ic = mkfile_of("first", 4 * BS);
+	CHECK(inode_disk(ic) == home && data_disk(ic) == home);
+	CHECK(vibefs_vfs_put(V, ic) == 0);
+	ic = mkfile_of("big", 90 * MIB);
+	CHECK(data_disk(ic) == home);
+	CHECK(vibefs_vfs_put(V, ic) == 0);
+	vunmount();
+	vmount(0);
+	CHECK(vibefs_vfs_mkdir(V, &ROOT, root, "d", 1, 0755, &dir) == 0);
+	CHECK(inode_disk(dir) != home);
+	ic = mkfile_of("second", 4 * BS);
+	CHECK(inode_disk(ic) == home && data_disk(ic) != home);
+	CHECK(vibefs_vfs_put(V, ic) == 0);
+	/* What a file already has stays together, past a hole too. */
+	ic = look("first");
+	CHECK(data_disk(ic) == home);
+	{
+		vibefs_baddr_t addr = 0;
+		uint32_t n = 0, flags = 0;
+		size_t done = 0;
+		uint8_t p[BS];
+
+		fill(p, BS, 0, 5);
+		CHECK(vibefs_ic_write(ic, 1000 * BS, p, BS, &done) == 0);
+		CHECK(vibefs_ic_bmap(ic, 1000, &addr, &n, &flags) == 0);
+		CHECK(vibefs_fs_region_dev(vibefs_vfs_mount_of(V)->mnt_fs,
+		    vibefs_baddr_region(addr), NULL) == home);
+	}
+	CHECK(vibefs_vfs_put(V, ic) == 0);
+	CHECK(vibefs_vfs_put(V, dir) == 0);
+	end();
+}
+
 int
 main(void)
 {
@@ -942,5 +1029,6 @@ main(void)
 	test_error();
 	test_forced();
 	test_concurrent();
+	test_balance();
 	return TEST_DONE("test_delalloc");
 }

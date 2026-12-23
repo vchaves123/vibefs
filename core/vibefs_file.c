@@ -915,7 +915,11 @@ fo_rblocks(struct fop *fo, vibefs_baddr_t addr, uint64_t fb, uint32_t n,
  * Allocation.
  */
 
-/* Near the end of the block before ufb, else near the inode. */
+/*
+ * Near the end of the block before ufb, else near what the file has. A
+ * file with no block yet: near the inode, unless its disk is much fuller
+ * than another (0: the allocator picks).
+ */
 static vibefs_baddr_t
 fo_goal(struct fop *fo, uint64_t ufb)
 {
@@ -923,6 +927,12 @@ fo_goal(struct fop *fo, uint64_t ufb)
 
 	if (ufb > 0 && em_find(fo, ufb - 1, &p) == 0)
 		return p.addr + p.len;
+	if (fo->fo_ic->ic_di.i_format != VIBEFS_IFMT_INLINE &&
+	    (em_find(fo, 0, &p) == 0 || em_next(fo, 0, &p) == 0))
+		return p.addr + p.len;
+	if (vibefs_alloc_crowded(fo->fo_ix->ix_alloc,
+	    vibefs_ino_region(fo->fo_ic->ic_num)))
+		return 0;
 	return vibefs_baddr(vibefs_ino_region(fo->fo_ic->ic_num),
 	    vibefs_ino_block(fo->fo_ic->ic_num));
 }
@@ -974,10 +984,8 @@ fo_inline_to_extents(struct fop *fo)
 		return EBADMSG;
 	if (size > 0) {
 		memcpy(data, ic->ic_di.i_u.raw, size);
-		error = vibefs_alloc_blocks(ix->ix_alloc,
-		    vibefs_baddr(vibefs_ino_region(ic->ic_num),
-		    vibefs_ino_block(ic->ic_num)), ix->ix_dpb, ix->ix_dpb,
-		    VIBEFS_ALLOC_DATA, &addr, &got);
+		error = vibefs_alloc_blocks(ix->ix_alloc, fo_goal(fo, 0),
+		    ix->ix_dpb, ix->ix_dpb, VIBEFS_ALLOC_DATA, &addr, &got);
 		if (error != 0)
 			return error;
 		if (got != ix->ix_dpb) {

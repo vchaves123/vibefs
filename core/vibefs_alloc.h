@@ -149,6 +149,11 @@ void	vibefs_alloc_free(struct vibefs_alloc *a, vibefs_baddr_t addr,
  */
 int	vibefs_alloc_inode(struct vibefs_alloc *a, vibefs_ino_t near,
 	    struct vibefs_inode *ino);
+/*
+ * Is the disk of the region 10 points fuller (by share) than the freest
+ * one? Then a new file there takes its data elsewhere. Never with one disk.
+ */
+int	vibefs_alloc_crowded(struct vibefs_alloc *a, uint32_t region);
 /* Writes the free form of the inode; an empty group returns its space. */
 int	vibefs_alloc_free_inode(struct vibefs_alloc *a, vibefs_ino_t ino);
 /*

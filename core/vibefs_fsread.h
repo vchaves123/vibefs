@@ -209,6 +209,13 @@ uint32_t vibefs_fs_nregions(const struct vibefs_fs *fs);
 int	vibefs_fs_region_info(const struct vibefs_fs *fs, uint32_t region,
 	    uint8_t *state, uint32_t *size);
 
+/*
+ * The disk a region lives on (UINT32_MAX: no such region); *ndisks, if
+ * not NULL: how many the file system has.
+ */
+uint32_t vibefs_fs_region_dev(const struct vibefs_fs *fs, uint32_t region,
+	    uint32_t *ndisks);
+
 /* Is disk d there (a member, with its device)? */
 int	vibefs_fs_disk_present(const struct vibefs_fs *fs, uint32_t d);
 
