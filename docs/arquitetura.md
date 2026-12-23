@@ -583,13 +583,47 @@ Os passos 2 e 3 acima não existem. Sem eles, a vaga tem de ser uma região **in
 
 - **O que move.** Extents de dados e blocos de árvore B+ (de extents e de diretório): copia, grava o ponteiro novo numa transação do journal e só então libera o antigo.
 - **Com o arquivo em uso.** Uma escrita durante a cópia não pode se perder: o arquivo, ou o trecho, fica travado para escrita enquanto é copiado, em pedaços pequenos para a espera ser curta. Vale também para páginas sujas no cache, mmap, O_DIRECT e CIO.
-- **O que não move.** Inodes: o número diz a região e o slot. Uma região com grupos de inodes continua indo inteira para uma vaga; a relocação esvazia outra região, sem inodes, para criar essa vaga (passo 5).
+- **Inodes.** Com o arquivo de inodes (abaixo), os blocos de inodes também se movem.
 - **Depois de uma queda**, a operação continua, sem blocos perdidos nem em dois donos.
 - **Quem usa.** Remover ou diminuir disco com os dados espalhados; abrir um trecho contíguo para o journal de um nó novo (fase 3); desfragmentar.
 
 #### Journals da fase 3 (desenho preliminar)
 
 Um journal por nó (a tabela de logs já tem uma entrada por servidor), cada um numa região própria, de preferência em discos diferentes, para não disputarem a mesma fila. Sem um trecho contíguo livre em `node add`: primeiro uma região vazia, depois um journal menor (até 32 MiB), por último a relocação.
+
+### Arquivo de inodes (formato 2, em implementação)
+
+Decidido em 23/12/2026: o número do inode deixa de ser um endereço. Ele passa a ser a **posição num arquivo de inodes**, e os blocos desse arquivo podem mudar de região sem mudar número nenhum. O formato 1 não é mantido (projeto experimental, sem usuários).
+
+**Número e chunk.** Inode `i`: chunk `i/64`, bloco `(i%64)/8` dentro do chunk, slot `i%8`. Um chunk são 64 inodes em 8 blocos contíguos (32 KiB), dentro de uma região, em qualquer região. O índice 0 é "nenhum" e o 1 fica reservado (raiz no FUSE).
+
+**Mapa: tabela plana e duplicada, não árvore.** Um nó de árvore perdido esconderia milhares de inodes, e a árvore copy-on-write não tem cópia.
+
+- *Bloco de mapa*: cabeçalho comum, número `k`, dono (fase 3) e 126 entradas de 32 bytes {endereço do chunk (0 = nenhum), máscara de livres, época, flags}: 8 064 inodes por bloco. Cada bloco existe **duas vezes**, em discos diferentes quando há dois ou mais; na leitura vale a versão maior, e a outra é refeita.
+- *Índice do mapa*: arquivo de sistema com um par de endereços por bloco de mapa, na região 0, com os extents no inode e no conjunto crítico (R31). O `newfs` pré-aloca blocos, e o índice cresce pelo mesmo caminho do `grow`.
+- Cada inode grava a **época** do chunk, para uma cópia velha, com número e CRC válidos, ser recusada.
+
+**Chunk 0** fica na região 0, com o endereço no superbloco, e guarda os inodes de sistema e a raiz. O conjunto crítico passa a ser os blocos de inodes de sistema, o mapa de regiões, a tabela de dispositivos e o índice do mapa. O journal é achado pelo inode no chunk 0, sem consultar o mapa.
+
+**Tradução.** Na montagem, o mapa vai para a memória (cerca de 5 MB para 10 milhões de inodes); traduzir um número não faz E/S nem falha. Se as duas cópias de um bloco de mapa estiverem ruins, os inodes dele dão EIO e a montagem para escrita é recusada. A tradução fica em `core/vibefs_imap.[ch]`; ninguém guarda endereço de inode fora dela e do cache.
+
+**Alocação.** Saem a árvore de grupos, a raiz dela no cabeçalho da região e o contador de inodes livres (vira a soma das máscaras). A localidade se mantém: arquivo novo vai para a região do chunk do pai. Um chunk todo livre tem os slots gravados como livres e os blocos devolvidos com liberação adiada (R09).
+
+**Conferência.** O `check` ganha um passo antes dos diretórios: índice, as duas cópias, chunks sem sobreposição, número, época e máscara de cada slot. Mapa ou bloco de inodes ilegível é problema estrutural: não se libera espaço nem se refaz contagem de links. O `fsck` copia a cópia boa sobre a ruim, refaz máscaras e, só com confirmação, reconstrói um bloco de mapa varrendo os blocos de inodes (excluído o log do journal, que guarda imagens antigas).
+
+**Relocação.** Um passo por vez, cada um numa transação: marcar a região como "esvaziando" **no mapa de regiões, em disco** (para valer depois de uma queda); `sync`; segurar o gravador do cache (`vibefs_cache_hold`), sem chamar `sync` enquanto segura; copiar, atualizar as duas cópias do mapa, adiar a liberação; soltar; `sync`. Exige journal de pelo menos 256 blocos. O espaço é calculado antes de começar. Não há mapa de bloco para dono: esvaziar uma região varre todos os inodes (inclusive órfãos abertos) e os nós das árvores de subvolumes e órfãos.
+
+**Fase 3.** A posse é por bloco de mapa (campo dono): cada nó aloca só nos seus blocos e cria chunks nas suas regiões, sem estrutura global disputada.
+
+**Etapas**, cada uma com os testes passando:
+
+1. Isolar a tradução de número para endereço, sem mudar o formato.
+2. Módulo do mapa (`vibefs_imap`), com testes próprios, ainda sem uso.
+3. Troca do formato: `newfs`, montagem, alocador, cache, R31, `check`, `fsck`, ferramentas e testes.
+4. Robustez: queda injetada em cada gravação, corrupção dirigida, reconstrução no `fsck`.
+5. Relocação de extents e nós de árvore.
+6. Relocação de chunks e blocos de mapa; remover disco com tudo espalhado.
+7. Preparação da fase 3.
 
 ### Autossuficiência e importação (R25)
 
