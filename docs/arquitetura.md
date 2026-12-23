@@ -577,6 +577,20 @@ Cada passo é uma sequência de transações pequenas, com o progresso gravado n
 - **Consequência e limite:** a vaga tem de ser uma região **vazia**. O cenário do pedido (100 GiB + 100 GiB, tira o primeiro) funciona quando o disco que fica tem regiões vazias em número igual ao das regiões não vazias do que sai; um sistema de arquivos cujos dados estão espalhados em todas as regiões de todos os discos não pode perder um disco sem mover arquivos, e isso não existe (seria preciso reescrever extents e árvores B+ e aposentar blocos de inode, que têm número fixo). `-N` mostra o plano e, na recusa, não escreve nada.
 - Quedas: cada gravação deixa um sistema de arquivos que monta e confere, exceto a janela entre gravar o mapa de regiões e regravar os rótulos quando a **região 0** muda de lugar (as duas cópias do mapa e os rótulos precisam concordar sobre onde está a região 0); uma queda ali pode deixar a montagem recusada até que `vibefsdebug` e uma nova rodada do comando consertem. A região doadora já aposentada não volta (o número dela morreu; o espaço físico fica sem uso). Repetir o comando termina o que faltou.
 
+#### Relocação de arquivos (a fazer, antes da fase 3)
+
+Os passos 2 e 3 acima não existem. Sem eles, a vaga tem de ser uma região **inteiramente vazia**: com espaço livre suficiente, mas espalhado por todas as regiões, a remoção é recusada. A relocação move o conteúdo de um arquivo para outras regiões com o sistema montado.
+
+- **O que move.** Extents de dados e blocos de árvore B+ (de extents e de diretório): copia, grava o ponteiro novo numa transação do journal e só então libera o antigo.
+- **Com o arquivo em uso.** Uma escrita durante a cópia não pode se perder: o arquivo, ou o trecho, fica travado para escrita enquanto é copiado, em pedaços pequenos para a espera ser curta. Vale também para páginas sujas no cache, mmap, O_DIRECT e CIO.
+- **O que não move.** Inodes: o número diz a região e o slot. Uma região com grupos de inodes continua indo inteira para uma vaga; a relocação esvazia outra região, sem inodes, para criar essa vaga (passo 5).
+- **Depois de uma queda**, a operação continua, sem blocos perdidos nem em dois donos.
+- **Quem usa.** Remover ou diminuir disco com os dados espalhados; abrir um trecho contíguo para o journal de um nó novo (fase 3); desfragmentar.
+
+#### Journals da fase 3 (desenho preliminar)
+
+Um journal por nó (a tabela de logs já tem uma entrada por servidor), cada um numa região própria, de preferência em discos diferentes, para não disputarem a mesma fila. Sem um trecho contíguo livre em `node add`: primeiro uma região vazia, depois um journal menor (até 32 MiB), por último a relocação.
+
 ### Autossuficiência e importação (R25)
 
 - Cada disco se apresenta sozinho: `fs_uuid`, nome, `dev_uuid`, índice e a lista de todos os membros.
@@ -1268,6 +1282,7 @@ O fuzzing com AFL++ ou libFuzzer fica para depois, fora do `make test`, que prec
 | --- | --- | --- |
 | 1 | Formato completo; núcleo; `newfs_vibefs` e `vibefsdebug` contra imagens; driver FUSE no Linux; depois módulo NetBSD, primeiro como `rump_vibefs` e depois no kernel. Nó único, sem journal, aumentar montado, vibefsctl recreate, só leitura na desconexão de disco, cópia dupla dos metadados críticos da região 0 | Bateria `tests/fs/vfs` passando via rump; imagens sobrevivem a testes de carga com desmontagem limpa |
 | 2 | Journal; garantia do R09 depois de quedas; subvolumes; diminuir e remover disco; TRIM; congelamento (freeze/thaw) para snapshots externos | Testes de queda simulada (processo morto, escrita cortada) sempre recuperam um sistema de arquivos consistente |
+| 2b | Relocação de arquivos (ver "Relocação de arquivos"), antes da fase 3 | Remover um disco com os dados espalhados por todas as regiões funciona com carga, e uma queda no meio se recupera |
 | 3a | Cluster com mestre de metadados, empréstimos de extents, quórum, batimento e cercamento | Dois e três nós sob carga, com queda do mestre recuperada sem perda |
 | 3b | Cluster simétrico com tokens distribuídos | Só se o mestre virar gargalo |
 
