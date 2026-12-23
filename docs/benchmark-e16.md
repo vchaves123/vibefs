@@ -165,3 +165,48 @@ iguais, menos o modo dos links simbólicos.
   `rwxrwxrwx`, nos 1 445 links dos pacotes: o núcleo gravava `0777` fixo e o
   módulo do NetBSD ignorava o modo recebido. Agora o módulo passa o modo
   (`vibefs_vfs_symlink_mode`); o FUSE continua com `0777`, o normal no Linux.
+
+## Terceira rodada: só o Vibe FS, com gravação por trás (23/12/2026)
+
+Mesmos discos, mesmo pkgsrc e `MAKE_JOBS=8`, só o Vibe FS com journal em
+`ld2`; o FFS é o da segunda rodada. **A máquina passou a ter 16 GB de RAM**
+(32 GB nas rodadas anteriores), então a comparação não é exata. O código
+inclui o furo com TRIM, o congelamento, a gravação por trás, o CIO e o
+equilíbrio entre discos.
+
+| Fase | FFS com journal | Vibe FS antes | Vibe FS agora | Agora / FFS |
+|---|---|---|---|---|
+| Extrair o pkgsrc | 190 s | 360 s | 326 s | 1,72 |
+| Bootstrap | 285 s | 412 s | 327 s | 1,15 |
+| Build do e16 (tempo real) | 20 940 s (5 h 49) | 27 659 s (7 h 41) | 23 777 s (6 h 36) | **1,14** |
+| Build: `user` | 50 204 s | 51 598 s | 51 199 s | 1,02 |
+| Build: `sys` | 9 293 s | 14 892 s | 14 430 s | 1,55 |
+| `umount` | 2,7 s | 10,4 s | 10,8 s | |
+
+O `sys` quase não mudou; o ganho no build é de menos espera. A causa não foi
+isolada.
+
+### Integridade
+
+129 pacotes, `vibefsdebug check` com 0 problemas, `fsck_vibefs -n` `clean`.
+A instalação do `gcc14` fez 3 compilações, o normal. Tipo, modo, dono,
+caminho e destino de link das 25 763 entradas dos pacotes são iguais aos do
+FFS, inclusive o modo dos links simbólicos.
+
+70 pacotes são idênticos aos do FFS e 5 289 arquivos diferem: os mesmos tipos
+da segunda rodada (`.pyc`, `.a`, manuais e `info`, binários com a hora do
+build) e mais:
+
+- `libjpeg-turbo`, `nasm` e `speex`: os binários têm a data da compilação
+  (`20261223` contra `20261219`).
+- A documentação HTML do `nasm` saiu sem o número da versão. É uma corrida do
+  `Makefile` do próprio `nasm` em build paralelo: o alvo `html` chama outro
+  `make`, e os dois geram `version.src` ao mesmo tempo. O log mostra a geração
+  dupla também no FFS; nesta rodada o HTML foi montado enquanto o arquivo era
+  reescrito.
+
+### O que as rodadas acharam
+
+A rodada anterior a esta (não usada na tabela) achou um defeito: a gravação
+por trás mudava `mtime` e `ctime` na hora de gravar, e o `make` recompilava
+545 arquivos na instalação do `gcc14`. Corrigido antes desta rodada.
