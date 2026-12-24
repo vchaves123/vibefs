@@ -1402,6 +1402,28 @@ Em andamento. A ordem combinada: journal, `fsck_vibefs`, diminuir e remover disc
 - Vários subvolumes montados ao mesmo tempo na mesma máquina; junções de subvolumes.
 - Snapshots nativos por redirect-on-write com lista de mortos (ver "Snapshots").
 
+### Setores defeituosos: arquivo fantasma (ideia registrada, não implementada)
+
+Registrada em 24/12/2026. Ainda não tem fase definida.
+
+**Hoje** não há mapa de setores defeituosos, e nenhum bloco ou região é marcado para não ser mais usado. Um erro de leitura chega a quem leu e nada é anotado. Um erro de gravação deixa a montagem só leitura (ver "Disco que sai (R30)"). Na remoção de disco, um setor ilegível faz a remoção parar, mesmo que esteja em espaço livre quando a região é copiada inteira.
+
+**Ideia.** Um arquivo do sistema, sem nome, ocupa os blocos identificados como ruins. Para saber onde eles estão, basta ler o mapa de blocos dele.
+
+- Usa o inode 1, hoje reservado e sem uso, e o mapa de blocos comum (extents ou árvore): nenhuma estrutura nova no disco.
+- Os blocos ficam ocupados no mapa de bits, então o alocador não os usa. Nenhuma mudança no alocador.
+- O conteúdo não é lido nem gravado. O arquivo não aparece em diretório algum; um comando do `vibefsctl` lista os blocos.
+- Um erro ao ler ou gravar um arquivo já diz qual é o arquivo: o bloco sai dele e passa para o fantasma, sem precisar de mapa de bloco para arquivo.
+
+**Pontos a resolver antes de implementar:**
+
+- A unidade é o bloco de dados inteiro, não o setor.
+- Estruturas em posições fixas (rótulos, cabeçalhos e mapas de bits de região, journal) não podem ser cobertas pelo arquivo.
+- O endereço de bloco é lógico (região, bloco). Quando uma região muda de disco, os blocos ruins do lugar antigo têm de ser liberados. Uma região vazia com bloco ruim não pode receber outra região sem tratar esse bloco, ou os dados cairiam sobre o defeito.
+- O que fazer com o conteúdo do bloco ruim: copiar o que for legível e informar o arquivo danificado.
+- Na remoção de disco, não ler os blocos livres nem os do fantasma.
+- O `vibefsck` e o `vibefsdebug check` têm de aceitar o inode 1 nesse papel.
+
 ### Riscos e pontos a conferir
 
 - **Vários discos no genfs:** confirmar no código do NetBSD 11 se o `VOP_BMAP` por trecho basta (plano A) ou se precisa de estratégia própria (plano B).
