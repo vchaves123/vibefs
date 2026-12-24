@@ -1811,7 +1811,11 @@ vibefs_dir_root(struct vibefs_ictx *ix, uint32_t subvol, struct vibefs_ic **icp)
 		return EBADMSG;
 	if (error != 0)
 		return error;
-	if (!ic_isdir(ic)) {
+	/* A root is its own parent: else its names could make a cycle. */
+	vibefs_mutex_lock(&ic->ic_lock);
+	found = vibefs_le64_get(&ic->ic_di.i_parent);
+	vibefs_mutex_unlock(&ic->ic_lock);
+	if (!ic_isdir(ic) || found != root) {
 		(void)vibefs_ic_put(ic);
 		return EBADMSG;
 	}

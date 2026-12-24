@@ -3415,7 +3415,7 @@ jrnl_mount(struct vibefs_dev *const *devs, unsigned ndevs, int has,
 	    VIBEFS_INCOMPAT_LOG) != 0;
 	if (vibefs_le32_get(&fs->fs_sb.sb_state) != VIBEFS_SB_CLEAN) {
 		snprintf(msg, msglen, "mounted or not unmounted cleanly: "
-		    "mount it and unmount it first");
+		    "unmount it, or run vibefsck");
 		error = EBUSY;
 	} else if (has >= 0 && log != has) {
 		snprintf(msg, msglen, has ? "there is no journal" :
@@ -3600,15 +3600,22 @@ vibefs_journal_add(struct vibefs_dev *const *devs, unsigned ndevs,
 		vibefs_journal_mkfs_sb(jsb, n, &m->mnt_fs->fs_meta);
 		error = vibefs_fs_write(m->mnt_fs, addr, jsb);
 	}
+	if (error != 0) {
+		/* Nothing refers to the blocks yet. */
+		vibefs_alloc_free(m->mnt_alloc, addr, (uint32_t)n,
+		    VIBEFS_ALLOC_META);
+		snprintf(msg, msglen, "writing the journal (errno %d)",
+		    error);
+		goto out;
+	}
 	e = &ino->i_u.ext.ie_ext[0];
 	vibefs_le64_set(&ino->i_size, n * VIBEFS_META_SIZE);
 	vibefs_le64_set(&ino->i_blocks, n);
 	vibefs_le16_set(&ino->i_u.ext.ie_count, 1);
 	vibefs_le64_set(&e->e_addr, addr);
 	vibefs_le32_set(&e->e_len, (uint32_t)n);
-	if (error == 0)
-		error = vibefs_cache_write_inode(m->mnt_cache,
-		    VIBEFS_SINO_JOURNAL, ino);
+	error = vibefs_cache_write_inode(m->mnt_cache, VIBEFS_SINO_JOURNAL,
+	    ino);
 	if (error == 0)
 		error = jrnl_table(m, VIBEFS_SINO_JOURNAL, n);
 	if (error == 0)

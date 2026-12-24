@@ -827,8 +827,17 @@ test_parent_fix(void)
 	CHECK(vibefs_dir_lookup(x, "s", 1, &s) == 0);
 	(void)vibefs_ic_put(s);
 	(void)vibefs_ic_put(x);
+	/* A root that is not its own parent is not used. */
+	x = NULL;
+	CHECK(vibefs_dir_set_parent(root, 13) == 0);
 	(void)vibefs_ic_put(root);
+	root = NULL;
+	CHECK(vibefs_dir_root(m->mnt_ictx, 0, &root) == EBADMSG &&
+	    root == NULL);
 	CHECK(vibefs_unmount(m) == 0);
+	CHECK(fs_problems() == 1);
+	CHECK(vibefs_fsck(ti.dev, 1, &fa, &res, msg, sizeof(msg)) == 0);
+	CHECK(fs_problems() == 0);
 	timg_close(&ti);
 }
 

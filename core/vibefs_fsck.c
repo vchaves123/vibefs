@@ -116,7 +116,7 @@ lost_found(struct vibefs_ictx *ix, uint32_t subvol, struct vibefs_ic **lfp)
 /* Applies the namespace repairs to the file system mounted for writing. */
 static int
 apply_fixes(struct vibefs_mount *m, const struct fixlist *l,
-    struct vibefs_fsck_result *res, char *msg, size_t msglen)
+    int parents_only, struct vibefs_fsck_result *res, char *msg, size_t msglen)
 {
 	struct vibefs_ictx *ix = m->mnt_ictx;
 	struct vibefs_ic *ic, *lf = NULL;
@@ -129,6 +129,8 @@ apply_fixes(struct vibefs_mount *m, const struct fixlist *l,
 	for (i = 0; i < l->n; i++) {
 		const struct vibefs_check_fix *f = &l->f[i];
 
+		if (parents_only && f->cf_kind != VIBEFS_FIX_DIRPARENT)
+			continue;
 		error = vibefs_ic_get(ix, f->cf_ino, &ic);
 		if (error != 0) {
 			snprintf(msg, msglen, "inode %llu: errno %d",
@@ -300,13 +302,13 @@ vibefs_fsck(struct vibefs_dev *const *devs, unsigned ndevs,
 		 * roots. With problems that no repair covers (a directory that
 		 * cannot be read or reached) the walk misses names, and a count
 		 * taken from it would be lower than the truth: the repairs
-		 * wait until those are dealt with.
+		 * wait until those are dealt with. The parent of a directory
+		 * does not come from a count: without it the name is not
+		 * followed.
 		 */
 		res->fr_structural = co.co_structural;
-		if (co.co_structural == 0)
-			error = apply_fixes(m, &fl, res, msg, msglen);
-		else
-			error = 0;
+		error = apply_fixes(m, &fl, co.co_structural != 0, res, msg,
+		    msglen);
 		if (error == 0)
 			error = vibefs_mount_sync(m);
 		n = (unsigned)vibefs_unmount(m);
