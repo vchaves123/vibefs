@@ -946,8 +946,13 @@ vibefs_mount_txn_enter(struct vibefs_mount *m)
 	    vibefs_alloc_wants_commit(m->mnt_alloc))))
 		(void)vibefs_mount_sync(m);
 	vibefs_mutex_lock(&m->mnt_txn_lock);
-	while (m->mnt_txn_quiescing || m->mnt_frozen)
-		vibefs_cond_wait(&m->mnt_txn_cv, &m->mnt_txn_lock);
+	if (m->mnt_txn_quiescing || m->mnt_frozen) {
+		m->mnt_txn_waiting++;
+		while (m->mnt_txn_quiescing || m->mnt_frozen)
+			vibefs_cond_wait(&m->mnt_txn_cv, &m->mnt_txn_lock);
+		if (--m->mnt_txn_waiting == 0)
+			vibefs_cond_broadcast(&m->mnt_txn_cv);
+	}
 	m->mnt_txn_ops++;
 	vibefs_mutex_unlock(&m->mnt_txn_lock);
 }
@@ -959,6 +964,26 @@ vibefs_mount_txn_leave(struct vibefs_mount *m)
 	if (--m->mnt_txn_ops == 0 && (m->mnt_txn_quiescing || m->mnt_frozen))
 		vibefs_cond_broadcast(&m->mnt_txn_cv);
 	vibefs_mutex_unlock(&m->mnt_txn_lock);
+}
+
+void
+vibefs_mount_let_in(struct vibefs_mount *m, uint64_t ns)
+{
+	vibefs_mutex_t lock;
+	vibefs_cond_t cv;
+
+	vibefs_mutex_lock(&m->mnt_txn_lock);
+	while (m->mnt_txn_waiting != 0)
+		vibefs_cond_wait(&m->mnt_txn_cv, &m->mnt_txn_lock);
+	vibefs_mutex_unlock(&m->mnt_txn_lock);
+	/* Nobody signals it: a plain pause. */
+	vibefs_mutex_init(&lock);
+	vibefs_cond_init(&cv);
+	vibefs_mutex_lock(&lock);
+	(void)vibefs_cond_timedwait(&cv, &lock, ns);
+	vibefs_mutex_unlock(&lock);
+	vibefs_cond_destroy(&cv);
+	vibefs_mutex_destroy(&lock);
 }
 
 /* Left with vibefs_mount_txn_leave. */

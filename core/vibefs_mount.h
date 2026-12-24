@@ -163,6 +163,7 @@ struct vibefs_mount {
 	vibefs_mutex_t	mnt_txn_lock;
 	vibefs_cond_t	mnt_txn_cv;
 	unsigned	mnt_txn_ops;
+	unsigned	mnt_txn_waiting;	/* at the door of txn_enter */
 	int		mnt_txn_quiescing;
 	int		mnt_frozen;	/* operations held: vibefs_mount_freeze */
 	uint32_t	mnt_replayed;	/* blocks the journal replay wrote */
@@ -199,6 +200,11 @@ void	vibefs_mount_txn_leave(struct vibefs_mount *m);
  * not wait for the thaw, only for a commit under way to take its blocks.
  */
 void	vibefs_mount_frozen_txn_enter(struct vibefs_mount *m);
+/*
+ * After a thaw by who is about to freeze again: returns when the operations
+ * that were waiting are in, and they had ns to start others.
+ */
+void	vibefs_mount_let_in(struct vibefs_mount *m, uint64_t ns);
 
 /*
  * Records that the file system failed at run time (a disk went away: the

@@ -744,6 +744,68 @@ spread(const char *tag, unsigned dshift, uint64_t jblocks, int small)
 	ti_journal_blocks = 0;
 }
 
+/*
+ * Region 0 moves only as a whole, to an empty region, and there is none:
+ * one of the staying disk is emptied for it.
+ */
+static void
+test_evacuate(void)
+{
+	struct vibefs_remove_args ra;
+	struct vibefs_remove_result rr;
+	struct vibefs_dev *left[1];
+	struct vibefs_mount *m;
+	struct vibefs_ic *root = NULL, *d;
+	char name[16];
+	uint32_t r, nempty;
+	int i;
+
+	memset(&ra, 0, sizeof(ra));
+	ra.ra_disk = 0;
+	ti_journal_blocks = 1024;
+	timg_make(&ti, "shrink-evac", 2, 600 * MIB, 0);
+	CHECK(vmount(ti.dev, 2) == 0);
+	m = vibefs_vfs_mount_of(V);
+	write_set();
+	/* Directories are spread: files in them until no region is empty. */
+	CHECK(vibefs_vfs_root(V, &root) == 0);
+	for (i = 0, nempty = 1; i < 60 && nempty != 0; i++) {
+		snprintf(name, sizeof(name), "e%d", i);
+		d = NULL;
+		CHECK(vibefs_vfs_mkdir(V, &ROOT, root, name, strlen(name),
+		    0755, &d) == 0);
+		mkfile(d, "f", MIB, 90);
+		CHECK(vibefs_vfs_put(V, d) == 0);
+		CHECK(vibefs_vfs_sync(V) == 0);
+		for (nempty = 0, r = 0; r < vibefs_fs_nregions(m->mnt_fs); r++)
+			nempty += vibefs_le32_get(
+			    &m->mnt_fs->fs_rmap[r].rm_dev) == 1 &&
+			    vibefs_alloc_region_empty(m->mnt_alloc, r, 0);
+	}
+	CHECK(nempty == 0);
+	CHECK(vibefs_vfs_put(V, root) == 0);
+	msg[0] = '\0';
+	CHECK(vibefs_mount_remove(m, &ra, &rr, msg, sizeof(msg)) == 0);
+	if (!rr.rr_done)
+		fprintf(stderr, "evacuate: remove: %s\n", msg);
+	CHECK(rr.rr_done);
+	fprintf(stderr, "evacuate: %u dirs, copied %u regions, retired %u\n",
+	    (unsigned)i, rr.rr_regions_copied, rr.rr_regions_retired);
+	CHECK(read_set());
+	CHECK(vibefs_vfs_unmount(V, 0) == 0);
+	V = NULL;
+	left[0] = ti.dev[1];
+	CHECK(problems(left, 1) == 0);
+	CHECK(vmount(left, 1) == 0);
+	if (V != NULL) {
+		CHECK(read_set());
+		CHECK(vibefs_vfs_unmount(V, 0) == 0);
+		V = NULL;
+	}
+	timg_close(&ti);
+	ti_journal_blocks = 0;
+}
+
 /* A batch ends in an error of its own: the removal stops, all is well. */
 static int
 batch_fails(struct vibefs_mount *m)
@@ -1018,6 +1080,7 @@ main(void)
 	spread("spread-16k", 14, 1024, 0);
 	spread("spread-j256", 12, 256, 0);
 	spread("spread-4m", 22, 1024, 1);
+	test_evacuate();
 	test_reloc_batch_error();
 	test_reloc_flush_error();
 	test_reloc_crash();
