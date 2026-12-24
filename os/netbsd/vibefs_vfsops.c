@@ -883,9 +883,16 @@ vibefs_sysctl_usage(SYSCTLFN_ARGS)
 		/* The mount is busy until the next one is asked for. */
 		if (mp->mnt_op != &vibefs_vfsops || VFSTOVIBEFS(mp) == NULL)
 			error = EINVAL;
-		else
+		else {
+			/*
+			 * It waits for a grow or removal under way, which
+			 * takes long: not with the sysctls held.
+			 */
+			sysctl_unlock();
 			error = vibefs_mount_usage(vibefs_vfs_mount_of(
 			    VFSTOVIBEFS(mp)->nm_vfs), u);
+			sysctl_relock();
+		}
 		break;
 	}
 	mountlist_iterator_destroy(iter);
@@ -1227,10 +1234,6 @@ vibefs_sysctl_ctl(SYSCTLFN_ARGS)
 		if (error != 0)
 			break;
 		k->kc_msg[0] = '\0';
-		/*
-		 * Without nm_ctllock: whoever holds it may be waiting for
-		 * the thaw.
-		 */
 		if (k->kc_verb == VIBEFS_KCTL_CACHE) {
 			k->kc_name[sizeof(k->kc_name) - 1] = '\0';
 			k->kc_error = vibefs_mount_cache(
@@ -1238,21 +1241,19 @@ vibefs_sysctl_ctl(SYSCTLFN_ARGS)
 			    k->kc_msg, sizeof(k->kc_msg));
 			break;
 		}
-		if (k->kc_verb >= VIBEFS_KCTL_TRIM &&
-		    k->kc_verb <= VIBEFS_KCTL_THAW) {
-			k->kc_error = vibefs_kctl_quiet(mp, nm, k, l);
-			break;
-		}
-		if ((k->kc_verb == VIBEFS_KCTL_SVCREATE ||
-		    k->kc_verb == VIBEFS_KCTL_SVDELETE) &&
-		    vibefs_mount_frozen(vibefs_vfs_mount_of(nm->nm_vfs))) {
-			snprintf(k->kc_msg, sizeof(k->kc_msg),
-			    "the file system is frozen");
-			k->kc_error = EBUSY;
-			break;
-		}
+		/*
+		 * What follows may take minutes. A sysctl that writes holds
+		 * the tree of all of them, for the whole system, so it is
+		 * let go: nm_ctllock keeps these one at a time. It is taken
+		 * back while the mount is still held by the iterator.
+		 */
+		sysctl_unlock();
 		mutex_enter(&nm->nm_ctllock);
 		switch (k->kc_verb) {
+		case VIBEFS_KCTL_TRIM:
+		case VIBEFS_KCTL_FREEZE:
+			k->kc_error = vibefs_kctl_quiet(mp, nm, k, l);
+			break;
 		case VIBEFS_KCTL_GROW:
 			k->kc_error = vibefs_kctl_grow(nm, k);
 			break;
@@ -1262,6 +1263,18 @@ vibefs_sysctl_ctl(SYSCTLFN_ARGS)
 		case VIBEFS_KCTL_SVCREATE:
 		case VIBEFS_KCTL_SVDELETE:
 		case VIBEFS_KCTL_SVLIST:
+			/*
+			 * Every freeze takes nm_ctllock: the answer holds
+			 * until this is done.
+			 */
+			if (k->kc_verb != VIBEFS_KCTL_SVLIST &&
+			    vibefs_mount_frozen(
+			    vibefs_vfs_mount_of(nm->nm_vfs))) {
+				snprintf(k->kc_msg, sizeof(k->kc_msg),
+				    "the file system is frozen");
+				k->kc_error = EBUSY;
+				break;
+			}
 			k->kc_error = vibefs_kctl_subvol(nm, k);
 			break;
 		default:
@@ -1269,6 +1282,7 @@ vibefs_sysctl_ctl(SYSCTLFN_ARGS)
 			break;
 		}
 		mutex_exit(&nm->nm_ctllock);
+		sysctl_relock();
 		break;
 	}
 	mountlist_iterator_destroy(iter);

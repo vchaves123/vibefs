@@ -88,16 +88,21 @@ worker() {
 	done
 }
 
-# The longest a stat took, in whole seconds, while something else ran.
+# The longest that looking at and creating a file took, in whole seconds,
+# while something else ran. Timed from one turn to the next: a command that
+# hangs before it reads the clock is counted too.
 latency() {
 	max=0
+	a=$(date +%s)
+	echo 0 >"$T.lat"
 	while [ ! -f "$T.lstop" ]; do
-		a=$(date +%s)
-		ls -ld "$MNT" "$MNT/fixed" >/dev/null 2>&1
-		b=$(date +%s)
-		[ $((b - a)) -gt $max ] && max=$((b - a))
-		echo $max >"$T.lat"
 		sleep 1
+		ls -ld "$MNT" "$MNT/fixed" >/dev/null 2>&1
+		: >"$MNT/.probe" && rm -f "$MNT/.probe"
+		b=$(date +%s)
+		[ $((b - a - 1)) -gt $max ] && max=$((b - a - 1))
+		echo $max >"$T.lat"
+		a=$b
 	done
 }
 
@@ -111,7 +116,7 @@ timed() {
 	touch "$T.lstop"
 	wait $lp
 	sed 's/^/  | /' "$T.out" | head -12
-	echo "  took $((b - a)) s; longest stat meanwhile: $(cat "$T.lat") s"
+	echo "  took $((b - a)) s; longest wait meanwhile: $(cat "$T.lat") s"
 }
 
 load_start() {

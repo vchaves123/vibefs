@@ -871,6 +871,8 @@ vibefs_mount_ext_freeze(struct vibefs_mount *m, const char *text,
 		else {
 			vibefs_mutex_lock(&m->mnt_xf_lock);
 			m->mnt_xfrozen = 0;
+			/* A thaw may be waiting for this one. */
+			m->mnt_xf_done = m->mnt_xf_seq;
 			vibefs_cond_broadcast(&m->mnt_xf_cv);
 			vibefs_mutex_unlock(&m->mnt_xf_lock);
 		}
