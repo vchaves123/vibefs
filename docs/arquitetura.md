@@ -1424,6 +1424,17 @@ Registrada em 24/12/2026. Ainda não tem fase definida.
 - Na remoção de disco, não ler os blocos livres nem os do fantasma.
 - O `vibefsck` e o `vibefsdebug check` têm de aceitar o inode 1 nesse papel.
 
+### `fsck`: diretórios perdidos e pedaços soltos (ideias registradas, não implementadas)
+
+Registradas em 24/12/2026. Ainda não têm fase definida.
+
+**Hoje** o `fsck_vibefs` leva para `/lost+found` (um por subvolume, criado quando é preciso) o arquivo cujo inode está em uso e que nenhum diretório aponta, com o nome `#<número do inode>`. Um diretório em uso que não se alcança só é relatado, e blocos sem inode que os descreva não são aproveitados.
+
+- **Religar diretórios perdidos.** Levar para `/lost+found` também o topo de cada árvore de diretórios que não se alcança, acertando a entrada `..` e os contadores de links, sem criar ciclos.
+- **Recuperar pedaços.** Tentar montar arquivos a partir do que sobrou quando o inode ou os nós da árvore se perderam. Os blocos internos trazem no cabeçalho o número do dono (nós de árvore e de diretório) e têm checksum; os blocos de dados não têm cabeçalho, então um bloco de dados solto não diz de quem é. Precisa definir até onde vale a pena, e não pode devolver a um usuário conteúdo apagado de outro, nem confiar em um bloco forjado numa imagem maliciosa.
+
+Falta também conferir o que o `fsck` faz hoje com um bloco de diretório ilegível.
+
 ### Riscos e pontos a conferir
 
 - **Vários discos no genfs:** confirmar no código do NetBSD 11 se o `VOP_BMAP` por trecho basta (plano A) ou se precisa de estratégia própria (plano B).
