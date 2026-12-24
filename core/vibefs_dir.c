@@ -137,6 +137,7 @@ inl_each(const struct vibefs_inode *di, ient_fn fn, void *arg)
 	struct ient e;
 	unsigned count = vibefs_le16_get(&id->id_count);
 	unsigned used = vibefs_le16_get(&id->id_used), pos = 0, i;
+	uint64_t prev = 0;
 	int error;
 
 	if (used > INL_CAP)
@@ -145,6 +146,11 @@ inl_each(const struct vibefs_inode *di, ient_fn fn, void *arg)
 		error = inl_entry(id, pos, used, &e);
 		if (error != 0)
 			return error;
+		/* A listing that resumes by key would go round. */
+		if (e.key < VIBEFS_DIRKEY_MIN || e.key > (uint64_t)INT64_MAX ||
+		    (i > 0 && e.key <= prev))
+			return EBADMSG;
+		prev = e.key;
 		error = fn(arg, &e);
 		if (error != 0)
 			return error;
@@ -404,6 +410,9 @@ dscan_tree(void *arg, uint64_t key, const uint8_t *rec, unsigned size)
 	struct vibefs_dirent de;
 
 	s->error = rec_parse(rec, size, &de);
+	if (s->error == 0 && (key < VIBEFS_DIRKEY_MIN ||
+	    key > (uint64_t)INT64_MAX))
+		s->error = EBADMSG;
 	if (s->error != 0)
 		return 1;
 	return dscan_one(s, key, vibefs_le64_get(&de.de_ino), de.de_type,
@@ -785,10 +794,25 @@ dir_find(struct vibefs_ic *dir, const char *name, size_t len, struct dent *de)
  * The inode an entry names. An entry whose inode is free, a system
  * inode or of another type than the entry says is damage.
  */
+static int	ic_isdir(struct vibefs_ic *);
+
 static int
-dir_child(struct vibefs_ictx *ix, const struct dent *de, struct vibefs_ic **icp)
+dir_two_names(const struct vibefs_ictx *ix, vibefs_ino_t ino)
+{
+	unsigned i;
+
+	for (i = 0; i < ix->ix_ntwo; i++)
+		if (ix->ix_two[i] == ino)
+			return 1;
+	return 0;
+}
+
+static int
+dir_child(struct vibefs_ictx *ix, const struct vibefs_ic *dir,
+    const struct dent *de, struct vibefs_ic **icp)
 {
 	struct vibefs_ic *ic;
+	vibefs_ino_t parent;
 	unsigned type;
 	int error;
 
@@ -800,8 +824,16 @@ dir_child(struct vibefs_ictx *ix, const struct dent *de, struct vibefs_ic **icp)
 		return error;
 	vibefs_mutex_lock(&ic->ic_lock);
 	type = vibefs_le16_get(&ic->ic_di.i_mode) >> 12;
+	parent = vibefs_le64_get(&ic->ic_di.i_parent);
 	vibefs_mutex_unlock(&ic->ic_lock);
-	if (type != de->type) {
+	/*
+	 * Only edges a child confirms with its i_parent are followed: a
+	 * cycle of them cannot be reached from a root, so the names make no
+	 * cycle whatever the disk says.
+	 */
+	if (type != de->type || (type == VIBEFS_DT_DIR &&
+	    (ic == dir || de->ino == VIBEFS_SINO_ROOT ||
+	    (parent != dir->ic_num && !dir_two_names(ix, de->ino))))) {
 		(void)vibefs_ic_put(ic);
 		return EBADMSG;
 	}
@@ -1000,11 +1032,16 @@ vibefs_dir_lookup(struct vibefs_ic *dir, const char *name, size_t namelen,
 			if (error == ENOENT || error == EPERM ||
 			    error == EINVAL)
 				error = EBADMSG;
+			if (error == 0 && !ic_isdir(*icp)) {
+				(void)vibefs_ic_put(*icp);
+				*icp = NULL;
+				error = EBADMSG;
+			}
 		}
 	} else {
 		error = dir_find(dir, name, namelen, &de);
 		if (error == 0)
-			error = dir_child(ix, &de, icp);
+			error = dir_child(ix, dir, &de, icp);
 	}
 out:
 	vibefs_rwlock_unlock(&ix->ix_nslock);
@@ -1106,6 +1143,21 @@ dir_make(struct vibefs_ic *dir, const char *name, size_t namelen,
 	}
 	*icp = child;
 out:
+	vibefs_rwlock_unlock(&ix->ix_nslock);
+	return error;
+}
+
+/* For the checker: the directory that names dir is its parent. */
+int
+vibefs_dir_set_parent(struct vibefs_ic *ic, vibefs_ino_t parent)
+{
+	struct vibefs_ictx *ix = ic->ic_ix;
+	int error;
+
+	if (ix->ix_alloc == NULL)
+		return EROFS;
+	vibefs_rwlock_wrlock(&ix->ix_nslock);
+	error = file_update(ic, FU_PARENT, 0, parent);
 	vibefs_rwlock_unlock(&ix->ix_nslock);
 	return error;
 }
@@ -1219,7 +1271,7 @@ vibefs_dir_unlink_g(struct vibefs_ic *dir, const char *name, size_t namelen,
 	if (error == 0)
 		error = dir_find(dir, name, namelen, &de);
 	if (error == 0)
-		error = dir_child(ix, &de, &child);
+		error = dir_child(ix, dir, &de, &child);
 	if (error != 0)
 		goto out;
 	if (ic_isdir(child)) {
@@ -1275,7 +1327,7 @@ vibefs_dir_rmdir_g(struct vibefs_ic *dir, const char *name, size_t namelen,
 	if (error == 0)
 		error = dir_find(dir, name, namelen, &de);
 	if (error == 0)
-		error = dir_child(ix, &de, &child);
+		error = dir_child(ix, dir, &de, &child);
 	if (error != 0)
 		goto out;
 	if (!ic_isdir(child)) {
@@ -1408,12 +1460,12 @@ vibefs_dir_rename_gf(struct vibefs_ic *odir, const char *oname,
 	}
 	if (hastgt && td.ino == sd.ino)
 		goto out;		/* the same file: nothing to do */
-	error = dir_child(ix, &sd, &src);
+	error = dir_child(ix, odir, &sd, &src);
 	if (error != 0)
 		goto out;
 	srcdir = ic_isdir(src);
 	if (hastgt) {
-		error = dir_child(ix, &td, &tgt);
+		error = dir_child(ix, ndir, &td, &tgt);
 		if (error != 0)
 			goto out;
 	}
@@ -1478,6 +1530,8 @@ vibefs_dir_rename_gf(struct vibefs_ic *odir, const char *oname,
 		vibefs_os_log(VIBEFS_LOG_ERR, "rename: could not take back the "
 		    "new name (errno %d); both names stay", uerr);
 		stuck = 1;
+		if (srcdir && ix->ix_ntwo < 4)
+			ix->ix_two[ix->ix_ntwo++] = src->ic_num;
 	}
 	/* Then the files. */
 	if (stuck)

@@ -52,6 +52,10 @@ vibefs_fs_probe_dev(struct vibefs_dev *dev, struct vibefs_fs_disk *fd,
 	error = vibefs_gpt_read(dev, dev->dv_sector, 0, &gi);
 	if (error == ENOENT || error == EBADMSG || error == ENXIO)
 		error = vibefs_gpt_read(dev, dev->dv_sector, 1, &gi);
+	if (error == 0 && (dev->dv_sector == 0 ||
+	    gi.gi_part_first > gi.gi_part_last ||
+	    gi.gi_part_last >= dev->dv_size / dev->dv_sector))
+		return ENOENT;
 	if (error == 0) {
 		fd->fd_gpt = 1;
 		fd->fd_part_off = gi.gi_part_first * dev->dv_sector;
@@ -735,6 +739,21 @@ imap_load_block(struct vibefs_fs *fs, uint32_t k, struct vibefs_imap_block *b)
 		return 0;
 	}
 	vibefs_imap_decode(&fs->fs_imap, k, &b[pick]);
+	/* A chunk that is not within a region counts as a lost block. */
+	for (i = 0; i < VIBEFS_IMAP_PER_BLOCK; i++) {
+		vibefs_baddr_t a = vibefs_le64_get(&b[pick].ib_ent[i].ie_addr);
+		uint32_t size, blk = vibefs_baddr_block(a);
+
+		if (a == 0)
+			continue;
+		size = region_size_nl(fs, vibefs_baddr_region(a));
+		if (blk < 1 + vibefs_bitmap_blocks(fs->fs_full) ||
+		    size < VIBEFS_INODE_GROUP_BLOCKS ||
+		    blk > size - VIBEFS_INODE_GROUP_BLOCKS) {
+			fs->fs_imap_lost++;
+			break;
+		}
+	}
 	il->il_version = vibefs_le64_get(&b[pick].ib_hdr.h_version);
 	return 0;
 }
@@ -995,7 +1014,9 @@ check_rmap(struct vibefs_fs *fs, const struct vibefs_rmap_entry *map,
 		dev = vibefs_le32_get(&map[i].rm_dev);
 		pos = vibefs_le64_get(&map[i].rm_pos);
 		if (dev >= fs->fs_ndisks || size < least ||
-		    pos < VIBEFS_REGIONS_START)
+		    pos < VIBEFS_REGIONS_START ||
+		    vibefs_le32_get(&fs->fs_members[dev].m_state) ==
+		    VIBEFS_DEV_REMOVED)
 			goto bad;
 		/* A missing disk has no size, only positions that exist. */
 		end = fs->fs_disks[dev].fd_dev != NULL ?

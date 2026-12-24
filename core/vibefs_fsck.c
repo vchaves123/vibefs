@@ -144,6 +144,9 @@ apply_fixes(struct vibefs_mount *m, const struct fixlist *l,
 			if (error == 0)
 				res->fr_nlinks_fixed++;
 			break;
+		case VIBEFS_FIX_DIRPARENT:
+			error = vibefs_dir_set_parent(ic, f->cf_parent);
+			break;
 		case VIBEFS_FIX_LOST:
 			if (lf != NULL && lf_subvol != f->cf_subvol) {
 				(void)vibefs_ic_put(lf);

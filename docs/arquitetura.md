@@ -65,6 +65,7 @@ Todos foram confirmados, exceto o R10, adiado. "Formato desde a 1" significa que
 - **Núcleo portátil, sistema operacional só na borda.**
 - **Proteção contra falha de disco fica fora do sistema de arquivos:** RAID por hardware ou storage externo protegido. A exceção são os metadados críticos da região 0, que têm duas cópias (R31).
 - **O disco é dado hostil (R32).** CRC32C e SipHash detectam acidentes, não adulteração: quem monta a imagem recalcula todos. A segurança vem de validar cada campo (limites, contagens, níveis, endereços, ciclos, sobreposição), na leitura e a cada releitura do disco, sem asserção que o conteúdo consiga disparar.
+- **O que R32 não promete.** A integridade dos dados de uma imagem adulterada: um arquivo dela pode apontar para blocos de metadados, ou o mapa de bits dá-los como livres, e uma gravação os altera. Quem fez a imagem já podia pôr esse conteúdo nela; o que tem de valer é que **toda releitura do disco é validada como a primeira**. Descobrir o cruzamento é trabalho do `vibefsck`.
 - **Os discos se bastam.** Nenhuma informação necessária para montar fica fora deles.
 
 ### Lições aproveitadas
@@ -591,6 +592,8 @@ Os passos 2 e 3 acima não existem. Sem eles, a vaga tem de ser uma região **in
 
 #### Journals da fase 3 (desenho preliminar)
 
+Com mais de um nó o journal é obrigatório: um nó sem journal que caísse deixaria estruturas compartilhadas pela metade, sem nada para os outros reaplicarem. Não há sistema com uns nós com journal e outros sem, e o journal não pode ser removido enquanto houver mais de um nó (`journal remove` terá de recusar). Os journals dos demais nós usam inodes próprios, então a exigência de hoje de que o log seja o inode 12 passa a valer só para o primeiro.
+
 Um journal por nó (a tabela de logs já tem uma entrada por servidor), cada um numa região própria, de preferência em discos diferentes, para não disputarem a mesma fila. Sem um trecho contíguo livre em `node add`: primeiro uma região vazia, depois um journal menor (até 32 MiB), por último a relocação.
 
 ### Arquivo de inodes (em implementação)
@@ -714,6 +717,7 @@ O que o código faz hoje, e onde se afasta do desenho acima (o desenho geral seg
 - **Log menor que o sujo.** Se há mais blocos sujos que o log comporta, o commit é partido em vários (um aviso no log do sistema); só nesse caso uma operação pode ficar dividida entre duas transações. Com o tamanho padrão (32 MiB, 8.000 blocos) não acontece.
 - **Montagem só leitura** não faz replay (não grava): se há transação confirmada e fora do lugar, recusa com `EBUSY` e a mensagem diz para montar uma vez para escrita ou rodar `vibefsdebug journal -r`. `vibefsdebug check` aponta a transação pendente.
 - **Sem journal.** Um sistema feito sem journal (`newfs_vibefs -j 0`, ou da fase 1) funciona como antes: o bit `LOG` não está ligado e nada disto vale.
+- **Depois da formatação:** `vibefsctl journal add [-s tamanho] disco...` e `vibefsctl journal remove disco...`, com o sistema desmontado em todas as máquinas. O inode 12 é reservado pelo `newfs` mesmo sem journal. `add` precisa de um trecho livre contíguo na região 0; sem ele, recusa (abrir espaço depende da relocação).
 - **`newfs_vibefs -j tamanho`** (padrão 0,1%, de 32 MiB a 1 GiB e no máximo metade da região 0, ou seja, 512 MiB com regiões de 1 GiB; `0`, sem journal; um tamanho pedido que não cabe na região 0 é recusado). O log é um inode de sistema (slot 9 do primeiro grupo da região 0) com uma só extensão em região 0, logo depois da área de batimento; a entrada 0 da tabela de logs aponta para ele.
 
 ## Integração com sistemas operacionais
@@ -752,6 +756,7 @@ O WAPBL do NetBSD (`vfs_wapbl.c`) serve de estudo sobre integração com o buffe
 
 - Tamanho fixo, 64 MiB por padrão, ajustável na montagem.
 - Interface só por cópia: ler e gravar um bloco inteiro, ler e gravar um inode. Quem chama nunca segura referência a um buffer do cache.
+- O checksum é conferido uma vez, na leitura do disco, e calculado na gravação. O bloco em memória não é conferido de novo a cada acesso: supõe-se que a memória não corrompe (decisão por desempenho).
 - Na leitura do disco, o cache confere o checksum. Um bloco com cabeçalho danificado é recusado. Num bloco de inodes, cada slot é conferido sozinho: só o slot danificado é recusado, até ser regravado inteiro.
 - Gravar só marca o bloco como sujo; num bloco de inodes, marca o slot. Versão e checksum são calculados na ida ao disco: o bloco com cabeçalho é selado inteiro, com a versão aumentada; no bloco de inodes, só os slots sujos ganham versão nova e checksum, e os outros seguem como estão no disco.
 - A versão no cache nunca volta: quem grava uma cópia lida antes de outra gravação não baixa a versão que o cache já tem.
@@ -776,6 +781,12 @@ Os 64 MiB fixos são pouco para um sistema com milhões de arquivos em uso (cada
 - **Memória fixa ou não.** No NetBSD o cache é memória do kernel e nunca vai para o swap. No FUSE é memória do processo e pode ir; travá-la (`mlock`) é uma decisão em aberto.
 - **Substituição.** Hoje é LRU, que um `find` ou um backup esvazia. O candidato é o 2Q (fila de experiência mais LRU principal); S3-FIFO, SIEVE e CLOCK-Pro são alternativas. O ARC foi patenteado pela IBM (US 6.996.676, listada como expirada). Antes de escolher, conferir a situação de patentes.
 - **Relacionado.** O CRC32C é calculado em software, byte a byte; a instrução do processador (SSE4.2, ARMv8) reduz o custo de cada leitura e gravação de metadados sem mudar o formato.
+
+### Possível melhoria: repensar as travas
+
+Anotação para desempenho, sem compromisso e fora dos requisitos. Hoje duas travas únicas por montagem cobrem operações inteiras: a de nomes (`ix_nslock`, exclusiva para toda mudança de diretório, em qualquer diretório) e a do cache de metadados (`c_lock`). O FFS trava por diretório. No build do Enlightenment o `sys` do Vibe FS é cerca de 1,55 vez o do FFS; quanto disso é disputa de trava não foi medido.
+
+Antes de mudar, medir com `lockstat` durante o build. Candidatas: trava por diretório (com uma ordem definida para o `rename` entre diretórios), trava do cache dividida por faixas de endereço, leitura sem trava nos caminhos de consulta (RCU ou `pserialize` no NetBSD, contadores de sequência) e faixas do alocador por CPU. A proteção contra ciclos de diretório e a ordem das travas têm de continuar valendo.
 
 ### Montagem e desmontagem
 

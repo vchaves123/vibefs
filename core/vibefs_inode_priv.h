@@ -96,6 +96,13 @@ struct vibefs_ictx {
 	 */
 	vibefs_rwlock_t	ix_nslock;
 	/*
+	 * Directories left with two names by a rename that could not be
+	 * taken back (ix_nslock); only these are reached by a name whose
+	 * directory their i_parent does not say.
+	 */
+	vibefs_ino_t	ix_two[4];
+	unsigned	ix_ntwo;
+	/*
 	 * Fault injection for the tests of vibefs_dir.c, under ix_nslock
 	 * taken exclusive. Every change to a directory and every change
 	 * to the inode of a file is a step, numbered from 0 as ix_fail_step

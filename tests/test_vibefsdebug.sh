@@ -122,11 +122,11 @@ has 'position: 15856'
 rc 0 $DBG "$T.a" regions
 has 'region: n=0 state=active disk=0 pos=256'
 rc 0 $DBG "$T.a" region 0
-has 'header.free_inodes: 52'
+has 'header.free_inodes: 51'
 has 'used: first=0 count=99'
 rc 2 $DBG "$T.a" region 5
 rc 0 $DBG "$T.a" chunks 0
-has 'chunk: number=0 block=4 first=0 free=52 '
+has 'chunk: number=0 block=4 first=0 free=51 '
 rc 0 $DBG "$T.a" subvols
 has 'subvol: id=0 root=11 .*name="root"'
 rc 0 $DBG "$T.a" devices

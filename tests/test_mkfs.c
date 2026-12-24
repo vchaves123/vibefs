@@ -421,7 +421,7 @@ check_fs(struct img *im, const struct vibefs_mkfs_params *p,
 		CHECK(vibefs_le32_get(&fe->fs_free_blocks) == nf);
 		CHECK(vibefs_le32_get(&fe->fs_largest_free) == largest);
 		CHECK(vibefs_le32_get(&fe->fs_free_inodes) ==
-		    (r == 0 ? 52u : 0u));
+		    (r == 0 ? 51u : 0u));
 	}
 	CHECK(total == res->mr_total_blocks);
 	CHECK(nfree == res->mr_free_blocks);
@@ -429,20 +429,21 @@ check_fs(struct img *im, const struct vibefs_mkfs_params *p,
 	for (d = 0; d < im->n; d++)
 		CHECK(dk[d].part_blocks - 16 - prev_end[d] < full);
 
-	/* Chunk 0: all 64 inodes valid, 2 to 11 in use. */
+	/* Chunk 0: all 64 inodes valid, 2 to 12 in use. */
 	CHECK(vibefs_dev_read(d0, dk[0].part_off + (r0pos + chunk0_block) *
 	    VIBEFS_META_SIZE, inos, sizeof(inos)) == 0);
 	for (s = 0; s < VIBEFS_INODE_GROUP; s++) {
 		CHECK(vibefs_inode_check(&inos[s], seed, (uint64_t)s)
 		    == VIBEFS_CHK_OK);
 		CHECK(vibefs_le64_get(&inos[s].i_gen) == 1);
-		if (s < VIBEFS_INO_RESERVED || s > VIBEFS_SINO_ROOT)
+		/* 12 is the journal's, kept even without one. */
+		if (s < VIBEFS_INO_RESERVED || s > VIBEFS_SINO_JOURNAL)
 			CHECK(vibefs_le16_get(&inos[s].i_mode) == 0);
 		else
 			CHECK(vibefs_le16_get(&inos[s].i_mode) != 0);
 	}
 	CHECK(read_block(d0, &dk[0], r0pos, &rh) == 0);
-	CHECK(vibefs_le32_get(&rh.rh_free_inodes) == 52);
+	CHECK(vibefs_le32_get(&rh.rh_free_inodes) == 51);
 	CHECK(vibefs_le64_get(&rh.rh_igroup_root) == 0);
 
 	/* The inode map: both copies of block 0, chunk 0 and no other. */
@@ -489,7 +490,7 @@ check_fs(struct img *im, const struct vibefs_mkfs_params *p,
 			CHECK(vibefs_le64_get(&ib->ib_ent[0].ie_addr) ==
 			    vibefs_le64_get(&sb0.sb_inode_chunk0));
 			CHECK(vibefs_le64_get(&ib->ib_ent[0].ie_free) ==
-			    ~(uint64_t)0xfff);
+			    ~(uint64_t)0x1fff);
 			for (e = 1; e < VIBEFS_IMAP_PER_BLOCK; e++)
 				CHECK(vibefs_le64_get(&ib->ib_ent[e].ie_addr) ==
 				    0);

@@ -317,6 +317,10 @@ vibefs_imap_check(const struct vibefs_imap_block *b, uint32_t k,
 			return VIBEFS_CHK_FIELD;
 		if (vibefs_le32_get(&b->ib_ent[i].ie_flags) != 0)
 			return VIBEFS_CHK_FIELD;
+		/* The system inodes are never free. */
+		if (k == 0 && i == 0 &&
+		    (fr & ((2ull << VIBEFS_SINO_JOURNAL) - 1)) != 0)
+			return VIBEFS_CHK_FIELD;
 	}
 	return VIBEFS_CHK_OK;
 }

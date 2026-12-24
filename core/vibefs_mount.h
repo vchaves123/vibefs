@@ -77,6 +77,7 @@
 #define VIBEFS_MNT_DEGRADED	0x4	/* missing disks; read-only */
 #define VIBEFS_MNT_THAW		0x10	/* take off a freeze mark left behind */
 #define VIBEFS_MNT_RECOUNT	0x8	/* rebuild the free summary (fsck_vibefs) */
+#define VIBEFS_MNT_NOJOURNAL	0x20	/* replay the journal, then do without */
 
 #define VIBEFS_HB_INTERVAL_DEF	(5ull * 1000000000u)	/* ns */
 
@@ -204,6 +205,11 @@ int	vibefs_mount_rdonly(struct vibefs_mount *m);
  * must be held around the changes to those and the call; it is held
  * for the whole of a vibefs_mount_labels_write.
  */
+/*
+ * Says in the labels of every disk that the file system has a journal, or
+ * that it has none. Read-write mounts.
+ */
+int	vibefs_mount_set_log(struct vibefs_mount *m, int on);
 int	vibefs_fs_in_use(struct vibefs_fs *fs, int *busy, char *msg,
 	    size_t msglen);
 void	vibefs_mount_label_lock(struct vibefs_mount *m);

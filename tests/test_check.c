@@ -69,9 +69,9 @@
 #define B_SVLEAF	32
 #define B_LAST		98			/* last metadata block */
 #define ROOT_INO	VIBEFS_SINO_ROOT
-#define DIR_INO		12
-#define FILE_INO	13
-#define SPARE_INO	14
+#define DIR_INO		13
+#define FILE_INO	14
+#define SPARE_INO	15
 
 struct img {
 	int		n;
@@ -365,7 +365,7 @@ populate(const struct pop *o)
 {
 	static uint8_t b[VIBEFS_META_SIZE];
 	struct vibefs_inode *ino = (void *)b;
-	struct vibefs_inode *root = &ino[3], *dir = &ino[4], *file = &ino[5];
+	struct vibefs_inode *root = &ino[3], *dir = &ino[DIR_INO % 8], *file = &ino[FILE_INO % 8];
 	struct vibefs_sb sb;
 	uint8_t ents[2][128];
 	unsigned len[2], used;
@@ -422,9 +422,9 @@ populate(const struct pop *o)
 	vibefs_le32_set(&root->i_nlink, (uint32_t)o->root_nlink);
 
 	if (o->spare) {
-		ino[6] = *file;
-		vibefs_le64_set(&ino[6].i_ino, SPARE_INO);
-		vibefs_inode_seal(&ino[6], im.seed);
+		ino[SPARE_INO % 8] = *file;
+		vibefs_le64_set(&ino[SPARE_INO % 8].i_ino, SPARE_INO);
+		vibefs_inode_seal(&ino[SPARE_INO % 8], im.seed);
 	}
 	vibefs_inode_seal(root, im.seed);
 	vibefs_inode_seal(dir, im.seed);
@@ -507,7 +507,7 @@ damaged_tree(void)
 	populate(&o);
 	CHECK(run_check() == 0);
 	CHECK(nproblems == 2);
-	CHECK(found("inode 13: nlink 2, named by 1 entries"));
+	CHECK(found("inode 14: nlink 2, named by 1 entries"));
 	CHECK(found("directory 11: nlink 2, expected 3"));
 	img_close();
 
@@ -537,8 +537,8 @@ damaged_tree(void)
 	o.file_ino = SPARE_INO;
 	populate(&o);
 	CHECK(run_check() == 0);
-	CHECK(found("names inode 14, which is not in use"));
-	CHECK(found("inode 13: in use but not named by any directory"));
+	CHECK(found("names inode 15, which is not in use"));
+	CHECK(found("inode 14: in use but not named by any directory"));
 	img_close();
 
 	/* An inode in use that nobody names. */
@@ -548,7 +548,7 @@ damaged_tree(void)
 	populate(&o);
 	CHECK(run_check() == 0);
 	CHECK(nproblems == 1);
-	CHECK(found("inode 14: in use but not named by any directory"));
+	CHECK(found("inode 15: in use but not named by any directory"));
 	img_close();
 
 	/* A file extent over the subvolume table leaf. */
@@ -668,8 +668,8 @@ damaged_fs(void)
 	blk_write(0, a);
 	CHECK(run_check() == 0);
 	CHECK(nproblems == 2);
-	CHECK(found("region 0: header says 53 free inodes, the inode map "
-	    "has 52"));
+	CHECK(found("region 0: header says 52 free inodes, the inode map "
+	    "has 51"));
 	CHECK(found("free summary: entry 0 differs from the region header"));
 	img_close();
 

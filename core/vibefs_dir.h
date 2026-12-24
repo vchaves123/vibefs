@@ -119,6 +119,7 @@ int	vibefs_dir_lookup(struct vibefs_ic *dir, const char *name,
  * and names it. EEXIST if the name is there (also "." and ".."); EMLINK
  * if dir cannot have another subdirectory.
  */
+int	vibefs_dir_set_parent(struct vibefs_ic *ic, vibefs_ino_t parent);
 int	vibefs_dir_create(struct vibefs_ic *dir, const char *name,
 	    size_t namelen, const struct vibefs_icreate *cr,
 	    struct vibefs_ic **icp);

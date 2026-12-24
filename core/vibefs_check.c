@@ -120,6 +120,10 @@ problem(struct ck *k, const char *fmt, ...)
 	va_start(ap, fmt);
 	vsnprintf(buf, sizeof(buf), fmt, ap);
 	va_end(ap);
+	/* Names of the disk go to a terminal: no control characters. */
+	for (char *p = buf; *p != '\0'; p++)
+		if ((unsigned char)*p < 0x20 || *p == 0x7f)
+			*p = '?';
 	k->report(k->arg, buf);
 	if (k->n == VIBEFS_CHECK_REPORT_MAX)
 		k->report(k->arg, "too many problems; the rest are only "
@@ -141,6 +145,7 @@ emit_fix(struct ck *k, int kind, vibefs_ino_t ino, uint32_t value,
 	f.cf_value = value;
 	f.cf_mode = mode;
 	f.cf_subvol = subvol;
+	f.cf_parent = 0;
 	k->opts->co_fix(k->opts->co_arg, &f);
 }
 
@@ -1310,6 +1315,7 @@ vector_entries(struct ck *k, const struct sysfile *sf, vibefs_ino_t num,
 				problem(k, "log table: entry %u: no log, but "
 				    "size or checkpoint set", g);
 			if (vibefs_le64_get(&e->l_ino) != 0 &&
+			    vibefs_le64_get(&e->l_ino) != VIBEFS_SINO_JOURNAL &&
 			    !(vibefs_le64_get(&fs->fs_sb.sb_incompat) &
 			    VIBEFS_INCOMPAT_LOG))
 				problem(k, "log table: entry %u: log without "
@@ -1563,8 +1569,25 @@ check_journal(struct ck *k, const struct sysfile *sf)
 	uint64_t seq;
 	int error, chk, pending;
 
-	if (!(vibefs_le64_get(&k->fs->fs_sb.sb_incompat) & VIBEFS_INCOMPAT_LOG))
+	if (!(vibefs_le64_get(&k->fs->fs_sb.sb_incompat) &
+	    VIBEFS_INCOMPAT_LOG)) {
+		/*
+		 * The inode of the journal waits for one. A change that was
+		 * cut short can leave blocks on it, which the next releases.
+		 */
+		u = used_find(k, VIBEFS_SINO_JOURNAL);
+		if (u == NULL || vibefs_fs_read_inode(k->fs,
+		    VIBEFS_SINO_JOURNAL, &ino, &chk) != 0 ||
+		    chk != VIBEFS_CHK_OK ||
+		    !(vibefs_le32_get(&ino.i_iflags) & VIBEFS_IF_SYSTEM))
+			return;
+		u->u_flags |= U_SYSTEM;
+		inode_common(k, &ino, VIBEFS_SINO_JOURNAL);
+		if (ino.i_format == VIBEFS_IFMT_EXTENTS)
+			(void)extents(k, &ino, VIBEFS_SINO_JOURNAL, 1,
+			    sf->name);
 		return;
+	}
 	error = vibefs_journal_open(k->fs, &j);
 	if (error != 0) {
 		problem(k, "%s: cannot be opened (errno %d)", sf->name, error);
@@ -1949,7 +1972,8 @@ dir_entry(struct dirw *w, uint64_t key, vibefs_ino_t ino, unsigned type,
 		    INO(w->dir));
 	w->first = 0;
 	w->prev = key;
-	if (!vibefs_name_ok(name, len)) {
+	if (len == 0 || (len == 1 && name[0] == '.') ||
+	    (len == 2 && name[0] == '.' && name[1] == '.')) {
 		problem(k, "directory " INO_FMT ": entry with name \"%.*s\"",
 		    INO(w->dir), (int)len, (const char *)name);
 		return;
@@ -2079,10 +2103,21 @@ check_dir(struct ck *k, const struct dirwork *dw)
 		    "expected %u",
 		    INO(dw->w_ino), vibefs_le32_get(&ino.i_subvol),
 		    dw->w_subvol);
-	if (vibefs_le64_get(&ino.i_parent) != dw->w_parent)
+	if (vibefs_le64_get(&ino.i_parent) != dw->w_parent) {
+		struct vibefs_check_fix f;
+
 		problem(k, "directory " INO_FMT ": parent " INO_FMT
 		    ", expected " INO_FMT, INO(dw->w_ino),
 		    INO(vibefs_le64_get(&ino.i_parent)), INO(dw->w_parent));
+		k->nfixable++;
+		if (k->opts != NULL && k->opts->co_fix != NULL) {
+			memset(&f, 0, sizeof(f));
+			f.cf_kind = VIBEFS_FIX_DIRPARENT;
+			f.cf_ino = dw->w_ino;
+			f.cf_parent = dw->w_parent;
+			k->opts->co_fix(k->opts->co_arg, &f);
+		}
+	}
 
 	if (vibefs_le64_get(&ino.i_size) != 0)
 		problem(k, "directory " INO_FMT ": size %llu, expected 0",
@@ -2202,9 +2237,10 @@ static void
 space_report(struct ck *k, uint32_t r, uint32_t first, uint32_t n,
     int inuse, unsigned *shown)
 {
-	k->nfixable++;
 	if (++*shown > 10)
 		return;
+	/* Only what problem() counts is counted as fixable. */
+	k->nfixable++;
 	problem(k, "region %u: blocks %u-%u %s", r, first, first + n - 1,
 	    inuse ? "marked in use but used by nothing" :
 	    "used but marked free");
@@ -2284,8 +2320,12 @@ pass_totals(struct ck *k)
 			k->error = error;
 			break;
 		}
-		if (error != 0 || chk != VIBEFS_CHK_OK)
+		if (error != 0 || chk != VIBEFS_CHK_OK ||
+		    ri.ri_size > vibefs_fs_region_size(fs, r)) {
+			if (error == 0)
+				vibefs_region_img_free(&ri);
 			continue;
+		}
 		size = ri.ri_size;
 		shown = 0;
 		run = -1;
@@ -2308,8 +2348,11 @@ pass_totals(struct ck *k)
 			}
 		}
 		if (shown > 10)
+		{
+			k->nfixable++;
 			problem(k, "region %u: %u more block ranges wrong", r,
 			    shown - 10);
+		}
 		/*
 		 * The bitmap becomes what the structures use, and the counters
 		 * of the header what the bitmap and the inode map say; only

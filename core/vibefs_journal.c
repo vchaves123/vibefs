@@ -118,10 +118,16 @@ vibefs_journal_open(struct vibefs_fs *fs, struct vibefs_journal **jp)
 	if (error != 0)
 		goto out;
 	tab = blk;
+	if (vibefs_hdr_check(tab, fs->fs_seed, VIBEFS_MAGIC_SYSFILE, addr,
+	    &fs->fs_meta) != VIBEFS_CHK_OK ||
+	    vibefs_le16_get(&tab->sf_hdr.h_type) != VIBEFS_T_LOGS) {
+		error = EBADMSG;
+		goto out;
+	}
 	lino = vibefs_le64_get(&tab->sf_u.log[0].l_ino);
 	size = vibefs_le64_get(&tab->sf_u.log[0].l_size);
 	/* The log sizes what is allocated to replay it. */
-	if (lino == 0 || size < 8 ||
+	if (lino != VIBEFS_SINO_JOURNAL || size < 8 ||
 	    size > VIBEFS_LOG_MAX / VIBEFS_META_SIZE) {
 		error = EBADMSG;
 		goto out;

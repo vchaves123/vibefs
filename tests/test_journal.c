@@ -45,10 +45,14 @@
 #include <string.h>
 
 #include "vibefs_check.h"
+#include "vibefs_ctl.h"
 #include "vibefs_dir.h"
 #include "vibefs_fsread.h"
 #include "vibefs_journal.h"
 #include "vibefs_meta.h"
+#include "vibefs_inode.h"
+#include "vibefs_fsck.h"
+#include "vibefs_region.h"
 #include "vibefs_mount.h"
 #include "vibefs_vfs.h"
 
@@ -604,11 +608,239 @@ test_threads(void)
 	timg_close(&ti);
 }
 
+/* Is there a journal, and how many blocks of region 0 are free? */
+static int
+has_log(uint32_t *freep)
+{
+	uint32_t size;
+	uint8_t state;
+	struct vibefs_journal *j = NULL;
+	struct vibefs_fs *fs;
+	int has;
+
+	CHECK(vibefs_fs_open(ti.dev, 1, &fs, msg, sizeof(msg)) == 0);
+	has = vibefs_journal_open(fs, &j) == 0;
+	if (has)
+		vibefs_journal_close(j);
+	if (freep != NULL) {
+		struct vibefs_region_img ri;
+		int chk;
+
+		CHECK(vibefs_fs_region_info(fs, 0, &state, &size) == 0);
+		CHECK(vibefs_region_img_read(&ri, fs->fs_disks[0].fd_dev,
+		    fs->fs_disks[0].fd_part_off + fs->fs_r0_pos *
+		    VIBEFS_META_SIZE, 0, fs->fs_full, &fs->fs_meta,
+		    &chk) == 0);
+		*freep = vibefs_le32_get(&ri.ri_hdr->rh_free_blocks);
+		vibefs_region_img_free(&ri);
+	}
+	vibefs_fs_close(fs);
+	return has;
+}
+
+/* A file of its own for each round, then nothing left of it. */
+static void
+use_it(unsigned round)
+{
+	struct vibefs_ic *root, *n;
+
+	CHECK(vmount(0) == 0);
+	root = root_node();
+	n = mkfile(root, "x", 100000, round + 1);
+	CHECK(vibefs_vfs_sync(V) == 0);
+	CHECK(file_is(n, 100000, round + 1));
+	P(n);
+	CHECK(vibefs_vfs_unlink(V, &ROOT, root, "x", 1) == 0);
+	P(root);
+	CHECK(vibefs_vfs_unmount(V, 0) == 0);
+	V = NULL;
+}
+
+/*
+ * A journal added to a file system made without one, and taken away: the
+ * checker is content after each step, and the free blocks come back.
+ */
+static void
+test_add_remove(void)
+{
+	uint64_t size = 0;
+	uint32_t free0, free1;
+	unsigned round;
+
+	new_image("ja", 0);
+	CHECK(!has_log(&free0));
+	CHECK(vibefs_journal_remove(ti.dev, 1, msg, sizeof(msg)) == ENOENT);
+	for (round = 0; round < 2; round++) {
+		size = 0;
+		CHECK(vibefs_journal_add(ti.dev, 1, round == 0 ? 0 : 256,
+		    &size, msg, sizeof(msg)) == 0);
+		CHECK(round == 0 ? size >= VIBEFS_LOG_MIN / VIBEFS_META_SIZE :
+		    size == 256);
+		CHECK(has_log(&free1));
+		CHECK(free0 - free1 == size);
+		CHECK(vibefs_journal_add(ti.dev, 1, 0, &size, msg,
+		    sizeof(msg)) == EEXIST);
+		CHECK(fs_problems() == 0);
+		use_it(round);
+		CHECK(fs_problems() == 0);
+		CHECK(vibefs_journal_remove(ti.dev, 1, msg, sizeof(msg)) == 0);
+		CHECK(!has_log(&free1));
+		CHECK(free1 == free0);
+		CHECK(fs_problems() == 0);
+		use_it(round);
+	}
+	CHECK(vibefs_journal_add(ti.dev, 1, 1u << 17, &size, msg,
+	    sizeof(msg)) == ENOSPC);
+	CHECK(!has_log(NULL));
+	CHECK(fs_problems() == 0);
+	timg_close(&ti);
+}
+
+static int
+exists(const char *name)
+{
+	struct vibefs_ic *root, *n;
+	int r;
+
+	root = root_node();
+	n = find(root, name);
+	r = n != NULL;
+	P(n);
+	P(root);
+	return r;
+}
+
+/* One mount: at most a file made and one taken away. */
+static void
+one_mount(const char *make, const char *take)
+{
+	struct vibefs_ic *root;
+
+	CHECK(vmount(0) == 0);
+	root = root_node();
+	if (take != NULL)
+		CHECK(vibefs_vfs_unlink(V, &ROOT, root, take,
+		    strlen(take)) == 0);
+	if (make != NULL)
+		P(mkfile(root, make, 100, 7));
+	P(root);
+	CHECK(vibefs_vfs_unmount(V, 0) == 0);
+	V = NULL;
+}
+
+/*
+ * A journal made where an older one was: what the older one holds is not
+ * replayed. Two disks, so that region 0 is not the one with most room.
+ */
+static void
+test_add_again(void)
+{
+	uint64_t size;
+
+	ti_journal_blocks = 0;
+	timg_make(&ti, "jg", 2, 300 * MIB, 0);
+	ti_journal_blocks = -1;
+	CHECK(vibefs_journal_add(ti.dev, 2, 256, &size, msg,
+	    sizeof(msg)) == 0);
+	one_mount("old", NULL);
+	CHECK(vibefs_journal_remove(ti.dev, 2, msg, sizeof(msg)) == 0);
+	one_mount("new", "old");
+	CHECK(vibefs_journal_add(ti.dev, 2, 256, &size, msg,
+	    sizeof(msg)) == 0);
+	CHECK(vmount(0) == 0);
+	CHECK(exists("new") && !exists("old"));
+	CHECK(vibefs_vfs_unmount(V, 0) == 0);
+	V = NULL;
+	CHECK(fs_problems() == 0);
+	timg_close(&ti);
+}
+
+/*
+ * A stop between the labels and the release of the blocks: the checker
+ * takes it, and remove finishes.
+ */
+static void
+test_remove_cut(void)
+{
+	struct vibefs_mount_args a;
+	struct vibefs_mount *m = NULL;
+	uint64_t size;
+	uint32_t free0, free1;
+
+	new_image("jc", 0);
+	CHECK(!has_log(&free0));
+	CHECK(vibefs_journal_add(ti.dev, 1, 256, &size, msg,
+	    sizeof(msg)) == 0);
+	vibefs_mount_defaults(&a);
+	a.ma_flags = VIBEFS_MNT_NOJOURNAL;
+	CHECK(vibefs_mount(ti.dev, 1, &a, &m, msg, sizeof(msg)) == 0);
+	CHECK(vibefs_mount_set_log(m, 0) == 0);
+	CHECK(vibefs_unmount(m) == 0);
+	CHECK(fs_problems() == 0);
+	CHECK(vibefs_journal_remove(ti.dev, 1, msg, sizeof(msg)) == 0);
+	CHECK(!has_log(&free1));
+	CHECK(free1 == free0);
+	CHECK(fs_problems() == 0);
+	CHECK(vibefs_journal_remove(ti.dev, 1, msg, sizeof(msg)) == ENOENT);
+	timg_close(&ti);
+}
+
+/*
+ * A directory whose parent is not the one that names it is not reached by
+ * that name, until vibefsck sets the parent right.
+ */
+static void
+test_parent_fix(void)
+{
+	struct vibefs_icreate cr;
+	struct vibefs_fsck_result res;
+	struct vibefs_fsck_args fa;
+	struct vibefs_mount_args a;
+	struct vibefs_mount *m = NULL;
+	struct vibefs_ic *root = NULL, *x = NULL, *y = NULL, *s = NULL;
+
+	new_image("jp", 0);
+	vibefs_mount_defaults(&a);
+	CHECK(vibefs_mount(ti.dev, 1, &a, &m, msg, sizeof(msg)) == 0);
+	CHECK(vibefs_dir_root(m->mnt_ictx, 0, &root) == 0);
+	memset(&cr, 0, sizeof(cr));
+	cr.cr_mode = VIBEFS_S_IFDIR | 0755;
+	CHECK(vibefs_dir_create(root, "x", 1, &cr, &x) == 0);
+	CHECK(vibefs_dir_create(root, "y", 1, &cr, &y) == 0);
+	CHECK(vibefs_dir_create(x, "s", 1, &cr, &s) == 0);
+	CHECK(vibefs_dir_set_parent(s, vibefs_ic_ino(y)) == 0);
+	(void)vibefs_ic_put(s);
+	s = NULL;
+	CHECK(vibefs_dir_lookup(x, "s", 1, &s) == EBADMSG && s == NULL);
+	(void)vibefs_ic_put(x);
+	(void)vibefs_ic_put(y);
+	(void)vibefs_ic_put(root);
+	CHECK(vibefs_unmount(m) == 0);
+	CHECK(fs_problems() == 1);
+
+	memset(&fa, 0, sizeof(fa));
+	CHECK(vibefs_fsck(ti.dev, 1, &fa, &res, msg, sizeof(msg)) == 0);
+	CHECK(fs_problems() == 0);
+	CHECK(vibefs_mount(ti.dev, 1, &a, &m, msg, sizeof(msg)) == 0);
+	CHECK(vibefs_dir_root(m->mnt_ictx, 0, &root) == 0);
+	CHECK(vibefs_dir_lookup(root, "x", 1, &x) == 0);
+	CHECK(vibefs_dir_lookup(x, "s", 1, &s) == 0);
+	(void)vibefs_ic_put(s);
+	(void)vibefs_ic_put(x);
+	(void)vibefs_ic_put(root);
+	CHECK(vibefs_unmount(m) == 0);
+	timg_close(&ti);
+}
+
 int
 main(void)
 {
 	test_basic();
 	test_nojournal();
+	test_add_remove();
+	test_add_again();
+	test_remove_cut();
+	test_parent_fix();
 	test_crash();
 	test_small();
 	test_threads();

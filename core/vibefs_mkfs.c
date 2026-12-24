@@ -230,8 +230,8 @@ r0_plan(struct r0_layout *l, uint32_t start, uint32_t nregions,
 	l->jrnl = b;
 	l->njrnl = njrnl;
 	l->jend = b + njrnl;
-	l->nused = (njrnl != 0 ? VIBEFS_SINO_JOURNAL + 1 :
-	    VIBEFS_SINO_ROOT + 1) - VIBEFS_INO_RESERVED;
+	/* The inode of the journal is kept even without one. */
+	l->nused = VIBEFS_SINO_JOURNAL + 1 - VIBEFS_INO_RESERVED;
 }
 
 /* Header of block i of a vector system file. */
@@ -368,7 +368,10 @@ r0_build(uint8_t *meta, const struct r0_layout *l,
 	sys_inode_vector(&inos[VIBEFS_SINO_LOGS], l->logs, 1, now);
 	sys_inode_vector(&inos[VIBEFS_SINO_NODES], l->nodes, 1, now);
 	sys_inode_vector(&inos[VIBEFS_SINO_HB], l->hb, l->nhb, now);
-	if (l->njrnl != 0)
+	if (l->njrnl == 0)
+		sys_inode(&inos[VIBEFS_SINO_JOURNAL], VIBEFS_IFMT_EXTENTS,
+		    now);
+	else
 		sys_inode_vector(&inos[VIBEFS_SINO_JOURNAL], l->jrnl, l->njrnl,
 		    now);
 	sys_inode_vector(&inos[VIBEFS_SINO_IMAP], l->idx, l->nidx, now);

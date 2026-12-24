@@ -308,6 +308,10 @@ ic_get_common(struct vibefs_ictx *ix, vibefs_ino_t ino, int check_gen,
 	*icp = NULL;
 	if (!ino_in_range(ix, ino))
 		return EINVAL;
+	/* By number: the flag that says so is on the disk. */
+	if (ino >= VIBEFS_SINO_RMAP && ino <= VIBEFS_SINO_JOURNAL &&
+	    ino != VIBEFS_SINO_ROOT)
+		return EPERM;
 	for (;;) {
 		vibefs_mutex_lock(&ix->ix_lock);
 		for (ic = ix->ix_tab[h]; ic != NULL; ic = ic->ic_next)

@@ -321,4 +321,22 @@ int	vibefs_recreate(struct vibefs_dev *const *devs, unsigned ndevs,
 	    const struct vibefs_recreate_args *a,
 	    struct vibefs_recreate_result *res, char *msg, size_t msglen);
 
+/* ------------------------------------------------------------------ */
+/* journal */
+
+/*
+ * Gives a file system made without a journal one, or takes it away. devs:
+ * every disk of it, open read-write, nothing mounted. blocks: 4 KiB blocks
+ * of the journal, 0 for what newfs would use (less if region 0 has no room
+ * for it); *sizep receives what it got. It is one extent of region 0.
+ * EEXIST: there is one already; ENOENT: there is none; EBUSY: not
+ * unmounted cleanly; ENOSPC: no free stretch of region 0 is that large.
+ * Cut short, the file system is left without a journal, maybe not clean:
+ * run vibefsck, then the same command again.
+ */
+int	vibefs_journal_add(struct vibefs_dev *const *devs, unsigned ndevs,
+	    uint64_t blocks, uint64_t *sizep, char *msg, size_t msglen);
+int	vibefs_journal_remove(struct vibefs_dev *const *devs, unsigned ndevs,
+	    char *msg, size_t msglen);
+
 #endif /* !VIBEFS_CTL_H */

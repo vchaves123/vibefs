@@ -60,6 +60,7 @@ int	vibefs_check(struct vibefs_fs *fs, vibefs_check_report_t report,
 #define VIBEFS_FIX_NLINK	1	/* file: nlink must be cf_value */
 #define VIBEFS_FIX_DIRNLINK	2	/* directory: nlink must be cf_value */
 #define VIBEFS_FIX_LOST		3	/* in use, named by nothing: reconnect */
+#define VIBEFS_FIX_DIRPARENT	4	/* directory: parent must be cf_parent */
 
 struct vibefs_check_fix {
 	int		cf_kind;
@@ -67,6 +68,7 @@ struct vibefs_check_fix {
 	uint32_t	cf_value;
 	uint16_t	cf_mode;
 	uint32_t	cf_subvol;
+	vibefs_ino_t	cf_parent;
 };
 
 struct vibefs_check_opts {

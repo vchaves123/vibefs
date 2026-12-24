@@ -1087,7 +1087,9 @@ test_crash(void)
 		timg_close(&ti);
 		return;
 	}
-	CHECK(stats(m).as_free_blocks == s0.as_free_blocks + 7);
+	/* More than the region holds is not believed past its size. */
+	CHECK(stats(m).as_free_blocks > s0.as_free_blocks &&
+	    stats(m).as_free_blocks <= s0.as_free_blocks + 7);
 	CHECK(vibefs_alloc_blocks(m->mnt_alloc, vibefs_baddr(1, 0), 1, 1, META,
 	    &x, &got) == 0 && vibefs_baddr_region(x) == 1);
 	vibefs_alloc_free(m->mnt_alloc, x, 1, META);

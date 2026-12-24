@@ -2563,6 +2563,18 @@ vibefs_alloc_abandon_inode(struct vibefs_alloc *a, vibefs_ino_t ino)
  */
 
 /* Free summary block i, in a_sumbuf, is what the checker wants. */
+/* Counters read from the disk say no more than the region can have. */
+static void
+counters_bound(struct areg *g)
+{
+	if (g->r_free > g->r_size)
+		g->r_free = g->r_size;
+	if (g->r_largest > g->r_free)
+		g->r_largest = g->r_free;
+	if (g->r_ifree / 8 > g->r_size)
+		g->r_ifree = 0;
+}
+
 static int
 sumblock_ok(const struct vibefs_alloc *a, uint32_t i)
 {
@@ -2582,6 +2594,7 @@ sumblock_ok(const struct vibefs_alloc *a, uint32_t i)
 }
 
 static int	from_header(struct vibefs_alloc *, struct areg *, uint32_t);
+
 
 int
 vibefs_alloc_flush(struct vibefs_alloc *a)
@@ -2718,6 +2731,7 @@ from_header(struct vibefs_alloc *a, struct areg *g, uint32_t r)
 		g->r_free = vibefs_le32_get(&rh->rh_free_blocks);
 		g->r_ifree = vibefs_le32_get(&rh->rh_free_inodes);
 		g->r_largest = vibefs_le32_get(&rh->rh_largest_free);
+		counters_bound(g);
 		g->r_valid = 1;
 	}
 	g->r_sumdirty = 1;

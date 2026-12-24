@@ -1071,6 +1071,11 @@ mount_rw_enter(struct vibefs_mount *m, int flags, int *uncleanp, int *labeledp,
 				return error;
 		}
 	}
+	/* The journal is about to be taken away (vibefs_journal_remove). */
+	if ((flags & VIBEFS_MNT_NOJOURNAL) && m->mnt_journal != NULL) {
+		vibefs_journal_close(m->mnt_journal);
+		m->mnt_journal = NULL;
+	}
 	if (m->mnt_fs->fs_imap_lost != 0) {
 		snprintf(msg, msglen, "%u block(s) of the inode map are bad "
 		    "in both copies: mount read-only and run vibefsck",
@@ -1628,6 +1633,28 @@ vibefs_mount_need_ro_compat(struct vibefs_mount *m, uint64_t bit)
 	vibefs_le64_set(&fs->fs_sb.sb_ro_compat, cur | bit);
 	for (d = 0; d < fs->fs_ndisks; d++)
 		vibefs_le64_set(&fs->fs_disks[d].fd_sb.sb_ro_compat, cur | bit);
+	error = vibefs_mount_labels_write(m, VIBEFS_SB_DIRTY);
+	vibefs_mount_label_unlock(m);
+	return error;
+}
+
+int
+vibefs_mount_set_log(struct vibefs_mount *m, int on)
+{
+	struct vibefs_fs *fs = m->mnt_fs;
+	uint64_t in;
+	uint32_t d;
+	int error;
+
+	if (vibefs_mount_rdonly(m))
+		return EROFS;
+	vibefs_mount_label_lock(m);
+	in = vibefs_le64_get(&fs->fs_sb.sb_incompat) & ~VIBEFS_INCOMPAT_LOG;
+	if (on)
+		in |= VIBEFS_INCOMPAT_LOG;
+	vibefs_le64_set(&fs->fs_sb.sb_incompat, in);
+	for (d = 0; d < fs->fs_ndisks; d++)
+		vibefs_le64_set(&fs->fs_disks[d].fd_sb.sb_incompat, in);
 	error = vibefs_mount_labels_write(m, VIBEFS_SB_DIRTY);
 	vibefs_mount_label_unlock(m);
 	return error;
