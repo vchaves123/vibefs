@@ -1907,14 +1907,15 @@ test_hdr_retry(void)
 	CHECK(before > 0);
 
 	/*
-	 * Bitmap block 0 of region 1 newest; dirty fillers push every
-	 * other clean block out, the region header too.
+	 * Dirty fillers leave room for one clean block; reading bitmap
+	 * block 0 of region 1 then makes it that one, so the region header
+	 * is out.
 	 */
-	CHECK(vibefs_cache_read(m->mnt_cache, vibefs_baddr(1, 1),
-	    VIBEFS_MAGIC_BITMAP, buf) == 0);
 	memset(buf, 0, VIBEFS_META_SIZE);
 	for (i = 0; i < nfill; i++)
 		CHECK(vibefs_cache_write(m->mnt_cache, f + i, buf) == 0);
+	CHECK(vibefs_cache_read(m->mnt_cache, vibefs_baddr(1, 1),
+	    VIBEFS_MAGIC_BITMAP, buf) == 0);
 	vibefs_cache_get_stats(m->mnt_cache, &cs);
 	CHECK(cs.cs_blocks == VIBEFS_CACHE_BLOCKS_MIN &&
 	    cs.cs_dirty == nfill);

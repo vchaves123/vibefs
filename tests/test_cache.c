@@ -299,6 +299,77 @@ test_eviction(void)
 	vibefs_cache_destroy(c);
 }
 
+/* A sealed block on the disk, for reads that do not go through writes. */
+static void
+disk_block(uint32_t i)
+{
+	uint8_t w[VIBEFS_META_SIZE];
+
+	make_block(w, sa(i), 1, i);
+	vibefs_hdr_seal(w, fs->fs_seed);
+	CHECK(vibefs_fs_write(fs, sa(i), w) == 0);
+}
+
+static int
+cread(struct vibefs_cache *c, uint32_t i)
+{
+	uint8_t r[VIBEFS_META_SIZE];
+
+	return vibefs_cache_read(c, sa(i), VIBEFS_MAGIC_BTNODE, r);
+}
+
+static uint64_t
+disk_reads(struct vibefs_cache *c)
+{
+	struct vibefs_cache_stats st;
+
+	vibefs_cache_get_stats(c, &st);
+	return st.cs_reads;
+}
+
+/*
+ * 2Q with 64 blocks of room: 16 on probation, 32 ghosts. Blocks used
+ * again after leaving probation outlive a pass over many others, each of
+ * them used 8 times in a row.
+ */
+static void
+test_scan(void)
+{
+	struct vibefs_cache *c = cache_new(64, 0, 0);
+	uint32_t i, j, bad = 0;
+	uint64_t r0;
+
+	for (i = 100; i < 400; i++)
+		disk_block(i);
+	/* 0 to 7 hot: read, pushed out by 64 others, read again. */
+	for (i = 100; i < 108; i++)
+		bad += cread(c, i) != 0;
+	for (i = 108; i < 172; i++)
+		bad += cread(c, i) != 0;
+	r0 = disk_reads(c);
+	for (i = 100; i < 108; i++)
+		bad += cread(c, i) != 0;
+	CHECK(disk_reads(c) == r0 + 8);
+	/* Freed and used again: not taken for a block used twice. */
+	for (i = 172; i < 236; i++)
+		bad += cread(c, i) != 0;
+	vibefs_cache_forget(c, sa(172));
+	CHECK(cread(c, 172) == 0);
+
+	/* The pass. */
+	for (i = 236; i < 400; i++)
+		for (j = 0; j < 8; j++)
+			bad += cread(c, i) != 0;
+	r0 = disk_reads(c);
+	for (i = 100; i < 108; i++)
+		bad += cread(c, i) != 0;
+	CHECK(disk_reads(c) == r0);
+	CHECK(cread(c, 172) == 0);
+	CHECK(disk_reads(c) == r0 + 1);
+	CHECK(bad == 0);
+	vibefs_cache_destroy(c);
+}
+
 /* Failed writes keep the blocks dirty until a sync goes through. */
 static void
 test_write_errors(void)
@@ -567,6 +638,7 @@ main(void)
 	test_blocks();
 	test_inodes();
 	test_eviction();
+	test_scan();
 	test_write_errors();
 	test_writer();
 	test_tree();

@@ -31,6 +31,15 @@
  * header; reads and writes of the disks happen with it released, the
  * buffer marked as loading or writing. A second mutex (c_flush), always
  * taken before c_lock, lets one writer at a time use the staging block.
+ *
+ * Replacement is 2Q (Johnson and Shasha, VLDB 1994), so that a search or
+ * a backup that goes through everything once does not empty the cache. A
+ * new block enters a probation queue, first in, first out, a quarter of
+ * the room. When it leaves, only its address is remembered (the ghosts,
+ * half as many as the blocks of room). A block asked for again while
+ * remembered goes to the main queue, least recently used out first.
+ * Using a block while on probation does not promote it: the 8 inodes of
+ * a block, read one after the other, are one use.
  */
 
 #include "vibefs_cache.h"
@@ -46,9 +55,16 @@
 
 #define NSLOTS		VIBEFS_INODES_PER_BLOCK
 
+#define Q_IN		0	/* probation, first in first out */
+#define Q_MAIN		1	/* used again, least recently used out */
+
+#define GNIL		UINT32_MAX
+#define GFREE		UINT64_MAX	/* a ghost slot with no address */
+#define GHOSTS_MAX	(1u << 22)
+
 struct cbuf {
 	struct cbuf	*b_hnext;		/* hash chain; free list */
-	struct cbuf	*b_lprev, *b_lnext;	/* LRU, newest first */
+	struct cbuf	*b_lprev, *b_lnext;	/* its queue, newest first */
 	struct cbuf	*b_dprev, *b_dnext;	/* dirty, oldest first */
 	vibefs_baddr_t	b_addr;
 	vibefs_ino_t	b_first;	/* inode blocks: number of slot 0 */
@@ -56,6 +72,7 @@ struct cbuf {
 	uint8_t		b_dirty;	/* header blocks: 1; inodes: slots */
 	uint8_t		b_bad;		/* inode slots that failed checks */
 	uint8_t		b_flags;
+	uint8_t		b_q;		/* Q_IN or Q_MAIN */
 	union {
 		uint8_t			raw[VIBEFS_META_SIZE];
 		struct vibefs_inode	ino[NSLOTS];
@@ -71,7 +88,13 @@ struct vibefs_cache {
 	vibefs_cond_t	c_wcv;		/* the writer must stop */
 	struct cbuf	**c_hash;
 	unsigned	c_hsize;
-	struct cbuf	*c_lhead, *c_ltail;
+	struct cbuf	*c_qhead[2], *c_qtail[2];
+	unsigned	c_qn[2];
+	unsigned	c_kin;		/* probation blocks before they go */
+	/* The ghosts: a ring of addresses, hashed. */
+	uint64_t	*c_gaddr;
+	uint32_t	*c_gnext, *c_ghash;
+	uint32_t	c_gsize, c_ghsize, c_gpos;
 	struct cbuf	*c_dhead, *c_dtail;
 	struct cbuf	*c_free;
 	unsigned	c_nbufs, c_maxbufs, c_used, c_ndirty;
@@ -134,29 +157,104 @@ hash_remove(struct vibefs_cache *c, struct cbuf *b)
 }
 
 static void
-lru_remove(struct vibefs_cache *c, struct cbuf *b)
+q_remove(struct vibefs_cache *c, struct cbuf *b)
 {
 	if (b->b_lprev != NULL)
 		b->b_lprev->b_lnext = b->b_lnext;
 	else
-		c->c_lhead = b->b_lnext;
+		c->c_qhead[b->b_q] = b->b_lnext;
 	if (b->b_lnext != NULL)
 		b->b_lnext->b_lprev = b->b_lprev;
 	else
-		c->c_ltail = b->b_lprev;
+		c->c_qtail[b->b_q] = b->b_lprev;
 	b->b_lprev = b->b_lnext = NULL;
+	c->c_qn[b->b_q]--;
 }
 
 static void
-lru_push(struct vibefs_cache *c, struct cbuf *b)
+q_push(struct vibefs_cache *c, struct cbuf *b, int q)
 {
+	b->b_q = (uint8_t)q;
 	b->b_lprev = NULL;
-	b->b_lnext = c->c_lhead;
-	if (c->c_lhead != NULL)
-		c->c_lhead->b_lprev = b;
+	b->b_lnext = c->c_qhead[q];
+	if (c->c_qhead[q] != NULL)
+		c->c_qhead[q]->b_lprev = b;
 	else
-		c->c_ltail = b;
-	c->c_lhead = b;
+		c->c_qtail[q] = b;
+	c->c_qhead[q] = b;
+	c->c_qn[q]++;
+}
+
+static unsigned
+gslot(const struct vibefs_cache *c, vibefs_baddr_t addr)
+{
+	return (unsigned)((addr * 0x9e3779b97f4a7c15ull) >> 32) &
+	    (c->c_ghsize - 1);
+}
+
+/* Takes the ghost in slot i out of its hash chain. */
+static void
+ghost_unlink(struct vibefs_cache *c, uint32_t i)
+{
+	uint32_t *pp = &c->c_ghash[gslot(c, c->c_gaddr[i])];
+
+	while (*pp != i)
+		pp = &c->c_gnext[*pp];
+	*pp = c->c_gnext[i];
+	c->c_gaddr[i] = GFREE;
+}
+
+/* Forgets the ghost of addr; 1 if there was one. */
+static int
+ghost_take(struct vibefs_cache *c, vibefs_baddr_t addr)
+{
+	uint32_t i;
+
+	for (i = c->c_ghash[gslot(c, addr)]; i != GNIL; i = c->c_gnext[i])
+		if (c->c_gaddr[i] == addr) {
+			ghost_unlink(c, i);
+			return 1;
+		}
+	return 0;
+}
+
+/* Remembers addr, over the oldest ghost. */
+static void
+ghost_add(struct vibefs_cache *c, vibefs_baddr_t addr)
+{
+	uint32_t i = c->c_gpos, *head = &c->c_ghash[gslot(c, addr)];
+
+	if (c->c_gaddr[i] != GFREE)
+		ghost_unlink(c, i);
+	c->c_gaddr[i] = addr;
+	c->c_gnext[i] = *head;
+	*head = i;
+	c->c_gpos = i + 1 == c->c_gsize ? 0 : i + 1;
+}
+
+/* The oldest block of the queue that can leave now, or NULL. */
+static struct cbuf *
+oldest_clean(struct vibefs_cache *c, int q)
+{
+	struct cbuf *b;
+
+	for (b = c->c_qtail[q]; b != NULL; b = b->b_lprev)
+		if (b->b_dirty == 0 && b->b_flags == 0)
+			return b;
+	return NULL;
+}
+
+/*
+ * The block to evict: from probation while it is over its share, from the
+ * main queue otherwise; from the other one if that one has no clean block.
+ */
+static struct cbuf *
+victim(struct vibefs_cache *c)
+{
+	int q = c->c_qn[Q_IN] > c->c_kin ? Q_IN : Q_MAIN;
+	struct cbuf *b = oldest_clean(c, q);
+
+	return b != NULL ? b : oldest_clean(c, q == Q_IN ? Q_MAIN : Q_IN);
 }
 
 static void
@@ -200,7 +298,7 @@ drop(struct vibefs_cache *c, struct cbuf *b)
 {
 	dirty_remove(c, b);
 	hash_remove(c, b);
-	lru_remove(c, b);
+	q_remove(c, b);
 	b->b_flags = 0;
 	b->b_hnext = c->c_free;
 	c->c_free = b;
@@ -275,8 +373,7 @@ verify(struct vibefs_cache *c, struct cbuf *b, uint32_t magic)
 /*
  * Finds or makes the buffer of addr, with c_lock held (dropped while
  * waiting or reading). load: read it from the disk if it is not cached;
- * otherwise a new buffer starts zeroed. On success the buffer is valid
- * and first in the LRU.
+ * otherwise a new buffer starts zeroed. On success the buffer is valid.
  */
 static int
 get(struct vibefs_cache *c, vibefs_baddr_t addr, int kind, uint32_t magic,
@@ -297,14 +394,16 @@ get(struct vibefs_cache *c, vibefs_baddr_t addr, int kind, uint32_t magic,
 			}
 			if (b->b_kind != kind)
 				return EINVAL;
-			lru_remove(c, b);
-			lru_push(c, b);
+			if (b->b_q == Q_MAIN) {
+				q_remove(c, b);
+				q_push(c, b, Q_MAIN);
+			}
 			c->c_st.cs_hits++;
 			*bp = b;
 			return 0;
 		}
 
-		/* A buffer: free list, new, or the oldest clean one. */
+		/* A buffer: free list, new, or a clean one evicted. */
 		b = c->c_free;
 		if (b != NULL) {
 			c->c_free = b->b_hnext;
@@ -321,10 +420,10 @@ get(struct vibefs_cache *c, vibefs_baddr_t addr, int kind, uint32_t magic,
 			c->c_free = nb;
 			continue;	/* someone may have cached addr */
 		}
-		for (b = c->c_ltail; b != NULL; b = b->b_lprev)
-			if (b->b_dirty == 0 && b->b_flags == 0)
-				break;
+		b = victim(c);
 		if (b != NULL) {
+			if (b->b_q == Q_IN)
+				ghost_add(c, b->b_addr);
 			drop(c, b);
 			c->c_st.cs_evictions++;
 			continue;
@@ -383,7 +482,7 @@ get(struct vibefs_cache *c, vibefs_baddr_t addr, int kind, uint32_t magic,
 	b->b_first = first;
 	b->b_hnext = c->c_hash[hslot(c, addr)];
 	c->c_hash[hslot(c, addr)] = b;
-	lru_push(c, b);
+	q_push(c, b, ghost_take(c, addr) ? Q_MAIN : Q_IN);
 	c->c_used++;
 	c->c_st.cs_misses++;
 	if (!load) {
@@ -407,6 +506,22 @@ get(struct vibefs_cache *c, vibefs_baddr_t addr, int kind, uint32_t magic,
 	}
 	*bp = b;
 	return 0;
+}
+
+/* The arrays the cache is made with; some may be missing. */
+static void
+free_tables(struct vibefs_cache *c)
+{
+	if (c->c_hash != NULL)
+		vibefs_os_free(c->c_hash, c->c_hsize * sizeof(*c->c_hash));
+	if (c->c_stage != NULL)
+		vibefs_os_free(c->c_stage, VIBEFS_META_SIZE);
+	if (c->c_gaddr != NULL)
+		vibefs_os_free(c->c_gaddr, c->c_gsize * sizeof(*c->c_gaddr));
+	if (c->c_gnext != NULL)
+		vibefs_os_free(c->c_gnext, c->c_gsize * sizeof(*c->c_gnext));
+	if (c->c_ghash != NULL)
+		vibefs_os_free(c->c_ghash, c->c_ghsize * sizeof(*c->c_ghash));
 }
 
 int
@@ -441,17 +556,24 @@ vibefs_cache_create(struct vibefs_fs *fs, const struct vibefs_cache_params *p,
 	    VIBEFS_CACHE_INTERVAL_DEF;
 	for (c->c_hsize = 64; c->c_hsize < max / 2 && c->c_hsize < (1u << 24);)
 		c->c_hsize *= 2;
+	c->c_kin = max / 4;
+	c->c_gsize = max / 2 < GHOSTS_MAX ? max / 2 : GHOSTS_MAX;
+	for (c->c_ghsize = 64; c->c_ghsize < c->c_gsize;)
+		c->c_ghsize *= 2;
 	c->c_hash = vibefs_os_alloc(c->c_hsize * sizeof(*c->c_hash));
 	c->c_stage = vibefs_os_alloc(VIBEFS_META_SIZE);
-	if (c->c_hash == NULL || c->c_stage == NULL) {
-		if (c->c_hash != NULL)
-			vibefs_os_free(c->c_hash,
-			    c->c_hsize * sizeof(*c->c_hash));
-		if (c->c_stage != NULL)
-			vibefs_os_free(c->c_stage, VIBEFS_META_SIZE);
+	c->c_gaddr = vibefs_os_alloc(c->c_gsize * sizeof(*c->c_gaddr));
+	c->c_gnext = vibefs_os_alloc(c->c_gsize * sizeof(*c->c_gnext));
+	c->c_ghash = vibefs_os_alloc(c->c_ghsize * sizeof(*c->c_ghash));
+	if (c->c_hash == NULL || c->c_stage == NULL || c->c_gaddr == NULL ||
+	    c->c_gnext == NULL || c->c_ghash == NULL) {
+		free_tables(c);
 		vibefs_os_free(c, sizeof(*c));
 		return ENOMEM;
 	}
+	/* All bits set: no address, and no next slot. */
+	memset(c->c_gaddr, 0xff, c->c_gsize * sizeof(*c->c_gaddr));
+	memset(c->c_ghash, 0xff, c->c_ghsize * sizeof(*c->c_ghash));
 	vibefs_mutex_init(&c->c_lock);
 	vibefs_mutex_init(&c->c_flush);
 	vibefs_cond_init(&c->c_cv);
@@ -467,8 +589,10 @@ vibefs_cache_destroy(struct vibefs_cache *c)
 
 	vibefs_cache_stop(c);
 	txn_free(c);
-	while (c->c_lhead != NULL)
-		drop(c, c->c_lhead);
+	while (c->c_qhead[Q_IN] != NULL)
+		drop(c, c->c_qhead[Q_IN]);
+	while (c->c_qhead[Q_MAIN] != NULL)
+		drop(c, c->c_qhead[Q_MAIN]);
 	while ((b = c->c_free) != NULL) {
 		c->c_free = b->b_hnext;
 		vibefs_os_free(b, sizeof(*b));
@@ -477,8 +601,7 @@ vibefs_cache_destroy(struct vibefs_cache *c)
 	vibefs_cond_destroy(&c->c_cv);
 	vibefs_mutex_destroy(&c->c_flush);
 	vibefs_mutex_destroy(&c->c_lock);
-	vibefs_os_free(c->c_stage, VIBEFS_META_SIZE);
-	vibefs_os_free(c->c_hash, c->c_hsize * sizeof(*c->c_hash));
+	free_tables(c);
 	vibefs_os_free(c, sizeof(*c));
 }
 
@@ -660,6 +783,7 @@ vibefs_cache_forget(struct vibefs_cache *c, vibefs_baddr_t addr)
 	}
 	if (b != NULL)
 		drop(c, b);
+	(void)ghost_take(c, addr);
 	vibefs_mutex_unlock(&c->c_lock);
 }
 

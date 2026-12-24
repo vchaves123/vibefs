@@ -760,7 +760,10 @@ O WAPBL do NetBSD (`vfs_wapbl.c`) serve de estudo sobre integração com o buffe
 - Na leitura do disco, o cache confere o checksum. Um bloco com cabeçalho danificado é recusado. Num bloco de inodes, cada slot é conferido sozinho: só o slot danificado é recusado, até ser regravado inteiro.
 - Gravar só marca o bloco como sujo; num bloco de inodes, marca o slot. Versão e checksum são calculados na ida ao disco: o bloco com cabeçalho é selado inteiro, com a versão aumentada; no bloco de inodes, só os slots sujos ganham versão nova e checksum, e os outros seguem como estão no disco.
 - A versão no cache nunca volta: quem grava uma cópia lida antes de outra gravação não baixa a versão que o cache já tem.
-- Despejo: sai primeiro o bloco limpo usado há mais tempo. Se só há sujos, o mais antigo é gravado e então sai.
+- Substituição 2Q (Johnson e Shasha, VLDB 1994), para uma busca ou um backup que passa por tudo uma vez não esvaziar o cache. Um bloco novo entra numa fila de experiência (primeiro a entrar, primeiro a sair), com um quarto do tamanho do cache. Ao sair dela, só o endereço é lembrado (os fantasmas, metade do número de blocos do cache). Pedido de novo enquanto é lembrado, o bloco vai para a fila principal, onde sai o usado há mais tempo. Usar um bloco em experiência não o promove: os 8 inodes de um bloco, lidos em seguida, valem um uso.
+- Despejo: sai o bloco limpo mais antigo da fila de experiência, se ela passou da sua parte; senão, o da fila principal; se a fila escolhida não tem bloco limpo, o da outra. Se só há sujos, o mais antigo é gravado e então sai.
+- Um bloco liberado é esquecido por inteiro, inclusive o endereço: reusado, ele começa em experiência.
+- Os fantasmas são alocados na montagem, de 8 a 10 bytes por bloco de cache (128 KiB no padrão de 64 MiB).
 - Uma thread grava os blocos sujos a cada 5 segundos (ajustável). Também gravam o `sync`, a desmontagem e a falta de espaço no cache.
 - Cada lote vai em ordem de endereço e termina com flush de todos os discos.
 - Uma escrita que falha deixa o bloco sujo, para nova tentativa.
@@ -779,7 +782,7 @@ Os 64 MiB fixos são pouco para um sistema com milhões de arquivos em uso (cada
 - **Envelhecimento (opcional).** Liberar blocos sem uso há horas, sem passar do piso, pela thread que já grava os sujos. Serve sobretudo ao FUSE e a quem quer o consumo baixo depois de um pico.
 - **Ver e mudar.** O `vibefsctl` mostra, por montagem, o uso, o piso, o teto e os acertos do cache, e muda o teto sem desmontar.
 - **Memória fixa ou não.** No NetBSD o cache é memória do kernel e nunca vai para o swap. No FUSE é memória do processo e pode ir; travá-la (`mlock`) é uma decisão em aberto.
-- **Substituição.** Hoje é LRU, que um `find` ou um backup esvazia. O candidato é o 2Q (fila de experiência mais LRU principal); S3-FIFO, SIEVE e CLOCK-Pro são alternativas. O ARC foi patenteado pela IBM (US 6.996.676, listada como expirada). Antes de escolher, conferir a situação de patentes.
+- **Substituição.** 2Q, descrito acima. Com o cache de tamanho variável, o tamanho das duas filas e dos fantasmas acompanha o teto. O SIEVE foi estudado e descartado: toques seguidos no mesmo bloco o fazem perder o conjunto quente numa varredura.
 - **Relacionado.** O CRC32C é calculado em software, byte a byte; a instrução do processador (SSE4.2, ARMv8) reduz o custo de cada leitura e gravação de metadados sem mudar o formato.
 
 ### Possível melhoria: repensar as travas
