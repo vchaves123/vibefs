@@ -227,6 +227,11 @@ int	vibefs_mount_has_dev(struct vibefs_mount *m, const struct vibefs_dev *dev);
  * about to be copied). NULL otherwise.
  */
 extern void (*vibefs_ctl_copy_hook)(struct vibefs_mount *m);
+/*
+ * For the tests: called in each batch of a relocation; an errno it returns
+ * is the batch's.
+ */
+extern int (*vibefs_ctl_reloc_hook)(struct vibefs_mount *m);
 
 /* The name of the device of disk d, NULL if d is not a disk that is there. */
 const char *vibefs_mount_disk_name(struct vibefs_mount *m, uint32_t d);

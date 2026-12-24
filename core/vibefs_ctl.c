@@ -2576,6 +2576,7 @@ rmv_install(struct rmv *v, int drop_disk, uint32_t member_state)
 }
 
 void (*vibefs_ctl_copy_hook)(struct vibefs_mount *m);
+int (*vibefs_ctl_reloc_hook)(struct vibefs_mount *m);
 
 /* Copies the blocks of region r that are in use to another place. */
 static int
@@ -2865,7 +2866,14 @@ rmv_reloc_batch(struct rmv *v, struct rmv_reloc *x)
 
 	x->rl.rl_items = RELOC_ITEMS;
 	x->rl.rl_blocks = RELOC_BLOCKS;
+	/* At least one data block, whatever its size. */
+	if (x->rl.rl_blocks < vibefs_alloc_dpb(v->alloc))
+		x->rl.rl_blocks = vibefs_alloc_dpb(v->alloc);
 	while (!x->files_done) {
+		/* The batch is one transaction: it must fit the journal. */
+		if (visits != RELOC_VISITS &&
+		    vibefs_cache_wants_commit(m->mnt_cache))
+			return 0;
 		if (visits == 0 || x->nheld == RELOC_HELD ||
 		    x->rl.rl_items == 0 || x->rl.rl_blocks == 0)
 			return 0;
@@ -2903,7 +2911,8 @@ rmv_reloc_batch(struct rmv *v, struct rmv_reloc *x)
 		x->ino = 0;
 	}
 	for (; x->chunk < vibefs_imap_nchunks(&fs->fs_imap); x->chunk++) {
-		if (n == RELOC_CHUNKS)
+		if (n == RELOC_CHUNKS || (n != 0 &&
+		    vibefs_cache_wants_commit(m->mnt_cache)))
 			return 0;
 		error = vibefs_alloc_chunk_move(v->alloc, x->chunk);
 		if (error == 0)
@@ -2911,7 +2920,9 @@ rmv_reloc_batch(struct rmv *v, struct rmv_reloc *x)
 		else if (error != ENOENT)
 			return error;
 	}
-	x->rl.rl_items = UINT32_MAX;
+	if (n != 0)
+		return 0;
+	x->rl.rl_items = RELOC_ITEMS;
 	error = vibefs_sys_relocate(m->mnt_ictx, m->mnt_ictx->ix_orphan_ino,
 	    VIBEFS_T_ORPHANS, &x->rl);
 	if (error == 0)
@@ -2920,7 +2931,7 @@ rmv_reloc_batch(struct rmv *v, struct rmv_reloc *x)
 		    &x->rl);
 	if (error == 0)
 		x->done = 1;
-	return error;
+	return error == EAGAIN ? 0 : error;
 }
 
 /* Called and left with the lock of the labels held. */
@@ -2960,10 +2971,32 @@ rmv_relocate(struct rmv *v)
 		if (error == 0)
 			error = vibefs_mount_sync(m);
 		if (error == 0) {
+			uint64_t cursor = x->cursor, chunk = x->chunk;
+			uint64_t moved = x->rl.rl_moved;
+			vibefs_ino_t ino = x->ino;
+			int files_done = x->files_done;
+
 			vibefs_mount_frozen_txn_enter(m);
+			vibefs_cache_strict(m->mnt_cache, 1);
 			error = rmv_reloc_batch(v, x);
+			/* A batch that did nothing would be the next one. */
+			if (error == 0 && !x->done && cursor == x->cursor &&
+			    chunk == x->chunk && ino == x->ino &&
+			    moved == x->rl.rl_moved &&
+			    files_done == x->files_done) {
+				setmsg(v->msg, v->msglen, "inode %#llx cannot "
+				    "be moved", (unsigned long long)x->ino);
+				error = EIO;
+			}
+			if (vibefs_ctl_reloc_hook != NULL) {
+				e = vibefs_ctl_reloc_hook(m);
+				if (error == 0)
+					error = e;
+			}
 			/* The copies are on the disks before the pointers. */
 			e = vibefs_fs_flush(v->fs);
+			if (e != 0)
+				vibefs_cache_abort(m->mnt_cache);
 			vibefs_mount_txn_leave(m);
 			if (e == 0)
 				e = vibefs_mount_sync(m);
@@ -2974,7 +3007,8 @@ rmv_relocate(struct rmv *v)
 				 */
 				vibefs_mount_set_failed(m, e);
 				error = e;
-			}
+			} else
+				vibefs_cache_strict(m->mnt_cache, 0);
 		}
 		vibefs_mount_thaw(m);
 		vibefs_mount_data_resume(m);
@@ -3275,6 +3309,9 @@ vibefs_mount_remove(struct vibefs_mount *m, const struct vibefs_remove_args *a,
 							room += nfree;
 			}
 		}
+		uint64_t kept = vibefs_alloc_kept(alloc);
+
+		room = room > kept ? room - kept : 0;
 		if (room < take + take / 64 + 256) {
 			setmsg(msg, msglen, "the other disks have no room for "
 			    "the data of disk %u: %llu blocks to move, %llu "
@@ -3607,6 +3644,20 @@ out:
 			if (fs->fs_rmap[r].rm_state == VIBEFS_REGION_ACTIVE)
 				(void)vibefs_alloc_region_state(alloc, r,
 				    VIBEFS_REGION_ACTIVE);
+		/*
+		 * The second copy of the critical metadata may have been
+		 * brought to the disk of region 0: with the disk staying, it
+		 * goes to another again.
+		 */
+		if (res->rr_crit_moved != 0 && locked) {
+			memcpy(v.map, fs->fs_rmap, v.nr * sizeof(*v.map));
+			memset(v.avoid, 0, v.nr);
+			v.disk = UINT32_MAX;
+			v.msg = NULL;
+			v.msglen = 0;
+			if (rmv_crit_place(&v) == 0)
+				(void)rmv_sync(m);
+		}
 	}
 	rmv_unreserve(&v);
 	if (locked)

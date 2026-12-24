@@ -131,6 +131,7 @@ struct vibefs_cache {
 	uint32_t	c_cap;		/* images a transaction holds */
 	int		c_warned;	/* a split transaction was said */
 	int		c_stuck;	/* the places of one failed (c_lock) */
+	int		c_strict, c_dead;	/* vibefs_cache_strict (c_lock) */
 	/* The transaction being written; kept if its places failed. */
 	uint32_t	c_tn;		/* images held; also the size of the arrays */
 	uint32_t	c_tcount;	/* images gathered */
@@ -1184,7 +1185,7 @@ writer(void *arg)
 			(void)vibefs_cond_timedwait(&c->c_wcv, &c->c_lock,
 			    c->c_interval);
 		stop = c->c_stop;
-		dirty = c->c_ndirty + (c->c_stuck != 0);
+		dirty = c->c_dead ? 0 : c->c_ndirty + (c->c_stuck != 0);
 		vibefs_mutex_unlock(&c->c_lock);
 		if (stop)
 			return;
@@ -1525,6 +1526,43 @@ nomem:
 	return ENOMEM;
 }
 
+/* A commit did not get to its record. */
+static void
+commit_lost(struct vibefs_cache *c)
+{
+	vibefs_mutex_lock(&c->c_lock);
+	if (c->c_strict)
+		c->c_dead = 1;
+	vibefs_mutex_unlock(&c->c_lock);
+}
+
+static int
+cache_dead(struct vibefs_cache *c)
+{
+	int dead;
+
+	vibefs_mutex_lock(&c->c_lock);
+	dead = c->c_dead;
+	vibefs_mutex_unlock(&c->c_lock);
+	return dead;
+}
+
+void
+vibefs_cache_strict(struct vibefs_cache *c, int on)
+{
+	vibefs_mutex_lock(&c->c_lock);
+	c->c_strict = on;
+	vibefs_mutex_unlock(&c->c_lock);
+}
+
+void
+vibefs_cache_abort(struct vibefs_cache *c)
+{
+	vibefs_mutex_lock(&c->c_lock);
+	c->c_dead = 1;
+	vibefs_mutex_unlock(&c->c_lock);
+}
+
 static int
 sync_journal(struct vibefs_cache *c)
 {
@@ -1533,6 +1571,10 @@ sync_journal(struct vibefs_cache *c)
 
 	vibefs_mutex_lock(&c->c_flush);
 	do {
+		if (cache_dead(c)) {
+			first = EIO;
+			break;
+		}
 		/* A transaction whose places failed is finished first. */
 		if (c->c_tcount != 0) {
 			first = txn_checkpoint(c);
@@ -1548,6 +1590,7 @@ sync_journal(struct vibefs_cache *c)
 		if (c->c_resume != NULL)
 			c->c_resume(c->c_qarg);
 		if (error != 0) {
+			commit_lost(c);
 			first = error;
 			break;
 		}
@@ -1560,6 +1603,15 @@ sync_journal(struct vibefs_cache *c)
 		if (c->c_tcount == 0) {
 			/* Nothing to commit: the data still goes to disk. */
 			first = vibefs_fs_flush(c->c_fs);
+			if (first != 0)
+				commit_lost(c);
+			break;
+		}
+		/* Aborted while this one was gathered. */
+		if (cache_dead(c)) {
+			txn_unpin(c, 1);
+			txn_free(c);
+			first = EIO;
 			break;
 		}
 		/* Ordered: what the blocks point to is on the disks first. */
@@ -1568,6 +1620,7 @@ sync_journal(struct vibefs_cache *c)
 			error = vibefs_journal_commit(c->c_journal, c->c_tcount,
 			    c->c_taddr, (const uint8_t *const *)c->c_timg);
 		if (error != 0) {
+			commit_lost(c);
 			txn_unpin(c, 1);
 			txn_free(c);
 			first = error;

@@ -145,6 +145,14 @@ int	vibefs_cache_write(struct vibefs_cache *c, vibefs_baddr_t addr,
  * before another operation starts? 0 without a journal.
  */
 int	vibefs_cache_wants_commit(struct vibefs_cache *c);
+/*
+ * For changes that must reach the disks now or never (relocation, where
+ * memory already counts the old places as free). Strict on: a commit that
+ * fails before its record is written is not tried again, and nothing else
+ * is written by this cache. vibefs_cache_abort does that at once.
+ */
+void	vibefs_cache_strict(struct vibefs_cache *c, int on);
+void	vibefs_cache_abort(struct vibefs_cache *c);
 /* Does the cache write through a journal? */
 int	vibefs_cache_has_journal(const struct vibefs_cache *c);
 

@@ -1764,6 +1764,12 @@ vibefs_alloc_region_used(struct vibefs_alloc *a, uint32_t r, uint32_t *used,
 	return error;
 }
 
+uint64_t
+vibefs_alloc_kept(struct vibefs_alloc *a)
+{
+	return a->a_reserve + resv_get(a);
+}
+
 uint32_t
 vibefs_alloc_dpb(const struct vibefs_alloc *a)
 {

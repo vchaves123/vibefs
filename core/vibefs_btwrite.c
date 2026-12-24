@@ -1126,6 +1126,7 @@ struct reloc {
 	void		*arg;
 	vibefs_baddr_t	*old, hint;
 	unsigned	max, nold;
+	int		lost;	/* a parent could not be rewritten */
 	struct vibefs_bt_node nb[PATH_LEN];
 };
 
@@ -1185,6 +1186,9 @@ reloc_node(struct reloc *r, vibefs_baddr_t *addr, int level, unsigned d)
 	if (changed) {
 		int e = s->bs_write(s->bs_arg, *addr, n);
 
+		/* It may still name what was moved: free nothing. */
+		if (e != 0)
+			r->lost = 1;
 		if (error == 0 || error == EAGAIN)
 			error = e != 0 ? e : error;
 	}
@@ -1233,7 +1237,7 @@ vibefs_bt_relocate(struct vibefs_bt_tree *t, vibefs_bt_move_t move, void *arg,
 			t->bt_dirty = 1;
 		}
 	}
-	*nold = r->nold;
+	*nold = r->lost ? 0 : r->nold;
 	vibefs_os_free(r, sizeof(*r));
 	return error;
 }

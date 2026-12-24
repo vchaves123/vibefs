@@ -674,6 +674,198 @@ test_small(void)
 	ti_journal_blocks = 0;
 }
 
+/*
+ * Data spread with no empty region, on data blocks of 2^dshift bytes and
+ * a journal of jblocks: what finds no place moves file by file.
+ */
+static void
+spread(const char *tag, unsigned dshift, uint64_t jblocks, int small)
+{
+	struct vibefs_remove_args ra;
+	struct vibefs_remove_result rr;
+	struct vibefs_dev *left[1];
+	struct vibefs_mount *m;
+	struct vibefs_ic *root = NULL;
+	char name[16];
+	int i;
+
+	memset(&ra, 0, sizeof(ra));
+	ra.ra_disk = 1;
+	ti_journal_blocks = (long)jblocks;
+	timg_make_ex(&ti, tag, 2, (small ? 300 : 200) * MIB, 0, dshift);
+	CHECK(vmount(ti.dev, 2) == 0);
+	m = vibefs_vfs_mount_of(V);
+	if (small) {
+		/* Big data blocks: a few files fill the two regions. */
+		CHECK(vibefs_vfs_root(V, &root) == 0);
+		for (i = 0; i < 8; i++) {
+			snprintf(name, sizeof(name), "s%d", i);
+			mkfile(root, name, MIB, 30 + (unsigned)i);
+		}
+		CHECK(vibefs_vfs_put(V, root) == 0);
+	} else {
+		write_set();
+		frag_file(0);
+		many_files(0);
+	}
+	CHECK(vibefs_vfs_sync(V) == 0);
+	msg[0] = '\0';
+	CHECK(vibefs_mount_remove(m, &ra, &rr, msg, sizeof(msg)) == 0);
+	if (!rr.rr_done)
+		fprintf(stderr, "%s: remove: %s\n", tag, msg);
+	CHECK(rr.rr_done);
+	fprintf(stderr, "%s: copied %u regions, retired %u, %llu bytes\n",
+	    tag, rr.rr_regions_copied, rr.rr_regions_retired,
+	    (unsigned long long)rr.rr_bytes);
+	CHECK(vibefs_vfs_unmount(V, 0) == 0);
+	V = NULL;
+	left[0] = ti.dev[0];
+	CHECK(problems(left, 1) == 0);
+	CHECK(vmount(left, 1) == 0);
+	if (V != NULL) {
+		if (small) {
+			CHECK(vibefs_vfs_root(V, &root) == 0);
+			for (i = 0; i < 8; i++) {
+				snprintf(name, sizeof(name), "s%d", i);
+				CHECK(data_is(root, name, MIB,
+				    30 + (unsigned)i));
+			}
+			CHECK(vibefs_vfs_put(V, root) == 0);
+		} else {
+			CHECK(read_set());
+			frag_file(1);
+			many_files(1);
+		}
+		CHECK(vibefs_vfs_unmount(V, 0) == 0);
+		V = NULL;
+	}
+	timg_close(&ti);
+	ti_journal_blocks = 0;
+}
+
+/* A batch ends in an error of its own: the removal stops, all is well. */
+static int
+batch_fails(struct vibefs_mount *m)
+{
+	(void)m;
+	vibefs_ctl_reloc_hook = NULL;
+	return ENOSPC;
+}
+
+/* The flush of a batch fails: nothing of it may reach the disks later. */
+static int
+flush_fails(struct vibefs_mount *m)
+{
+	int i;
+
+	(void)m;
+	vibefs_ctl_reloc_hook = NULL;
+	for (i = 0; i < ti.n; i++) {
+		ti.w[i]->w_flo = 0;
+		ti.w[i]->w_fhi = UINT64_MAX;
+		ti.w[i]->w_fail = 1;
+	}
+	return 0;
+}
+
+/* The command again, on a fresh mount, finishes what was left. */
+static void
+remove_again(void)
+{
+	struct vibefs_remove_args ra;
+	struct vibefs_remove_result rr;
+	struct vibefs_dev *left[1];
+
+	memset(&ra, 0, sizeof(ra));
+	ra.ra_disk = 1;
+	CHECK(vmount(ti.dev, 2) == 0);
+	if (V == NULL)
+		return;
+	msg[0] = '\0';
+	CHECK(vibefs_mount_remove(vibefs_vfs_mount_of(V), &ra, &rr, msg,
+	    sizeof(msg)) == 0);
+	CHECK(rr.rr_done);
+	CHECK(read_set());
+	CHECK(vibefs_vfs_unmount(V, 0) == 0);
+	V = NULL;
+	left[0] = ti.dev[0];
+	CHECK(problems(left, 1) == 0);
+}
+
+static void
+test_reloc_batch_error(void)
+{
+	struct vibefs_remove_args ra;
+	struct vibefs_remove_result rr;
+	struct vibefs_mount *m;
+
+	memset(&ra, 0, sizeof(ra));
+	ra.ra_disk = 1;
+	ti_journal_blocks = 1024;
+	timg_make(&ti, "shrink-batch", 2, 200 * MIB, 0);
+	CHECK(vmount(ti.dev, 2) == 0);
+	m = vibefs_vfs_mount_of(V);
+	write_set();
+	CHECK(vibefs_vfs_sync(V) == 0);
+	vibefs_ctl_reloc_hook = batch_fails;
+	msg[0] = '\0';
+	CHECK(vibefs_mount_remove(m, &ra, &rr, msg, sizeof(msg)) == ENOSPC);
+	CHECK(vibefs_ctl_reloc_hook == NULL);
+	CHECK(!rr.rr_done);
+	CHECK(read_set());
+	CHECK(vibefs_vfs_unmount(V, 0) == 0);
+	V = NULL;
+	CHECK(problems(ti.dev, 2) == 0);
+	remove_again();
+	timg_close(&ti);
+	ti_journal_blocks = 0;
+}
+
+static void
+test_reloc_flush_error(void)
+{
+	struct vibefs_remove_args ra;
+	struct vibefs_remove_result rr;
+	struct vibefs_mount *m;
+	unsigned writes;
+	int i;
+
+	memset(&ra, 0, sizeof(ra));
+	ra.ra_disk = 1;
+	ti_journal_blocks = 1024;
+	timg_make(&ti, "shrink-flush", 2, 200 * MIB, 0);
+	CHECK(vmount(ti.dev, 2) == 0);
+	m = vibefs_vfs_mount_of(V);
+	write_set();
+	CHECK(vibefs_vfs_sync(V) == 0);
+	vibefs_ctl_reloc_hook = flush_fails;
+	msg[0] = '\0';
+	CHECK(vibefs_mount_remove(m, &ra, &rr, msg, sizeof(msg)) != 0);
+	CHECK(vibefs_ctl_reloc_hook == NULL);	/* it got there */
+	CHECK(!rr.rr_done);
+	/* The device is well again: still nothing is written. */
+	for (writes = 0, i = 0; i < ti.n; i++) {
+		ti.w[i]->w_fail = 0;
+		writes += ti.w[i]->w_writes;
+	}
+	(void)vibefs_vfs_sync(V);
+	(void)vibefs_vfs_unmount(V, 1);
+	V = NULL;
+	for (i = 0; i < ti.n; i++)
+		writes -= ti.w[i]->w_writes;
+	CHECK(writes == 0);
+	/* As after a crash: the journal, then what was there before. */
+	CHECK(vmount(ti.dev, 2) == 0);
+	if (V != NULL) {
+		CHECK(read_set());
+		CHECK(vibefs_vfs_unmount(V, 0) == 0);
+		V = NULL;
+	}
+	remove_again();
+	timg_close(&ti);
+	ti_journal_blocks = 0;
+}
+
 int
 main(void)
 {
@@ -696,5 +888,10 @@ main(void)
 	wb_ms = 3600000;
 	test_relocate();
 	test_small();
+	spread("spread-16k", 14, 1024, 0);
+	spread("spread-j256", 12, 256, 0);
+	spread("spread-4m", 22, 1024, 1);
+	test_reloc_batch_error();
+	test_reloc_flush_error();
 	return TEST_DONE("test_shrink");
 }

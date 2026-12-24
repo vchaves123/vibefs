@@ -3033,6 +3033,7 @@ int
 vibefs_ic_relocate(struct vibefs_ic *ic, struct vibefs_reloc *rl)
 {
 	struct vibefs_alloc *a = ic->ic_ix->ix_alloc;
+	struct vibefs_inode *was;
 	struct moved *m;
 	struct fop fo;
 	struct ext e;
@@ -3041,13 +3042,21 @@ vibefs_ic_relocate(struct vibefs_ic *ic, struct vibefs_reloc *rl)
 	int error, e2, first = 1;
 
 	m = vibefs_os_alloc(sizeof(*m));
-	if (m == NULL)
+	was = vibefs_os_alloc(sizeof(*was));
+	if (m == NULL || was == NULL) {
+		if (m != NULL)
+			vibefs_os_free(m, sizeof(*m));
+		if (was != NULL)
+			vibefs_os_free(was, sizeof(*was));
 		return ENOMEM;
+	}
+	memset(m, 0, sizeof(*m));
 	vibefs_rwlock_wrlock(&ic->ic_io);
 	vibefs_mutex_lock(&ic->ic_lock);
 	error = fo_open(&fo, ic);
 	if (error != 0)
 		goto unlock;
+	*was = ic->ic_di;
 	fmt = ic->ic_di.i_format;
 	if (fmt == VIBEFS_IFMT_DIRTREE)
 		fo.fo_t.bt_type = VIBEFS_T_DIR;
@@ -3094,7 +3103,10 @@ vibefs_ic_relocate(struct vibefs_ic *ic, struct vibefs_reloc *rl)
 		blocks_sub(ic, nnode);
 	}
 
-	e2 = fo_commit(&fo);
+	/* A file with nothing there is not written: it would fill the
+	 * transaction with inode blocks that did not change. */
+	e2 = m->nrun != 0 || nnode != 0 ||
+	    memcmp(was, &ic->ic_di, sizeof(*was)) != 0 ? fo_commit(&fo) : 0;
 	if (e2 != 0)
 		error = e2;	/* the old places are leaked, not freed */
 	else {
@@ -3109,8 +3121,34 @@ vibefs_ic_relocate(struct vibefs_ic *ic, struct vibefs_reloc *rl)
 unlock:
 	vibefs_mutex_unlock(&ic->ic_lock);
 	vibefs_rwlock_unlock(&ic->ic_io);
+	vibefs_os_free(was, sizeof(*was));
 	vibefs_os_free(m, sizeof(*m));
 	return error;
+}
+
+/*
+ * The extents of a system file are metadata runs of any length and place:
+ * what ext_sane asks of file data does not hold for them.
+ */
+struct sysin {
+	int		(*picks)(void *, vibefs_baddr_t);
+	void		*arg;
+};
+
+static int
+sys_in_cb(void *arg, uint64_t key, const uint8_t *rec, unsigned size)
+{
+	const struct sysin *s = arg;
+	struct vibefs_extent d;
+	struct ext e;
+
+	(void)key;
+	if (size < sizeof(d))
+		return EBADMSG;
+	memcpy(&d, rec, sizeof(d));
+	ext_get(&d, &e);
+	(void)s->picks(s->arg, e.addr);
+	return 0;
 }
 
 int
@@ -3118,8 +3156,10 @@ vibefs_sys_data_in(struct vibefs_ictx *ix, vibefs_ino_t sino,
     int (*picks)(void *, vibefs_baddr_t), void *arg)
 {
 	struct vibefs_ic *ic;
+	struct sysin s;
 	struct fop fo;
 	struct ext e;
+	unsigned i, n;
 	int error;
 
 	/* Not one of the table: nobody else ever holds a system inode. */
@@ -3130,21 +3170,20 @@ vibefs_sys_data_in(struct vibefs_ictx *ix, vibefs_ino_t sino,
 	ic->ic_ix = ix;
 	ic->ic_num = sino;
 	error = vibefs_cache_read_inode(ix->ix_cache, sino, &ic->ic_di);
-	if (error == 0 && (ic->ic_di.i_format == VIBEFS_IFMT_EXTENTS ||
-	    ic->ic_di.i_format == VIBEFS_IFMT_EXTTREE)) {
+	if (error == 0 && ic->ic_di.i_format == VIBEFS_IFMT_EXTENTS) {
+		n = arr_count(ic);
+		if (n > VIBEFS_INO_EXTENTS_MAX)
+			error = EBADMSG;
+		for (i = 0; error == 0 && i < n; i++) {
+			ext_get(&ic->ic_di.i_u.ext.ie_ext[i], &e);
+			(void)picks(arg, e.addr);
+		}
+	} else if (error == 0 && ic->ic_di.i_format == VIBEFS_IFMT_EXTTREE) {
 		error = fo_open(&fo, ic);
 		if (error == 0) {
-			error = em_find(&fo, 0, &e);
-			if (error == ENOENT)
-				error = em_next(&fo, 0, &e);
-			while (error == 0) {
-				if (picks(arg, e.addr))
-					error = EBUSY;
-				else
-					error = em_next(&fo, e.off, &e);
-			}
-			if (error == ENOENT)
-				error = 0;
+			s.picks = picks;
+			s.arg = arg;
+			error = vibefs_bt_iterate(&fo.fo_t, 0, sys_in_cb, &s);
 			fo_close(&fo);
 		}
 	}

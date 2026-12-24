@@ -1212,7 +1212,7 @@ vibefs_sys_relocate(struct vibefs_ictx *ix, vibefs_ino_t sino, uint16_t type,
 	struct vibefs_bt_tree t;
 	struct vibefs_inode *di;
 	vibefs_baddr_t old[16];
-	unsigned i, n = 0;
+	unsigned i, max, n = 0;
 	vibefs_mutex_t *lk = type == VIBEFS_T_ORPHANS ? &ix->ix_orphan_lock :
 	    &ix->ix_sv_lock;
 	int error, werr;
@@ -1234,23 +1234,24 @@ vibefs_sys_relocate(struct vibefs_ictx *ix, vibefs_ino_t sino, uint16_t type,
 	t.bt_owner = sino;
 	t.bt_type = type;
 	t.bt_iroot = &di->i_u.root;
-	do {
-		error = vibefs_bt_relocate(&t, sys_picks, ix->ix_alloc, old,
-		    sizeof(old) / sizeof(old[0]), &n);
-		if (n == 0 && !t.bt_dirty)
-			break;
-		/* The pointers first; then the old places go. */
-		werr = vibefs_cache_write_inode(ix->ix_cache, sino, di);
-		if (werr != 0) {
-			error = werr;
-			break;
-		}
-		for (i = 0; i < n; i++)
-			vibefs_alloc_free_now(ix->ix_alloc, old[i], 1,
-			    VIBEFS_ALLOC_META);
-		rl->rl_moved += n;
-		t.bt_dirty = 0;
-	} while (error == EAGAIN);
+	/* As many as the batch has left; EAGAIN: there are more. */
+	max = sizeof(old) / sizeof(old[0]);
+	if (max > rl->rl_items)
+		max = rl->rl_items;
+	error = vibefs_bt_relocate(&t, sys_picks, ix->ix_alloc, old, max, &n);
+	if (n == 0 && !t.bt_dirty)
+		goto out;
+	/* The pointers first; then the old places go. */
+	werr = vibefs_cache_write_inode(ix->ix_cache, sino, di);
+	if (werr != 0) {
+		error = werr;
+		goto out;
+	}
+	for (i = 0; i < n; i++)
+		vibefs_alloc_free_now(ix->ix_alloc, old[i], 1,
+		    VIBEFS_ALLOC_META);
+	rl->rl_moved += n;
+	rl->rl_items -= n;
 out:
 	vibefs_mutex_unlock(lk);
 	vibefs_os_free(di, sizeof(*di));
