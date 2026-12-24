@@ -290,6 +290,9 @@ static void	free_locked(struct vibefs_alloc *, struct areg *, uint32_t,
 static int	bits_change(struct vibefs_alloc *, struct areg *, uint32_t, uint32_t,
 		    uint32_t, int, uint32_t *);
 
+static int	map_commit(struct vibefs_alloc *, uint64_t,
+		    const struct vibefs_ichunk *);
+
 /* Free inodes of the chunks that are in region r. */
 static uint32_t
 region_ifree(struct vibefs_alloc *a, uint32_t r)
@@ -1628,6 +1631,88 @@ vibefs_alloc_free(struct vibefs_alloc *a, vibefs_baddr_t addr, uint32_t n,
 	if (error != 0)
 		release_failed(a, r, b, n, error);
 	vibefs_mutex_unlock(&g->r_lock);
+}
+
+/* Free inodes of region r, after a chunk left it or came. */
+static void
+chunk_counted(struct vibefs_alloc *a, uint32_t r, uint64_t c, int came,
+    uint32_t nfree)
+{
+	struct areg *g = areg_at(a, r);
+
+	vibefs_mutex_lock(&g->r_lock);
+	if (region_load(a, g, r) == 0) {
+		if (came) {
+			g->r_ifree += nfree;
+			if (nfree > 0)
+				g->r_igcursor = (uint32_t)c + 1;
+		} else {
+			g->r_ifree -= nfree < g->r_ifree ? nfree : g->r_ifree;
+			if (g->r_igcursor == c + 1)
+				g->r_igcursor = 0;
+		}
+		(void)hdr_write(a, g, r);
+	}
+	vibefs_mutex_unlock(&g->r_lock);
+}
+
+int
+vibefs_alloc_chunk_move(struct vibefs_alloc *a, uint64_t c)
+{
+	struct vibefs_fs *fs = a->a_fs;
+	struct vibefs_ichunk *ch, saved;
+	struct vibefs_inode *in;
+	vibefs_baddr_t old = 0, to;
+	uint32_t got, b, s, nfree = 0;
+	vibefs_ino_t ino;
+	int error;
+
+	vibefs_mutex_lock(&a->a_imap_lock);
+	ch = c != 0 ? vibefs_imap_chunk(&fs->fs_imap, c) : NULL;
+	if (ch != NULL && ch->ic_addr != 0) {
+		old = ch->ic_addr;
+		nfree = vibefs_popcount64(ch->ic_free);
+	}
+	vibefs_mutex_unlock(&a->a_imap_lock);
+	if (old == 0 || !vibefs_alloc_draining(a, old))
+		return ENOENT;
+	in = vibefs_os_alloc(VIBEFS_META_SIZE);
+	if (in == NULL)
+		return ENOMEM;
+	error = vibefs_alloc_blocks(a, 0, GROUP, GROUP, VIBEFS_ALLOC_META,
+	    &to, &got);
+	if (error != 0)
+		goto out;
+	/* The new blocks first; nothing points to them yet. */
+	for (b = 0; b < GROUP && error == 0; b++) {
+		ino = c * VIBEFS_ICHUNK_INODES + b * VIBEFS_INODES_PER_BLOCK;
+		for (s = 0; s < VIBEFS_INODES_PER_BLOCK && error == 0; s++)
+			error = vibefs_cache_read_inode(a->a_cache, ino + s,
+			    &in[s]);
+		if (error == 0)
+			error = vibefs_cache_new_inodes(a->a_cache, to + b,
+			    in);
+	}
+	if (error == 0) {
+		vibefs_mutex_lock(&a->a_imap_lock);
+		saved = *vibefs_imap_chunk(&fs->fs_imap, c);
+		vibefs_rwlock_wrlock(&fs->fs_imap_lock);
+		error = vibefs_imap_move(&fs->fs_imap, c, to);
+		vibefs_rwlock_unlock(&fs->fs_imap_lock);
+		if (error == 0)
+			error = map_commit(a, c, &saved);
+		vibefs_mutex_unlock(&a->a_imap_lock);
+	}
+	if (error != 0) {
+		vibefs_alloc_free(a, to, GROUP, VIBEFS_ALLOC_META);
+		goto out;
+	}
+	chunk_counted(a, vibefs_baddr_region(old), c, 0, nfree);
+	chunk_counted(a, vibefs_baddr_region(to), c, 1, nfree);
+	vibefs_alloc_free_now(a, old, GROUP, VIBEFS_ALLOC_META);
+out:
+	vibefs_os_free(in, VIBEFS_META_SIZE);
+	return error;
 }
 
 uint32_t

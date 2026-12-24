@@ -156,6 +156,13 @@ void	vibefs_alloc_free_now(struct vibefs_alloc *a, vibefs_baddr_t addr,
 	    uint32_t n, int kind);
 /* Is addr in a region being emptied? */
 int	vibefs_alloc_draining(struct vibefs_alloc *a, vibefs_baddr_t addr);
+/*
+ * Moves chunk c of the inode file out of a region being emptied, in one
+ * transaction and with no operation under way. 0: moved; ENOENT: it is
+ * not in such a region, or it is chunk 0, which stays in region 0; else
+ * an errno and the chunk where it was.
+ */
+int	vibefs_alloc_chunk_move(struct vibefs_alloc *a, uint64_t c);
 /* Blocks of 4 KiB in a data block. */
 uint32_t vibefs_alloc_dpb(const struct vibefs_alloc *a);
 int	vibefs_alloc_inode(struct vibefs_alloc *a, vibefs_ino_t near,

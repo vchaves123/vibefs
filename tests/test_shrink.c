@@ -419,6 +419,61 @@ reloc_set(uint8_t *buf)
 	return moved;
 }
 
+/* Empty files enough for several chunks of the inode file. */
+#define MANY	600
+
+static void
+many_files(int check)
+{
+	struct vibefs_ic *root = NULL, *d = NULL, *n;
+	char name[16];
+	int i, bad = 0;
+
+	CHECK(vibefs_vfs_root(V, &root) == 0);
+	if (check)
+		CHECK(vibefs_vfs_lookup(V, &ROOT, root, "many", 4, &d) == 0);
+	else
+		CHECK(vibefs_vfs_mkdir(V, &ROOT, root, "many", 4, 0755, &d) ==
+		    0);
+	for (i = 0; i < MANY && d != NULL; i++) {
+		snprintf(name, sizeof(name), "m%d", i);
+		n = NULL;
+		if (check)
+			bad += vibefs_vfs_lookup(V, &ROOT, d, name,
+			    strlen(name), &n) != 0;
+		else
+			bad += vibefs_vfs_create(V, &ROOT, d, name,
+			    strlen(name), 0644, &n) != 0;
+		if (n != NULL)
+			CHECK(vibefs_vfs_put(V, n) == 0);
+	}
+	CHECK(bad == 0);
+	CHECK(vibefs_vfs_put(V, d) == 0);
+	CHECK(vibefs_vfs_put(V, root) == 0);
+}
+
+/* Moves every chunk off the regions being emptied; returns how many. */
+static unsigned
+reloc_chunks(struct vibefs_mount *m)
+{
+	const struct vibefs_ichunk *ch;
+	uint64_t c, n = vibefs_imap_nchunks(&m->mnt_fs->fs_imap);
+	unsigned moved = 0;
+	int error;
+
+	for (c = 0; c < n; c++) {
+		error = vibefs_alloc_chunk_move(m->mnt_alloc, c);
+		CHECK(error == 0 || error == ENOENT);
+		moved += error == 0;
+	}
+	for (c = 1; c < n; c++) {
+		ch = vibefs_imap_chunk(&m->mnt_fs->fs_imap, c);
+		CHECK(ch->ic_addr == 0 || !vibefs_alloc_draining(m->mnt_alloc,
+		    ch->ic_addr));
+	}
+	return moved;
+}
+
 /* A file of many extents (an extent tree), every other 64 KiB a hole. */
 #define FRAGS	200
 
@@ -470,6 +525,7 @@ test_relocate(void)
 	uint8_t *buf = malloc(VIBEFS_RELOC_BUF * VIBEFS_META_SIZE);
 	uint64_t moved = 0, first;
 	uint32_t disk;
+	unsigned chunks = 0;
 
 	ti_journal_blocks = 2048;
 	timg_make(&ti, "reloc", 2, 1200 * MIB, 0);
@@ -477,24 +533,31 @@ test_relocate(void)
 	m = vibefs_vfs_mount_of(V);
 	write_set();
 	frag_file(0);
+	many_files(0);
 	CHECK(vibefs_vfs_sync(V) == 0);
 	for (disk = 0; disk < 2; disk++) {
 		drain_disk(m, disk, VIBEFS_REGION_DRAINING);
 		first = reloc_set(buf);
 		moved += first;
+		chunks += reloc_chunks(m);
 		CHECK(vibefs_vfs_sync(V) == 0);
 		CHECK(reloc_set(buf) == 0);
 		drain_disk(m, disk, VIBEFS_REGION_ACTIVE);
 		CHECK(read_set());
 		frag_file(1);
+		many_files(1);
 	}
 	CHECK(moved > 10000);
+	fprintf(stderr, "relocated %llu blocks, %u chunks\n",
+	    (unsigned long long)moved, chunks);
+	CHECK(chunks > 0);
 	CHECK(vibefs_vfs_unmount(V, 0) == 0);
 	V = NULL;
 	CHECK(problems(ti.dev, 2) == 0);
 	CHECK(vmount(ti.dev, 2) == 0);
 	CHECK(read_set());
 	frag_file(1);
+	many_files(1);
 	CHECK(vibefs_vfs_unmount(V, 0) == 0);
 	V = NULL;
 	CHECK(problems(ti.dev, 2) == 0);
