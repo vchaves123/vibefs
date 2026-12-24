@@ -282,6 +282,25 @@ vibefs_fs_addr_ok(struct vibefs_fs *fs, vibefs_baddr_t addr)
 	return error == 0 || error == ENXIO;
 }
 
+void
+vibefs_fs_fence(struct vibefs_fs *fs)
+{
+	vibefs_rwlock_wrlock(&fs->fs_topo);
+	fs->fs_fenced = 1;
+	vibefs_rwlock_unlock(&fs->fs_topo);
+}
+
+static int
+fenced(struct vibefs_fs *fs)
+{
+	int f;
+
+	vibefs_rwlock_rdlock(&fs->fs_topo);
+	f = fs->fs_fenced;
+	vibefs_rwlock_unlock(&fs->fs_topo);
+	return f;
+}
+
 int
 vibefs_fs_read_plain(struct vibefs_fs *fs, vibefs_baddr_t addr, void *buf)
 {
@@ -303,6 +322,8 @@ vibefs_fs_write_plain(struct vibefs_fs *fs, vibefs_baddr_t addr,
 	uint64_t off;
 	int error;
 
+	if (fenced(fs))
+		return EIO;
 	error = locate(fs, addr, &dev, &off);
 	if (error != 0)
 		return error;
@@ -374,6 +395,8 @@ vibefs_fs_write_run(struct vibefs_fs *fs, vibefs_baddr_t addr, uint32_t n,
 	uint32_t i;
 	int error;
 
+	if (fenced(fs))
+		return EIO;
 	error = run_one_request(fs, addr, n, &dev, &off);
 	if (error == 0)
 		return vibefs_dev_write(dev, off, buf,
@@ -397,6 +420,8 @@ vibefs_fs_write_async(struct vibefs_fs *fs, vibefs_baddr_t addr, uint32_t n,
 	uint64_t off;
 	int error;
 
+	if (fenced(fs))
+		return EIO;
 	if (n == 1)
 		error = locate(fs, addr, &dev, &off);
 	else
@@ -441,6 +466,8 @@ vibefs_fs_discard(struct vibefs_fs *fs, vibefs_baddr_t addr, uint32_t n)
 	uint64_t off;
 	int error;
 
+	if (fenced(fs))
+		return EIO;
 	if (n == 1)
 		error = locate(fs, addr, &dev, &off);
 	else
@@ -498,6 +525,8 @@ vibefs_fs_disk_write(struct vibefs_fs *fs, uint32_t d, uint64_t pos,
 	uint64_t off;
 	int error;
 
+	if (fenced(fs))
+		return EIO;
 	error = disk_locate(fs, d, pos, &dev, &off);
 	if (error != 0)
 		return error;
@@ -540,6 +569,8 @@ vibefs_fs_flush(struct vibefs_fs *fs)
 	uint32_t d;
 	int error, first = 0;
 
+	if (fenced(fs))
+		return EIO;
 	/* Shared while it flushes: a grow waits for this, never the reverse. */
 	vibefs_rwlock_rdlock(&fs->fs_topo);
 	for (d = 0; d < fs->fs_ndisks; d++) {
@@ -1081,9 +1112,44 @@ out:
 	return error;
 }
 
-/* Loads the region map; EBADMSG with a message if it is damaged. */
+/*
+ * A removal moves region 0 in two writes: the region map (with a copy of
+ * itself in the second copy of the critical metadata), then the labels. A
+ * stop between the two leaves labels that name the old place and a map
+ * that names the new one, which was copied and flushed before the map was
+ * written: the map is followed, and the next labels written say so.
+ */
 static int
-load_rmap(struct vibefs_fs *fs, char *msg, size_t msglen)
+region0_moved(struct vibefs_fs *fs, const struct vibefs_rmap_entry *e)
+{
+	uint32_t dev = vibefs_le32_get(&e->rm_dev), d;
+	uint64_t pos = vibefs_le64_get(&e->rm_pos);
+
+	if ((dev == fs->fs_r0_dev && pos == fs->fs_r0_pos) ||
+	    (e->rm_state != VIBEFS_REGION_ACTIVE &&
+	    e->rm_state != VIBEFS_REGION_DRAINING) ||
+	    dev >= fs->fs_ndisks || pos < VIBEFS_REGIONS_START ||
+	    fs->fs_disks[dev].fd_dev == NULL ||
+	    pos >= fs->fs_disks[dev].fd_part_blocks)
+		return 0;
+	fs->fs_r0_dev = dev;
+	fs->fs_r0_pos = pos;
+	vibefs_le32_set(&fs->fs_sb.sb_region0_dev, dev);
+	vibefs_le64_set(&fs->fs_sb.sb_region0_pos, pos);
+	for (d = 0; d < fs->fs_ndisks; d++) {
+		vibefs_le32_set(&fs->fs_disks[d].fd_sb.sb_region0_dev, dev);
+		vibefs_le64_set(&fs->fs_disks[d].fd_sb.sb_region0_pos, pos);
+	}
+	return 1;
+}
+
+/*
+ * Loads the region map; EBADMSG with a message if it is damaged. EAGAIN
+ * (only with follow) if region 0 is elsewhere: what was read of it is
+ * read again.
+ */
+static int
+load_rmap(struct vibefs_fs *fs, int follow, char *msg, size_t msglen)
 {
 	struct vibefs_inode ino;
 	struct vibefs_sysfile_block *sf = NULL;
@@ -1155,6 +1221,10 @@ load_rmap(struct vibefs_fs *fs, char *msg, size_t msglen)
 		for (k = 0; k < VIBEFS_RMAP_PER_BLOCK &&
 		    i * VIBEFS_RMAP_PER_BLOCK + k < n; k++)
 			rmap[i * VIBEFS_RMAP_PER_BLOCK + k] = sf->sf_u.rmap[k];
+	}
+	if (follow && region0_moved(fs, &rmap[0])) {
+		error = EAGAIN;
+		goto out;
 	}
 	error = check_rmap(fs, rmap, n, msg, msglen);
 	if (error != 0)
@@ -1343,7 +1413,13 @@ vibefs_fs_open_flags(struct vibefs_dev *const *devs, unsigned ndevs,
 		    fs->fs_r0_dev);
 		goto out;
 	}
-	error = load_rmap(fs, msg, msglen);
+	error = load_rmap(fs, 1, msg, msglen);
+	if (error == EAGAIN) {
+		vibefs_crit_destroy(fs);
+		error = vibefs_crit_init(fs, msg, msglen);
+		if (error == 0)
+			error = load_rmap(fs, 0, msg, msglen);
+	}
 	if (error != 0)
 		goto out;
 	error = vibefs_fs_imap_load(fs, msg, msglen);

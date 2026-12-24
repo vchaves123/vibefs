@@ -1040,6 +1040,121 @@ crash_at(long k, unsigned *total)
 	return error;
 }
 
+/*
+ * One write of a removal fails (victim is the disk that leaves) and the
+ * machine goes on, or, with stop, the machine stops there. What a program
+ * then writes and syncs without an error is there after the next mount,
+ * and so is what was there before.
+ */
+static void
+write_error_at(long k, uint32_t victim, int stop, unsigned *total)
+{
+	static const char name[] = "after-the-error";
+	struct vibefs_remove_args ra;
+	struct vibefs_remove_result rr;
+	struct vibefs_mount *m;
+	struct vibefs_ic *root = NULL, *n = NULL;
+	struct vibefs_vfile *f = NULL;
+	struct vibefs_dev *left[1];
+	uint8_t buf[9000];
+	char both[sizeof(msg)];
+	unsigned writes = 0;
+	size_t d = 0;
+	int i, error, kept = 0;
+
+	memset(&ra, 0, sizeof(ra));
+	ra.ra_disk = victim;
+	ti_journal_blocks = 1024;
+	timg_make(&ti, "shrink-werr", 2, 600 * MIB, 0);
+	CHECK(vmount(ti.dev, 2) == 0);
+	m = vibefs_vfs_mount_of(V);
+	write_set();
+	CHECK(vibefs_vfs_sync(V) == 0);
+	for (i = 0; i < ti.n; i++)
+		writes -= ti.w[i]->w_writes;
+	if (stop)
+		ti_budget = k;
+	else
+		ti_once = k;
+	msg[0] = '\0';
+	error = vibefs_mount_remove(m, &ra, &rr, msg, sizeof(msg));
+	ti_once = -1;
+	for (i = 0; i < ti.n; i++)
+		writes += ti.w[i]->w_writes;
+	if (total != NULL)
+		*total = writes;
+
+	fill(buf, sizeof(buf), 77);
+	if (vibefs_vfs_root(V, &root) == 0 &&
+	    vibefs_vfs_create(V, &ROOT, root, name, strlen(name), 0644,
+	    &n) == 0 &&
+	    vibefs_vfs_open(V, &ROOT, n, VIBEFS_OPEN_WRITE, &f) == 0 &&
+	    vibefs_vfs_write(V, &ROOT, f, 0, buf, sizeof(buf), 0, &d) == 0 &&
+	    d == sizeof(buf))
+		kept = 1;
+	if (f != NULL)
+		CHECK(vibefs_vfs_close(V, f) == 0);
+	if (n != NULL)
+		CHECK(vibefs_vfs_put(V, n) == 0);
+	if (root != NULL)
+		CHECK(vibefs_vfs_put(V, root) == 0);
+	if (vibefs_vfs_sync(V) != 0)
+		kept = 0;
+	(void)vibefs_vfs_unmount(V, 1);
+	V = NULL;
+	ti_budget = -1;
+
+	left[0] = ti.dev[victim == 0 ? 1 : 0];
+	/* Both disks, unless the removal got as far as letting one go. */
+	if (vmount(ti.dev, 2) != 0 && (snprintf(both, sizeof(both), "%s",
+	    msg), vmount(left, 1) != 0)) {
+		fprintf(stderr, "write error %ld: mount: %s; alone: %s (%d)\n",
+		    k, both, msg, error);
+		CHECK(0);
+	} else {
+		if (!read_set()) {
+			fprintf(stderr, "write error %ld: old data (%d)\n", k,
+			    error);
+			CHECK(0);
+		}
+		if (kept) {
+			CHECK(vibefs_vfs_root(V, &root) == 0);
+			if (!data_is(root, name, sizeof(buf), 77)) {
+				fprintf(stderr, "write error %ld: the file "
+				    "written afterwards is gone (%d)\n", k,
+				    error);
+				CHECK(0);
+			}
+			CHECK(vibefs_vfs_put(V, root) == 0);
+		}
+		CHECK(vibefs_vfs_unmount(V, 0) == 0);
+		V = NULL;
+	}
+	timg_close(&ti);
+	ti_journal_blocks = 0;
+}
+
+static void
+test_write_error(void)
+{
+	const char *env = getenv("SHRINK_TEST_ERRORS");
+	int i, stop, n = env != NULL ? atoi(env) : 24;
+	unsigned total;
+	uint32_t victim;
+
+	for (victim = 0; victim < 2; victim++) {
+		total = 0;
+		write_error_at(-1, victim, 0, &total);
+		fprintf(stderr, "removal of disk %u: %u writes\n", victim,
+		    total);
+		for (stop = 0; stop < 2; stop++)
+			for (i = 0; i < n; i++)
+				write_error_at((long)((uint64_t)total *
+				    (unsigned)i / (unsigned)n) + i % 3, victim,
+				    stop, NULL);
+	}
+}
+
 static void
 test_reloc_crash(void)
 {
@@ -1083,6 +1198,7 @@ main(void)
 	test_evacuate();
 	test_reloc_batch_error();
 	test_reloc_flush_error();
+	test_write_error();
 	test_reloc_crash();
 	return TEST_DONE("test_shrink");
 }

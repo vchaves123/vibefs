@@ -82,6 +82,7 @@ struct vibefs_fs {
 	 * this phase, so a device pointer read under it stays good.
 	 */
 	vibefs_rwlock_t	fs_topo;
+	int		fs_fenced;	/* under fs_topo; vibefs_fs_fence */
 	struct vibefs_sb fs_sb;			/* newest label */
 	vibefs_uuid_t	fs_meta;
 	uint32_t	fs_seed;
@@ -209,6 +210,12 @@ int	vibefs_fs_write_run(struct vibefs_fs *fs, vibefs_baddr_t addr,
 int	vibefs_fs_write_async(struct vibefs_fs *fs, vibefs_baddr_t addr,
 	    uint32_t n, const void *buf, vibefs_io_done_t done, void *arg);
 int	vibefs_fs_flush(struct vibefs_fs *fs);
+/*
+ * No write, TRIM or flush of this file system succeeds from here on (EIO).
+ * For when the disk may not say where the data is, as after a failed write
+ * of the region map: what was written from then on would be lost.
+ */
+void	vibefs_fs_fence(struct vibefs_fs *fs);
 /* TRIM; EAGAIN: ask block by block; EOPNOTSUPP: the disk has none. */
 int	vibefs_fs_discard(struct vibefs_fs *fs, vibefs_baddr_t addr, uint32_t n);
 /* Empties the write cache of the disk that holds addr (region 0 included). */

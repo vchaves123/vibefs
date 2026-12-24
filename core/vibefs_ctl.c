@@ -2524,13 +2524,32 @@ rmv_thaw(struct vibefs_mount *m)
 	vibefs_mount_data_resume(m);
 }
 
+/*
+ * The disk may not say what the memory says about where things are: nothing
+ * else may be written, or it could be lost at the next mount.
+ */
+static void
+rmv_fail(struct vibefs_mount *m, int error)
+{
+	vibefs_fs_fence(m->mnt_fs);
+	vibefs_cache_abort(m->mnt_cache);
+	vibefs_mount_set_failed(m, error);
+}
+
 /* The region map on the disk (both copies) is v->map. */
 static int
 rmv_persist_map(struct rmv *v)
 {
-	return sysfile_edit(v->fs, VIBEFS_CRIT_K_RMAP,
+	int error;
+
+	error = sysfile_edit(v->fs, VIBEFS_CRIT_K_RMAP,
 	    v->fs->fs_crit.cr_file[VIBEFS_CRIT_RMAP].cf_nblocks, rmv_mapfn, v,
 	    v->buf);
+	if (error == 0)
+		error = vibefs_fs_flush(v->fs);
+	if (error != 0)
+		rmv_fail(v->m, error);
+	return error;
 }
 
 /*
@@ -3652,6 +3671,7 @@ vibefs_mount_remove(struct vibefs_mount *m, const struct vibefs_remove_args *a,
 			if (error != 0) {
 				setmsg(msg, msglen, "second copy of the "
 				    "critical metadata: errno %d", error);
+				rmv_fail(m, error);
 				goto thaw;
 			}
 			vibefs_le32_set(&fs->fs_sb.sb_crit_dev, nc->cr_dev);
@@ -3664,6 +3684,7 @@ vibefs_mount_remove(struct vibefs_mount *m, const struct vibefs_remove_args *a,
 			if (error != 0) {
 				setmsg(msg, msglen, "writing the labels failed "
 				    "(errno %d)", error);
+				rmv_fail(m, error);
 				goto thaw;
 			}
 		}
