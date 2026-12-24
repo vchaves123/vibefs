@@ -163,6 +163,15 @@ int	vibefs_alloc_draining(struct vibefs_alloc *a, vibefs_baddr_t addr);
  * an errno and the chunk where it was.
  */
 int	vibefs_alloc_chunk_move(struct vibefs_alloc *a, uint64_t c);
+/*
+ * The next inode in use at or after *cursor, system inodes left out (the
+ * root of subvolume 0 is one of the others); ENOENT at the end.
+ */
+int	vibefs_alloc_inode_next(struct vibefs_alloc *a, uint64_t *cursor,
+	    vibefs_ino_t *ino);
+/* Blocks of region r taken by data and metadata, and blocks free. */
+int	vibefs_alloc_region_used(struct vibefs_alloc *a, uint32_t r,
+	    uint32_t *used, uint32_t *nfree);
 /* Blocks of 4 KiB in a data block. */
 uint32_t vibefs_alloc_dpb(const struct vibefs_alloc *a);
 int	vibefs_alloc_inode(struct vibefs_alloc *a, vibefs_ino_t near,

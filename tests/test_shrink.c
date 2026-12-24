@@ -633,6 +633,45 @@ test_small(void)
 	CHECK(vibefs_vfs_unmount(V, 0) == 0);
 	V = NULL;
 	timg_close(&ti);
+
+	/*
+	 * The same with a journal: what finds no empty region moves file by
+	 * file, inodes and trees too.
+	 */
+	ti_journal_blocks = 1024;
+	timg_make(&ti, "shrink-spread", 2, 200 * MIB, 0);
+	CHECK(vmount(ti.dev, 2) == 0);
+	m = vibefs_vfs_mount_of(V);
+	write_set();
+	frag_file(0);
+	many_files(0);
+	CHECK(vibefs_vfs_sync(V) == 0);
+	ra.ra_disk = 1;
+	msg[0] = '\0';
+	CHECK(vibefs_mount_remove(m, &ra, &rr, msg, sizeof(msg)) == 0);
+	if (!rr.rr_done)
+		fprintf(stderr, "remove: %s\n", msg);
+	CHECK(rr.rr_done);
+	fprintf(stderr, "shrink-spread: copied %u regions, retired %u, %llu "
+	    "bytes\n", rr.rr_regions_copied, rr.rr_regions_retired,
+	    (unsigned long long)rr.rr_bytes);
+	CHECK(read_set());
+	frag_file(1);
+	many_files(1);
+	CHECK(vibefs_vfs_unmount(V, 0) == 0);
+	V = NULL;
+	left[0] = ti.dev[0];
+	CHECK(problems(left, 1) == 0);
+	CHECK(vmount(left, 1) == 0);
+	if (V != NULL) {
+		CHECK(read_set());
+		frag_file(1);
+		many_files(1);
+		CHECK(vibefs_vfs_unmount(V, 0) == 0);
+		V = NULL;
+	}
+	timg_close(&ti);
+	ti_journal_blocks = 0;
 }
 
 int

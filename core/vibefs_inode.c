@@ -1185,3 +1185,74 @@ vibefs_orphans_reap(struct vibefs_ictx *ix, unsigned *nreaped)
 	*nreaped = done;
 	return first;
 }
+
+static int
+sys_alloc(void *arg, vibefs_baddr_t hint, vibefs_baddr_t *addr)
+{
+	return vibefs_alloc_bt_alloc(arg, hint, addr);
+}
+
+static void
+sys_free(void *arg, vibefs_baddr_t addr)
+{
+	vibefs_alloc_bt_free(arg, addr);
+}
+
+static int
+sys_picks(void *arg, vibefs_baddr_t addr)
+{
+	return vibefs_alloc_draining(arg, addr);
+}
+
+int
+vibefs_sys_relocate(struct vibefs_ictx *ix, vibefs_ino_t sino, uint16_t type,
+    struct vibefs_reloc *rl)
+{
+	struct vibefs_cache_store st;
+	struct vibefs_bt_tree t;
+	struct vibefs_inode *di;
+	vibefs_baddr_t old[16];
+	unsigned i, n = 0;
+	vibefs_mutex_t *lk = type == VIBEFS_T_ORPHANS ? &ix->ix_orphan_lock :
+	    &ix->ix_sv_lock;
+	int error, werr;
+
+	di = vibefs_os_alloc(sizeof(*di));
+	if (di == NULL)
+		return ENOMEM;
+	vibefs_mutex_lock(lk);
+	error = vibefs_cache_read_inode(ix->ix_cache, sino, di);
+	if (error == 0 && di->i_format != VIBEFS_IFMT_SYSTREE)
+		error = EBADMSG;
+	if (error != 0)
+		goto out;
+	vibefs_cache_store_init(&st, ix->ix_cache, sys_alloc, sys_free,
+	    ix->ix_alloc);
+	memset(&t, 0, sizeof(t));
+	t.bt_store = &st.cs_store;
+	t.bt_meta = &ix->ix_fs->fs_meta;
+	t.bt_owner = sino;
+	t.bt_type = type;
+	t.bt_iroot = &di->i_u.root;
+	do {
+		error = vibefs_bt_relocate(&t, sys_picks, ix->ix_alloc, old,
+		    sizeof(old) / sizeof(old[0]), &n);
+		if (n == 0 && !t.bt_dirty)
+			break;
+		/* The pointers first; then the old places go. */
+		werr = vibefs_cache_write_inode(ix->ix_cache, sino, di);
+		if (werr != 0) {
+			error = werr;
+			break;
+		}
+		for (i = 0; i < n; i++)
+			vibefs_alloc_free_now(ix->ix_alloc, old[i], 1,
+			    VIBEFS_ALLOC_META);
+		rl->rl_moved += n;
+		t.bt_dirty = 0;
+	} while (error == EAGAIN);
+out:
+	vibefs_mutex_unlock(lk);
+	vibefs_os_free(di, sizeof(*di));
+	return error;
+}

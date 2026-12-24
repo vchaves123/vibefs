@@ -194,6 +194,11 @@ void	vibefs_mount_freeze(struct vibefs_mount *m);
 void	vibefs_mount_thaw(struct vibefs_mount *m);
 void	vibefs_mount_txn_enter(struct vibefs_mount *m);
 void	vibefs_mount_txn_leave(struct vibefs_mount *m);
+/*
+ * The transaction of whoever froze the file system (relocation): it does
+ * not wait for the thaw, only for a commit under way to take its blocks.
+ */
+void	vibefs_mount_frozen_txn_enter(struct vibefs_mount *m);
 
 /*
  * Records that the file system failed at run time (a disk went away: the

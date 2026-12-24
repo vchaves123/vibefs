@@ -1715,6 +1715,55 @@ out:
 	return error;
 }
 
+int
+vibefs_alloc_inode_next(struct vibefs_alloc *a, uint64_t *cursor,
+    vibefs_ino_t *ino)
+{
+	struct vibefs_imap *m = &a->a_fs->fs_imap;
+	const struct vibefs_ichunk *ch;
+	uint64_t i = *cursor, c, n;
+	int error = ENOENT;
+
+	vibefs_mutex_lock(&a->a_imap_lock);
+	n = vibefs_imap_nchunks(m) * VIBEFS_ICHUNK_INODES;
+	for (; i < n && error == ENOENT; i++) {
+		c = i / VIBEFS_ICHUNK_INODES;
+		ch = vibefs_imap_chunk(m, c);
+		if (ch->ic_addr == 0) {
+			i = (c + 1) * VIBEFS_ICHUNK_INODES - 1;
+			continue;
+		}
+		if (i <= VIBEFS_SINO_JOURNAL && i != VIBEFS_SINO_ROOT)
+			continue;
+		if (vibefs_imap_used(m, i)) {
+			*ino = i;
+			error = 0;
+		}
+	}
+	vibefs_mutex_unlock(&a->a_imap_lock);
+	*cursor = i;
+	return error;
+}
+
+int
+vibefs_alloc_region_used(struct vibefs_alloc *a, uint32_t r, uint32_t *used,
+    uint32_t *nfree)
+{
+	struct areg *g = areg_at(a, r);
+	int error;
+
+	if (g == NULL)
+		return EINVAL;
+	vibefs_mutex_lock(&g->r_lock);
+	error = region_load(a, g, r);
+	if (error == 0) {
+		*nfree = g->r_free;
+		*used = g->r_size - 1 - a->a_nbm - g->r_free;
+	}
+	vibefs_mutex_unlock(&g->r_lock);
+	return error;
+}
+
 uint32_t
 vibefs_alloc_dpb(const struct vibefs_alloc *a)
 {

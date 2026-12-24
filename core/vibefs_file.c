@@ -3112,3 +3112,42 @@ unlock:
 	vibefs_os_free(m, sizeof(*m));
 	return error;
 }
+
+int
+vibefs_sys_data_in(struct vibefs_ictx *ix, vibefs_ino_t sino,
+    int (*picks)(void *, vibefs_baddr_t), void *arg)
+{
+	struct vibefs_ic *ic;
+	struct fop fo;
+	struct ext e;
+	int error;
+
+	/* Not one of the table: nobody else ever holds a system inode. */
+	ic = vibefs_os_alloc(sizeof(*ic));
+	if (ic == NULL)
+		return ENOMEM;
+	memset(ic, 0, sizeof(*ic));
+	ic->ic_ix = ix;
+	ic->ic_num = sino;
+	error = vibefs_cache_read_inode(ix->ix_cache, sino, &ic->ic_di);
+	if (error == 0 && (ic->ic_di.i_format == VIBEFS_IFMT_EXTENTS ||
+	    ic->ic_di.i_format == VIBEFS_IFMT_EXTTREE)) {
+		error = fo_open(&fo, ic);
+		if (error == 0) {
+			error = em_find(&fo, 0, &e);
+			if (error == ENOENT)
+				error = em_next(&fo, 0, &e);
+			while (error == 0) {
+				if (picks(arg, e.addr))
+					error = EBUSY;
+				else
+					error = em_next(&fo, e.off, &e);
+			}
+			if (error == ENOENT)
+				error = 0;
+			fo_close(&fo);
+		}
+	}
+	vibefs_os_free(ic, sizeof(*ic));
+	return error;
+}

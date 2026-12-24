@@ -961,6 +961,17 @@ vibefs_mount_txn_leave(struct vibefs_mount *m)
 	vibefs_mutex_unlock(&m->mnt_txn_lock);
 }
 
+/* Left with vibefs_mount_txn_leave. */
+void
+vibefs_mount_frozen_txn_enter(struct vibefs_mount *m)
+{
+	vibefs_mutex_lock(&m->mnt_txn_lock);
+	while (m->mnt_txn_quiescing)
+		vibefs_cond_wait(&m->mnt_txn_cv, &m->mnt_txn_lock);
+	m->mnt_txn_ops++;
+	vibefs_mutex_unlock(&m->mnt_txn_lock);
+}
+
 /*
  * Opens the journal, if the file system has one. A read-only mount does
  * not replay: with a transaction committed and not applied it says so.

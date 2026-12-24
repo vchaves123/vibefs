@@ -153,6 +153,15 @@ struct vibefs_reloc {
  * return the file is whole and what moved is stored.
  */
 int	vibefs_ic_relocate(struct vibefs_ic *ic, struct vibefs_reloc *rl);
+/* The same for the tree of a system file (subvolumes, orphans). */
+int	vibefs_sys_relocate(struct vibefs_ictx *ix, vibefs_ino_t sino,
+	    uint16_t type, struct vibefs_reloc *rl);
+/*
+ * EBUSY if the system file sino has data where picks() says: it cannot
+ * move, only its region as a whole.
+ */
+int	vibefs_sys_data_in(struct vibefs_ictx *ix, vibefs_ino_t sino,
+	    int (*picks)(void *, vibefs_baddr_t), void *arg);
 
 /* A new inode. */
 struct vibefs_icreate {

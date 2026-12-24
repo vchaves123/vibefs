@@ -133,7 +133,8 @@ vibefs_vfs_failed(struct vibefs_vfs *v)
 int
 vibefs_vfs_rdonly(struct vibefs_vfs *v)
 {
-	return vibefs_mount_rdonly(v->vv_mnt) || vibefs_vfs_failed(v) != 0;
+	return vibefs_mount_rdonly(v->vv_mnt) || vibefs_vfs_failed(v) != 0 ||
+	    vibefs_mount_failed(v->vv_mnt) != 0;
 }
 
 /* EROFS for an operation that changes the file system. */
