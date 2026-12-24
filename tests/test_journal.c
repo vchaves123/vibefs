@@ -841,11 +841,85 @@ test_parent_fix(void)
 	timg_close(&ti);
 }
 
+/*
+ * A transaction that is in the journal and cannot be put in place: who
+ * frees one of its blocks must not wait for it for ever.
+ */
+static void
+test_stuck_checkpoint(void)
+{
+	struct vibefs_icreate cr;
+	struct vibefs_mount_args a;
+	struct vibefs_mount *m = NULL;
+	struct vibefs_ic *root = NULL, *d = NULL, *n;
+	struct vibefs_inode ino;
+	struct vibefs_fs *fs;
+	uint64_t lo = 0, jlo = 0;
+	char name[64];
+	unsigned i;
+	int chk;
+
+	new_image("jk", 512);
+	CHECK(vibefs_fs_open(ti.dev, 1, &fs, msg, sizeof(msg)) == 0);
+	CHECK(vibefs_fs_read_inode(fs, VIBEFS_SINO_JOURNAL, &ino, &chk) == 0);
+	lo = fs->fs_disks[0].fd_part_off + (fs->fs_r0_pos +
+	    vibefs_baddr_block(vibefs_le64_get(&ino.i_u.ext.ie_ext[0].e_addr)) +
+	    vibefs_le32_get(&ino.i_u.ext.ie_ext[0].e_len)) * VIBEFS_META_SIZE;
+	/* The first block is the journal superblock; transactions follow. */
+	jlo = lo - (vibefs_le32_get(&ino.i_u.ext.ie_ext[0].e_len) - 1) *
+	    (uint64_t)VIBEFS_META_SIZE;
+	vibefs_fs_close(fs);
+
+	alarm(120);
+	vibefs_mount_defaults(&a);
+	CHECK(vibefs_mount(ti.dev, 1, &a, &m, msg, sizeof(msg)) == 0);
+	CHECK(vibefs_dir_root(m->mnt_ictx, 0, &root) == 0);
+	memset(&cr, 0, sizeof(cr));
+	cr.cr_mode = VIBEFS_S_IFDIR | 0755;
+	CHECK(vibefs_dir_create(root, "d", 1, &cr, &d) == 0);
+	cr.cr_mode = VIBEFS_S_IFREG | 0644;
+	for (i = 0; i < 300; i++) {
+		snprintf(name, sizeof(name), "a-long-enough-name-%03u", i);
+		n = NULL;
+		CHECK(vibefs_dir_create(d, name, strlen(name), &cr, &n) == 0);
+		(void)vibefs_ic_put(n);
+	}
+
+	ti.w[0]->w_flo = lo;
+	ti.w[0]->w_fhi = UINT64_MAX - 1;
+	ti.w[0]->w_fail = 1;
+	CHECK(vibefs_mount_sync(m) != 0);
+	/* The names go: the nodes of the directory are merged and freed. */
+	for (i = 0; i < 300; i++) {
+		snprintf(name, sizeof(name), "a-long-enough-name-%03u", i);
+		(void)vibefs_dir_unlink(d, name, strlen(name));
+	}
+	/*
+	 * The stuck transaction can be written again, the next one cannot
+	 * be committed, and the power goes: what is on the disk must be the
+	 * whole of the first, freed blocks included.
+	 */
+	ti.w[0]->w_flo = jlo;
+	ti.w[0]->w_fhi = lo;
+	CHECK(vibefs_mount_sync(m) != 0);
+	ti.w[0]->w_flo = 0;
+	ti.w[0]->w_fhi = UINT64_MAX;
+	CHECK(fs_problems() == 0);
+	ti.w[0]->w_fail = 0;
+	(void)vibefs_ic_put(d);
+	(void)vibefs_ic_put(root);
+	CHECK(vibefs_unmount(m) == 0);
+	alarm(0);
+	CHECK(fs_problems() == 0);
+	timg_close(&ti);
+}
+
 int
 main(void)
 {
 	test_basic();
 	test_nojournal();
+	test_stuck_checkpoint();
 	test_add_remove();
 	test_add_again();
 	test_remove_cut();

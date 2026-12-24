@@ -1077,8 +1077,8 @@ mount_rw_enter(struct vibefs_mount *m, int flags, int *uncleanp, int *labeledp,
 		m->mnt_journal = NULL;
 	}
 	if (m->mnt_fs->fs_imap_lost != 0) {
-		snprintf(msg, msglen, "%u block(s) of the inode map are bad "
-		    "in both copies: mount read-only and run vibefsck",
+		snprintf(msg, msglen, "%u block(s) of the inode map cannot be "
+		    "used: mount read-only and run vibefsck",
 		    m->mnt_fs->fs_imap_lost);
 		return EIO;
 	}

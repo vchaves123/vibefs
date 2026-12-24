@@ -259,6 +259,8 @@ int	vibefs_fs_bmap(struct vibefs_fs *fs, const struct vibefs_inode *ino,
 uint64_t vibefs_fs_dirhash(const struct vibefs_fs *fs, const uint8_t *name,
 	    size_t len);
 
+int	vibefs_fs_addr_ok(struct vibefs_fs *fs, vibefs_baddr_t addr);
+
 /* Size in blocks of a region, 0 if it does not exist. */
 uint32_t vibefs_fs_region_size(const struct vibefs_fs *fs, uint32_t region);
 

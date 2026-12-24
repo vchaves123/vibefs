@@ -268,6 +268,20 @@ locate(struct vibefs_fs *fs, vibefs_baddr_t addr, struct vibefs_dev **devp,
 	return error;
 }
 
+/*
+ * Is there a block at addr? An address comes from the disk, and one that is
+ * nowhere must not be left to be written later.
+ */
+int
+vibefs_fs_addr_ok(struct vibefs_fs *fs, vibefs_baddr_t addr)
+{
+	struct vibefs_dev *dev;
+	uint64_t off;
+	int error = locate(fs, addr, &dev, &off);
+
+	return error == 0 || error == ENXIO;
+}
+
 int
 vibefs_fs_read_plain(struct vibefs_fs *fs, vibefs_baddr_t addr, void *buf)
 {
@@ -739,7 +753,16 @@ imap_load_block(struct vibefs_fs *fs, uint32_t k, struct vibefs_imap_block *b)
 		return 0;
 	}
 	vibefs_imap_decode(&fs->fs_imap, k, &b[pick]);
-	/* A chunk that is not within a region counts as a lost block. */
+	/*
+	 * Both copies are written: with one that is nowhere the block cannot
+	 * be changed, and counts as lost. So does a chunk that is not within
+	 * a region.
+	 */
+	if (!vibefs_fs_addr_ok(fs, at[0]) || !vibefs_fs_addr_ok(fs, at[1])) {
+		fs->fs_imap_lost++;
+		il->il_version = vibefs_le64_get(&b[pick].ib_hdr.h_version);
+		return 0;
+	}
 	for (i = 0; i < VIBEFS_IMAP_PER_BLOCK; i++) {
 		vibefs_baddr_t a = vibefs_le64_get(&b[pick].ib_ent[i].ie_addr);
 		uint32_t size, blk = vibefs_baddr_block(a);

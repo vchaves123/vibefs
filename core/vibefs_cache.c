@@ -93,6 +93,7 @@ struct vibefs_cache {
 	void		*c_qarg;
 	uint32_t	c_cap;		/* images a transaction holds */
 	int		c_warned;	/* a split transaction was said */
+	int		c_stuck;	/* the places of one failed (c_lock) */
 	/* The transaction being written; kept if its places failed. */
 	uint32_t	c_tn;		/* images held; also the size of the arrays */
 	uint32_t	c_tcount;	/* images gathered */
@@ -284,6 +285,9 @@ get(struct vibefs_cache *c, vibefs_baddr_t addr, int kind, uint32_t magic,
 	struct cbuf *b, *nb;
 	int error;
 
+	/* A block to be written: it has to be somewhere. */
+	if (!load && !vibefs_fs_addr_ok(c->c_fs, addr))
+		return EBADMSG;
 	for (;;) {
 		b = find(c, addr);
 		if (b != NULL) {
@@ -363,6 +367,12 @@ get(struct vibefs_cache *c, vibefs_baddr_t addr, int kind, uint32_t magic,
 				return error;
 			continue;
 		}
+		/*
+		 * All pinned by a transaction that cannot be put in place:
+		 * the operation fails, rather than wait for the writer.
+		 */
+		if (c->c_stuck)
+			return EIO;
 		/* Everything is in I/O. */
 		vibefs_cond_wait(&c->c_cv, &c->c_lock);
 	}
@@ -636,8 +646,18 @@ vibefs_cache_forget(struct vibefs_cache *c, vibefs_baddr_t addr)
 
 	vibefs_mutex_lock(&c->c_lock);
 	while ((b = find(c, addr)) != NULL &&
-	    (b->b_flags & (B_LOADING | B_WRITING)))
+	    (b->b_flags & (B_LOADING | B_WRITING))) {
+		/*
+		 * Pinned by a transaction that could not be put in place:
+		 * nobody will let go of it here. Only the buffer goes: the
+		 * image is still written by the next try, and the block is
+		 * not used again before that (it stays pending until a sync
+		 * that began after this free has ended).
+		 */
+		if (c->c_stuck && !(b->b_flags & B_LOADING))
+			break;
 		vibefs_cond_wait(&c->c_cv, &c->c_lock);
+	}
 	if (b != NULL)
 		drop(c, b);
 	vibefs_mutex_unlock(&c->c_lock);
@@ -821,7 +841,7 @@ writer(void *arg)
 			(void)vibefs_cond_timedwait(&c->c_wcv, &c->c_lock,
 			    c->c_interval);
 		stop = c->c_stop;
-		dirty = c->c_ndirty;
+		dirty = c->c_ndirty + (c->c_stuck != 0);
 		vibefs_mutex_unlock(&c->c_lock);
 		if (stop)
 			return;
@@ -1017,14 +1037,23 @@ txn_checkpoint(struct vibefs_cache *c)
 	uint32_t i;
 	int error = 0;
 
+	/* At work on it again: who frees waits for the end. */
+	vibefs_mutex_lock(&c->c_lock);
+	c->c_stuck = 0;
+	vibefs_mutex_unlock(&c->c_lock);
 	for (i = 0; i < c->c_tcount && error == 0; i++)
 		error = vibefs_fs_write(c->c_fs, c->c_taddr[i], c->c_timg[i]);
 	if (error == 0)
 		error = vibefs_fs_flush(c->c_fs);
 	if (error == 0)
 		error = vibefs_journal_applied(c->c_journal);
-	if (error != 0)
+	if (error != 0) {
+		vibefs_mutex_lock(&c->c_lock);
+		c->c_stuck = 1;
+		vibefs_cond_broadcast(&c->c_cv);
+		vibefs_mutex_unlock(&c->c_lock);
 		return error;
+	}
 	vibefs_mutex_lock(&c->c_lock);
 	c->c_wepoch += c->c_tcount;
 	c->c_st.cs_writes += c->c_tcount;
