@@ -484,6 +484,15 @@ vibefs_nbmount_free(struct vibefs_nbmount *nm)
  * Copies the list of disks of the arguments in: the paths, as strings of
  * the kernel. On success *pathsp has ndevs strings of MAXPATHLEN bytes.
  */
+/* A bound of the cache: up to 1 TiB, or up to 100 percent. */
+static int
+vibefs_cache_arg_ok(uint32_t v)
+{
+	if (v & VIBEFS_ARG_PCT)
+		return (v & ~VIBEFS_ARG_PCT) <= 100;
+	return v <= (1u << 20);
+}
+
 static int
 vibefs_copyin_paths(const struct vibefs_args *args, char **pathsp)
 {
@@ -631,7 +640,10 @@ vibefs_nb_mount(struct mount *mp, const char *path, void *data, size_t *data_len
 	    (args->va_flags & ~(unsigned)VIBEFS_ARG_MASK) != 0 ||
 	    args->va_devs == NULL)
 		return EINVAL;
-	if (args->va_cache_mib > (1u << 20))	/* 1 TiB: surely a mistake */
+	/* 1 TiB, or 100%: more is surely a mistake. */
+	if (args->va_cache_mib > (1u << 20) ||
+	    !vibefs_cache_arg_ok(args->va_cache_min) ||
+	    !vibefs_cache_arg_ok(args->va_cache_max))
 		return EINVAL;
 
 	/* Degraded mounts never write. */
@@ -670,6 +682,16 @@ vibefs_nb_mount(struct mount *mp, const char *path, void *data, size_t *data_len
 		ma.ma_flags |= VIBEFS_MNT_DEGRADED;
 	if (args->va_cache_mib != 0)
 		ma.ma_cache_bytes = (uint64_t)args->va_cache_mib << 20;
+	if (args->va_cache_min & VIBEFS_ARG_PCT)
+		ma.ma_cache_min_pct =
+		    (uint8_t)(args->va_cache_min & ~VIBEFS_ARG_PCT);
+	else
+		ma.ma_cache_min = (uint64_t)args->va_cache_min << 20;
+	if (args->va_cache_max & VIBEFS_ARG_PCT)
+		ma.ma_cache_max_pct =
+		    (uint8_t)(args->va_cache_max & ~VIBEFS_ARG_PCT);
+	else
+		ma.ma_cache_max = (uint64_t)args->va_cache_max << 20;
 	ma.ma_discard = (mp->mnt_flag & MNT_DISCARD) != 0;
 
 	/*
@@ -1209,6 +1231,13 @@ vibefs_sysctl_ctl(SYSCTLFN_ARGS)
 		 * Without nm_ctllock: whoever holds it may be waiting for
 		 * the thaw.
 		 */
+		if (k->kc_verb == VIBEFS_KCTL_CACHE) {
+			k->kc_name[sizeof(k->kc_name) - 1] = '\0';
+			k->kc_error = vibefs_mount_cache(
+			    vibefs_vfs_mount_of(nm->nm_vfs), k->kc_name,
+			    k->kc_msg, sizeof(k->kc_msg));
+			break;
+		}
 		if (k->kc_verb >= VIBEFS_KCTL_TRIM &&
 		    k->kc_verb <= VIBEFS_KCTL_THAW) {
 			k->kc_error = vibefs_kctl_quiet(mp, nm, k, l);

@@ -64,6 +64,11 @@
  * allocation, as NetBSD kmem_free(9) requires.
  */
 void	*vibefs_os_alloc(size_t size);
+
+/* Bytes of RAM of the machine; 0 if it cannot be known. */
+uint64_t vibefs_os_physmem(void);
+/* Is the system short of memory now? Cheap: asked on cache misses. */
+int	vibefs_os_mem_short(void);
 void	 vibefs_os_free(void *p, size_t size);
 
 /*

@@ -100,7 +100,7 @@ usage(void)
 	(void)fprintf(stderr, "usage: %s [-o options] device [device ...] "
 	    "node\n", getprogname());
 	(void)fprintf(stderr, "options: ro, noatime, relatime, degraded, "
-	    "force, sysvgroups, cio, noscan,\n\tdev=PATH, cache=MiB, subvol=N|NAME, "
+	    "force, sysvgroups, cio, noscan,\n\tdev=PATH, cache=MiB, cachemin=, cachemax=, subvol=N|NAME, "
 	    "sector=N, and those of mount(8)\n");
 	exit(1);
 }
@@ -139,6 +139,27 @@ number(const char *name, const char *val, unsigned long max)
 	return (uint32_t)v;
 }
 
+/* A cache bound: MiB, or a percentage of the RAM with a % at the end. */
+static uint32_t
+size(const char *name, char *val)
+{
+	size_t len = strlen(val);
+	uint32_t v;
+
+	if (len > 1 && val[len - 1] == '%') {
+		val[len - 1] = '\0';
+		v = number(name, val, 100);
+		val[len - 1] = '%';
+		if (v == 0)
+			errx(1, "bad value for %s: %s", name, val);
+		return v | VIBEFS_ARG_PCT;
+	}
+	v = number(name, val, 1ul << 20);
+	if (v == 0)
+		errx(1, "bad value for %s: %s", name, val);
+	return v;
+}
+
 /*
  * The options with a value are taken out of the list here; the others go
  * to getmntopts(3).
@@ -167,6 +188,10 @@ parse_options(const char *list, struct vibefs_args *args, int *mntflags,
 			adddev(eq);
 		else if (strcmp(tok, "cache") == 0)
 			args->va_cache_mib = number(tok, eq, 1ul << 20);
+		else if (strcmp(tok, "cachemin") == 0)
+			args->va_cache_min = size(tok, eq);
+		else if (strcmp(tok, "cachemax") == 0)
+			args->va_cache_max = size(tok, eq);
 		else if (strcmp(tok, "subvol") == 0) {
 			/* A number, or the name of the subvolume. */
 			if (*eq >= '0' && *eq <= '9') {

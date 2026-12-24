@@ -44,6 +44,7 @@
 
 #include "vibefs_btree.h"
 #include "vibefs_cache.h"
+#include "vibefs_user.h"
 #include "vibefs_fsread.h"
 #include "vibefs_meta.h"
 
@@ -371,6 +372,84 @@ test_scan(void)
 }
 
 /* Failed writes keep the blocks dirty until a sync goes through. */
+static int short_of_memory;
+
+static int
+mem_short(void)
+{
+	return short_of_memory;
+}
+
+/* Grows to the ceiling, stops and gives back under pressure, new ceiling. */
+static void
+test_size(void)
+{
+	struct vibefs_cache_params p;
+	struct vibefs_cache *c = NULL;
+	struct vibefs_cache_stats st;
+	uint8_t w[VIBEFS_META_SIZE], r[VIBEFS_META_SIZE];
+	uint32_t i, bad = 0;
+
+	memset(&p, 0, sizeof(p));
+	p.cp_bytes = 512ull * VIBEFS_META_SIZE;
+	p.cp_min_bytes = 64ull * VIBEFS_META_SIZE;
+	CHECK(vibefs_cache_create(fs, &p, &c) == 0);
+	vibefs_user_mem_short_hook = mem_short;
+	for (i = 100; i < 400; i++) {
+		make_block(w, sa(i), 0, i);
+		CHECK(vibefs_cache_write(c, sa(i), w) == 0);
+	}
+	CHECK(vibefs_cache_sync(c) == 0);
+	vibefs_cache_get_stats(c, &st);
+	CHECK(st.cs_min == 64 && st.cs_max == 512 && st.cs_bufs == 300);
+
+	/* A round of trimming gives back a step, down to the floor. */
+	short_of_memory = 1;
+	vibefs_cache_trim(c);
+	vibefs_cache_get_stats(c, &st);
+	CHECK(st.cs_bufs < 300 && st.cs_bufs >= 64);
+	for (i = 0; i < 20; i++)
+		vibefs_cache_trim(c);
+	vibefs_cache_get_stats(c, &st);
+	CHECK(st.cs_bufs == 64 && st.cs_blocks <= 64);
+
+	/* Short of memory: at the floor the cache reuses, not grows. */
+	for (i = 100; i < 400; i++) {
+		make_block(w, sa(i), 1, i);
+		CHECK(vibefs_cache_read(c, sa(i), VIBEFS_MAGIC_BTNODE, r) == 0);
+		bad += !same_payload(r, w);
+	}
+	CHECK(bad == 0);
+	vibefs_cache_get_stats(c, &st);
+	CHECK(st.cs_bufs == 64);
+
+	short_of_memory = 0;
+	for (i = 100; i < 400; i++)
+		CHECK(vibefs_cache_read(c, sa(i), VIBEFS_MAGIC_BTNODE, r) == 0);
+	vibefs_cache_get_stats(c, &st);
+	CHECK(st.cs_bufs > 64);
+
+	/* The ceiling moves on a cache in use, both ways. */
+	CHECK(vibefs_cache_set_max(c, 0) == EINVAL);
+	CHECK(vibefs_cache_set_max(c, 32ull * VIBEFS_META_SIZE) == 0);
+	vibefs_cache_get_stats(c, &st);
+	CHECK(st.cs_max == 32 && st.cs_min == 32 && st.cs_bufs == 32);
+	CHECK(vibefs_cache_set_max(c, 2048ull * VIBEFS_META_SIZE) == 0);
+	/* The floor asked for at the start comes back with the room. */
+	vibefs_cache_get_stats(c, &st);
+	CHECK(st.cs_min == 64 && st.cs_max == 2048);
+	for (i = 100, bad = 0; i < 400; i++) {
+		make_block(w, sa(i), 1, i);
+		CHECK(vibefs_cache_read(c, sa(i), VIBEFS_MAGIC_BTNODE, r) == 0);
+		bad += !same_payload(r, w);
+	}
+	CHECK(bad == 0);
+	vibefs_cache_get_stats(c, &st);
+	CHECK(st.cs_bufs == 300);
+	vibefs_user_mem_short_hook = NULL;
+	vibefs_cache_destroy(c);
+}
+
 static void
 test_write_errors(void)
 {
@@ -639,6 +718,7 @@ main(void)
 	test_inodes();
 	test_eviction();
 	test_scan();
+	test_size();
 	test_write_errors();
 	test_writer();
 	test_tree();

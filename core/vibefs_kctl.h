@@ -51,6 +51,7 @@
 #define VIBEFS_KCTL_TRIM	6
 #define VIBEFS_KCTL_FREEZE	7	/* kc_path[0]: text; kc_flags: seconds */
 #define VIBEFS_KCTL_THAW	8
+#define VIBEFS_KCTL_CACHE	9	/* kc_name: "", N or N%; answer in kc_msg */
 
 #define VIBEFS_KCTL_PATHS	16
 #define VIBEFS_KCTL_PATHLEN	512

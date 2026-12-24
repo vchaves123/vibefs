@@ -73,7 +73,7 @@ desliga isso e `-o dev=/dev/wd2a` acrescenta um à mão. O kernel nunca varre:
 monta exatamente a lista que recebe.
 
 Opções: `ro`, `degraded`, `force`, `sysvgroups` (arquivo novo toma o grupo de
-quem cria, não o do diretório), `noscan`, `dev=`, `cache=MiB`, `subvol=N`,
+quem cria, não o do diretório), `noscan`, `dev=`, `cache=MiB`, `cachemin=`, `cachemax=`, `subvol=N`,
 `sector=N`, `cio` (todo arquivo com I/O concorrente; por arquivo, use
 `vibefsctl cio on`) e as do `mount(8)` (`noatime`, `relatime`...).
 

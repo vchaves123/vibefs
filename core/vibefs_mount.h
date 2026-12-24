@@ -79,11 +79,22 @@
 #define VIBEFS_MNT_RECOUNT	0x8	/* rebuild the free summary (fsck_vibefs) */
 #define VIBEFS_MNT_NOJOURNAL	0x20	/* replay the journal, then do without */
 
+/* Defaults of the floor and the ceiling of the metadata cache. */
+#define VIBEFS_CACHE_MIN_DEF	(64ull << 20)
+#define VIBEFS_CACHE_MAX_PCT	10
+
 #define VIBEFS_HB_INTERVAL_DEF	(5ull * 1000000000u)	/* ns */
 
 struct vibefs_mount_args {
 	int		ma_flags;
-	uint64_t	ma_cache_bytes;		/* 0: default */
+	/*
+	 * The metadata cache: a fixed size in ma_cache_bytes, or, with it
+	 * zero, a floor and a ceiling, each in bytes or, if the percentage
+	 * is not zero, as a share of the RAM. All zero: the defaults.
+	 */
+	uint64_t	ma_cache_bytes;
+	uint64_t	ma_cache_min, ma_cache_max;
+	uint8_t		ma_cache_min_pct, ma_cache_max_pct;
 	uint64_t	ma_writeback_ns;	/* 0: default */
 	uint64_t	ma_heartbeat_ns;	/* 0: VIBEFS_HB_INTERVAL_DEF */
 	/* This machine; NULL: vibefs_os_hostid. */
@@ -323,6 +334,15 @@ void	vibefs_mount_thaw_wait(struct vibefs_mount *m);
 /* The discard option of a mount that is there (mount -u). */
 void	vibefs_mount_set_discard(struct vibefs_mount *m, int on);
 int	vibefs_mount_trim(struct vibefs_mount *m, uint64_t *bytesp);
+
+/*
+ * The metadata cache of a mounted file system. spec: "" to change
+ * nothing, or a new ceiling, "N" in MiB or "N%" of the RAM. out: "bufs
+ * cached dirty min max hits misses evictions", sizes in blocks. EINVAL:
+ * not a ceiling.
+ */
+int	vibefs_mount_cache(struct vibefs_mount *m, const char *spec, char *out,
+	    size_t len);
 
 /*
  * Unmounts and frees the mount; the devices stay open. Before the labels

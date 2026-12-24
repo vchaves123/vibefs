@@ -550,6 +550,34 @@ srv_trim(struct vibefs_ctlsrv *s, int fd, int nf)
 	(void)frame_write(fd, buf, len);
 }
 
+/* "CACHE" and, to change the ceiling, the new one. */
+static void
+srv_cache(struct vibefs_ctlsrv *s, int fd, char **f, int nf)
+{
+	uint8_t buf[256];
+	char out[128];
+	size_t len = 0;
+	int error;
+
+	if (nf != 1 && nf != 2) {
+		(void)send_err(fd, EINVAL, "bad request");
+		return;
+	}
+	error = vibefs_mount_cache(s->cs_mount, nf == 2 ? f[1] : "", out,
+	    sizeof(out));
+	if (error != 0) {
+		(void)send_err(fd, error, error == EINVAL ?
+		    "not a ceiling: MiB, or a percentage" : "cache not changed");
+		return;
+	}
+	if (app(buf, sizeof(buf), &len, "OK") != 0 ||
+	    app(buf, sizeof(buf), &len, out) != 0) {
+		(void)send_err(fd, EMSGSIZE, "reply too long");
+		return;
+	}
+	(void)frame_write(fd, buf, len);
+}
+
 /* "FREEZE" seconds text, and "THAW". */
 static void
 srv_freeze(struct vibefs_ctlsrv *s, int fd, char **f, int nf)
@@ -852,6 +880,8 @@ srv_conn(struct vibefs_ctlsrv *s, int fd)
 		srv_grow(s, fd, f, nf);
 	else if (strcmp(f[0], "FREEZE") == 0 || strcmp(f[0], "THAW") == 0)
 		srv_freeze(s, fd, f, nf);
+	else if (strcmp(f[0], "CACHE") == 0)
+		srv_cache(s, fd, f, nf);
 	else if (strcmp(f[0], "TRIM") == 0)
 		srv_trim(s, fd, nf);
 	else if (strcmp(f[0], "REMOVE") == 0)
@@ -1220,6 +1250,30 @@ vibefs_ctlsock_trim(const char *sockpath, uint64_t *bytesp, char *msg,
 		return EPROTO;
 	}
 	*bytesp = v;
+	return 0;
+}
+
+int
+vibefs_ctlsock_cache(const char *sockpath, const char *spec, char *out,
+    size_t outlen, char *msg, size_t msglen)
+{
+	uint8_t req[64], buf[256];
+	char *f[4];
+	size_t len = 0;
+	int nf, error;
+
+	if (app(req, sizeof(req), &len, "CACHE") != 0 ||
+	    (spec[0] != '\0' && app(req, sizeof(req), &len, spec) != 0))
+		return EMSGSIZE;
+	error = client_call(sockpath, req, len, buf, sizeof(buf), f, 4, &nf,
+	    msg, msglen);
+	if (error != 0)
+		return error;
+	if (nf != 2) {
+		setmsg(msg, msglen, "%s: malformed answer", sockpath);
+		return EPROTO;
+	}
+	snprintf(out, outlen, "%s", f[1]);
 	return 0;
 }
 

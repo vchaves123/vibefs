@@ -49,6 +49,7 @@
 int vibefs_user_log_level = VIBEFS_LOG_INFO;
 void (*vibefs_user_log_hook)(int level, const char *msg);
 long vibefs_user_alloc_fail_after = -1;
+int (*vibefs_user_mem_short_hook)(void);
 long vibefs_user_thread_fail_after = -1;
 
 /* A failing lock call is a bug in the caller: stop right there. */
@@ -75,6 +76,45 @@ vibefs_os_free(void *p, size_t size)
 {
 	(void)size;
 	free(p);
+}
+
+uint64_t
+vibefs_os_physmem(void)
+{
+	long pages = sysconf(_SC_PHYS_PAGES), size = sysconf(_SC_PAGESIZE);
+
+	return pages > 0 && size > 0 ? (uint64_t)pages * (uint64_t)size : 0;
+}
+
+/*
+ * Linux: less than a twentieth of the RAM available, looked at once a
+ * second. Where there is no /proc/meminfo there is no pressure.
+ */
+int
+vibefs_os_mem_short(void)
+{
+	static _Atomic long when;
+	static _Atomic int last;
+	unsigned long long total = 0, avail = 0;
+	struct timespec ts;
+	char line[128];
+	FILE *f;
+
+	if (vibefs_user_mem_short_hook != NULL)
+		return vibefs_user_mem_short_hook();
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0 || ts.tv_sec == when)
+		return last;
+	when = ts.tv_sec;
+	f = fopen("/proc/meminfo", "r");
+	if (f == NULL)
+		return 0;
+	while (fgets(line, sizeof(line), f) != NULL) {
+		(void)sscanf(line, "MemTotal: %llu", &total);
+		(void)sscanf(line, "MemAvailable: %llu", &avail);
+	}
+	fclose(f);
+	last = total != 0 && avail != 0 && avail < total / 20;
+	return last;
 }
 
 void

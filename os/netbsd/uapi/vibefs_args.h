@@ -49,7 +49,7 @@
 #define MOUNT_VIBEFS	"vibefs"
 #endif
 
-#define VIBEFS_ARGS_VERSION	2
+#define VIBEFS_ARGS_VERSION	3
 
 /* Most disks in one mount (what the kernel takes in one call). */
 #define VIBEFS_ARGS_MAXDEVS	64
@@ -65,6 +65,9 @@
 #define VIBEFS_ARG_CIO		0x08	/* concurrent I/O on every file */
 #define VIBEFS_ARG_MASK		0x0f
 
+/* In va_cache_min and va_cache_max: the value is a percentage. */
+#define VIBEFS_ARG_PCT		0x80000000u
+
 struct vibefs_args {
 	const char *const *va_devs;	/* va_ndevs paths, block devices
 					   or image files */
@@ -72,7 +75,11 @@ struct vibefs_args {
 	uint32_t	va_flags;	/* VIBEFS_ARG_* */
 	uint32_t	va_ndevs;	/* 1 to VIBEFS_ARGS_MAXDEVS */
 	uint32_t	va_subvol;	/* subvolume to mount; 0: the first */
-	uint32_t	va_cache_mib;	/* metadata cache, MiB; 0: default */
+	uint32_t	va_cache_mib;	/* metadata cache of fixed size, MiB;
+					   0: between the two below */
+	uint32_t	va_cache_min;	/* MiB, or percent of the RAM with
+					   VIBEFS_ARG_PCT; 0: default */
+	uint32_t	va_cache_max;	/* the same */
 	uint32_t	va_sector;	/* logical sector of image files; 0: 512
 				   (disks say their own) */
 	char		va_subvol_name[72];	/* the subvolume by name (up to 64

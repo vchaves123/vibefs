@@ -62,6 +62,17 @@
 #define GFREE		UINT64_MAX	/* a ghost slot with no address */
 #define GHOSTS_MAX	(1u << 22)
 
+/* With a journal: blocks the cache may take above its ceiling (128 MiB). */
+#define OVER_MAX	32768u
+/* Buffers a round of trimming gives back, at least. */
+#define TRIM_MIN	64u
+
+union cblock {
+	uint8_t			raw[VIBEFS_META_SIZE];
+	struct vibefs_inode	ino[NSLOTS];
+	uint64_t		align;
+};
+
 struct cbuf {
 	struct cbuf	*b_hnext;		/* hash chain; free list */
 	struct cbuf	*b_lprev, *b_lnext;	/* its queue, newest first */
@@ -73,11 +84,11 @@ struct cbuf {
 	uint8_t		b_bad;		/* inode slots that failed checks */
 	uint8_t		b_flags;
 	uint8_t		b_q;		/* Q_IN or Q_MAIN */
-	union {
-		uint8_t			raw[VIBEFS_META_SIZE];
-		struct vibefs_inode	ino[NSLOTS];
-		uint64_t		align;
-	} b_u;
+	/*
+	 * The block itself, allocated apart: with the header beside it the
+	 * kernel would give each buffer twice the memory.
+	 */
+	union cblock	*b_u;
 };
 
 struct vibefs_cache {
@@ -98,6 +109,9 @@ struct vibefs_cache {
 	struct cbuf	*c_dhead, *c_dtail;
 	struct cbuf	*c_free;
 	unsigned	c_nbufs, c_maxbufs, c_used, c_ndirty;
+	unsigned	c_minbufs;	/* pressure stops here */
+	unsigned	c_askmin;	/* the floor asked for */
+	unsigned	c_held;		/* buffers held when the ceiling fell */
 	int		c_rdonly;
 	uint64_t	c_interval;
 	vibefs_thread_t	c_thread;
@@ -126,6 +140,28 @@ struct vibefs_cache {
 };
 
 static void txn_free(struct vibefs_cache *c);
+
+static struct cbuf *
+buf_new(void)
+{
+	struct cbuf *b = vibefs_os_alloc(sizeof(*b));
+
+	if (b == NULL)
+		return NULL;
+	b->b_u = vibefs_os_alloc(sizeof(*b->b_u));
+	if (b->b_u == NULL) {
+		vibefs_os_free(b, sizeof(*b));
+		return NULL;
+	}
+	return b;
+}
+
+static void
+buf_free(struct cbuf *b)
+{
+	vibefs_os_free(b->b_u, sizeof(*b->b_u));
+	vibefs_os_free(b, sizeof(*b));
+}
 
 static unsigned
 hslot(const struct vibefs_cache *c, vibefs_baddr_t addr)
@@ -251,7 +287,9 @@ oldest_clean(struct vibefs_cache *c, int q)
 static struct cbuf *
 victim(struct vibefs_cache *c)
 {
-	int q = c->c_qn[Q_IN] > c->c_kin ? Q_IN : Q_MAIN;
+	/* A cache held below its ceiling keeps the same shares. */
+	unsigned kin = c->c_nbufs < c->c_maxbufs ? c->c_nbufs / 4 : c->c_kin;
+	int q = c->c_qn[Q_IN] > kin ? Q_IN : Q_MAIN;
 	struct cbuf *b = oldest_clean(c, q);
 
 	return b != NULL ? b : oldest_clean(c, q == Q_IN ? Q_MAIN : Q_IN);
@@ -319,22 +357,22 @@ write_one(struct vibefs_cache *c, struct cbuf *b)
 	int error;
 
 	if (b->b_kind == KIND_HDR) {
-		struct vibefs_hdr *h = (struct vibefs_hdr *)(void *)b->b_u.raw;
+		struct vibefs_hdr *h = (struct vibefs_hdr *)(void *)b->b_u->raw;
 
 		vibefs_le64_set(&h->h_version,
 		    vibefs_le64_get(&h->h_version) + 1);
-		vibefs_hdr_seal(b->b_u.raw, c->c_fs->fs_seed);
+		vibefs_hdr_seal(b->b_u->raw, c->c_fs->fs_seed);
 	} else {
 		for (s = 0; s < NSLOTS; s++) {
 			if (!(mask & (1u << s)))
 				continue;
-			ino = &b->b_u.ino[s];
+			ino = &b->b_u->ino[s];
 			vibefs_le64_set(&ino->i_version,
 			    vibefs_le64_get(&ino->i_version) + 1);
 			vibefs_inode_seal(ino, c->c_fs->fs_seed);
 		}
 	}
-	memcpy(c->c_stage, b->b_u.raw, VIBEFS_META_SIZE);
+	memcpy(c->c_stage, b->b_u->raw, VIBEFS_META_SIZE);
 	dirty_remove(c, b);
 	b->b_flags |= B_WRITING;
 	c->c_wepoch++;
@@ -360,11 +398,11 @@ verify(struct vibefs_cache *c, struct cbuf *b, uint32_t magic)
 	unsigned s;
 
 	if (b->b_kind == KIND_HDR)
-		return vibefs_hdr_check(b->b_u.raw, fs->fs_seed, magic,
+		return vibefs_hdr_check(b->b_u->raw, fs->fs_seed, magic,
 		    b->b_addr, &fs->fs_meta) == VIBEFS_CHK_OK ? 0 : EBADMSG;
 	b->b_bad = 0;
 	for (s = 0; s < NSLOTS; s++)
-		if (vibefs_inode_check(&b->b_u.ino[s], fs->fs_seed,
+		if (vibefs_inode_check(&b->b_u->ino[s], fs->fs_seed,
 		    b->b_first + s) != VIBEFS_CHK_OK)
 			b->b_bad |= (uint8_t)(1u << s);
 	return 0;
@@ -409,9 +447,10 @@ get(struct vibefs_cache *c, vibefs_baddr_t addr, int kind, uint32_t magic,
 			c->c_free = b->b_hnext;
 			break;
 		}
-		if (c->c_nbufs < c->c_maxbufs) {
+		if (c->c_nbufs < c->c_minbufs ||
+		    (c->c_nbufs < c->c_maxbufs && !vibefs_os_mem_short())) {
 			vibefs_mutex_unlock(&c->c_lock);
-			nb = vibefs_os_alloc(sizeof(*nb));
+			nb = buf_new();
 			vibefs_mutex_lock(&c->c_lock);
 			if (nb == NULL)
 				return ENOMEM;
@@ -428,7 +467,10 @@ get(struct vibefs_cache *c, vibefs_baddr_t addr, int kind, uint32_t magic,
 			c->c_st.cs_evictions++;
 			continue;
 		}
-		if (c->c_journal != NULL && c->c_nbufs < 4 * c->c_maxbufs) {
+		if (c->c_journal != NULL && (c->c_nbufs < c->c_held ||
+		    c->c_nbufs < c->c_maxbufs +
+		    (c->c_maxbufs < OVER_MAX / 3 ? 3 * c->c_maxbufs :
+		    OVER_MAX))) {
 			/*
 			 * Dirty blocks leave only through a transaction, which
 			 * waits for the operations (this one may be one): the
@@ -436,7 +478,7 @@ get(struct vibefs_cache *c, vibefs_baddr_t addr, int kind, uint32_t magic,
 			 * they start (vibefs_cache_wants_commit).
 			 */
 			vibefs_mutex_unlock(&c->c_lock);
-			nb = vibefs_os_alloc(sizeof(*nb));
+			nb = buf_new();
 			vibefs_mutex_lock(&c->c_lock);
 			if (nb == NULL)
 				return ENOMEM;
@@ -476,7 +518,13 @@ get(struct vibefs_cache *c, vibefs_baddr_t addr, int kind, uint32_t magic,
 		vibefs_cond_wait(&c->c_cv, &c->c_lock);
 	}
 
-	memset(b, 0, sizeof(*b));
+	{
+		union cblock *u = b->b_u;
+
+		memset(b, 0, sizeof(*b));
+		memset(u, 0, sizeof(*u));
+		b->b_u = u;
+	}
 	b->b_addr = addr;
 	b->b_kind = (uint8_t)kind;
 	b->b_first = first;
@@ -492,7 +540,7 @@ get(struct vibefs_cache *c, vibefs_baddr_t addr, int kind, uint32_t magic,
 
 	b->b_flags = B_LOADING;
 	vibefs_mutex_unlock(&c->c_lock);
-	error = vibefs_fs_read(c->c_fs, addr, b->b_u.raw);
+	error = vibefs_fs_read(c->c_fs, addr, b->b_u->raw);
 	vibefs_mutex_lock(&c->c_lock);
 	b->b_flags = 0;
 	if (error == 0) {
@@ -524,6 +572,180 @@ free_tables(struct vibefs_cache *c)
 		vibefs_os_free(c->c_ghash, c->c_ghsize * sizeof(*c->c_ghash));
 }
 
+/* Blocks that fit in bytes, within what a cache can be. */
+static unsigned
+blocks_of(const struct vibefs_cache *c, uint64_t bytes)
+{
+	unsigned n = bytes / VIBEFS_META_SIZE > UINT32_MAX / 2 ?
+	    UINT32_MAX / 2 : (unsigned)(bytes / VIBEFS_META_SIZE);
+
+	if (n < VIBEFS_CACHE_BLOCKS_MIN)
+		n = VIBEFS_CACHE_BLOCKS_MIN;
+	if (c->c_journal != NULL && n < 512)
+		n = 512;
+	return n;
+}
+
+/* Buckets for a ceiling of max blocks. */
+static unsigned
+hsize_of(unsigned max)
+{
+	unsigned n;
+
+	for (n = 64; n < max / 2 && n < (1u << 24);)
+		n *= 2;
+	return n;
+}
+
+/* Empty ghost arrays for a ceiling of max blocks. */
+static int
+ghosts_new(unsigned max, uint64_t **ap, uint32_t **np, uint32_t **hp,
+    uint32_t *sizep, uint32_t *hsizep)
+{
+	uint32_t size = max / 2 < GHOSTS_MAX ? max / 2 : GHOSTS_MAX, hsize;
+	uint64_t *a;
+	uint32_t *n, *h;
+
+	for (hsize = 64; hsize < size;)
+		hsize *= 2;
+	a = vibefs_os_alloc(size * sizeof(*a));
+	n = vibefs_os_alloc(size * sizeof(*n));
+	h = vibefs_os_alloc(hsize * sizeof(*h));
+	if (a == NULL || n == NULL || h == NULL) {
+		if (a != NULL)
+			vibefs_os_free(a, size * sizeof(*a));
+		if (n != NULL)
+			vibefs_os_free(n, size * sizeof(*n));
+		if (h != NULL)
+			vibefs_os_free(h, hsize * sizeof(*h));
+		return ENOMEM;
+	}
+	/* All bits set: no address, and no next slot. */
+	memset(a, 0xff, size * sizeof(*a));
+	memset(h, 0xff, hsize * sizeof(*h));
+	*ap = a;
+	*np = n;
+	*hp = h;
+	*sizep = size;
+	*hsizep = hsize;
+	return 0;
+}
+
+/* Evicts, oldest first, clean blocks of queue q while it has over keep. */
+static void
+trim_queue(struct vibefs_cache *c, int q, unsigned keep, unsigned target,
+    struct cbuf **out)
+{
+	struct cbuf *b, *prev;
+
+	for (b = c->c_qtail[q]; b != NULL && c->c_nbufs > target &&
+	    c->c_qn[q] > keep; b = prev) {
+		prev = b->b_lprev;
+		if (b->b_dirty != 0 || b->b_flags != 0)
+			continue;
+		if (q == Q_IN)
+			ghost_add(c, b->b_addr);
+		drop(c, b);
+		c->c_st.cs_evictions++;
+		c->c_free = b->b_hnext;
+		c->c_nbufs--;
+		b->b_hnext = *out;
+		*out = b;
+	}
+}
+
+int
+vibefs_cache_set_max(struct vibefs_cache *c, uint64_t bytes)
+{
+	struct cbuf **nh, **oh, *b, *next;
+	uint64_t *ga, *oga;
+	uint32_t *gn, *gh, *ogn, *ogh;
+	uint32_t gsize, ghsize, ogsize, oghsize;
+	unsigned max, hsize, osize, i;
+
+	if (bytes == 0)
+		return EINVAL;
+	max = blocks_of(c, bytes);
+	hsize = hsize_of(max);
+	nh = vibefs_os_alloc(hsize * sizeof(*nh));
+	if (nh == NULL)
+		return ENOMEM;
+	if (ghosts_new(max, &ga, &gn, &gh, &gsize, &ghsize) != 0) {
+		vibefs_os_free(nh, hsize * sizeof(*nh));
+		return ENOMEM;
+	}
+	vibefs_mutex_lock(&c->c_lock);
+	oh = c->c_hash;
+	osize = c->c_hsize;
+	c->c_hash = nh;
+	c->c_hsize = hsize;
+	for (i = 0; i < osize; i++)
+		for (b = oh[i]; b != NULL; b = next) {
+			next = b->b_hnext;
+			b->b_hnext = nh[hslot(c, b->b_addr)];
+			nh[hslot(c, b->b_addr)] = b;
+		}
+	if (max < c->c_maxbufs && c->c_nbufs > c->c_held)
+		c->c_held = c->c_nbufs;
+	c->c_maxbufs = max;
+	c->c_kin = max / 4;
+	c->c_minbufs = c->c_askmin < max ? c->c_askmin : max;
+	/* What was remembered is forgotten: it is only a hint. */
+	oga = c->c_gaddr;
+	ogn = c->c_gnext;
+	ogh = c->c_ghash;
+	ogsize = c->c_gsize;
+	oghsize = c->c_ghsize;
+	c->c_gaddr = ga;
+	c->c_gnext = gn;
+	c->c_ghash = gh;
+	c->c_gsize = gsize;
+	c->c_ghsize = ghsize;
+	c->c_gpos = 0;
+	vibefs_cond_broadcast(&c->c_wcv);
+	vibefs_mutex_unlock(&c->c_lock);
+	vibefs_os_free(oh, osize * sizeof(*oh));
+	vibefs_os_free(oga, ogsize * sizeof(*oga));
+	vibefs_os_free(ogn, ogsize * sizeof(*ogn));
+	vibefs_os_free(ogh, oghsize * sizeof(*ogh));
+	vibefs_cache_trim(c);
+	return 0;
+}
+
+void
+vibefs_cache_trim(struct vibefs_cache *c)
+{
+	struct cbuf *b, *out = NULL;
+	unsigned target, step;
+
+	vibefs_mutex_lock(&c->c_lock);
+	target = c->c_nbufs < c->c_maxbufs ? c->c_nbufs : c->c_maxbufs;
+	if (target > c->c_minbufs && vibefs_os_mem_short()) {
+		step = (target - c->c_minbufs) / 8;
+		if (step < TRIM_MIN)
+			step = TRIM_MIN;
+		target = target - c->c_minbufs > step ? target - step :
+		    c->c_minbufs;
+	}
+	while (c->c_nbufs > target && (b = c->c_free) != NULL) {
+		c->c_free = b->b_hnext;
+		c->c_nbufs--;
+		b->b_hnext = out;
+		out = b;
+	}
+	/* Probation down to its share, then the rest, then whatever. */
+	trim_queue(c, Q_IN, target / 4, target, &out);
+	trim_queue(c, Q_MAIN, 0, target, &out);
+	trim_queue(c, Q_IN, 0, target, &out);
+	if (c->c_nbufs <= c->c_maxbufs)
+		c->c_held = 0;
+	vibefs_mutex_unlock(&c->c_lock);
+	while ((b = out) != NULL) {
+		out = b->b_hnext;
+		buf_free(b);
+	}
+}
+
 int
 vibefs_cache_create(struct vibefs_fs *fs, const struct vibefs_cache_params *p,
     struct vibefs_cache **cp)
@@ -533,17 +755,10 @@ vibefs_cache_create(struct vibefs_fs *fs, const struct vibefs_cache_params *p,
 	    VIBEFS_CACHE_BYTES_DEF;
 	unsigned max;
 
-	max = bytes / VIBEFS_META_SIZE > UINT32_MAX / 2 ? UINT32_MAX / 2 :
-	    (unsigned)(bytes / VIBEFS_META_SIZE);
-	if (max < VIBEFS_CACHE_BLOCKS_MIN)
-		max = VIBEFS_CACHE_BLOCKS_MIN;
-	if (p->cp_journal != NULL && max < 512)
-		max = 512;
 	c = vibefs_os_alloc(sizeof(*c));
 	if (c == NULL)
 		return ENOMEM;
 	c->c_fs = fs;
-	c->c_maxbufs = max;
 	c->c_rdonly = p->cp_rdonly;
 	if (p->cp_journal != NULL) {
 		c->c_journal = p->cp_journal;
@@ -552,10 +767,14 @@ vibefs_cache_create(struct vibefs_fs *fs, const struct vibefs_cache_params *p,
 		c->c_qarg = p->cp_arg;
 		c->c_cap = vibefs_journal_capacity(p->cp_journal);
 	}
+	max = blocks_of(c, bytes);
+	c->c_maxbufs = max;
+	c->c_minbufs = p->cp_min_bytes != 0 && p->cp_min_bytes < bytes ?
+	    blocks_of(c, p->cp_min_bytes) : max;
+	c->c_askmin = c->c_minbufs;
 	c->c_interval = p->cp_interval_ns != 0 ? p->cp_interval_ns :
 	    VIBEFS_CACHE_INTERVAL_DEF;
-	for (c->c_hsize = 64; c->c_hsize < max / 2 && c->c_hsize < (1u << 24);)
-		c->c_hsize *= 2;
+	c->c_hsize = hsize_of(max);
 	c->c_kin = max / 4;
 	c->c_gsize = max / 2 < GHOSTS_MAX ? max / 2 : GHOSTS_MAX;
 	for (c->c_ghsize = 64; c->c_ghsize < c->c_gsize;)
@@ -595,7 +814,7 @@ vibefs_cache_destroy(struct vibefs_cache *c)
 		drop(c, c->c_qhead[Q_MAIN]);
 	while ((b = c->c_free) != NULL) {
 		c->c_free = b->b_hnext;
-		vibefs_os_free(b, sizeof(*b));
+		buf_free(b);
 	}
 	vibefs_cond_destroy(&c->c_wcv);
 	vibefs_cond_destroy(&c->c_cv);
@@ -616,10 +835,10 @@ vibefs_cache_read(struct vibefs_cache *c, vibefs_baddr_t addr,
 	error = get(c, addr, KIND_HDR, magic, 0, 1, &b);
 	if (error == 0) {
 		if (vibefs_le32_get(&((const struct vibefs_hdr *)(const void *)
-		    b->b_u.raw)->h_magic) != magic)
+		    b->b_u->raw)->h_magic) != magic)
 			error = EBADMSG;
 		else
-			memcpy(buf, b->b_u.raw, VIBEFS_META_SIZE);
+			memcpy(buf, b->b_u->raw, VIBEFS_META_SIZE);
 	}
 	vibefs_mutex_unlock(&c->c_lock);
 	return error;
@@ -644,9 +863,9 @@ vibefs_cache_write(struct vibefs_cache *c, vibefs_baddr_t addr,
 		 * before the writer raised it.
 		 */
 		v = vibefs_le64_get(&((const struct vibefs_hdr *)(const void *)
-		    b->b_u.raw)->h_version);
-		memcpy(b->b_u.raw, buf, VIBEFS_META_SIZE);
-		h = (struct vibefs_hdr *)(void *)b->b_u.raw;
+		    b->b_u->raw)->h_version);
+		memcpy(b->b_u->raw, buf, VIBEFS_META_SIZE);
+		h = (struct vibefs_hdr *)(void *)b->b_u->raw;
 		if (vibefs_le64_get(&h->h_version) < v)
 			vibefs_le64_set(&h->h_version, v);
 		dirty_add(c, b, 1);
@@ -695,7 +914,7 @@ vibefs_cache_read_inode(struct vibefs_cache *c, vibefs_ino_t ino,
 		if (b->b_bad & (1u << s))
 			error = EBADMSG;
 		else
-			memcpy(out, &b->b_u.ino[s], sizeof(*out));
+			memcpy(out, &b->b_u->ino[s], sizeof(*out));
 	}
 	vibefs_mutex_unlock(&c->c_lock);
 	return error;
@@ -723,10 +942,10 @@ vibefs_cache_write_inode(struct vibefs_cache *c, vibefs_ino_t ino,
 	if (error == 0) {
 		/* As for blocks: the version never goes back. */
 		v = (b->b_bad & (1u << s)) ? 0 :
-		    vibefs_le64_get(&b->b_u.ino[s].i_version);
-		memcpy(&b->b_u.ino[s], in, sizeof(*in));
-		if (vibefs_le64_get(&b->b_u.ino[s].i_version) < v)
-			vibefs_le64_set(&b->b_u.ino[s].i_version, v);
+		    vibefs_le64_get(&b->b_u->ino[s].i_version);
+		memcpy(&b->b_u->ino[s], in, sizeof(*in));
+		if (vibefs_le64_get(&b->b_u->ino[s].i_version) < v)
+			vibefs_le64_set(&b->b_u->ino[s].i_version, v);
 		b->b_bad &= (uint8_t)~(1u << s);
 		dirty_add(c, b, (uint8_t)(1u << s));
 	}
@@ -754,7 +973,7 @@ vibefs_cache_new_inodes(struct vibefs_cache *c, vibefs_baddr_t addr,
 	if (error == 0) {
 		/* The block may have held another chunk before. */
 		b->b_first = first;
-		memcpy(b->b_u.ino, in, sizeof(b->b_u.ino));
+		memcpy(b->b_u->ino, in, sizeof(b->b_u->ino));
 		b->b_bad = 0;
 		dirty_add(c, b, (uint8_t)((1u << NSLOTS) - 1));
 	}
@@ -969,12 +1188,13 @@ writer(void *arg)
 		vibefs_mutex_unlock(&c->c_lock);
 		if (stop)
 			return;
-		if (dirty == 0)
-			continue;
-		error = vibefs_cache_sync(c);
-		if (error != 0)
-			vibefs_os_log(VIBEFS_LOG_ERR, "metadata write failed "
-			    "(errno %d); will retry", error);
+		if (dirty != 0) {
+			error = vibefs_cache_sync(c);
+			if (error != 0)
+				vibefs_os_log(VIBEFS_LOG_ERR, "metadata write "
+				    "failed (errno %d); will retry", error);
+		}
+		vibefs_cache_trim(c);
 	}
 }
 
@@ -1027,6 +1247,9 @@ vibefs_cache_get_stats(struct vibefs_cache *c, struct vibefs_cache_stats *s)
 	*s = c->c_st;
 	s->cs_blocks = c->c_used;
 	s->cs_dirty = c->c_ndirty;
+	s->cs_bufs = c->c_nbufs;
+	s->cs_min = c->c_minbufs;
+	s->cs_max = c->c_maxbufs;
 	vibefs_mutex_unlock(&c->c_lock);
 }
 
@@ -1265,23 +1488,23 @@ txn_gather(struct vibefs_cache *c, int *more)
 		c->c_tmask[i] = b->b_dirty;
 		if (b->b_kind == KIND_HDR) {
 			struct vibefs_hdr *h = (struct vibefs_hdr *)
-			    (void *)b->b_u.raw;
+			    (void *)b->b_u->raw;
 
 			vibefs_le64_set(&h->h_version,
 			    vibefs_le64_get(&h->h_version) + 1);
-			vibefs_hdr_seal(b->b_u.raw, c->c_fs->fs_seed);
+			vibefs_hdr_seal(b->b_u->raw, c->c_fs->fs_seed);
 		} else {
 			for (s = 0; s < NSLOTS; s++) {
 				if (!(c->c_tmask[i] & (1u << s)))
 					continue;
-				vibefs_le64_set(&b->b_u.ino[s].i_version,
+				vibefs_le64_set(&b->b_u->ino[s].i_version,
 				    vibefs_le64_get(
-				    &b->b_u.ino[s].i_version) + 1);
-				vibefs_inode_seal(&b->b_u.ino[s],
+				    &b->b_u->ino[s].i_version) + 1);
+				vibefs_inode_seal(&b->b_u->ino[s],
 				    c->c_fs->fs_seed);
 			}
 		}
-		memcpy(c->c_timg[i], b->b_u.raw, VIBEFS_META_SIZE);
+		memcpy(c->c_timg[i], b->b_u->raw, VIBEFS_META_SIZE);
 		dirty_remove(c, b);
 		b->b_flags |= B_WRITING;
 	}

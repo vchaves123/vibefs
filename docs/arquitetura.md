@@ -770,7 +770,7 @@ O WAPBL do NetBSD (`vfs_wapbl.c`) serve de estudo sobre integração com o buffe
 - A árvore B+ usa o cache pela interface de blocos da árvore; ao liberar um bloco, ele sai do cache antes de voltar ao alocador.
 - Na fase 1, sem journal, uma queda pode deixar os metadados incoerentes. O rótulo sujo avisa disso, e `vibefsdebug check` confere o sistema.
 
-#### Tamanho dinâmico do cache (desenho, não implementado)
+#### Tamanho dinâmico do cache
 
 Os 64 MiB fixos são pouco para um sistema com milhões de arquivos em uso (cada inode ocupa 512 bytes no disco: 10 milhões de inodes são 5 GiB). O tamanho passa a seguir o uso, entre um piso e um teto.
 
@@ -778,9 +778,10 @@ Os 64 MiB fixos são pouco para um sistema com milhões de arquivos em uso (cada
 - **Cresce com o uso.** O cache começa vazio e cresce conforme os blocos são lidos, até o teto. O tamanho do sistema de arquivos não entra na conta: arquivos que ninguém usa não ocupam memória.
 - **Opções de montagem.** `cachemin=` e `cachemax=`. Um número puro é em MiB; com `%`, é porcentagem da RAM total, convertida na montagem. Padrões: `cachemin=64` e `cachemax=10%` (pontos de partida, a confirmar medindo). `cachemin` maior que `cachemax` recusa a montagem com uma mensagem. O `cache=N` de hoje continua valendo, como tamanho fixo (piso e teto iguais a N).
 - **Máquina pequena.** O piso padrão também precisa de um limite proporcional à RAM.
-- **Encolhe sob pressão.** Quando o sistema pede memória, saem os blocos limpos menos úteis, até o piso; os alterados são gravados antes de sair. O piso não é alocado na montagem: só diz até onde a pressão pode fazer o cache descer. O cache de metadados cede depois do cache de dados.
-- **Envelhecimento (opcional).** Liberar blocos sem uso há horas, sem passar do piso, pela thread que já grava os sujos. Serve sobretudo ao FUSE e a quem quer o consumo baixo depois de um pico.
-- **Ver e mudar.** O `vibefsctl` mostra, por montagem, o uso, o piso, o teto e os acertos do cache, e muda o teto sem desmontar.
+- **Encolhe sob pressão.** Quando falta memória (NetBSD: livre abaixo de `uvmexp.freetarg`; Linux, no FUSE: menos de 5% disponível), o cache para de crescer acima do piso, e a thread de gravação libera a cada volta um oitavo do que está acima do piso, só blocos limpos; os alterados saem depois de gravados. Uma montagem só leitura não tem essa thread: nela o cache para de crescer, mas parado não encolhe. O piso não é alocado na montagem: só diz até onde a pressão pode fazer o cache descer. O cache de metadados cede depois do cache de dados.
+- **Excesso com journal.** Com tudo alterado, o cache passa do teto até a transação sair: no máximo 3 vezes o teto a mais, limitado a 128 MiB.
+- **Envelhecimento (opcional, não implementado).** Liberar blocos sem uso há horas, sem passar do piso, pela thread que já grava os sujos. Serve sobretudo ao FUSE e a quem quer o consumo baixo depois de um pico.
+- **Ver e mudar.** `vibefsctl cache ponto` mostra, por montagem, o uso, o piso, o teto, os acertos e os despejos; `-m N` ou `-m N%` muda o teto sem desmontar.
 - **Memória fixa ou não.** No NetBSD o cache é memória do kernel e nunca vai para o swap. No FUSE é memória do processo e pode ir; travá-la (`mlock`) é uma decisão em aberto.
 - **Substituição.** 2Q, descrito acima. Com o cache de tamanho variável, o tamanho das duas filas e dos fantasmas acompanha o teto. O SIEVE foi estudado e descartado: toques seguidos no mesmo bloco o fazem perder o conjunto quente numa varredura.
 - **Relacionado.** O CRC32C é calculado em software, byte a byte; a instrução do processador (SSE4.2, ARMv8) reduz o custo de cada leitura e gravação de metadados sem mudar o formato.

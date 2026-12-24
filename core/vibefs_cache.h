@@ -72,6 +72,11 @@ struct vibefs_cache;
 
 struct vibefs_cache_params {
 	uint64_t	cp_bytes;	/* room; 0 = VIBEFS_CACHE_BYTES_DEF */
+	/*
+	 * Memory pressure does not take the cache below this; 0, or above
+	 * cp_bytes: cp_bytes, a cache of fixed size.
+	 */
+	uint64_t	cp_min_bytes;
 	uint64_t	cp_interval_ns;	/* writer; 0 = VIBEFS_CACHE_INTERVAL_DEF */
 	int		cp_rdonly;	/* writes fail with EROFS */
 	/*
@@ -94,12 +99,25 @@ struct vibefs_cache_stats {
 	uint64_t	cs_evictions;
 	unsigned	cs_blocks;	/* in the cache now */
 	unsigned	cs_dirty;
+	unsigned	cs_bufs;	/* buffers allocated */
+	unsigned	cs_min, cs_max;	/* bounds, in blocks */
 };
 
 int	vibefs_cache_create(struct vibefs_fs *fs,
 	    const struct vibefs_cache_params *p, struct vibefs_cache **cp);
 /* Frees the cache. Dirty blocks are lost: sync first. */
 void	vibefs_cache_destroy(struct vibefs_cache *c);
+
+/*
+ * Changes the ceiling of a mounted cache (the floor comes down with it if
+ * needed). What is above it leaves as it becomes clean.
+ */
+int	vibefs_cache_set_max(struct vibefs_cache *c, uint64_t bytes);
+/*
+ * Gives memory back: down to the ceiling, and, while the system is short of
+ * memory, part of what is above the floor. The writer does it each round.
+ */
+void	vibefs_cache_trim(struct vibefs_cache *c);
 
 /* The background writer, every cp_interval_ns. */
 int	vibefs_cache_start(struct vibefs_cache *c);

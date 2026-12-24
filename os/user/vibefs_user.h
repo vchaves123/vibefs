@@ -55,6 +55,11 @@ extern void (*vibefs_user_log_hook)(int level, const char *msg);
  */
 extern long vibefs_user_alloc_fail_after;
 /*
+ * For the tests of the cache: if set, vibefs_os_mem_short answers this
+ * instead of looking at the machine.
+ */
+extern int (*vibefs_user_mem_short_hook)(void);
+/*
  * The same for vibefs_thread_create: after that many successful calls one
  * returns EAGAIN, and the counter goes back to -1.
  */

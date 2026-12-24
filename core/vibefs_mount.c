@@ -543,6 +543,40 @@ vibefs_mount_set_discard(struct vibefs_mount *m, int on)
 }
 
 int
+vibefs_mount_cache(struct vibefs_mount *m, const char *spec, char *out,
+    size_t len)
+{
+	struct vibefs_cache_stats st;
+	const char *p;
+	uint64_t v = 0, bytes;
+	int error;
+
+	if (spec[0] != '\0') {
+		for (p = spec; *p >= '0' && *p <= '9' && v <= (1u << 20); p++)
+			v = v * 10 + (uint64_t)(*p - '0');
+		if (p == spec || v == 0 || v > (1u << 20))
+			return EINVAL;
+		if (p[0] == '%' && p[1] == '\0' && v <= 100)
+			bytes = vibefs_os_physmem() / 100 * v;
+		else if (p[0] == '\0')
+			bytes = v << 20;
+		else
+			return EINVAL;
+		if (bytes == 0)
+			return EINVAL;
+		error = vibefs_cache_set_max(m->mnt_cache, bytes);
+		if (error != 0)
+			return error;
+	}
+	vibefs_cache_get_stats(m->mnt_cache, &st);
+	snprintf(out, len, "%u %u %u %u %u %llu %llu %llu", st.cs_bufs,
+	    st.cs_blocks, st.cs_dirty, st.cs_min, st.cs_max,
+	    (unsigned long long)st.cs_hits, (unsigned long long)st.cs_misses,
+	    (unsigned long long)st.cs_evictions);
+	return 0;
+}
+
+int
 vibefs_mount_trim(struct vibefs_mount *m, uint64_t *bytesp)
 {
 	uint64_t blocks = 0;
@@ -1085,6 +1119,51 @@ mount_rw_enter(struct vibefs_mount *m, int flags, int *uncleanp, int *labeledp,
 	return 0;
 }
 
+/*
+ * The floor and the ceiling asked for, in bytes. A bound left out gives
+ * way to the other; EINVAL if both were given and cross.
+ */
+static int
+cache_bounds(const struct vibefs_mount_args *a, uint64_t *minp,
+    uint64_t *maxp)
+{
+	uint64_t ram = vibefs_os_physmem(), min, max;
+	int has_min = a->ma_cache_min != 0 || a->ma_cache_min_pct != 0;
+	int has_max = a->ma_cache_max != 0 || a->ma_cache_max_pct != 0;
+
+	if (a->ma_cache_bytes != 0) {
+		*minp = *maxp = a->ma_cache_bytes;
+		return 0;
+	}
+	if (a->ma_cache_min_pct > 100 || a->ma_cache_max_pct > 100)
+		return EINVAL;
+	max = a->ma_cache_max_pct != 0 ? ram / 100 * a->ma_cache_max_pct :
+	    a->ma_cache_max;
+	if (!has_max)
+		max = ram != 0 ? ram / 100 * VIBEFS_CACHE_MAX_PCT :
+		    VIBEFS_CACHE_MIN_DEF;
+	min = a->ma_cache_min_pct != 0 ? ram / 100 * a->ma_cache_min_pct :
+	    a->ma_cache_min;
+	if (!has_min) {
+		/* A small machine: not more than a twentieth of it. */
+		min = VIBEFS_CACHE_MIN_DEF;
+		if (ram != 0 && min > ram / 20)
+			min = ram / 20;
+	}
+	if (min > max) {
+		if (has_min && has_max)
+			return EINVAL;
+		if (has_min)
+			max = min;
+		else
+			min = max;
+	}
+	/* 0 would mean the default to the cache. */
+	*minp = min != 0 ? min : 1;
+	*maxp = max != 0 ? max : 1;
+	return 0;
+}
+
 int
 vibefs_mount(struct vibefs_dev *const *devs, unsigned ndevs,
     const struct vibefs_mount_args *a, struct vibefs_mount **mp, char *msg,
@@ -1098,9 +1177,15 @@ vibefs_mount(struct vibefs_dev *const *devs, unsigned ndevs,
 	char name[256];
 	uint64_t bits;
 	int flags = a->ma_flags, error, labeled = 0, unclean = 0;
+	uint64_t cmin, cmax;
 
 	*mp = NULL;
 	msg[0] = '\0';
+	if (cache_bounds(a, &cmin, &cmax) != 0) {
+		snprintf(msg, msglen, "cachemin is above cachemax, or a "
+		    "percentage is over 100");
+		return EINVAL;
+	}
 	if (flags & VIBEFS_MNT_DEGRADED)
 		flags |= VIBEFS_MNT_RDONLY;
 	m = vibefs_os_alloc(sizeof(*m));
@@ -1181,7 +1266,8 @@ vibefs_mount(struct vibefs_dev *const *devs, unsigned ndevs,
 	}
 
 	memset(&cp, 0, sizeof(cp));
-	cp.cp_bytes = a->ma_cache_bytes;
+	cp.cp_min_bytes = cmin;
+	cp.cp_bytes = cmax;
 	cp.cp_interval_ns = a->ma_writeback_ns;
 	cp.cp_rdonly = m->mnt_rdonly;
 	cp.cp_journal = m->mnt_journal;

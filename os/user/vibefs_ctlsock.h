@@ -169,6 +169,9 @@ int	vibefs_ctlsock_freeze(const char *sockpath, int thaw, const char *text,
 int	vibefs_ctlsock_path_of(const char *mountpoint, char *out, size_t outlen);
 int	vibefs_ctlsock_trim(const char *sockpath, uint64_t *bytesp, char *msg,
 	    size_t msglen);
+/* out: the answer of vibefs_mount_cache. */
+int	vibefs_ctlsock_cache(const char *sockpath, const char *spec, char *out,
+	    size_t outlen, char *msg, size_t msglen);
 int	vibefs_ctlsock_remove(const char *sockpath, const char *disk, int flags,
 	    struct vibefs_remove_result *res, char *msg, size_t msglen);
 

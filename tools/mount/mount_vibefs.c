@@ -78,6 +78,8 @@ struct opts {
 	int		o_mflags;	/* VIBEFS_MNT_* */
 	int		o_vflags;	/* VIBEFS_VFS_* */
 	uint64_t	o_cache;	/* bytes, 0: default */
+	uint64_t	o_cmin, o_cmax;	/* bytes */
+	uint8_t		o_cmin_pct, o_cmax_pct;
 	uint32_t	o_subvol;
 	char		*o_subvol_name;	/* subvol=NAME instead of a number */
 	uint32_t	o_sector;
@@ -129,7 +131,9 @@ usage(void)
 	    "  allow_other         let other users use the mount\n"
 	    "  allow_root          let root use the mount\n"
 	    "  foreground, debug   as -f and -d\n"
-	    "  cache=MiB           metadata cache size\n"
+	    "  cache=MiB           metadata cache of fixed size\n"
+	    "  cachemin=N[%%]       its floor under memory pressure (64 MiB)\n"
+	    "  cachemax=N[%%]       its ceiling (10%% of the RAM); N in MiB\n"
 	    "  subvol=N|NAME       subvolume to mount (number or name)\n"
 	    "  sector=N            logical sector of image files\n"
 	    "  attr_timeout=S, entry_timeout=S   kernel cache of attributes\n"
@@ -277,6 +281,29 @@ kopt(struct opts *o, const char *name)
 	return 0;
 }
 
+/* A cache bound: MiB (up to 1 TiB), or a percentage of the RAM. */
+static void
+cache_bound(const char *name, const char *val, uint64_t *bytes, uint8_t *pct)
+{
+	size_t len = strlen(val);
+	char num[24];
+	uint64_t v;
+
+	*bytes = 0;
+	*pct = 0;
+	if (len > 1 && len <= sizeof(num) && val[len - 1] == '%') {
+		memcpy(num, val, len - 1);
+		num[len - 1] = '\0';
+		if (parse_u64(num, 100, &v) != 0 || v == 0)
+			die("bad value for %s: %s", name, val);
+		*pct = (uint8_t)v;
+		return;
+	}
+	if (parse_u64(val, 1ull << 20, &v) != 0 || v == 0)
+		die("bad value for %s: %s", name, val);
+	*bytes = v << 20;
+}
+
 static void
 parse_option(struct opts *o, char *s)
 {
@@ -344,6 +371,10 @@ parse_option(struct opts *o, char *s)
 		if (parse_u64(val, 1ull << 20, &v) != 0 || v == 0)
 			die("bad value for cache: %s", val);
 		o->o_cache = v << 20;
+	} else if (strcmp(s, "cachemin") == 0) {
+		cache_bound(s, val, &o->o_cmin, &o->o_cmin_pct);
+	} else if (strcmp(s, "cachemax") == 0) {
+		cache_bound(s, val, &o->o_cmax, &o->o_cmax_pct);
 	} else if (strcmp(s, "subvol") == 0) {
 		free(o->o_subvol_name);
 		o->o_subvol_name = NULL;
@@ -658,6 +689,10 @@ main(int argc, char **argv)
 	vibefs_mount_defaults(&ma);
 	ma.ma_flags = o.o_mflags;
 	ma.ma_cache_bytes = o.o_cache;
+	ma.ma_cache_min = o.o_cmin;
+	ma.ma_cache_max = o.o_cmax;
+	ma.ma_cache_min_pct = o.o_cmin_pct;
+	ma.ma_cache_max_pct = o.o_cmax_pct;
 	ma.ma_discard = o.o_discard;
 	memset(&va, 0, sizeof(va));
 	va.va_flags = o.o_vflags;

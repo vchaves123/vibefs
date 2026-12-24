@@ -64,6 +64,8 @@
 #include <sys/atomic.h>
 
 #include <miscfs/specfs/specdev.h>
+#include <sys/cpu.h>
+#include <uvm/uvm_extern.h>
 
 #include "vibefs_os.h"
 #include "vibefs_nb.h"
@@ -91,6 +93,29 @@ vibefs_os_alloc(size_t size)
 	if (p != NULL)
 		atomic_add_64(&vibefs_nb_kmem, (int64_t)size);
 	return p;
+}
+
+uint64_t
+vibefs_os_physmem(void)
+{
+	return (uint64_t)ctob((uint64_t)physmem);
+}
+
+/*
+ * Free memory under the target is normal with a full page cache: short is
+ * when, besides that, what the cache of files could give back and what is
+ * free are together less than a twentieth of the RAM.
+ */
+int
+vibefs_os_mem_short(void)
+{
+	int64_t avail = uvm_availmem(false);
+
+	if (avail >= uvmexp.freetarg)
+		return 0;
+	avail += cpu_count_get(CPU_COUNT_FILECLEAN) +
+	    cpu_count_get(CPU_COUNT_FILEUNKNOWN);
+	return avail < (int64_t)(physmem / 20);
 }
 
 void

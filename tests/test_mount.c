@@ -278,6 +278,63 @@ test_readonly(void)
 	CHECK(labels_are(gen, VIBEFS_SB_CLEAN));
 }
 
+/* cachemin, cachemax and cache: the bounds the mounted cache gets. */
+static void
+cache_case(struct vibefs_mount_args *a, int error, unsigned min, unsigned max)
+{
+	struct vibefs_dev *devs[TI_MAXDISKS];
+	struct vibefs_mount *m = NULL;
+	struct vibefs_cache_stats st;
+	int i;
+
+	for (i = 0; i < ti.n; i++)
+		devs[i] = ti.dev[i];
+	a->ma_flags = VIBEFS_MNT_RDONLY;
+	a->ma_host_id = host_a;
+	a->ma_host_name = "host-a";
+	CHECK(vibefs_mount(devs, (unsigned)ti.n, a, &m, msg, sizeof(msg)) == error);
+	if (m == NULL)
+		return;
+	vibefs_cache_get_stats(m->mnt_cache, &st);
+	if (max != 0)
+		CHECK(st.cs_min == min && st.cs_max == max);
+	else
+		CHECK(st.cs_min > 0 && st.cs_min <= st.cs_max);
+	CHECK(vibefs_unmount(m) == 0);
+}
+
+static void
+test_cache_bounds(void)
+{
+	const unsigned mib = (1u << 20) / VIBEFS_META_SIZE;
+	struct vibefs_mount_args a;
+
+	vibefs_mount_defaults(&a);
+	cache_case(&a, 0, 0, 0);
+	vibefs_mount_defaults(&a);
+	a.ma_cache_bytes = 8ull << 20;
+	cache_case(&a, 0, 8 * mib, 8 * mib);
+	vibefs_mount_defaults(&a);
+	a.ma_cache_min = 2ull << 20;
+	a.ma_cache_max = 16ull << 20;
+	cache_case(&a, 0, 2 * mib, 16 * mib);
+	/* One bound alone: the other gives way. */
+	vibefs_mount_defaults(&a);
+	a.ma_cache_max = 4ull << 20;
+	cache_case(&a, 0, 4 * mib, 4 * mib);
+	vibefs_mount_defaults(&a);
+	a.ma_cache_min = 4ull << 20;
+	a.ma_cache_max = 2ull << 20;
+	cache_case(&a, EINVAL, 0, 0);
+	vibefs_mount_defaults(&a);
+	a.ma_cache_max_pct = 101;
+	cache_case(&a, EINVAL, 0, 0);
+	vibefs_mount_defaults(&a);
+	a.ma_cache_min_pct = 1;
+	a.ma_cache_max_pct = 2;
+	cache_case(&a, 0, 0, 0);
+}
+
 static void
 test_double_mount(void)
 {
@@ -585,6 +642,7 @@ main(void)
 	timg_make(&ti, "test-mount", 1, 64 * TI_MIB, 1);
 	test_clean_cycle();
 	test_readonly();
+	test_cache_bounds();
 	test_double_mount();
 	test_crash();
 	test_features();

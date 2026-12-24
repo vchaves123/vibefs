@@ -316,6 +316,11 @@ eq "punched bytes read as zeros" "686f6c650000000000000000686f6c65" \
 eq "fallocate zero range not supported" EOPNOTSUPP "$("$STRESS" falloc "$M/fa" 16 0 4096)"
 
 # Freeze for a snapshot: reading goes on, a write waits for the thaw.
+ok "cache of the mount" "$B/vibefsctl" cache "$M"
+ok "cache ceiling moved" sh -c "'$B/vibefsctl' cache -m 32 '$M' &&
+    '$B/vibefsctl' cache -p '$M' | grep -q '^ceiling.33554432$'"
+ok "cache ceiling in percent" "$B/vibefsctl" cache -m 2% "$M"
+ok "a bad ceiling is refused" sh -c "! '$B/vibefsctl' cache -m x '$M' 2>/dev/null"
 ok "freeze" "$B/vibefsctl" freeze -l fusetest "$M"
 bad_freeze=0; "$B/vibefsctl" freeze "$M" >/dev/null 2>&1 || bad_freeze=1
 eq "frozen already" 1 "$bad_freeze"
@@ -611,7 +616,7 @@ mkdir -p "$T/mnt2"
 bad "second mount of the same image" "$MOUNT" -o defaults "$IMG" "$T/mnt2"
 bad "unmount of something that is not ours" fusermount3 -u "$T/mnt2"
 do_umount "$M"
-for o in noatime relatime strictatime bsdgroups nosuid,nodev,noexec cache=64 threads=2 attr_timeout=0,entry_timeout=0 export; do
+for o in noatime relatime strictatime bsdgroups nosuid,nodev,noexec cache=64 cachemin=2,cachemax=16 cachemax=5% threads=2 attr_timeout=0,entry_timeout=0 export; do
 	do_mount "$M" "$o" "$IMG" || { fail "option $o: $(cat "$T/mount.out")"; continue; }
 	echo x >"$M/opt.$$" && cat "$M/opt.$$" >/dev/null && rm "$M/opt.$$" || fail "use with option $o"
 	do_umount "$M" || fail "unmount with option $o"

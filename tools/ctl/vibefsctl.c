@@ -173,6 +173,9 @@ help(void)
 	    "    option discard does it as files are removed). Mounted: asked of\n"
 	    "    the daemon of the mount; unmounted: every disk of the file\n"
 	    "    system.\n\n"
+	    "cache [-p] [-m MiB|N%%] [-s socket] mountpoint\n"
+	    "    The metadata cache of a mounted file system: its size, floor\n"
+	    "    and ceiling, and hits. -m changes the ceiling.\n\n"
 	    "journal add [-s size] [-S sector] disk ...\n"
 	    "journal remove [-S sector] disk ...\n"
 	    "    Gives an unmounted file system a journal, or takes it away.\n"
@@ -1834,6 +1837,26 @@ freeze_kernel(const char *dir, int thaw, const char *text, unsigned seconds,
 }
 
 static int
+cache_kernel(const char *dir, const char *spec, char *out, size_t outlen,
+    char *msg, size_t msglen)
+{
+	struct vibefs_kctl *k;
+	int error;
+
+	k = calloc(1, sizeof(*k));
+	if (k == NULL)
+		fail("out of memory");
+	k->kc_verb = VIBEFS_KCTL_CACHE;
+	snprintf(k->kc_name, sizeof(k->kc_name), "%s", spec);
+	error = kctl_call(dir, k, msg, msglen);
+	if (error == 0)
+		snprintf(out, outlen, "%.*s", (int)sizeof(k->kc_msg),
+		    k->kc_msg);
+	free(k);
+	return error;
+}
+
+static int
 trim_kernel(const char *dir, uint64_t *bytesp, char *msg, size_t msglen)
 {
 	struct vibefs_kctl *k;
@@ -1854,6 +1877,15 @@ freeze_kernel(const char *dir, int thaw, const char *text, unsigned seconds,
     char *msg, size_t msglen)
 {
 	(void)dir; (void)thaw; (void)text; (void)seconds;
+	(void)msg; (void)msglen;
+	return ENOTSUP;
+}
+
+static int
+cache_kernel(const char *dir, const char *spec, char *out, size_t outlen,
+    char *msg, size_t msglen)
+{
+	(void)dir; (void)spec; (void)out; (void)outlen;
 	(void)msg; (void)msglen;
 	return ENOTSUP;
 }
@@ -2190,6 +2222,83 @@ cmd_trim(int argc, char **argv)
 	return 0;
 }
 
+/*
+ * vibefsctl cache [-p] [-m MiB|N%] [-s socket] mountpoint: what the
+ * metadata cache of a mounted file system holds; -m moves its ceiling.
+ */
+static int
+cmd_cache(int argc, char **argv)
+{
+	static const char *const names[] = { "allocated", "cached", "dirty",
+	    "floor", "ceiling", "hits", "misses", "evictions" };
+	char msg[512], sock[PATH_MAX], out[256];
+	const char *sockpath = NULL, *spec = "";
+	unsigned long long v[8];
+	int ch, error, i;
+
+	optind = 1;
+	while ((ch = getopt(argc, argv, "pm:s:")) != -1) {
+		switch (ch) {
+		case 'p':
+			script = 1;
+			break;
+		case 'm':
+			spec = optarg;
+			if (*spec == '\0' || strlen(spec) > 16)
+				usage();
+			break;
+		case 's':
+			sockpath = optarg;
+			break;
+		default:
+			usage();
+		}
+	}
+	argc -= optind;
+	argv += optind;
+	msg[0] = '\0';
+	if (sockpath != NULL ? argc > 1 : argc != 1)
+		usage();
+	if (sockpath == NULL && chan_kernel(argv[0], sock, sizeof(sock))) {
+		error = cache_kernel(argv[0], spec, out, sizeof(out), msg,
+		    sizeof(msg));
+		if (error == EINVAL)
+			snprintf(msg, sizeof(msg), "not a ceiling: MiB, or a "
+			    "percentage");
+	} else {
+		if (sockpath == NULL) {
+			error = vibefs_ctlsock_path(argv[0], 0, sock,
+			    sizeof(sock));
+			if (error != 0)
+				fail("%s: no control socket (%s)", argv[0],
+				    strerror(error));
+			sockpath = sock;
+		}
+		(void)signal(SIGPIPE, SIG_IGN);
+		error = vibefs_ctlsock_cache(sockpath, spec, out, sizeof(out),
+		    msg, sizeof(msg));
+	}
+	if (error != 0)
+		fail("%s (errno %d)", msg, error);
+	if (sscanf(out, "%llu %llu %llu %llu %llu %llu %llu %llu", &v[0],
+	    &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7]) != 8)
+		fail("malformed answer");
+	/* The first five are blocks of metadata: shown as bytes. */
+	for (i = 0; i < 8; i++) {
+		unsigned long long n = i < 5 ? v[i] * VIBEFS_META_SIZE : v[i];
+		char h[32];
+
+		if (script)
+			printf("%s\t%llu\n", names[i], n);
+		else if (i < 5) {
+			human(n, h, sizeof(h));
+			printf("%-10s %s\n", names[i], h);
+		} else
+			printf("%-10s %llu\n", names[i], n);
+	}
+	return 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2218,6 +2327,8 @@ main(int argc, char **argv)
 		return cmd_cio(argc, argv);
 	if (strcmp(argv[0], "trim") == 0)
 		return cmd_trim(argc, argv);
+	if (strcmp(argv[0], "cache") == 0)
+		return cmd_cache(argc, argv);
 	if (strcmp(argv[0], "usage") == 0)
 		return cmd_usage(argc, argv);
 	if (strcmp(argv[0], "journal") == 0)
