@@ -1402,6 +1402,25 @@ Em andamento. A ordem combinada: journal, `fsck_vibefs`, diminuir e remover disc
 - Vários subvolumes montados ao mesmo tempo na mesma máquina; junções de subvolumes.
 - Snapshots nativos por redirect-on-write com lista de mortos (ver "Snapshots").
 
+### Cotas (a especificar, não implementado)
+
+Registrado em 24/12/2026. Ainda não há especificação de cotas, nem fase definida. O que já existe: o superbloco reserva um inode de cotas, o inode tem folga para cotas e projeto, e "Cotas por subvolume" está entre os adiados.
+
+Pontos a decidir antes de implementar:
+
+- **De quem.** Usuário, grupo, projeto (árvore de diretórios), subvolume; quais deles.
+- **Do quê.** Blocos, inodes ou os dois.
+- **Limites.** Só rígido, ou também flexível com prazo de tolerância.
+- **Contagem.** Atualizada na mesma transação que aloca e libera, e refeita pelo `fsck`.
+- **Cluster (fase 3).** Como os nós dividem o saldo sem consultar um único ponto a cada alocação.
+- **Ferramentas.** Comandos do `vibefsctl` e as interfaces de cota do Linux e do NetBSD.
+
+ACLs e atributos estendidos (R15) seguem reservados no formato e adiados, também sem fase definida.
+
+### Remoção de discos dividida entre nós (fase 3, a especificar)
+
+Registrado em 24/12/2026. Num cluster com dezenas de discos, pode-se querer retirar vários de uma vez, com cada nó esvaziando uma parte. O desenho da remoção não deve fechar essa porta: a unidade de trabalho é a região (ou o trecho de arquivo), e o estado gravado em disco é por região, sem marca global de "há uma remoção em andamento". Hoje há um só espelho em memória e uma remoção por vez; coordenar quem faz o quê fica para a fase 3.
+
 ### Setores defeituosos: arquivo fantasma (ideia registrada, não implementada)
 
 Registrada em 24/12/2026. Ainda não tem fase definida.
