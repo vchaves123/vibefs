@@ -402,8 +402,18 @@ check_labels(struct ck *k, uint32_t d, struct vibefs_sb *sb,
 		    "%llu", d, (unsigned long long)vibefs_le64_get(
 		    &s->sb_dev_size), (unsigned long long)fd->fd_part_blocks);
 	if (vibefs_le32_get(&s->sb_region0_dev) != fs->fs_r0_dev ||
-	    vibefs_le64_get(&s->sb_region0_pos) != fs->fs_r0_pos)
+	    vibefs_le64_get(&s->sb_region0_pos) != fs->fs_r0_pos) {
+		/*
+		 * A removal that stopped between the region map and the
+		 * labels: the open followed the map, and writing the labels
+		 * repairs it.
+		 */
+		if (fs->fs_rmap != NULL &&
+		    vibefs_le32_get(&fs->fs_rmap[0].rm_dev) == fs->fs_r0_dev &&
+		    vibefs_le64_get(&fs->fs_rmap[0].rm_pos) == fs->fs_r0_pos)
+			k->nfixable++;
 		problem(k, "disk %u: label points to another region 0", d);
+	}
 	if (vibefs_le32_get(&s->sb_reserved6) != 0 ||
 	    !zero(s->sb_reserved7, sizeof(s->sb_reserved7)))
 		problem(k, "disk %u: superblock: reserved bytes not zero", d);

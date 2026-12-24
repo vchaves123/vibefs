@@ -2423,6 +2423,7 @@ struct rmv {
 };
 
 #define RMV_XFER	(1u << 20)
+#define RMV_FLUSH	16	/* transfers between two flushes */
 
 static int
 rmv_mapfn(void *arg, uint32_t blk, struct vibefs_sysfile_block *sf)
@@ -2501,6 +2502,15 @@ rmv_unreserve(struct rmv *v)
 	}
 }
 
+/* A part of a removal that made others wait long, for the log. */
+static void
+hold_log(const char *what, uint64_t from, uint64_t to)
+{
+	if (to - from >= 500000000ull)
+		vibefs_os_log(VIBEFS_LOG_INFO, "removal: %s took %llu ms",
+		    what, (unsigned long long)((to - from) / 1000000));
+}
+
 /*
  * Holds the operations still. The lock of the labels is let go while the
  * operations drain: one of them (a new inode generation, the first
@@ -2512,8 +2522,15 @@ rmv_freeze(struct vibefs_mount *m)
 {
 	vibefs_mount_label_unlock(m);
 	/* The data first: its conclude is an operation. */
-	vibefs_mount_data_stop(m);
-	vibefs_mount_freeze(m);
+	{
+		uint64_t t0 = vibefs_os_monotime_ns(), t1;
+
+		vibefs_mount_data_stop(m);
+		t1 = vibefs_os_monotime_ns();
+		vibefs_mount_freeze(m);
+		hold_log("final: data", t0, t1);
+		hold_log("final: operations", t1, vibefs_os_monotime_ns());
+	}
 	vibefs_mount_label_lock(m);
 }
 
@@ -2597,54 +2614,53 @@ rmv_install(struct rmv *v, int drop_disk, uint32_t member_state)
 void (*vibefs_ctl_copy_hook)(struct vibefs_mount *m);
 int (*vibefs_ctl_reloc_hook)(struct vibefs_mount *m);
 
-/* Copies the blocks of region r that are in use to another place. */
+/*
+ * Takes a region to another place while it is read and written: the mirror
+ * sends each write to both, and the whole region is copied behind it (the
+ * bitmap on the disk would lag what is being written). Returns with the
+ * mirror on and the destination flushed; the caller turns it off when the
+ * disk says where the region is now, or on an error. The label lock is not
+ * held: an operation may need it.
+ */
 static int
-rmv_copy(struct rmv *v, uint32_t r, const struct vibefs_rmap_entry *from,
+rmv_mirror(struct rmv *v, const struct vibefs_rmap_entry *from,
     uint32_t to_dev, uint64_t to_pos)
 {
 	struct vibefs_fs *fs = v->fs;
 	const struct vibefs_fs_disk *sd = &fs->fs_disks[vibefs_le32_get(
 	    &from->rm_dev)];
 	const struct vibefs_fs_disk *dd = &fs->fs_disks[to_dev];
-	struct vibefs_region_img ri;
-	uint64_t sbase = sd->fd_part_off + vibefs_le64_get(&from->rm_pos) *
-	    VIBEFS_META_SIZE;
-	uint64_t dbase = dd->fd_part_off + to_pos * VIBEFS_META_SIZE;
-	uint32_t size = vibefs_le32_get(&from->rm_size), b, e, n;
-	int error, chk;
+	uint64_t len = (uint64_t)vibefs_le32_get(&from->rm_size) *
+	    VIBEFS_META_SIZE, off;
+	size_t n;
+	int error = 0, told = 0;
 
-	error = vibefs_region_img_read(&ri, sd->fd_dev, sbase, r, fs->fs_full,
-	    &fs->fs_meta, &chk);
-	if (error != 0)
-		return error;
-	/* The bitmap is walked as far as the map says. */
-	if (chk != VIBEFS_CHK_OK || ri.ri_size != size) {
-		vibefs_region_img_free(&ri);
-		return EBADMSG;
-	}
-	b = 0;
-	while (b < size && error == 0) {
-		if (!vibefs_bitmap_test(ri.ri_bm, b)) {
-			b++;
-			continue;
+	vibefs_mirror_start(&fs->fs_mirror, sd->fd_dev, sd->fd_part_off +
+	    vibefs_le64_get(&from->rm_pos) * VIBEFS_META_SIZE, dd->fd_dev,
+	    dd->fd_part_off + to_pos * VIBEFS_META_SIZE, len);
+	for (off = 0; off < len && error == 0; off += n) {
+		n = len - off < RMV_XFER ? (size_t)(len - off) : RMV_XFER;
+		/* Half way: some of it copied, some of it not. */
+		if (!told && off >= len / 2 && vibefs_ctl_copy_hook != NULL) {
+			vibefs_ctl_copy_hook(v->m);
+			told = 1;
 		}
-		for (e = b; e < size && vibefs_bitmap_test(ri.ri_bm, e) &&
-		    e - b < RMV_XFER / VIBEFS_META_SIZE; e++)
-			;
-		n = e - b;
-		error = vibefs_dev_read(sd->fd_dev, sbase + (uint64_t)b *
-		    VIBEFS_META_SIZE, v->xfer, (size_t)n * VIBEFS_META_SIZE);
+		error = vibefs_mirror_copy(&fs->fs_mirror, off, v->xfer, n);
 		if (error == 0)
-			error = vibefs_dev_write(dd->fd_dev, dbase +
-			    (uint64_t)b * VIBEFS_META_SIZE, v->xfer,
-			    (size_t)n * VIBEFS_META_SIZE);
+			error = vibefs_mirror_error(&fs->fs_mirror);
+		if (error == 0 && vibefs_mount_failed(v->m) != 0)
+			error = EROFS;
 		if (error == 0)
-			v->res->rr_bytes += (uint64_t)n * VIBEFS_META_SIZE;
-		b = e;
+			v->res->rr_bytes += n;
+		/*
+		 * Not to leave a flush of anyone else with all of the region
+		 * to write out.
+		 */
+		if (error == 0 && (off / RMV_XFER) % RMV_FLUSH == RMV_FLUSH - 1)
+			error = vibefs_mirror_flush(&fs->fs_mirror, dd->fd_dev);
 	}
-	vibefs_region_img_free(&ri);
 	if (error == 0)
-		error = vibefs_dev_flush(dd->fd_dev);
+		error = vibefs_fs_flush(fs);
 	return error;
 }
 
@@ -2985,6 +3001,7 @@ rmv_victim(struct rmv *v, const uint8_t *pin, uint32_t size)
 static int
 rmv_relocate(struct rmv *v)
 {
+	uint64_t t0, t1, t2;
 	struct vibefs_mount *m = v->m;
 	struct rmv_reloc *x;
 	int error = 0, e;
@@ -3004,8 +3021,11 @@ rmv_relocate(struct rmv *v)
 		error = vibefs_mount_sync(m);
 		if (error != 0)
 			break;
+		t0 = vibefs_os_monotime_ns();
 		vibefs_mount_data_stop(m);
+		t1 = vibefs_os_monotime_ns();
 		vibefs_mount_freeze(m);
+		t2 = vibefs_os_monotime_ns();
 		if (m->mnt_data_stop == NULL &&
 		    vibefs_ictx_pending(m->mnt_ictx) != 0) {
 			setmsg(v->msg, v->msglen, "data is still being "
@@ -3057,6 +3077,9 @@ rmv_relocate(struct rmv *v)
 			} else
 				vibefs_cache_strict(m->mnt_cache, 0);
 		}
+		hold_log("batch: data", t0, t1);
+		hold_log("batch: operations", t1, t2);
+		hold_log("batch: held", t2, vibefs_os_monotime_ns());
 		vibefs_mount_thaw(m);
 		vibefs_mount_data_resume(m);
 		while (x->nheld > 0) {
@@ -3254,7 +3277,7 @@ vibefs_mount_remove(struct vibefs_mount *m, const struct vibefs_remove_args *a,
 	uint32_t npairs = 0, nreloc = 0;
 	uint8_t *from = NULL, *pin = NULL;
 	int can_reloc = 0, evacuate = 0;
-	int error = 0, locked = 0, frozen = 0, drained = 0, held = 0;
+	int error = 0, locked = 0, frozen = 0, drained = 0;
 	int crit_on_victim = 0;
 	uint32_t crit_region = 0;
 
@@ -3549,39 +3572,32 @@ vibefs_mount_remove(struct vibefs_mount *m, const struct vibefs_remove_args *a,
 			goto out;
 	}
 
-	/* 3. Each region with data takes the place of an empty one. */
+	/*
+	 * 3. Each region with data takes the place of an empty one, while the
+	 * operations run.
+	 */
 	for (i = 0; i < npairs; i++) {
 		uint32_t s = pairs[i].src, t = pairs[i].dst, home;
 		struct vibefs_rmap_entry old_s = v.map[s], old_t = v.map[t];
 		uint64_t cpos = fs->fs_crit.cr_pos;
-		uint32_t cdev = fs->fs_crit.cr_dev;
 		int crit_in = rmv_crit_home(&v, &home) == 0 && home == s;
 
-		rmv_freeze(m);
-		frozen = 1;
-		if (m->mnt_data_stop == NULL &&
-		    vibefs_ictx_pending(m->mnt_ictx) != 0) {
-			setmsg(msg, msglen, "data is still being written");
-			error = EBUSY;
-			goto thaw;
-		}
 		error = rmv_sync(m);
-		if (error == 0)
-			error = vibefs_fs_flush(fs);
 		/* What an operation freed there waits for a second one. */
 		if (error == 0 && !vibefs_alloc_region_empty(alloc, t, 0))
 			error = rmv_sync(m);
-		if (error == 0 && !vibefs_alloc_region_empty(alloc, t, 0)) {
+		if (error != 0)
+			goto out;
+		if (!vibefs_alloc_region_empty(alloc, t, 0)) {
 			setmsg(msg, msglen, "region %u was not empty", t);
 			error = EBUSY;
+			goto out;
 		}
-		if (error != 0)
-			goto thaw;
 		/* The place is given up before anything is written there. */
 		error = rmv_reserve(&v);
 		if (error != 0) {
 			setmsg(msg, msglen, "out of memory");
-			goto thaw;
+			goto out;
 		}
 		v.map[t].rm_state = VIBEFS_REGION_RETIRED;
 		error = rmv_persist_map(&v);
@@ -3589,67 +3605,75 @@ vibefs_mount_remove(struct vibefs_mount *m, const struct vibefs_remove_args *a,
 			error = rmv_install(&v, 0, 0);
 		if (error != 0) {
 			v.map[t] = old_t;
-			goto thaw;
+			goto out;
 		}
 		(void)vibefs_alloc_region_state(alloc, t, VIBEFS_REGION_RETIRED);
 		res->rr_regions_retired++;
-		/*
-		 * What the map says now is on the disk before the copy, and the
-		 * writer is kept out while the region is copied and the topology
-		 * switched. Otherwise it could commit (the journal and the map are
-		 * in region 0) with the body in the old place and the commit
-		 * record in the new one, or checkpoint a block into the place that
-		 * was just read.
-		 */
-		error = rmv_sync(m);
-		if (error != 0) {
-			setmsg(msg, msglen, "region map: errno %d", error);
-			goto thaw;
-		}
-		vibefs_cache_hold(m->mnt_cache);
-		held = 1;
-		if (vibefs_ctl_copy_hook != NULL)
-			vibefs_ctl_copy_hook(m);
-		error = rmv_copy(&v, s, &old_s, vibefs_le32_get(&old_t.rm_dev),
+
+		vibefs_mount_label_unlock(m);
+		error = rmv_mirror(&v, &old_s, vibefs_le32_get(&old_t.rm_dev),
 		    vibefs_le64_get(&old_t.rm_pos));
 		if (error != 0) {
+			vibefs_mirror_stop(&fs->fs_mirror);
+			vibefs_mount_label_lock(m);
 			setmsg(msg, msglen, "copying region %u: errno %d", s,
 			    error);
-			goto thaw;
+			goto out;
 		}
+		/*
+		 * The switch, as an operation, which a freeze of the file
+		 * system waits for and holds back.
+		 */
+		vibefs_mount_txn_enter(m);
+		vibefs_mount_label_lock(m);
 		/* The region is where the copy is. */
 		v.map[s].rm_dev = old_t.rm_dev;
 		v.map[s].rm_pos = old_t.rm_pos;
-		/* Nothing was written for it yet: a failure here changes nothing. */
 		error = rmv_reserve(&v);
+		if (error != 0) {
+			v.map[s] = old_s;
+			setmsg(msg, msglen, "out of memory");
+			goto done;
+		}
+		/*
+		 * The disk says so first, with the writes going to both, and
+		 * only then the memory. From here the destination counts: an
+		 * error of it ends the move now, or reaches who wrote. The
+		 * map of region 0 is in region 0: the new place says it
+		 * before the old one does, for a stop in between.
+		 */
+		error = vibefs_mirror_commit(&fs->fs_mirror);
+		if (error != 0) {
+			v.map[s] = old_s;
+			setmsg(msg, msglen, "writing region %u: errno %d", s,
+			    error);
+			goto done;
+		}
+		vibefs_mirror_ordered(&fs->fs_mirror, 1);
+		error = rmv_persist_map(&v);
+		vibefs_mirror_ordered(&fs->fs_mirror, 0);
 		if (error == 0)
 			error = rmv_install(&v, 0, 0);
-		if (error == 0) {
-			if (s == 0) {
-				vibefs_le32_set(&fs->fs_sb.sb_region0_dev,
-				    vibefs_le32_get(&old_t.rm_dev));
-				vibefs_le64_set(&fs->fs_sb.sb_region0_pos,
-				    vibefs_le64_get(&old_t.rm_pos));
-				fs->fs_r0_dev = vibefs_le32_get(&old_t.rm_dev);
-				fs->fs_r0_pos = vibefs_le64_get(&old_t.rm_pos);
-				/* These two are part of what each disk keeps of its own. */
-				for (j = 0; j < fs->fs_ndisks; j++) {
-					struct vibefs_sb *ds = &fs->fs_disks[j].fd_sb;
-
-					vibefs_le32_set(&ds->sb_region0_dev,
-					    fs->fs_r0_dev);
-					vibefs_le64_set(&ds->sb_region0_pos,
-					    fs->fs_r0_pos);
-				}
-			}
-			/* The topology is switched: the writer may come back. */
-			vibefs_cache_release(m->mnt_cache);
-			held = 0;
-			error = rmv_persist_map(&v);
-		}
 		if (error != 0) {
 			setmsg(msg, msglen, "region map: errno %d", error);
-			goto thaw;
+			goto done;
+		}
+		if (s == 0) {
+			vibefs_le32_set(&fs->fs_sb.sb_region0_dev,
+			    vibefs_le32_get(&old_t.rm_dev));
+			vibefs_le64_set(&fs->fs_sb.sb_region0_pos,
+			    vibefs_le64_get(&old_t.rm_pos));
+			fs->fs_r0_dev = vibefs_le32_get(&old_t.rm_dev);
+			fs->fs_r0_pos = vibefs_le64_get(&old_t.rm_pos);
+			/* These two are part of what each disk keeps of its own. */
+			for (j = 0; j < fs->fs_ndisks; j++) {
+				struct vibefs_sb *ds = &fs->fs_disks[j].fd_sb;
+
+				vibefs_le32_set(&ds->sb_region0_dev,
+				    fs->fs_r0_dev);
+				vibefs_le64_set(&ds->sb_region0_pos,
+				    fs->fs_r0_pos);
+			}
 		}
 		if (crit_in) {
 			struct vibefs_crit *nc = &v.cb->nc;
@@ -3672,12 +3696,11 @@ vibefs_mount_remove(struct vibefs_mount *m, const struct vibefs_remove_args *a,
 				setmsg(msg, msglen, "second copy of the "
 				    "critical metadata: errno %d", error);
 				rmv_fail(m, error);
-				goto thaw;
+				goto done;
 			}
 			vibefs_le32_set(&fs->fs_sb.sb_crit_dev, nc->cr_dev);
 			vibefs_le64_set(&fs->fs_sb.sb_crit_pos, nc->cr_pos);
 		}
-		(void)cdev;
 		/* The labels say where region 0 and the second copy are. */
 		if (s == 0 || crit_in) {
 			error = vibefs_mount_labels_write(m, VIBEFS_SB_DIRTY);
@@ -3685,25 +3708,31 @@ vibefs_mount_remove(struct vibefs_mount *m, const struct vibefs_remove_args *a,
 				setmsg(msg, msglen, "writing the labels failed "
 				    "(errno %d)", error);
 				rmv_fail(m, error);
-				goto thaw;
+				goto done;
 			}
 		}
 		res->rr_regions_copied++;
-		/* It is on a disk that stays: the allocator may use it again. */
-		(void)vibefs_alloc_region_state(alloc, s, VIBEFS_REGION_ACTIVE);
-thaw:
-		if (held) {
-			vibefs_cache_release(m->mnt_cache);
-			held = 0;
+done:
+		/*
+		 * The transfers that may use the old place end before the
+		 * writes stop going there and before it is anyone's again.
+		 */
+		vibefs_mirror_drain(&fs->fs_mirror);
+		/* The disk says the new place: a write lost there counts. */
+		if (error == 0 && vibefs_mirror_error(&fs->fs_mirror) != 0) {
+			error = vibefs_mirror_error(&fs->fs_mirror);
+			setmsg(msg, msglen, "writing region %u: errno %d", s,
+			    error);
+			rmv_fail(m, error);
 		}
-		rmv_thaw(m);
-		frozen = 0;
+		vibefs_mirror_stop(&fs->fs_mirror);
+		vibefs_mount_label_unlock(m);
+		vibefs_mount_txn_leave(m);
+		vibefs_mount_label_lock(m);
 		if (error != 0)
 			goto out;
-		/* Who is waiting may need the labels. */
-		vibefs_mount_label_unlock(m);
-		vibefs_mount_let_in(m, RELOC_PAUSE_NS);
-		vibefs_mount_label_lock(m);
+		/* It is on a disk that stays: the allocator may use it again. */
+		(void)vibefs_alloc_region_state(alloc, s, VIBEFS_REGION_ACTIVE);
 	}
 
 	/* The regions that nothing could take the place of. */
@@ -3777,6 +3806,8 @@ thaw:
 		gone = NULL;
 		goto out;
 	}
+	/* A flush that began before still has the disk. */
+	vibefs_mirror_drain(&fs->fs_mirror);
 	error = vibefs_mount_labels_write(m, VIBEFS_SB_DIRTY);
 	if (error != 0) {
 		setmsg(msg, msglen, "writing the labels failed (errno %d)",

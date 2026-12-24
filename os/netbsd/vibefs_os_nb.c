@@ -118,6 +118,23 @@ vibefs_os_mem_short(void)
 	return avail < (int64_t)(physmem / 20);
 }
 
+/* Freed in the soft interrupt that ends a write: kmem_intr(9). */
+void *
+vibefs_os_ioalloc(size_t size)
+{
+	void *p = kmem_intr_zalloc(size, KM_SLEEP);
+
+	atomic_add_64(&vibefs_nb_kmem, (int64_t)size);
+	return p;
+}
+
+void
+vibefs_os_iofree(void *p, size_t size)
+{
+	atomic_add_64(&vibefs_nb_kmem, -(int64_t)size);
+	kmem_intr_free(p, size);
+}
+
 void
 vibefs_os_free(void *p, size_t size)
 {

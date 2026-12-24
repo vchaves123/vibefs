@@ -41,6 +41,7 @@
 #include <stdint.h>
 
 #include "vibefs_btree.h"
+#include "vibefs_mirror.h"
 #include "vibefs_crit.h"
 #include "vibefs_imap.h"
 #include "vibefs_format.h"
@@ -83,6 +84,7 @@ struct vibefs_fs {
 	 */
 	vibefs_rwlock_t	fs_topo;
 	int		fs_fenced;	/* under fs_topo; vibefs_fs_fence */
+	struct vibefs_mirror fs_mirror;	/* every transfer goes by it */
 	struct vibefs_sb fs_sb;			/* newest label */
 	vibefs_uuid_t	fs_meta;
 	uint32_t	fs_seed;

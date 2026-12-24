@@ -91,7 +91,7 @@ CORE_HDRS=	core/vibefs_endian.h core/vibefs_format.h core/vibefs_crc.h \
 		core/vibefs_siphash.h core/vibefs_os.h core/vibefs_uuid.h \
 		core/vibefs_meta.h core/vibefs_gpt.h core/vibefs_label.h \
 		core/vibefs_imap.h core/vibefs_region.h core/vibefs_mkfs.h core/vibefs_btree.h \
-		core/vibefs_fsread.h core/vibefs_check.h core/vibefs_cache.h \
+		core/vibefs_fsread.h core/vibefs_mirror.h core/vibefs_check.h core/vibefs_cache.h \
 		core/vibefs_mount.h core/vibefs_alloc.h core/vibefs_inode.h \
 		core/vibefs_inode_priv.h core/vibefs_dir.h core/vibefs_vfs.h \
 		core/vibefs_crit.h core/vibefs_ctl.h core/vibefs_journal.h core/vibefs_fsck.h \
@@ -99,7 +99,7 @@ CORE_HDRS=	core/vibefs_endian.h core/vibefs_format.h core/vibefs_crc.h \
 CORE_SRCS=	core/vibefs_crc.c core/vibefs_imap.c core/vibefs_siphash.c core/vibefs_uuid.c \
 		core/vibefs_meta.c core/vibefs_gpt.c core/vibefs_label.c \
 		core/vibefs_region.c core/vibefs_mkfs.c core/vibefs_btree.c \
-		core/vibefs_btwrite.c core/vibefs_fsread.c core/vibefs_check.c \
+		core/vibefs_btwrite.c core/vibefs_fsread.c core/vibefs_mirror.c core/vibefs_check.c \
 		core/vibefs_cache.c core/vibefs_mount.c core/vibefs_alloc.c \
 		core/vibefs_inode.c core/vibefs_file.c core/vibefs_dir.c \
 		core/vibefs_vfs.c core/vibefs_crit.c core/vibefs_ctl.c \

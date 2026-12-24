@@ -37,6 +37,7 @@
 #include <errno.h>
 #include <pthread.h>
 #include <unistd.h>
+#include <time.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -72,35 +73,21 @@ static uint64_t wb_ms = 3600000;
 static struct vibefs_vfs *V;
 
 /*
- * While a region is copied the writer must be kept out: the hook starts a sync
- * of the cache (what the writer does) and the sync must not get through
- * until the removal lets go.
+ * While a region is copied the file system is in use: the hook, half way
+ * through the copy, has a program write and sync, and the sync must end
+ * before the copy goes on. What was written is read back after the removal.
  */
-static volatile int hk_done;
 static int hk_calls;
-static pthread_t hk_thr[32];
 
-static void *
-hk_sync(void *arg)
-{
-	(void)vibefs_cache_sync(((struct vibefs_mount *)arg)->mnt_cache);
-	hk_done = 1;
-	return NULL;
-}
+static void during_copy(int n);
 
 static void
 copy_hook(struct vibefs_mount *m)
 {
+	(void)m;
 	if (hk_calls >= 32)
 		return;
-	hk_done = 0;
-	if (pthread_create(&hk_thr[hk_calls], NULL, hk_sync, m) != 0) {
-		CHECK(0);
-		return;
-	}
-	hk_calls++;
-	usleep(200 * 1000);
-	CHECK(!hk_done);	/* the sync waits for the removal */
+	during_copy(hk_calls++);
 }
 
 static int
@@ -274,6 +261,35 @@ disk_is_clean(struct vibefs_dev *dev)
 	return clean;
 }
 
+/* A new file, and the small one written over, both synced. */
+static void
+during_copy(int k)
+{
+	char name[24];
+	struct vibefs_ic *root = NULL;
+
+	CHECK(vibefs_vfs_root(V, &root) == 0);
+	snprintf(name, sizeof(name), "during%d", k);
+	mkfile(root, name, 300000, 500 + (unsigned)k);
+	CHECK(vibefs_vfs_put(V, root) == 0);
+	CHECK(vibefs_vfs_sync(V) == 0);
+}
+
+static void
+check_during(int calls)
+{
+	char name[24];
+	struct vibefs_ic *root = NULL;
+	int k;
+
+	CHECK(vibefs_vfs_root(V, &root) == 0);
+	for (k = 0; k < calls; k++) {
+		snprintf(name, sizeof(name), "during%d", k);
+		CHECK(data_is(root, name, 300000, 500 + (unsigned)k));
+	}
+	CHECK(vibefs_vfs_put(V, root) == 0);
+}
+
 static void
 run(const char *tag, int ndisks, uint32_t victim, uint64_t jblocks, uint64_t mib)
 {
@@ -281,7 +297,7 @@ run(const char *tag, int ndisks, uint32_t victim, uint64_t jblocks, uint64_t mib
 	struct vibefs_remove_args ra;
 	struct vibefs_remove_result rr, dry;
 	struct vibefs_dev *left[TI_MAXDISKS];
-	int i, n = 0;
+	int i, n = 0, calls;
 
 	ti_journal_blocks = (long)jblocks;
 	timg_make(&ti, tag, ndisks, mib * MIB, 0);
@@ -302,10 +318,10 @@ run(const char *tag, int ndisks, uint32_t victim, uint64_t jblocks, uint64_t mib
 	vibefs_ctl_copy_hook = copy_hook;
 	CHECK(vibefs_mount_remove(m, &ra, &rr, msg, sizeof(msg)) == 0);
 	vibefs_ctl_copy_hook = NULL;
-	while (hk_calls > 0)
-		(void)pthread_join(hk_thr[--hk_calls], NULL);
-	/* The regions that moved each had the sync held back. */
-	CHECK(rr.rr_regions_copied == 0 || hk_done);
+	calls = hk_calls;
+	/* Each region that moved was in use while it did. */
+	CHECK(rr.rr_regions_copied == 0 || calls > 0);
+	check_during(calls);
 	if (rr.rr_done == 0)
 		fprintf(stderr, "remove: %s\n", msg);
 	CHECK(rr.rr_done && rr.rr_wiped);
@@ -343,6 +359,7 @@ run(const char *tag, int ndisks, uint32_t victim, uint64_t jblocks, uint64_t mib
 		struct vibefs_ic *root = NULL;
 
 		CHECK(read_set());
+		check_during(calls);
 		CHECK(vibefs_vfs_root(V, &root) == 0);
 		CHECK(data_is(root, "after", 3 * MIB, 77));
 		CHECK(vibefs_vfs_put(V, root) == 0);
@@ -1155,6 +1172,188 @@ test_write_error(void)
 	}
 }
 
+/*
+ * Programs writing, over and over, while disks are removed: what each
+ * last wrote is what is read, and no operation waits long. The longest
+ * wait of each kind is printed.
+ */
+#define LOADERS		3
+#define LOAD_BYTES	(2u << 20)
+
+struct loader {
+	pthread_t	thr;
+	unsigned	id, gen;
+	uint64_t	max_write_ns, max_sync_ns, max_name_ns, max_read_ns;
+	unsigned long	ops;
+};
+
+static volatile int load_stop;
+
+static uint64_t
+load_now(void)
+{
+	struct timespec ts;
+
+	(void)clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+#define TIMED(max, call) do {						\
+	uint64_t t0 = load_now(), dt;					\
+	CHECK(call);							\
+	dt = load_now() - t0;						\
+	if (dt > (max))							\
+		(max) = dt;						\
+} while (0)
+
+static void *
+loader(void *arg)
+{
+	struct loader *l = arg;
+	struct vibefs_ic *root = NULL, *n = NULL, *tmp;
+	struct vibefs_vfile *f = NULL;
+	uint8_t *buf = malloc(LOAD_BYTES), *got = malloc(LOAD_BYTES);
+	char name[32], other[32];
+	size_t d;
+
+	CHECK(vibefs_vfs_root(V, &root) == 0);
+	snprintf(name, sizeof(name), "load%u", l->id);
+	CHECK(vibefs_vfs_create(V, &ROOT, root, name, strlen(name), 0644,
+	    &n) == 0);
+	CHECK(vibefs_vfs_open(V, &ROOT, n, VIBEFS_OPEN_READ |
+	    VIBEFS_OPEN_WRITE, &f) == 0);
+	while (!load_stop) {
+		l->gen++;
+		fill(buf, LOAD_BYTES, l->id * 1000 + l->gen);
+		TIMED(l->max_write_ns, vibefs_vfs_write(V, &ROOT, f, 0, buf,
+		    LOAD_BYTES, 0, &d) == 0 && d == LOAD_BYTES);
+		TIMED(l->max_read_ns, vibefs_vfs_read(V, f, 0, got,
+		    LOAD_BYTES, &d) == 0 && d == LOAD_BYTES &&
+		    memcmp(buf, got, LOAD_BYTES) == 0);
+		snprintf(other, sizeof(other), "churn%u-%u", l->id,
+		    (l->gen - 1) % 16);
+		tmp = NULL;
+		if ((l->gen - 1) / 16 % 2 == 0) {
+			TIMED(l->max_name_ns, vibefs_vfs_create(V, &ROOT, root,
+			    other, strlen(other), 0644, &tmp) == 0);
+			if (tmp != NULL)
+				CHECK(vibefs_vfs_put(V, tmp) == 0);
+		} else
+			TIMED(l->max_name_ns, vibefs_vfs_unlink(V, &ROOT, root,
+			    other, strlen(other)) == 0);
+		if (l->gen % 4 == 0)
+			TIMED(l->max_sync_ns, vibefs_vfs_sync(V) == 0);
+		l->ops++;
+	}
+	CHECK(vibefs_vfs_close(V, f) == 0);
+	CHECK(vibefs_vfs_put(V, n) == 0);
+	CHECK(vibefs_vfs_put(V, root) == 0);
+	free(buf);
+	free(got);
+	return NULL;
+}
+
+static void
+loaders_check(const struct loader *l)
+{
+	struct vibefs_ic *root = NULL;
+	char name[32];
+	unsigned k;
+
+	CHECK(vibefs_vfs_root(V, &root) == 0);
+	for (k = 0; k < LOADERS; k++) {
+		snprintf(name, sizeof(name), "load%u", k);
+		CHECK(data_is(root, name, LOAD_BYTES, k * 1000 + l[k].gen));
+	}
+	CHECK(vibefs_vfs_put(V, root) == 0);
+}
+
+static void
+load_run(uint32_t victim)
+{
+	struct loader l[LOADERS];
+	struct vibefs_remove_args ra;
+	struct vibefs_remove_result rr;
+	struct vibefs_dev *left[1];
+	struct vibefs_mount *m;
+	uint64_t w = 0, s = 0, n = 0, r = 0, t0;
+	unsigned long ops = 0;
+	unsigned k;
+
+	ti_journal_blocks = 4096;
+	timg_make(&ti, "shrink-load", 2, 600 * MIB, 0);
+	CHECK(vmount(ti.dev, 2) == 0);
+	m = vibefs_vfs_mount_of(V);
+	write_set();
+	CHECK(vibefs_vfs_sync(V) == 0);
+
+	load_stop = 0;
+	memset(l, 0, sizeof(l));
+	for (k = 0; k < LOADERS; k++) {
+		l[k].id = k;
+		CHECK(pthread_create(&l[k].thr, NULL, loader, &l[k]) == 0);
+	}
+	usleep(200 * 1000);
+	memset(&ra, 0, sizeof(ra));
+	ra.ra_disk = victim;
+	msg[0] = '\0';
+	t0 = load_now();
+	/* No disk: the same load alone, for the waits to compare with. */
+	if (victim == UINT32_MAX) {
+		memset(&rr, 0, sizeof(rr));
+		usleep(3000 * 1000);
+	} else {
+		CHECK(vibefs_mount_remove(m, &ra, &rr, msg, sizeof(msg)) == 0);
+		if (!rr.rr_done)
+			fprintf(stderr, "remove under load: %s\n", msg);
+		CHECK(rr.rr_done);
+	}
+	t0 = load_now() - t0;
+	usleep(200 * 1000);
+	load_stop = 1;
+	for (k = 0; k < LOADERS; k++) {
+		CHECK(pthread_join(l[k].thr, NULL) == 0);
+		ops += l[k].ops;
+		w = l[k].max_write_ns > w ? l[k].max_write_ns : w;
+		r = l[k].max_read_ns > r ? l[k].max_read_ns : r;
+		s = l[k].max_sync_ns > s ? l[k].max_sync_ns : s;
+		n = l[k].max_name_ns > n ? l[k].max_name_ns : n;
+	}
+	fprintf(stderr, "load, disk %u: removal %llu ms, %lu rounds; longest "
+	    "write %llu ms, read %llu, sync %llu, create/remove %llu\n",
+	    victim, (unsigned long long)(t0 / MS), ops,
+	    (unsigned long long)(w / MS), (unsigned long long)(r / MS),
+	    (unsigned long long)(s / MS), (unsigned long long)(n / MS));
+	loaders_check(l);
+	CHECK(read_set());
+	CHECK(vibefs_vfs_unmount(V, 0) == 0);
+	V = NULL;
+	if (victim == UINT32_MAX) {
+		timg_close(&ti);
+		ti_journal_blocks = 0;
+		return;
+	}
+	left[0] = ti.dev[victim == 0 ? 1 : 0];
+	CHECK(problems(left, 1) == 0);
+	CHECK(vmount(left, 1) == 0);
+	if (V != NULL) {
+		loaders_check(l);
+		CHECK(read_set());
+		CHECK(vibefs_vfs_unmount(V, 0) == 0);
+		V = NULL;
+	}
+	timg_close(&ti);
+	ti_journal_blocks = 0;
+}
+
+static void
+test_load(void)
+{
+	load_run(UINT32_MAX);
+	load_run(1);
+	load_run(0);
+}
+
 static void
 test_reloc_crash(void)
 {
@@ -1198,6 +1397,7 @@ main(void)
 	test_evacuate();
 	test_reloc_batch_error();
 	test_reloc_flush_error();
+	test_load();
 	test_write_error();
 	test_reloc_crash();
 	return TEST_DONE("test_shrink");

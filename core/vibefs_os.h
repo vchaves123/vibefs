@@ -70,6 +70,12 @@ uint64_t vibefs_os_physmem(void);
 /* Is the system short of memory now? Cheap: asked on cache misses. */
 int	vibefs_os_mem_short(void);
 void	 vibefs_os_free(void *p, size_t size);
+/*
+ * Zeroed memory of an I/O request, which its end frees: the end may run in
+ * a context that cannot call vibefs_os_free.
+ */
+void	*vibefs_os_ioalloc(size_t size);
+void	 vibefs_os_iofree(void *p, size_t size);
 
 /*
  * Locks. Misuse (unlocking a lock not held, destroying a held lock) is a

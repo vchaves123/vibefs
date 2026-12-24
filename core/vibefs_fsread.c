@@ -304,30 +304,37 @@ fenced(struct vibefs_fs *fs)
 int
 vibefs_fs_read_plain(struct vibefs_fs *fs, vibefs_baddr_t addr, void *buf)
 {
+	unsigned e;
 	struct vibefs_dev *dev;
 	uint64_t off;
 	int error;
 
+	e = vibefs_mirror_enter(&fs->fs_mirror);
 	error = locate(fs, addr, &dev, &off);
-	if (error != 0)
-		return error;
-	return vibefs_dev_read(dev, off, buf, VIBEFS_META_SIZE);
+	if (error == 0)
+		error = vibefs_dev_read(dev, off, buf, VIBEFS_META_SIZE);
+	vibefs_mirror_leave(&fs->fs_mirror, e);
+	return error;
 }
 
 int
 vibefs_fs_write_plain(struct vibefs_fs *fs, vibefs_baddr_t addr,
     const void *buf)
 {
+	unsigned e;
 	struct vibefs_dev *dev;
 	uint64_t off;
 	int error;
 
 	if (fenced(fs))
 		return EIO;
+	e = vibefs_mirror_enter(&fs->fs_mirror);
 	error = locate(fs, addr, &dev, &off);
-	if (error != 0)
-		return error;
-	return vibefs_dev_write(dev, off, buf, VIBEFS_META_SIZE);
+	if (error == 0)
+		error = vibefs_mirror_write(&fs->fs_mirror, dev, off, buf,
+		    VIBEFS_META_SIZE);
+	vibefs_mirror_leave(&fs->fs_mirror, e);
+	return error;
 }
 
 
@@ -366,16 +373,22 @@ int
 vibefs_fs_read_run(struct vibefs_fs *fs, vibefs_baddr_t addr, uint32_t n,
     void *buf)
 {
+	unsigned e;
 	struct vibefs_dev *dev;
 	uint64_t off;
 	uint8_t *p = buf;
 	uint32_t i;
 	int error;
 
+	e = vibefs_mirror_enter(&fs->fs_mirror);
 	error = run_one_request(fs, addr, n, &dev, &off);
 	if (error == 0)
-		return vibefs_dev_read(dev, off, buf, (size_t)n * VIBEFS_META_SIZE);
-	if (error != EAGAIN)
+		error = vibefs_dev_read(dev, off, buf,
+		    (size_t)n * VIBEFS_META_SIZE);
+	else if (error == EAGAIN)
+		error = -1;	/* block by block */
+	vibefs_mirror_leave(&fs->fs_mirror, e);
+	if (error != -1)
 		return error;
 	for (i = 0; i < n; i++) {
 		error = vibefs_fs_read(fs, addr + i, p + (size_t)i * VIBEFS_META_SIZE);
@@ -389,6 +402,7 @@ int
 vibefs_fs_write_run(struct vibefs_fs *fs, vibefs_baddr_t addr, uint32_t n,
     const void *buf)
 {
+	unsigned e;
 	struct vibefs_dev *dev;
 	uint64_t off;
 	const uint8_t *p = buf;
@@ -397,11 +411,15 @@ vibefs_fs_write_run(struct vibefs_fs *fs, vibefs_baddr_t addr, uint32_t n,
 
 	if (fenced(fs))
 		return EIO;
+	e = vibefs_mirror_enter(&fs->fs_mirror);
 	error = run_one_request(fs, addr, n, &dev, &off);
 	if (error == 0)
-		return vibefs_dev_write(dev, off, buf,
+		error = vibefs_mirror_write(&fs->fs_mirror, dev, off, buf,
 		    (size_t)n * VIBEFS_META_SIZE);
-	if (error != EAGAIN)
+	else if (error == EAGAIN)
+		error = -1;	/* block by block */
+	vibefs_mirror_leave(&fs->fs_mirror, e);
+	if (error != -1)
 		return error;
 	for (i = 0; i < n; i++) {
 		error = vibefs_fs_write(fs, addr + i,
@@ -416,19 +434,24 @@ int
 vibefs_fs_write_async(struct vibefs_fs *fs, vibefs_baddr_t addr, uint32_t n,
     const void *buf, vibefs_io_done_t done, void *arg)
 {
+	unsigned e;
 	struct vibefs_dev *dev;
 	uint64_t off;
 	int error;
 
 	if (fenced(fs))
 		return EIO;
+	e = vibefs_mirror_enter(&fs->fs_mirror);
 	if (n == 1)
 		error = locate(fs, addr, &dev, &off);
 	else
 		error = run_one_request(fs, addr, n, &dev, &off);
-	if (error != 0)
+	if (error != 0) {
+		vibefs_mirror_leave(&fs->fs_mirror, e);
 		return error;
-	vibefs_dev_write_async(dev, off, buf, (size_t)n * VIBEFS_META_SIZE,
+	}
+	vibefs_mirror_write_async(&fs->fs_mirror, e, dev, off, buf,
+	    (size_t)n * VIBEFS_META_SIZE,
 	    done, arg);
 	return 0;
 }
@@ -462,19 +485,23 @@ vibefs_fs_write(struct vibefs_fs *fs, vibefs_baddr_t addr, const void *buf)
 int
 vibefs_fs_discard(struct vibefs_fs *fs, vibefs_baddr_t addr, uint32_t n)
 {
+	unsigned e;
 	struct vibefs_dev *dev;
 	uint64_t off;
 	int error;
 
 	if (fenced(fs))
 		return EIO;
+	e = vibefs_mirror_enter(&fs->fs_mirror);
 	if (n == 1)
 		error = locate(fs, addr, &dev, &off);
 	else
 		error = run_one_request(fs, addr, n, &dev, &off);
-	if (error != 0)
-		return error;
-	return vibefs_dev_discard(dev, off, (uint64_t)n * VIBEFS_META_SIZE);
+	if (error == 0)
+		error = vibefs_mirror_discard(&fs->fs_mirror, dev, off,
+		    (uint64_t)n * VIBEFS_META_SIZE);
+	vibefs_mirror_leave(&fs->fs_mirror, e);
+	return error;
 }
 
 /* The disk and byte offset of a physical block of disk d. */
@@ -507,30 +534,37 @@ disk_locate(struct vibefs_fs *fs, uint32_t d, uint64_t pos,
 int
 vibefs_fs_disk_read(struct vibefs_fs *fs, uint32_t d, uint64_t pos, void *buf)
 {
+	unsigned e;
 	struct vibefs_dev *dev;
 	uint64_t off;
 	int error;
 
+	e = vibefs_mirror_enter(&fs->fs_mirror);
 	error = disk_locate(fs, d, pos, &dev, &off);
-	if (error != 0)
-		return error;
-	return vibefs_dev_read(dev, off, buf, VIBEFS_META_SIZE);
+	if (error == 0)
+		error = vibefs_dev_read(dev, off, buf, VIBEFS_META_SIZE);
+	vibefs_mirror_leave(&fs->fs_mirror, e);
+	return error;
 }
 
 int
 vibefs_fs_disk_write(struct vibefs_fs *fs, uint32_t d, uint64_t pos,
     const void *buf)
 {
+	unsigned e;
 	struct vibefs_dev *dev;
 	uint64_t off;
 	int error;
 
 	if (fenced(fs))
 		return EIO;
+	e = vibefs_mirror_enter(&fs->fs_mirror);
 	error = disk_locate(fs, d, pos, &dev, &off);
-	if (error != 0)
-		return error;
-	return vibefs_dev_write(dev, off, buf, VIBEFS_META_SIZE);
+	if (error == 0)
+		error = vibefs_mirror_write(&fs->fs_mirror, dev, off, buf,
+		    VIBEFS_META_SIZE);
+	vibefs_mirror_leave(&fs->fs_mirror, e);
+	return error;
 }
 
 int
@@ -547,7 +581,7 @@ vibefs_fs_disk_flush(struct vibefs_fs *fs, uint32_t d)
 	else
 		dev = fs->fs_disks[d].fd_dev;
 	vibefs_rwlock_unlock(&fs->fs_topo);
-	return error != 0 ? error : vibefs_dev_flush(dev);
+	return error != 0 ? error : vibefs_mirror_flush(&fs->fs_mirror, dev);
 }
 
 int
@@ -560,28 +594,46 @@ vibefs_fs_flush_block(struct vibefs_fs *fs, vibefs_baddr_t addr)
 	error = locate(fs, addr, &dev, &off);
 	if (error != 0)
 		return error;
-	return vibefs_dev_flush(dev);
+	return vibefs_mirror_flush(&fs->fs_mirror, dev);
 }
 
 int
 vibefs_fs_flush(struct vibefs_fs *fs)
 {
-	uint32_t d;
+	uint32_t d, n;
+	unsigned e;
 	int error, first = 0;
 
 	if (fenced(fs))
 		return EIO;
-	/* Shared while it flushes: a grow waits for this, never the reverse. */
-	vibefs_rwlock_rdlock(&fs->fs_topo);
-	for (d = 0; d < fs->fs_ndisks; d++) {
-		if (fs->fs_disks[d].fd_dev == NULL)
+	/*
+	 * The topology is not held while a disk works: a change of it would
+	 * wait, and every transfer behind it. The epoch keeps a disk that
+	 * leaves open until this ends.
+	 */
+	e = vibefs_mirror_enter(&fs->fs_mirror);
+	for (d = 0;; d++) {
+		struct vibefs_dev *dev = NULL;
+
+		vibefs_rwlock_rdlock(&fs->fs_topo);
+		n = fs->fs_ndisks;
+		if (d < n)
+			dev = fs->fs_disks[d].fd_dev;
+		vibefs_rwlock_unlock(&fs->fs_topo);
+		if (d >= n)
+			break;
+		if (dev == NULL)
 			continue;
-		error = vibefs_dev_flush(fs->fs_disks[d].fd_dev);
-		if (error != 0 && first == 0)
-			first = error;
+		error = vibefs_dev_flush(dev);
+		if (error != 0) {
+			vibefs_mirror_failed(&fs->fs_mirror, dev, error);
+			if (first == 0)
+				first = error;
+		}
 	}
-	vibefs_rwlock_unlock(&fs->fs_topo);
+	vibefs_mirror_leave(&fs->fs_mirror, e);
 	return first;
+
 }
 
 int
@@ -1272,6 +1324,7 @@ vibefs_fs_open_flags(struct vibefs_dev *const *devs, unsigned ndevs,
 	if (fs != NULL) {
 		vibefs_rwlock_init(&fs->fs_topo);
 		vibefs_rwlock_init(&fs->fs_imap_lock);
+		vibefs_mirror_init(&fs->fs_mirror);
 	}
 	if (fds == NULL || members == NULL || fs == NULL) {
 		error = ENOMEM;
@@ -1453,5 +1506,6 @@ vibefs_fs_close(struct vibefs_fs *fs)
 	imap_drop_all(fs);
 	vibefs_rwlock_destroy(&fs->fs_imap_lock);
 	vibefs_rwlock_destroy(&fs->fs_topo);
+	vibefs_mirror_destroy(&fs->fs_mirror);
 	vibefs_os_free(fs, sizeof(*fs));
 }

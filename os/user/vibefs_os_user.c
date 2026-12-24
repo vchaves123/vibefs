@@ -78,6 +78,18 @@ vibefs_os_free(void *p, size_t size)
 	free(p);
 }
 
+void *
+vibefs_os_ioalloc(size_t size)
+{
+	return vibefs_os_alloc(size);
+}
+
+void
+vibefs_os_iofree(void *p, size_t size)
+{
+	vibefs_os_free(p, size);
+}
+
 uint64_t
 vibefs_os_physmem(void)
 {
