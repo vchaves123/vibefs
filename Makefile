@@ -292,6 +292,13 @@ $(BUILD)/test_delalloc: tests/test_delalloc.c $(TEST_DEPS)
 	    $(VFS_LDFLAGS) $(LDFLAGS) $(LIBS)
 	$(SANMARK) $@
 
+# The fuzzer of disk images (R32); run by hand, not by make test.
+$(BUILD)/fuzz_image: tests/fuzz_image.c $(TEST_DEPS)
+	@mkdir -p $(BUILD)
+	$(CC) $(VFS_CFLAGS) $(CFLAGS) -o $@ tests/fuzz_image.c $(LIB_SRCS) \
+	    $(VFS_LDFLAGS) $(LDFLAGS) $(LIBS)
+	$(SANMARK) $@
+
 $(BUILD)/test_journal: tests/test_journal.c $(TEST_DEPS)
 	@mkdir -p $(BUILD)
 	$(CC) $(VFS_CFLAGS) $(CFLAGS) -o $@ tests/test_journal.c $(LIB_SRCS) \
