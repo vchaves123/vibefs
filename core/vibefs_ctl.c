@@ -3077,6 +3077,57 @@ rmv_cmp_size_desc(const struct vibefs_rmap_entry *map, uint32_t a, uint32_t b)
 	return sa > sb ? -1 : sa < sb ? 1 : 0;
 }
 
+/* mnt_grow_lock and the lock of the labels held; no disk leaves. */
+static int
+crit_rehome(struct vibefs_mount *m, struct rmv_critbuf *cb)
+{
+	struct vibefs_remove_result res;
+	struct rmv v;
+	int error;
+
+	memset(&v, 0, sizeof(v));
+	memset(&res, 0, sizeof(res));
+	v.m = m;
+	v.fs = m->mnt_fs;
+	v.alloc = m->mnt_alloc;
+	v.disk = UINT32_MAX;
+	v.res = &res;
+	v.cb = cb;
+	v.nr = v.fs->fs_nregions;
+	v.map = vibefs_os_alloc(v.nr * sizeof(*v.map));
+	if (v.map == NULL)
+		return ENOMEM;
+	memcpy(v.map, v.fs->fs_rmap, v.nr * sizeof(*v.map));
+	error = rmv_crit_place(&v);
+	if (error == 0 && res.rr_crit_moved != 0)
+		error = rmv_sync(m);
+	vibefs_os_free(v.map, v.nr * sizeof(*v.map));
+	return error;
+}
+
+int
+vibefs_mount_crit_place(struct vibefs_mount *m)
+{
+	struct rmv_critbuf *cb;
+	int error;
+
+	cb = vibefs_os_alloc(sizeof(*cb));
+	if (cb == NULL)
+		return ENOMEM;
+	vibefs_mutex_lock(&m->mnt_grow_lock);
+	if (vibefs_mount_rdonly(m) || m->mnt_alloc == NULL ||
+	    vibefs_mount_failed(m) != 0)
+		error = EROFS;
+	else {
+		vibefs_mount_label_lock(m);
+		error = crit_rehome(m, cb);
+		vibefs_mount_label_unlock(m);
+	}
+	vibefs_mutex_unlock(&m->mnt_grow_lock);
+	vibefs_os_free(cb, sizeof(*cb));
+	return error;
+}
+
 int
 vibefs_mount_remove(struct vibefs_mount *m, const struct vibefs_remove_args *a,
     struct vibefs_remove_result *res, char *msg, size_t msglen)
@@ -3649,15 +3700,8 @@ out:
 		 * brought to the disk of region 0: with the disk staying, it
 		 * goes to another again.
 		 */
-		if (res->rr_crit_moved != 0 && locked) {
-			memcpy(v.map, fs->fs_rmap, v.nr * sizeof(*v.map));
-			memset(v.avoid, 0, v.nr);
-			v.disk = UINT32_MAX;
-			v.msg = NULL;
-			v.msglen = 0;
-			if (rmv_crit_place(&v) == 0)
-				(void)rmv_sync(m);
-		}
+		if (res->rr_crit_moved != 0 && locked)
+			(void)crit_rehome(m, v.cb);
 	}
 	rmv_unreserve(&v);
 	if (locked)

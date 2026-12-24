@@ -33,6 +33,7 @@
 #include <string.h>
 
 #include "vibefs_dir.h"
+#include "vibefs_ctl.h"
 #include "vibefs_fsck.h"
 #include "vibefs_inode.h"
 #include "vibefs_journal.h"
@@ -309,6 +310,13 @@ vibefs_fsck(struct vibefs_dev *const *devs, unsigned ndevs,
 		res->fr_structural = co.co_structural;
 		error = apply_fixes(m, &fl, co.co_structural != 0, res, msg,
 		    msglen);
+		/* A removal of a disk that stopped may have moved it. */
+		if (error == 0) {
+			error = vibefs_mount_crit_place(m);
+			/* No other region to hold it: the check says so. */
+			if (error == ENOSPC)
+				error = 0;
+		}
 		if (error == 0)
 			error = vibefs_mount_sync(m);
 		n = (unsigned)vibefs_unmount(m);

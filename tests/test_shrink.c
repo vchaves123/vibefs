@@ -46,6 +46,7 @@
 #include "vibefs_check.h"
 #include "vibefs_ctl.h"
 #include "vibefs_dir.h"
+#include "vibefs_fsck.h"
 #include "vibefs_fsread.h"
 #include "vibefs_gpt.h"
 #include "vibefs_inode.h"
@@ -866,6 +867,132 @@ test_reloc_flush_error(void)
 	ti_journal_blocks = 0;
 }
 
+/* Blocks a stop left marked and unowned: the repair gives them back. */
+static unsigned n_repairs;
+
+static void
+repair(struct vibefs_dev *const *devs, unsigned n)
+{
+	struct vibefs_fsck_args a;
+	struct vibefs_fsck_result r;
+
+	memset(&a, 0, sizeof(a));
+	a.fa_report = quiet;
+	n_repairs++;
+	msg[0] = '\0';
+	{
+		int e = vibefs_fsck(devs, n, &a, &r, msg, sizeof(msg));
+
+		if (e != 0)
+			fprintf(stderr, "fsck of %u disks: %d %s (before "
+			    "%u, left %u, structural %u)\n", n, e, msg,
+			    r.fr_problems, r.fr_left, r.fr_structural);
+		CHECK(e == 0);
+	}
+	CHECK(r.fr_structural == 0 && r.fr_left == 0 &&
+	    r.fr_nlinks_fixed == 0 && r.fr_lost_found == 0);
+}
+
+/*
+ * The machine stops after k writes of a removal that moves file by file
+ * (every later write and flush fails). The next mount has all the data
+ * and the command again finishes. A stop between two writes of the
+ * second copy of the critical metadata leaves its old blocks marked: the
+ * removal then asks for vibefsck, and finishes after it.
+ */
+static int
+crash_at(long k, unsigned *total)
+{
+	struct vibefs_remove_args ra;
+	struct vibefs_remove_result rr;
+	struct vibefs_dev *left[1];
+	struct vibefs_mount *m;
+	unsigned writes = 0;
+	int i, error, ok = 1;
+
+	memset(&ra, 0, sizeof(ra));
+	ra.ra_disk = 1;
+	ti_journal_blocks = 1024;
+	timg_make(&ti, "shrink-crash", 2, 200 * MIB, 0);
+	CHECK(vmount(ti.dev, 2) == 0);
+	m = vibefs_vfs_mount_of(V);
+	write_set();
+	frag_file(0);
+	many_files(0);
+	CHECK(vibefs_vfs_sync(V) == 0);
+	for (i = 0; i < ti.n; i++)
+		writes -= ti.w[i]->w_writes;
+	ti_budget = k;
+	msg[0] = '\0';
+	error = vibefs_mount_remove(m, &ra, &rr, msg, sizeof(msg));
+	(void)vibefs_vfs_unmount(V, 1);
+	V = NULL;
+	ti_budget = -1;
+	for (i = 0; i < ti.n; i++)
+		writes += ti.w[i]->w_writes;
+	if (total != NULL)
+		*total = writes;
+	left[0] = ti.dev[0];
+	/* Both disks, unless the removal got as far as letting one go. */
+	if (vmount(ti.dev, 2) != 0) {
+		CHECK(vmount(left, 1) == 0);
+		ok = 0;
+	}
+	if (V != NULL) {
+		CHECK(read_set());
+		frag_file(1);
+		many_files(1);
+		if (ok) {
+			msg[0] = '\0';
+			error = vibefs_mount_remove(vibefs_vfs_mount_of(V),
+			    &ra, &rr, msg, sizeof(msg));
+			if (error == EBUSY && strstr(msg, "vibefsck") != NULL) {
+				CHECK(vibefs_vfs_unmount(V, 0) == 0);
+				V = NULL;
+				repair(ti.dev, 2);
+				CHECK(vmount(ti.dev, 2) == 0);
+				msg[0] = '\0';
+				error = vibefs_mount_remove(
+				    vibefs_vfs_mount_of(V), &ra, &rr, msg,
+				    sizeof(msg));
+			}
+			/* EINVAL: it had already left. */
+			if (error != 0 && error != EINVAL)
+				fprintf(stderr, "crash %ld: again: %d %s\n", k,
+				    error, msg);
+			CHECK(error == 0 || error == EINVAL);
+			CHECK(read_set());
+		}
+		CHECK(vibefs_vfs_unmount(V, 0) == 0);
+		V = NULL;
+		if (problems(left, 1) != 0)
+			repair(left, 1);
+		error = problems(left, 1);
+		if (error != 0)
+			fprintf(stderr, "crash after %ld writes: %d problems\n",
+			    k, error);
+		CHECK(error == 0);
+	}
+	timg_close(&ti);
+	ti_journal_blocks = 0;
+	return error;
+}
+
+static void
+test_reloc_crash(void)
+{
+	const char *env = getenv("SHRINK_TEST_CRASHES");
+	int i, n = env != NULL ? atoi(env) : 8;
+	unsigned total = 0;
+
+	(void)crash_at(-1, &total);
+	fprintf(stderr, "a removal: %u writes\n", total);
+	for (i = 0; i < n; i++)
+		(void)crash_at((long)((uint64_t)total * (unsigned)i /
+		    (unsigned)n) + i % 7, NULL);
+	fprintf(stderr, "%d stops, %u needed a repair\n", n, n_repairs);
+}
+
 int
 main(void)
 {
@@ -893,5 +1020,6 @@ main(void)
 	spread("spread-4m", 22, 1024, 1);
 	test_reloc_batch_error();
 	test_reloc_flush_error();
+	test_reloc_crash();
 	return TEST_DONE("test_shrink");
 }

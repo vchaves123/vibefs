@@ -284,6 +284,12 @@ struct vibefs_remove_result {
  * labels and both GPTs) when it is out; the device stays open until the
  * unmount, owned by whoever gave it.
  */
+/*
+ * Puts the second copy of the critical metadata where it belongs (R31), if
+ * a removal of a disk that stopped left it elsewhere.
+ */
+int	vibefs_mount_crit_place(struct vibefs_mount *m);
+
 int	vibefs_mount_remove(struct vibefs_mount *m,
 	    const struct vibefs_remove_args *a, struct vibefs_remove_result *res,
 	    char *msg, size_t msglen);

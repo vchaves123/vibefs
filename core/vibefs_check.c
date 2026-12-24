@@ -1881,13 +1881,21 @@ pass_crit(struct ck *k)
 		for (i = 0; i < fs->fs_ndisks; i++)
 			nact += vibefs_le32_get(&fs->fs_members[i].m_state) !=
 			    VIBEFS_DEV_REMOVED;
-		if (nact > 1 && c->cr_dev == fs->fs_r0_dev)
+		/*
+		 * Where a removal of a disk that stopped may leave it: the
+		 * copy is good, the repair moves it (and the space repairs
+		 * do not wait for that).
+		 */
+		if (nact > 1 && c->cr_dev == fs->fs_r0_dev) {
+			k->nfixable++;
 			problem(k, "critical metadata: the second copy is on "
 			    "disk %u, the disk of region 0", c->cr_dev);
-		else if (nact == 1 && nareg > 1 &&
-		    home == 0)
+		} else if (nact == 1 && nareg > 1 &&
+		    home == 0) {
+			k->nfixable++;
 			problem(k, "critical metadata: the second copy is in "
 			    "region 0 although the disk has other regions");
+		}
 	}
 
 	l = vibefs_os_alloc(sizeof(*l));
