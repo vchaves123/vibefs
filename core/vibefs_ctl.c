@@ -3158,6 +3158,40 @@ vibefs_mount_crit_place(struct vibefs_mount *m)
 	return error;
 }
 
+/* Will what has to move file by file fit in what stays? */
+static int
+rmv_room(struct rmv *v, const uint8_t *from, const struct rmv_pair *pairs,
+    uint32_t npairs, int evacuate)
+{
+	uint64_t take = 0, room = 0, kept;
+	uint32_t r, i, used, nfree;
+
+	for (r = 0; r < v->nr; r++) {
+		if (v->map[r].rm_state != VIBEFS_REGION_ACTIVE ||
+		    vibefs_alloc_region_used(v->alloc, r, &used, &nfree) != 0)
+			continue;
+		if (from[r])
+			take += used;
+		else if (v->avoid[r])
+			continue;
+		else if (vibefs_le32_get(&v->map[r].rm_dev) != v->disk)
+			room += nfree;
+		else if (!evacuate)
+			/* Free again once it is copied. */
+			for (i = 0; i < npairs; i++)
+				if (pairs[i].src == r)
+					room += nfree;
+	}
+	kept = vibefs_alloc_kept(v->alloc);
+	room = room > kept ? room - kept : 0;
+	if (room >= take + take / 64 + 256)
+		return 0;
+	setmsg(v->msg, v->msglen, "the other disks have no room for the data "
+	    "of disk %u: %llu blocks to move, %llu free", v->disk,
+	    (unsigned long long)take, (unsigned long long)room);
+	return ENOSPC;
+}
+
 /* Moves out, file by file, what the regions of from[] hold. */
 static int
 rmv_empty(struct rmv *v, const uint8_t *from)
@@ -3411,37 +3445,9 @@ vibefs_mount_remove(struct vibefs_mount *m, const struct vibefs_remove_args *a,
 		}
 	}
 	if (nreloc != 0) {
-		/* Will what has to move fit in what stays? */
-		uint64_t take = 0, room = 0, kept;
-		uint32_t used, nfree;
-
-		for (r = 0; r < v.nr; r++) {
-			if (v.map[r].rm_state != VIBEFS_REGION_ACTIVE ||
-			    vibefs_alloc_region_used(alloc, r, &used,
-			    &nfree) != 0)
-				continue;
-			if (from[r])
-				take += used;
-			else if (v.avoid[r])
-				continue;
-			else if (vibefs_le32_get(&v.map[r].rm_dev) != d)
-				room += nfree;
-			else if (!evacuate)
-				/* Free again once it is copied. */
-				for (i = 0; i < npairs; i++)
-					if (pairs[i].src == r)
-						room += nfree;
-		}
-		kept = vibefs_alloc_kept(alloc);
-		room = room > kept ? room - kept : 0;
-		if (room < take + take / 64 + 256) {
-			setmsg(msg, msglen, "the other disks have no room for "
-			    "the data of disk %u: %llu blocks to move, %llu "
-			    "free", d, (unsigned long long)take,
-			    (unsigned long long)room);
-			error = ENOSPC;
+		error = rmv_room(&v, from, pairs, npairs, evacuate);
+		if (error != 0)
 			goto out;
-		}
 	}
 	res->rr_regions_moved = npairs;
 	if (a->ra_flags & VIBEFS_REMOVE_DRYRUN) {
@@ -3459,6 +3465,7 @@ vibefs_mount_remove(struct vibefs_mount *m, const struct vibefs_remove_args *a,
 		if (error != 0)
 			goto out;
 	}
+	j = nreloc;
 	for (i = 0; i < npairs; i++) {
 		r = pairs[i].dst;
 		(void)vibefs_alloc_region_state(alloc, r,
@@ -3472,6 +3479,11 @@ vibefs_mount_remove(struct vibefs_mount *m, const struct vibefs_remove_args *a,
 			evacuate = 1;
 		}
 	}
+	if (nreloc != j) {
+		error = rmv_room(&v, from, pairs, npairs, evacuate);
+		if (error != 0)
+			goto out;
+	}
 	/*
 	 * The inode map leaves the regions that are not copied whole, one
 	 * map block in each transaction.
@@ -3480,8 +3492,11 @@ vibefs_mount_remove(struct vibefs_mount *m, const struct vibefs_remove_args *a,
 	for (r = 1; r < v.nr && error == 0; r++) {
 		uint32_t cursor = 0;
 
+		for (i = 0; i < npairs && pairs[i].dst != r; i++)
+			;
 		if (v.map[r].rm_state != VIBEFS_REGION_ACTIVE ||
-		    (vibefs_le32_get(&v.map[r].rm_dev) != d && !from[r]))
+		    (vibefs_le32_get(&v.map[r].rm_dev) != d && !from[r] &&
+		    i == npairs))
 			continue;
 		for (i = 0; i < npairs && pairs[i].src != r; i++)
 			;
@@ -3506,7 +3521,11 @@ vibefs_mount_remove(struct vibefs_mount *m, const struct vibefs_remove_args *a,
 
 	/* A place that has to be emptied is, before anything is copied. */
 	if (evacuate) {
+		for (i = 0; i < npairs; i++)
+			vibefs_alloc_region_keep(alloc, pairs[i].src, 1);
 		error = rmv_empty(&v, from);
+		for (i = 0; i < npairs; i++)
+			vibefs_alloc_region_keep(alloc, pairs[i].src, 0);
 		if (error != 0)
 			goto out;
 	}
@@ -3660,7 +3679,10 @@ thaw:
 		frozen = 0;
 		if (error != 0)
 			goto out;
+		/* Who is waiting may need the labels. */
+		vibefs_mount_label_unlock(m);
 		vibefs_mount_let_in(m, RELOC_PAUSE_NS);
+		vibefs_mount_label_lock(m);
 	}
 
 	/* The regions that nothing could take the place of. */

@@ -63,6 +63,7 @@ struct areg {
 	uint32_t	r_size;		/* 4 KiB blocks */
 	int		r_active;	/* exists and is active */
 	int		r_draining;	/* takes nothing new, still frees */
+	int		r_kept;		/* draining, but moves only whole */
 	int		r_loaded;	/* bitmap checked against the header */
 	int		r_bad;		/* cannot be used */
 	int		r_valid;	/* the counters below are known */
@@ -1781,7 +1782,8 @@ vibefs_alloc_draining(struct vibefs_alloc *a, vibefs_baddr_t addr)
 {
 	uint32_t r = vibefs_baddr_region(addr);
 
-	return r < areg_count(a) && areg_at(a, r)->r_draining;
+	return r < areg_count(a) && areg_at(a, r)->r_draining &&
+	    !areg_at(a, r)->r_kept;
 }
 
 void
@@ -3355,12 +3357,22 @@ vibefs_alloc_region_state(struct vibefs_alloc *a, uint32_t r, int state)
 		g->r_hdrdirty = 0;
 		g->r_free = g->r_ifree = g->r_largest = 0;
 	}
+	g->r_kept = 0;
 	g->r_sumdirty = 1;
 	vibefs_mutex_unlock(&g->r_lock);
 	reserve_set(a);
 	vibefs_mutex_unlock(&a->a_sum_lock);
 	bal_took(a, UINT64_MAX);
 	return 0;
+}
+
+void
+vibefs_alloc_region_keep(struct vibefs_alloc *a, uint32_t r, int on)
+{
+	struct areg *g = areg_at(a, r);
+
+	if (g != NULL)
+		g->r_kept = on;
 }
 
 int

@@ -234,6 +234,11 @@ int	vibefs_alloc_grow(struct vibefs_alloc *a);
  * there.
  */
 int	vibefs_alloc_region_state(struct vibefs_alloc *a, uint32_t r, int state);
+/*
+ * A draining region that is copied whole later: nothing is relocated out
+ * of it (vibefs_alloc_draining says no). Changing its state ends this.
+ */
+void	vibefs_alloc_region_keep(struct vibefs_alloc *a, uint32_t r, int on);
 /* A region got bigger (the map already says newsize): see vibefs_alloc.c. */
 int	vibefs_alloc_region_extend(struct vibefs_alloc *a, uint32_t r,
 	    uint32_t newsize);
