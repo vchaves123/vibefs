@@ -1034,6 +1034,8 @@ struct iter {
 	struct vibefs_bt_tree *t;
 	struct vibefs_bt_ctx c;
 	uint64_t	start;
+	uint64_t	last;		/* key given last to fn */
+	int		given;
 	vibefs_bt_iter_t fn;
 	void		*arg;
 	struct vibefs_bt_node nb[PATH_LEN];
@@ -1052,7 +1054,18 @@ iter_node(struct iter *it, vibefs_baddr_t addr, int level, unsigned d)
 	lvl = nlevel(n);
 	cnt = nitems(n);
 	if (lvl == 0) {
+		/*
+		 * A damaged tree can name a node many times: only the root
+		 * may be an empty leaf, and keys only go up, so the walk is
+		 * no longer than the tree.
+		 */
+		if (cnt == 0 && (d != 0 || level >= 0))
+			return EBADMSG;
 		for (i = item_lb(n, cnt, it->start); i < cnt; i++) {
+			if (it->given && item_key(n, i) <= it->last)
+				return EBADMSG;
+			it->given = 1;
+			it->last = item_key(n, i);
 			error = it->fn(it->arg, item_key(n, i),
 			    (const uint8_t *)n +
 			    vibefs_le16_get(&n->bt_u.items[i].it_off),
@@ -1089,6 +1102,7 @@ vibefs_bt_iterate(struct vibefs_bt_tree *t, uint64_t start,
 	it->t = t;
 	ctx_init(t, &it->c);
 	it->start = start;
+	it->given = 0;
 	it->fn = fn;
 	it->arg = arg;
 	if (r != NULL) {

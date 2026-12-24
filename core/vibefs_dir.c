@@ -118,6 +118,8 @@ inl_entry(const struct vibefs_ino_dir *id, unsigned pos, unsigned used,
 	e->ino = vibefs_le64_get(&di.di_ent.de_ino);
 	e->type = di.di_ent.de_type;
 	e->name = id->id_data + pos + INL_HDR;
+	if (!vibefs_name_ok(e->name, e->namelen))
+		return EBADMSG;
 	e->size = (unsigned)INL_HDR + e->namelen;
 	return 0;
 }
@@ -389,7 +391,8 @@ rec_parse(const uint8_t *rec, unsigned size, struct vibefs_dirent *de)
 	if (size < REC_HDR)
 		return EBADMSG;
 	memcpy(de, rec, REC_HDR);
-	if (de->de_namelen == 0 || size != REC_HDR + de->de_namelen)
+	if (de->de_namelen == 0 || size != REC_HDR + de->de_namelen ||
+	    !vibefs_name_ok(rec + REC_HDR, de->de_namelen))
 		return EBADMSG;
 	return 0;
 }

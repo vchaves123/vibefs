@@ -417,6 +417,12 @@ region_load(struct vibefs_alloc *a, struct areg *g, uint32_t r)
 				run++;
 			}
 		}
+		/* Free header and bitmaps would be given to files. */
+		for (i = 0; idx == 0 && i <= a->a_nbm && error == 0; i++)
+			if (!bm_bit(bm->bm_bits, i))
+				error = EBADMSG;
+		if (error != 0)
+			break;
 		g->r_bmfree[idx] = n;
 		nfree += n;
 	}

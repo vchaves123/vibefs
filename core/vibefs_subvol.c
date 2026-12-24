@@ -506,6 +506,16 @@ empty_step(struct vibefs_ictx *ix, struct vibefs_ic *root,
 	error = vibefs_dir_lookup(cur, fe->name, fe->namelen, &child);
 	if (error != 0)
 		return error;
+	/*
+	 * Down only into a directory that has this one as its parent: in a
+	 * damaged tree an entry can lead back up, and this would not end.
+	 */
+	vibefs_ic_getattr(child, &ia);
+	if (child == cur || child == root ||
+	    ia.ia_parent != vibefs_ic_ino(cur)) {
+		(void)vibefs_ic_put(child);
+		return EBADMSG;
+	}
 	memset(ce, 0, sizeof(*ce));
 	eof = 0;
 	error = vibefs_dir_read(child, 0, first_fn, ce, &eof);

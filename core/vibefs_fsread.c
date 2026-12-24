@@ -711,6 +711,9 @@ imap_entry(struct vibefs_fs *fs, const struct vibefs_sysfile_block *root,
 	return 0;
 }
 
+/* Blocks of the map lost beyond which the rest is not read. */
+#define IMAP_LOST_MAX		16
+
 /* Block k of the map from its two copies; nothing but lost if both bad. */
 static int
 imap_load_block(struct vibefs_fs *fs, uint32_t k, struct vibefs_imap_block *b)
@@ -818,6 +821,15 @@ vibefs_fs_imap_load(struct vibefs_fs *fs, char *msg, size_t msglen)
 		}
 		if (error == 0 && !end)
 			error = imap_load_block(fs, k, b);
+		/*
+		 * Each good block of the map is a different block of the
+		 * disk; a run of bad ones is an index that names one
+		 * thing many times, and would take all the memory.
+		 */
+		if (error == 0 && fs->fs_imap_lost > IMAP_LOST_MAX) {
+			fs->fs_imap_trunc = 1;
+			break;
+		}
 		if (error != 0) {
 			snprintf(msg, msglen, error == ENOMEM ?
 			    "out of memory" :

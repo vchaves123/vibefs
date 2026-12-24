@@ -97,6 +97,8 @@ struct vibefs_time16 {
 #define VIBEFS_FS_NAME_MAX	29		/* fits "vibefs:" in GPT */
 #define VIBEFS_FS_NAME_FIELD	32
 #define VIBEFS_NAME_MAX		255		/* directory entry */
+/* Most 4 KiB blocks an inode can have; past it the inode is damaged. */
+#define VIBEFS_IBLOCKS_MAX	(1ull << 50)
 #define VIBEFS_SUBVOL_NAME_MAX	64
 #define VIBEFS_SUBVOL_MNT_MAX	1023
 #define VIBEFS_SUBVOL_OPTS_MAX	255
@@ -1151,5 +1153,23 @@ VIBEFS_OFF(vibefs_gpt_entry, ge_name, 56);
 
 #undef VIBEFS_SIZE
 #undef VIBEFS_OFF
+
+/*
+ * May a name on the disk be given to the system? Not one that is a path
+ * ('/'), ends early (NUL) or names the directory itself or its parent: a
+ * copy of the tree would write outside of its destination.
+ */
+static inline int
+vibefs_name_ok(const void *name, unsigned len)
+{
+	const uint8_t *p = name;
+	unsigned i;
+
+	for (i = 0; i < len; i++)
+		if (p[i] == '/' || p[i] == '\0')
+			return 0;
+	return len != 0 && !(p[0] == '.' &&
+	    (len == 1 || (len == 2 && p[1] == '.')));
+}
 
 #endif /* !VIBEFS_FORMAT_H */

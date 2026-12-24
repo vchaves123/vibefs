@@ -2590,7 +2590,8 @@ rmv_copy(struct rmv *v, uint32_t r, const struct vibefs_rmap_entry *from,
 	    &fs->fs_meta, &chk);
 	if (error != 0)
 		return error;
-	if (chk != VIBEFS_CHK_OK) {
+	/* The bitmap is walked as far as the map says. */
+	if (chk != VIBEFS_CHK_OK || ri.ri_size != size) {
 		vibefs_region_img_free(&ri);
 		return EBADMSG;
 	}

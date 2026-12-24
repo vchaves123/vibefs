@@ -255,6 +255,13 @@ ic_validate(const struct vibefs_inode *di)
 	}
 	if (!fmt_ok)
 		return EBADMSG;
+	/* Sizes the system is told, and computes with. */
+	if (vibefs_le64_get(&di->i_blocks) > VIBEFS_IBLOCKS_MAX ||
+	    size > (uint64_t)INT64_MAX ||
+	    ((mode & VIBEFS_S_IFMT) != VIBEFS_S_IFREG &&
+	    (mode & VIBEFS_S_IFMT) != VIBEFS_S_IFDIR &&
+	    (mode & VIBEFS_S_IFMT) != VIBEFS_S_IFLNK && size != 0))
+		return EBADMSG;
 	switch (di->i_format) {
 	case VIBEFS_IFMT_INLINE:
 		if (size > VIBEFS_INODE_DATA_SIZE)

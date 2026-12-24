@@ -2796,8 +2796,13 @@ nl_add(struct nlist *l, vibefs_baddr_t addr)
 }
 
 /* Every node below addr, read through the cache. */
+/*
+ * The keys under addr are within [lo, hi): a node named twice by a damaged
+ * tree fails one of the two ranges, so the list is no longer than the tree.
+ */
 static int
-nl_collect(struct nlist *l, vibefs_baddr_t addr, int level, unsigned depth)
+nl_collect(struct nlist *l, vibefs_baddr_t addr, int level, unsigned depth,
+    uint64_t lo, uint64_t hi)
 {
 	struct vibefs_bt_node *n;
 	const char *why;
@@ -2817,13 +2822,35 @@ nl_collect(struct nlist *l, vibefs_baddr_t addr, int level, unsigned depth)
 	if (error == 0 && vibefs_bt_node_check_fields(n, &l->nl_c, level,
 	    &why) != VIBEFS_CHK_OK)
 		error = EBADMSG;
-	if (error == 0 && level > 0) {
+	count = 0;
+	if (error == 0)
 		count = vibefs_le16_get(&((const struct vibefs_hdr_btree *)
 		    n->bt_hdr.h_specific)->hn_nitems);
-		for (i = 0; i < count && error == 0; i++)
-			error = nl_collect(l, vibefs_le64_get(
-			    &n->bt_u.ptrs[i].p_child), level - 1, depth + 1);
-	}
+	/* An empty leaf only as the whole tree. */
+	if (error == 0 && level == 0 && count == 0 && depth != 0)
+		error = EBADMSG;
+	if (error == 0 && level == 0)
+		for (i = 0; i < count && error == 0; i++) {
+			uint64_t key = vibefs_le64_get(
+			    &n->bt_u.items[i].it_key);
+
+			if (key < lo || (key >= hi && hi != UINT64_MAX))
+				error = EBADMSG;
+		}
+	if (error == 0 && level > 0)
+		for (i = 0; i < count && error == 0; i++) {
+			uint64_t key = vibefs_le64_get(&n->bt_u.ptrs[i].p_key);
+			uint64_t next = i + 1 < count ? vibefs_le64_get(
+			    &n->bt_u.ptrs[i + 1].p_key) : hi;
+
+			if (i > 0 && (key < lo || (key >= hi && hi != UINT64_MAX)))
+				error = EBADMSG;
+			else
+				error = nl_collect(l, vibefs_le64_get(
+				    &n->bt_u.ptrs[i].p_child), level - 1,
+				    depth + 1, i > 0 ? key : lo,
+				    next < hi ? next : hi);
+		}
 	vibefs_os_free(n, sizeof(*n));
 	return error;
 }
@@ -2852,7 +2879,10 @@ free_dirtree(struct vibefs_ic *ic)
 	lvl = vibefs_le16_get(&r->ir_level);
 	for (i = 0; i < count && error == 0; i++)
 		error = nl_collect(&l, vibefs_le64_get(&r->ir_ptrs[i].p_child),
-		    (int)lvl - 1, 0);
+		    (int)lvl - 1, 0,
+		    i > 0 ? vibefs_le64_get(&r->ir_ptrs[i].p_key) : 0,
+		    i + 1 < count ? vibefs_le64_get(&r->ir_ptrs[i + 1].p_key) :
+		    UINT64_MAX);
 	if (error == 0) {
 		memset(&ic->ic_di.i_u, 0, sizeof(ic->ic_di.i_u));
 		vibefs_le16_set(&r->ir_level, 1);

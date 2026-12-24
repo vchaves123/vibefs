@@ -1738,6 +1738,12 @@ check_sysfile(struct ck *k, const struct sysfile *sf)
 		problem(k, "%s: %llu blocks, needs %llu", sf->name,
 		    (unsigned long long)(size / VIBEFS_META_SIZE),
 		    (unsigned long long)need);
+	/* Every block is visited: a made up size would never end. */
+	if (size / VIBEFS_META_SIZE > need + 65536) {
+		problem(k, "%s: %llu blocks is absurd", sf->name,
+		    (unsigned long long)(size / VIBEFS_META_SIZE));
+		return;
+	}
 	vector_blocks(k, sf, num, &ino, size / VIBEFS_META_SIZE);
 }
 
@@ -1943,8 +1949,7 @@ dir_entry(struct dirw *w, uint64_t key, vibefs_ino_t ino, unsigned type,
 		    INO(w->dir));
 	w->first = 0;
 	w->prev = key;
-	if (len == 0 || (len == 1 && name[0] == '.') ||
-	    (len == 2 && name[0] == '.' && name[1] == '.')) {
+	if (!vibefs_name_ok(name, len)) {
 		problem(k, "directory " INO_FMT ": entry with name \"%.*s\"",
 		    INO(w->dir), (int)len, (const char *)name);
 		return;
