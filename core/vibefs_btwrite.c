@@ -1117,3 +1117,123 @@ vibefs_bt_iterate(struct vibefs_bt_tree *t, uint64_t start,
 	vibefs_os_free(it, sizeof(*it));
 	return error;
 }
+
+/* One relocation: a node buffer for each level. */
+struct reloc {
+	struct vibefs_bt_tree *t;
+	struct vibefs_bt_ctx c;
+	vibefs_bt_move_t move;
+	void		*arg;
+	vibefs_baddr_t	*old, hint;
+	unsigned	max, nold;
+	struct vibefs_bt_node nb[PATH_LEN];
+};
+
+/*
+ * The subtree at *addr, whose root is at level (-1: any). Children first:
+ * a node is written once, with the new addresses of its children, where
+ * it ends up. *addr gets that place, also when an error is returned.
+ */
+static int
+reloc_node(struct reloc *r, vibefs_baddr_t *addr, int level, unsigned d)
+{
+	const struct vibefs_bt_store *s = r->t->bt_store;
+	struct vibefs_bt_node *n = &r->nb[d];
+	vibefs_baddr_t child, was, to;
+	unsigned i, cnt, lvl;
+	int error = 0, changed = 0, mine = r->move(r->arg, *addr);
+
+	/* A leaf that stays is not even read. */
+	if (level == 0 && !mine)
+		return 0;
+	error = node_read(r->t, &r->c, *addr, n, level);
+	if (error != 0)
+		return error;
+	lvl = nlevel(n);
+	cnt = lvl > 0 ? nitems(n) : 0;
+	for (i = 0; i < cnt && error == 0; i++) {
+		child = was = ptr_child(&n->bt_u.ptrs[i]);
+		error = reloc_node(r, &child, (int)lvl - 1, d + 1);
+		if (child != was) {
+			vibefs_le64_set(&n->bt_u.ptrs[i].p_child, child);
+			changed = 1;
+		}
+	}
+	if (error == 0 && mine) {
+		/* A damaged tree may name one node twice. */
+		for (i = 0; i < r->nold; i++)
+			if (r->old[i] == *addr)
+				error = EBADMSG;
+		if (error == 0 && r->nold == r->max)
+			error = EAGAIN;
+		if (error == 0)
+			error = s->bs_alloc(s->bs_arg,
+			    r->hint != 0 ? r->hint : *addr, &to);
+		if (error == 0) {
+			vibefs_le64_set(&n->bt_hdr.h_self, to);
+			vibefs_le64_set(&n->bt_hdr.h_version, 0);
+			error = s->bs_write(s->bs_arg, to, n);
+			if (error == 0) {
+				r->old[r->nold++] = *addr;
+				r->hint = *addr = to;
+				return 0;
+			}
+			s->bs_free(s->bs_arg, to);
+			vibefs_le64_set(&n->bt_hdr.h_self, *addr);
+		}
+	}
+	if (changed) {
+		int e = s->bs_write(s->bs_arg, *addr, n);
+
+		if (error == 0 || error == EAGAIN)
+			error = e != 0 ? e : error;
+	}
+	return error;
+}
+
+int
+vibefs_bt_relocate(struct vibefs_bt_tree *t, vibefs_bt_move_t move, void *arg,
+    vibefs_baddr_t *old, unsigned max, unsigned *nold)
+{
+	struct vibefs_ino_btroot *ir = t->bt_iroot;
+	vibefs_baddr_t child, was;
+	struct reloc *r;
+	const char *why;
+	unsigned i, cnt, lvl;
+	int error = 0;
+
+	*nold = 0;
+	if (ir != NULL && vibefs_bt_iroot_check(ir, &why) != VIBEFS_CHK_OK)
+		return EBADMSG;
+	r = vibefs_os_alloc(sizeof(*r));
+	if (r == NULL)
+		return ENOMEM;
+	r->t = t;
+	ctx_init(t, &r->c);
+	r->move = move;
+	r->arg = arg;
+	r->old = old;
+	r->max = max;
+	if (ir != NULL) {
+		cnt = vibefs_le16_get(&ir->ir_count);
+		lvl = vibefs_le16_get(&ir->ir_level);
+		for (i = 0; i < cnt && error == 0; i++) {
+			child = was = ptr_child(&ir->ir_ptrs[i]);
+			error = reloc_node(r, &child, (int)lvl - 1, 0);
+			if (child != was) {
+				vibefs_le64_set(&ir->ir_ptrs[i].p_child, child);
+				t->bt_dirty = 1;
+			}
+		}
+	} else if (t->bt_root != 0) {
+		child = t->bt_root;
+		error = reloc_node(r, &child, -1, 0);
+		if (child != t->bt_root) {
+			t->bt_root = child;
+			t->bt_dirty = 1;
+		}
+	}
+	*nold = r->nold;
+	vibefs_os_free(r, sizeof(*r));
+	return error;
+}

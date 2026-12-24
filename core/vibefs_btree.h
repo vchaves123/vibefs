@@ -188,6 +188,19 @@ int	vibefs_bt_find_cap(struct vibefs_bt_tree *t, uint64_t key, int how,
 	    uint64_t *found, void *rec, unsigned cap, unsigned *size);
 
 /*
+ * Moves to other blocks the nodes whose address move() picks, at most max
+ * of them: the copies come from bs_alloc, the pointers to them are written
+ * (the root in the inode or bt_root changed, bt_dirty set), and the old
+ * addresses come back in old[], *nold of them. Nothing is freed: the
+ * caller frees them after saving the root. On any return the tree is
+ * whole and *nold says what moved. EAGAIN: max moved and there is more;
+ * call again.
+ */
+typedef int (*vibefs_bt_move_t)(void *arg, vibefs_baddr_t addr);
+int	vibefs_bt_relocate(struct vibefs_bt_tree *t, vibefs_bt_move_t move,
+	    void *arg, vibefs_baddr_t *old, unsigned max, unsigned *nold);
+
+/*
  * Calls fn for every record with key >= start, in key order, until fn
  * returns nonzero; returns that value, or 0. The tree must not change
  * during the walk.

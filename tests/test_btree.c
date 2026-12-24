@@ -80,6 +80,7 @@ struct store {
 	unsigned	badver;		/* versions not carried over */
 	uint32_t	seed;
 	vibefs_uuid_t	meta;
+	unsigned	from;	/* no allocation below this block */
 };
 
 static int
@@ -130,7 +131,7 @@ st_alloc(void *arg, vibefs_baddr_t hint, vibefs_baddr_t *a)
 		start = 1;
 	for (i = 0; i < s->nblk - 1; i++) {
 		b = 1 + (start - 1 + i) % (s->nblk - 1);
-		if (s->used[b])
+		if (s->used[b] || b < s->from)
 			continue;
 		s->used[b] = 1;
 		s->dirty[b] = 0;
@@ -988,6 +989,52 @@ test_rebalance(int iroot)
 	fx_free(&f);
 }
 
+static int
+move_low(void *arg, vibefs_baddr_t a)
+{
+	return (unsigned)a < *(const unsigned *)arg;
+}
+
+/*
+ * Nodes leave the low part of the store, a few at a time and with
+ * allocations that fail: the tree is whole after every call.
+ */
+static void
+test_relocate(int iroot, unsigned fail_pct)
+{
+	struct fx f;
+	vibefs_baddr_t old[5];
+	unsigned i, nold, limit = 1024, moved = 0, calls = 0;
+	int error;
+
+	fx_init(&f, iroot ? "relocate (inode)" : "relocate (block)", 4096,
+	    iroot, 8, iroot ? 4 : 0);
+	for (i = 0; i < 6000; i++)
+		do_insert(&f, rnd(), 30 + rndn(61));
+	validate(&f);
+	f.st.from = limit;
+	f.st.fail_pct = fail_pct;
+	do {
+		error = vibefs_bt_relocate(&f.t, move_low, &limit, old, 5,
+		    &nold);
+		CHECK(error == 0 || error == EAGAIN ||
+		    (fail_pct != 0 && error == ENOSPC));
+		for (i = 0; i < nold; i++)
+			st_free(&f.st, old[i]);
+		moved += nold;
+		if (calls++ % 16 == 0)
+			validate(&f);
+	} while (error != 0 && calls < 100000);
+	CHECK(moved > 15);
+	for (i = 1; i < limit; i++)
+		CHECK(!f.st.used[i]);
+	CHECK(f.st.bad == 0);
+	validate(&f);
+	f.st.fail_pct = 0;
+	drain(&f);
+	fx_free(&f);
+}
+
 /* Running out of blocks in the middle of an insert changes nothing. */
 static void
 test_enospc_full(void)
@@ -1115,6 +1162,9 @@ main(void)
 	test_height(1);
 	test_height(0);
 	test_enospc_full();
+	test_relocate(1, 0);
+	test_relocate(0, 0);
+	test_relocate(1, 10);
 	test_cap(1);
 	test_cap(0);
 	test_rebalance(1);
