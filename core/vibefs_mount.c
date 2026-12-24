@@ -26,6 +26,7 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include "vibefs_ctl.h"
 #include "vibefs_label.h"
 #include "vibefs_meta.h"
 #include "vibefs_mount.h"
@@ -1318,6 +1319,7 @@ vibefs_mount(struct vibefs_dev *const *devs, unsigned ndevs,
 		goto fail;
 	}
 	if (!m->mnt_rdonly) {
+		vibefs_region_moves_finish(m->mnt_fs);
 		/* After an unclean stop the free summary is rebuilt. */
 		memset(&ap, 0, sizeof(ap));
 		ap.ap_gen_batch = a->ma_gen_batch;
@@ -1646,6 +1648,7 @@ mount_to_rdwr(struct vibefs_mount *m, int flags, char *msg, size_t msglen)
 	if (error != 0)
 		goto fail;
 	(void)vibefs_cache_set_rdonly(m->mnt_cache, 0);
+	vibefs_region_moves_finish(m->mnt_fs);
 	memset(&ap, 0, sizeof(ap));
 	ap.ap_gen_batch = m->mnt_gen_batch;
 	ap.ap_recount = unclean || (flags & VIBEFS_MNT_RECOUNT);

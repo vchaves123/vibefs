@@ -549,22 +549,28 @@ check_region(struct ck *k, uint32_t r, struct span *sp, size_t *nsp)
 			    "zero", r);
 		return;
 	}
-	if (e->rm_state > VIBEFS_REGION_RETIRED) {
+	if (e->rm_state > VIBEFS_REGION_MOVING) {
 		problem(k, "region %u: state %u", r, e->rm_state);
 		return;
 	}
 	if (e->rm_type != VIBEFS_RTYPE_MIXED ||
-	    !zero(e->rm_reserved, sizeof(e->rm_reserved)) ||
+	    (e->rm_state != VIBEFS_REGION_MOVING &&
+	    (!zero(e->rm_reserved, sizeof(e->rm_reserved)) ||
 	    (e->rm_state != VIBEFS_REGION_DRAINING &&
-	    vibefs_le64_get(&e->rm_progress) != 0))
+	    vibefs_le64_get(&e->rm_progress) != 0))))
 		problem(k, "region %u: reserved fields of the region map "
 		    "entry not zero", r);
 	if (dev >= fs->fs_ndisks) {
 		problem(k, "region %u: disk %u does not exist", r, dev);
 		return;
 	}
-	/* A retired region is a number that is gone: nothing else is true of it. */
-	if (e->rm_state == VIBEFS_REGION_RETIRED)
+	/*
+	 * A retired region is a number that is gone: nothing else is true of
+	 * it. One that another is moving into holds nothing either; the next
+	 * mount makes it an empty region again.
+	 */
+	if (e->rm_state == VIBEFS_REGION_RETIRED ||
+	    e->rm_state == VIBEFS_REGION_MOVING)
 		return;
 	fd = &fs->fs_disks[dev];
 	if (fd->fd_dev == NULL) {

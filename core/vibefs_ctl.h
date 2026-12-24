@@ -290,6 +290,12 @@ struct vibefs_remove_result {
  */
 int	vibefs_mount_crit_place(struct vibefs_mount *m);
 
+/*
+ * Finishes the moves a removal left open: every region that was receiving
+ * another is an empty region again. Only while nothing else uses fs.
+ */
+void	vibefs_region_moves_finish(struct vibefs_fs *fs);
+
 int	vibefs_mount_remove(struct vibefs_mount *m,
 	    const struct vibefs_remove_args *a, struct vibefs_remove_result *res,
 	    char *msg, size_t msglen);

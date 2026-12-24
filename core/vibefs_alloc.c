@@ -3366,6 +3366,46 @@ vibefs_alloc_region_state(struct vibefs_alloc *a, uint32_t r, int state)
 	return 0;
 }
 
+/*
+ * The header and the bitmap of region r were written anew, empty, outside
+ * the cache: what was kept of it is forgotten and read again.
+ */
+void
+vibefs_alloc_region_renew(struct vibefs_alloc *a, uint32_t r, uint8_t state)
+{
+	struct areg *g = areg_at(a, r);
+	uint8_t was = 0;
+	uint32_t size = 0, i;
+
+	if (g == NULL)
+		return;
+	vibefs_mutex_lock(&a->a_sum_lock);
+	vibefs_mutex_lock(&g->r_lock);
+	for (i = 0; i <= a->a_nbm; i++)
+		vibefs_cache_forget(a->a_cache, vibefs_baddr(r, i));
+	(void)vibefs_fs_region_info(a->a_fs, r, &was, &size);
+	g->r_size = size;
+	g->r_active = size != 0;
+	g->r_draining = 0;
+	g->r_loaded = 0;
+	g->r_valid = 0;
+	g->r_hdrdirty = 0;
+	g->r_extpend = 0;
+	g->r_igcursor = 0;
+	g->r_bbidx = -1;
+	if (size != 0)
+		(void)region_load(a, g, r);
+	/* Under the same lock: nothing is allocated here in between. */
+	g->r_active = state == VIBEFS_REGION_ACTIVE && size != 0 && !g->r_bad;
+	g->r_draining = state == VIBEFS_REGION_DRAINING && size != 0 &&
+	    !g->r_bad;
+	g->r_sumdirty = 1;
+	vibefs_mutex_unlock(&g->r_lock);
+	reserve_set(a);
+	vibefs_mutex_unlock(&a->a_sum_lock);
+	bal_took(a, UINT64_MAX);
+}
+
 void
 vibefs_alloc_region_keep(struct vibefs_alloc *a, uint32_t r, int on)
 {

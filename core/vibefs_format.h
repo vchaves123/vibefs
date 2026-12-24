@@ -398,6 +398,18 @@ struct vibefs_region_hdr {
 #define VIBEFS_REGION_ACTIVE	1
 #define VIBEFS_REGION_DRAINING	2
 #define VIBEFS_REGION_RETIRED	3
+/*
+ * An empty region whose place is receiving another one (removal of a disk).
+ * The entry keeps its own place and size; rm_reserved holds the number of
+ * the region that moves in (32 bits) and the disk it was on (16 bits), and
+ * rm_progress its size less one (high 24 bits) and position there (low 40).
+ * The move is one write, of the entry of the region that moves, which takes
+ * the place and the size of this one. Whether it happened or not, this
+ * region is then made empty again: with the place and size left behind, or
+ * with its own. No block is lost either way.
+ */
+#define VIBEFS_REGION_MOVING	4
+#define VIBEFS_MOVING_POS_BITS	40
 
 #define VIBEFS_RTYPE_MIXED	0
 
@@ -432,6 +444,63 @@ struct vibefs_rmap_entry {
 	uint8_t		rm_reserved[6];
 	vibefs_le64_t	rm_progress;		/* draining cursor */
 };
+
+static inline uint32_t
+vibefs_moving_src(const struct vibefs_rmap_entry *e)
+{
+	const uint8_t *p = e->rm_reserved;
+
+	return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 |
+	    (uint32_t)p[3] << 24;
+}
+
+static inline uint32_t
+vibefs_moving_dev(const struct vibefs_rmap_entry *e)
+{
+	return (uint32_t)e->rm_reserved[4] | (uint32_t)e->rm_reserved[5] << 8;
+}
+
+static inline uint64_t
+vibefs_moving_pos(const struct vibefs_rmap_entry *e)
+{
+	return vibefs_le64_get(&e->rm_progress) &
+	    ((1ull << VIBEFS_MOVING_POS_BITS) - 1);
+}
+
+static inline uint32_t
+vibefs_moving_size(const struct vibefs_rmap_entry *e)
+{
+	return (uint32_t)(vibefs_le64_get(&e->rm_progress) >>
+	    VIBEFS_MOVING_POS_BITS) + 1;
+}
+
+/* t takes in the region src, whose entry is *s now. */
+static inline void
+vibefs_moving_set(struct vibefs_rmap_entry *t, uint32_t src,
+    const struct vibefs_rmap_entry *s)
+{
+	uint32_t dev = vibefs_le32_get(&s->rm_dev);
+
+	t->rm_state = VIBEFS_REGION_MOVING;
+	t->rm_reserved[0] = (uint8_t)src;
+	t->rm_reserved[1] = (uint8_t)(src >> 8);
+	t->rm_reserved[2] = (uint8_t)(src >> 16);
+	t->rm_reserved[3] = (uint8_t)(src >> 24);
+	t->rm_reserved[4] = (uint8_t)dev;
+	t->rm_reserved[5] = (uint8_t)(dev >> 8);
+	vibefs_le64_set(&t->rm_progress,
+	    (uint64_t)(vibefs_le32_get(&s->rm_size) - 1) <<
+	    VIBEFS_MOVING_POS_BITS | vibefs_le64_get(&s->rm_pos));
+}
+
+/* Did the other region move into the place of t? */
+static inline int
+vibefs_moving_done(const struct vibefs_rmap_entry *t,
+    const struct vibefs_rmap_entry *src)
+{
+	return vibefs_le32_get(&src->rm_dev) == vibefs_le32_get(&t->rm_dev) &&
+	    vibefs_le64_get(&src->rm_pos) == vibefs_le64_get(&t->rm_pos);
+}
 
 struct vibefs_fsum_entry {
 	vibefs_le32_t	fs_free_blocks;

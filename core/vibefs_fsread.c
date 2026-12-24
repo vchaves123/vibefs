@@ -119,6 +119,7 @@ region_size_nl(const struct vibefs_fs *fs, uint32_t region)
 {
 	if (fs->fs_rmap == NULL || region >= fs->fs_nregions ||
 	    fs->fs_rmap[region].rm_state == VIBEFS_REGION_RETIRED ||
+	    fs->fs_rmap[region].rm_state == VIBEFS_REGION_MOVING ||
 	    fs->fs_rmap[region].rm_state == VIBEFS_REGION_UNUSED)
 		return 0;
 	return vibefs_le32_get(&fs->fs_rmap[region].rm_size);
@@ -1096,7 +1097,7 @@ region_sift(const struct vibefs_rmap_entry *map, uint32_t *at, uint32_t i,
  * has to be the one the superblock named.
  */
 static int
-check_rmap(struct vibefs_fs *fs, const struct vibefs_rmap_entry *map,
+check_places(struct vibefs_fs *fs, const struct vibefs_rmap_entry *map,
     uint32_t n, char *msg, size_t msglen)
 {
 	uint32_t least = 1 + vibefs_bitmap_blocks(fs->fs_full);
@@ -1111,7 +1112,7 @@ check_rmap(struct vibefs_fs *fs, const struct vibefs_rmap_entry *map,
 	}
 	for (i = 0; i < n; i++) {
 		size = vibefs_le32_get(&map[i].rm_size);
-		if (map[i].rm_state > VIBEFS_REGION_RETIRED ||
+		if (map[i].rm_state > VIBEFS_REGION_MOVING ||
 		    size > fs->fs_full)
 			goto bad;
 		if (map[i].rm_state == VIBEFS_REGION_UNUSED ||
@@ -1161,6 +1162,64 @@ bad:
 	error = EBADMSG;
 out:
 	vibefs_os_free(at, (size_t)n * sizeof(*at));
+	return error;
+}
+
+/*
+ * A region that another one is moving into (VIBEFS_REGION_MOVING) shares its
+ * place with it once the move is written: then what counts for it is the
+ * place the other one left.
+ */
+static int
+check_rmap(struct vibefs_fs *fs, const struct vibefs_rmap_entry *map,
+    uint32_t n, char *msg, size_t msglen)
+{
+	struct vibefs_rmap_entry *m;
+	uint32_t i, src;
+	int error;
+
+	m = vibefs_os_alloc((size_t)n * sizeof(*m));
+	if (m == NULL) {
+		snprintf(msg, msglen, "out of memory");
+		return ENOMEM;
+	}
+	memcpy(m, map, (size_t)n * sizeof(*m));
+	for (i = 0; i < n; i++) {
+		if (map[i].rm_state != VIBEFS_REGION_MOVING)
+			continue;
+		src = vibefs_moving_src(&map[i]);
+		if (i == 0 || src >= n || src == i ||
+		    (map[src].rm_state != VIBEFS_REGION_ACTIVE &&
+		    map[src].rm_state != VIBEFS_REGION_DRAINING))
+			goto bad;
+		if (vibefs_moving_done(&map[i], &map[src])) {
+			vibefs_le32_set(&m[i].rm_dev,
+			    vibefs_moving_dev(&map[i]));
+			vibefs_le64_set(&m[i].rm_pos,
+			    vibefs_moving_pos(&map[i]));
+			vibefs_le32_set(&m[i].rm_size,
+			    vibefs_moving_size(&map[i]));
+			if (vibefs_le32_get(&map[src].rm_size) !=
+			    vibefs_le32_get(&map[i].rm_size))
+				goto bad;
+		} else if (vibefs_moving_size(&map[i]) !=
+		    vibefs_le32_get(&map[src].rm_size) ||
+		    vibefs_moving_size(&map[i]) >
+		    vibefs_le32_get(&map[i].rm_size) ||
+		    vibefs_moving_dev(&map[i]) !=
+		    vibefs_le32_get(&map[src].rm_dev) ||
+		    vibefs_moving_pos(&map[i]) !=
+		    vibefs_le64_get(&map[src].rm_pos)) {
+			goto bad;
+		}
+	}
+	error = check_places(fs, m, n, msg, msglen);
+	goto out;
+bad:
+	snprintf(msg, msglen, "region map: entry %u cannot be right", i);
+	error = EBADMSG;
+out:
+	vibefs_os_free(m, (size_t)n * sizeof(*m));
 	return error;
 }
 
@@ -1278,6 +1337,18 @@ load_rmap(struct vibefs_fs *fs, int follow, char *msg, size_t msglen)
 		error = EAGAIN;
 		goto out;
 	}
+	/*
+	 * A removal that stopped after the labels let a disk go may leave its
+	 * regions, which were empty, in the map: they went with it.
+	 */
+	for (i = 0; i < n; i++)
+		if ((rmap[i].rm_state == VIBEFS_REGION_ACTIVE ||
+		    rmap[i].rm_state == VIBEFS_REGION_DRAINING) && i != 0 &&
+		    vibefs_le32_get(&rmap[i].rm_dev) < fs->fs_ndisks &&
+		    vibefs_le32_get(&fs->fs_members[
+		    vibefs_le32_get(&rmap[i].rm_dev)].m_state) ==
+		    VIBEFS_DEV_REMOVED)
+			rmap[i].rm_state = VIBEFS_REGION_RETIRED;
 	error = check_rmap(fs, rmap, n, msg, msglen);
 	if (error != 0)
 		goto out;
@@ -1407,9 +1478,19 @@ vibefs_fs_open_flags(struct vibefs_dev *const *devs, unsigned ndevs,
 		fs->fs_disks[idx] = fds[i];
 	}
 	for (d = 0; d < fs->fs_ndisks; d++) {
-		if (fs->fs_disks[d].fd_dev != NULL)
+		if (vibefs_le32_get(&members[d].m_state) == VIBEFS_DEV_REMOVED) {
+			/*
+			 * A disk that left but was not erased, given again:
+			 * nothing is read from it or written to it.
+			 */
+			if (fs->fs_disks[d].fd_dev != NULL)
+				vibefs_os_log(VIBEFS_LOG_WARN, "%s was taken "
+				    "out of this file system: ignored",
+				    fs->fs_disks[d].fd_dev->dv_name);
+			fs->fs_disks[d].fd_dev = NULL;
 			continue;
-		if (vibefs_le32_get(&members[d].m_state) == VIBEFS_DEV_REMOVED)
+		}
+		if (fs->fs_disks[d].fd_dev != NULL)
 			continue;
 		if (error == 0) {
 			error = ENXIO;

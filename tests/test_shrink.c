@@ -1063,6 +1063,15 @@ crash_at(long k, unsigned *total)
  * then writes and syncs without an error is there after the next mount,
  * and so is what was there before.
  */
+static uint64_t
+total_blocks(void)
+{
+	struct vibefs_vstat st;
+
+	vibefs_vfs_statvfs(V, &st);
+	return st.vs_blocks;
+}
+
 static void
 write_error_at(long k, uint32_t victim, int stop, unsigned *total)
 {
@@ -1075,6 +1084,9 @@ write_error_at(long k, uint32_t victim, int stop, unsigned *total)
 	struct vibefs_dev *left[1];
 	uint8_t buf[9000];
 	char both[sizeof(msg)];
+	uint64_t blocks, now, other;
+	struct vibefs_vusage *u = malloc(sizeof(*u));
+	int whole = 1;
 	unsigned writes = 0;
 	size_t d = 0;
 	int i, error, kept = 0;
@@ -1087,6 +1099,10 @@ write_error_at(long k, uint32_t victim, int stop, unsigned *total)
 	m = vibefs_vfs_mount_of(V);
 	write_set();
 	CHECK(vibefs_vfs_sync(V) == 0);
+	blocks = total_blocks();
+	CHECK(u != NULL);
+	CHECK(vibefs_mount_usage(m, u) == 0);
+	other = u->u_disk[victim == 0 ? 1 : 0].ud_total;
 	for (i = 0; i < ti.n; i++)
 		writes -= ti.w[i]->w_writes;
 	if (stop)
@@ -1124,11 +1140,27 @@ write_error_at(long k, uint32_t victim, int stop, unsigned *total)
 	left[0] = ti.dev[victim == 0 ? 1 : 0];
 	/* Both disks, unless the removal got as far as letting one go. */
 	if (vmount(ti.dev, 2) != 0 && (snprintf(both, sizeof(both), "%s",
-	    msg), vmount(left, 1) != 0)) {
+	    msg), whole = 0, vmount(left, 1) != 0)) {
 		fprintf(stderr, "write error %ld: mount: %s; alone: %s (%d)\n",
 		    k, both, msg, error);
 		CHECK(0);
 	} else {
+		/*
+		 * With the disk still a member, no space may have gone; if it
+		 * got as far as leaving, what the other one had stays.
+		 */
+		now = total_blocks();
+		CHECK(vibefs_mount_usage(vibefs_vfs_mount_of(V), u) == 0);
+		/* A member that is missing would not mount: it has left. */
+		if (!whole || (strcmp(u->u_disk[victim].ud_name,
+		    "(missing)") == 0 && u->u_disk[victim].ud_regions == 0))
+			blocks = other;
+		if (now < blocks) {
+			fprintf(stderr, "write error %ld: %llu blocks, were "
+			    "%llu (%d)\n", k, (unsigned long long)now,
+			    (unsigned long long)blocks, error);
+			CHECK(0);
+		}
 		if (!read_set()) {
 			fprintf(stderr, "write error %ld: old data (%d)\n", k,
 			    error);
@@ -1147,6 +1179,7 @@ write_error_at(long k, uint32_t victim, int stop, unsigned *total)
 		CHECK(vibefs_vfs_unmount(V, 0) == 0);
 		V = NULL;
 	}
+	free(u);
 	timg_close(&ti);
 	ti_journal_blocks = 0;
 }
