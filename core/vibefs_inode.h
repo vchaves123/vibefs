@@ -133,6 +133,27 @@ void	vibefs_ic_ref(struct vibefs_ic *ic);
  */
 int	vibefs_ic_put(struct vibefs_ic *ic);
 
+/*
+ * Relocation of the blocks of a file out of the regions being emptied.
+ * rl_items (extents and tree nodes) and rl_blocks (data copied, at least
+ * a data block) are what one call may still do, and go down; rl_buf has
+ * VIBEFS_RELOC_BUF blocks.
+ */
+#define VIBEFS_RELOC_BUF	256u
+struct vibefs_reloc {
+	unsigned	rl_items;
+	uint64_t	rl_blocks;
+	uint8_t		*rl_buf;
+	uint64_t	rl_moved;	/* blocks moved, data and nodes */
+};
+/*
+ * Call with no other operation on the file under way, inside one
+ * transaction (see vibefs_alloc_free_now). 0: nothing of the file is left
+ * there; EAGAIN: the budget ended, call again; else an errno. On any
+ * return the file is whole and what moved is stored.
+ */
+int	vibefs_ic_relocate(struct vibefs_ic *ic, struct vibefs_reloc *rl);
+
 /* A new inode. */
 struct vibefs_icreate {
 	vibefs_ino_t	cr_near;	/* where to allocate; 0: new directory */

@@ -1630,6 +1630,47 @@ vibefs_alloc_free(struct vibefs_alloc *a, vibefs_baddr_t addr, uint32_t n,
 	vibefs_mutex_unlock(&g->r_lock);
 }
 
+uint32_t
+vibefs_alloc_dpb(const struct vibefs_alloc *a)
+{
+	return a->a_dpb;
+}
+
+int
+vibefs_alloc_draining(struct vibefs_alloc *a, vibefs_baddr_t addr)
+{
+	uint32_t r = vibefs_baddr_region(addr);
+
+	return r < areg_count(a) && areg_at(a, r)->r_draining;
+}
+
+void
+vibefs_alloc_free_now(struct vibefs_alloc *a, vibefs_baddr_t addr, uint32_t n,
+    int kind)
+{
+	uint32_t r = vibefs_baddr_region(addr), b = vibefs_baddr_block(addr);
+	uint32_t i;
+	struct areg *g;
+	int error;
+
+	if (n == 0)
+		return;
+	if (!vibefs_alloc_draining(a, addr) || b < 1 + a->a_nbm ||
+	    b >= areg_at(a, r)->r_size || n > areg_at(a, r)->r_size - b) {
+		vibefs_alloc_free(a, addr, n, kind);
+		return;
+	}
+	if (kind == VIBEFS_ALLOC_META)
+		for (i = 0; i < n; i++)
+			vibefs_cache_forget(a->a_cache, addr + i);
+	g = areg_at(a, r);
+	vibefs_mutex_lock(&g->r_lock);
+	error = release_locked(a, g, r, b, n);
+	if (error != 0)
+		release_failed(a, r, b, n, error);
+	vibefs_mutex_unlock(&g->r_lock);
+}
+
 int
 vibefs_alloc_bt_alloc(void *arg, vibefs_baddr_t hint, vibefs_baddr_t *addr)
 {

@@ -48,6 +48,7 @@
 #include "vibefs_dir.h"
 #include "vibefs_fsread.h"
 #include "vibefs_gpt.h"
+#include "vibefs_inode.h"
 #include "vibefs_label.h"
 #include "vibefs_meta.h"
 #include "vibefs_mount.h"
@@ -351,6 +352,156 @@ run(const char *tag, int ndisks, uint32_t victim, uint64_t jblocks, uint64_t mib
 	timg_close(&ti);
 }
 
+/* The regions of one disk take nothing new, or again. */
+static void
+drain_disk(struct vibefs_mount *m, uint32_t disk, int state)
+{
+	uint32_t r;
+
+	for (r = 0; r < vibefs_fs_nregions(m->mnt_fs); r++)
+		if (vibefs_fs_region_size(m->mnt_fs, r) != 0 &&
+		    vibefs_le32_get(&m->mnt_fs->fs_rmap[r].rm_dev) == disk)
+			CHECK(vibefs_alloc_region_state(m->mnt_alloc, r,
+			    state) == 0);
+}
+
+/* Relocates one file a little at a time; returns the blocks moved. */
+static uint64_t
+reloc_one(struct vibefs_ic *dir, const char *name, uint8_t *buf)
+{
+	struct vibefs_ic *n = NULL;
+	struct vibefs_reloc rl;
+	uint64_t moved = 0;
+	int error, calls = 0;
+
+	if (name == NULL)
+		n = dir;
+	else
+		CHECK(vibefs_vfs_lookup(V, &ROOT, dir, name, strlen(name),
+		    &n) == 0);
+	if (n == NULL)
+		return 0;
+	do {
+		memset(&rl, 0, sizeof(rl));
+		rl.rl_items = 2;
+		rl.rl_blocks = 300;
+		rl.rl_buf = buf;
+		error = vibefs_ic_relocate(n, &rl);
+		moved += rl.rl_moved;
+	} while (error == EAGAIN && ++calls < 100000);
+	CHECK(error == 0);
+	if (name != NULL)
+		CHECK(vibefs_vfs_put(V, n) == 0);
+	return moved;
+}
+
+static uint64_t
+reloc_set(uint8_t *buf)
+{
+	struct vibefs_ic *root = NULL, *d = NULL;
+	char name[16];
+	uint64_t moved;
+	int i;
+
+	CHECK(vibefs_vfs_root(V, &root) == 0);
+	CHECK(vibefs_vfs_lookup(V, &ROOT, root, "d", 1, &d) == 0);
+	moved = reloc_one(root, NULL, buf);
+	moved += reloc_one(root, "small", buf);
+	moved += reloc_one(root, "big", buf);
+	moved += reloc_one(root, "frag", buf);
+	moved += reloc_one(d, NULL, buf);
+	for (i = 0; i < 20; i++) {
+		snprintf(name, sizeof(name), "f%d", i);
+		moved += reloc_one(d, name, buf);
+	}
+	CHECK(vibefs_vfs_put(V, d) == 0);
+	CHECK(vibefs_vfs_put(V, root) == 0);
+	return moved;
+}
+
+/* A file of many extents (an extent tree), every other 64 KiB a hole. */
+#define FRAGS	200
+
+static void
+frag_file(int check)
+{
+	struct vibefs_ic *root = NULL, *n = NULL;
+	struct vibefs_vfile *f = NULL;
+	uint8_t *want = malloc(65536), *got = malloc(65536);
+	size_t d;
+	int i, bad = 0;
+
+	CHECK(vibefs_vfs_root(V, &root) == 0);
+	if (check)
+		CHECK(vibefs_vfs_lookup(V, &ROOT, root, "frag", 4, &n) == 0);
+	else
+		CHECK(vibefs_vfs_create(V, &ROOT, root, "frag", 4, 0644, &n) ==
+		    0);
+	CHECK(vibefs_vfs_open(V, &ROOT, n, check ? VIBEFS_OPEN_READ :
+	    VIBEFS_OPEN_WRITE, &f) == 0);
+	for (i = 0; i < FRAGS; i++) {
+		fill(want, 65536, 500 + (unsigned)i);
+		if (!check)
+			CHECK(vibefs_vfs_write(V, &ROOT, f, (uint64_t)i *
+			    131072, want, 65536, 0, &d) == 0);
+		else {
+			d = 0;
+			bad += vibefs_vfs_read(V, f, (uint64_t)i * 131072, got,
+			    65536, &d) != 0 || d != 65536 ||
+			    memcmp(got, want, 65536) != 0;
+		}
+	}
+	CHECK(bad == 0);
+	CHECK(vibefs_vfs_close(V, f) == 0);
+	CHECK(vibefs_vfs_put(V, n) == 0);
+	CHECK(vibefs_vfs_put(V, root) == 0);
+	free(want);
+	free(got);
+}
+
+/*
+ * Files move off the regions being emptied: data, extent trees and
+ * directory trees; a second pass finds nothing there.
+ */
+static void
+test_relocate(void)
+{
+	struct vibefs_mount *m;
+	uint8_t *buf = malloc(VIBEFS_RELOC_BUF * VIBEFS_META_SIZE);
+	uint64_t moved = 0, first;
+	uint32_t disk;
+
+	ti_journal_blocks = 2048;
+	timg_make(&ti, "reloc", 2, 1200 * MIB, 0);
+	CHECK(vmount(ti.dev, 2) == 0);
+	m = vibefs_vfs_mount_of(V);
+	write_set();
+	frag_file(0);
+	CHECK(vibefs_vfs_sync(V) == 0);
+	for (disk = 0; disk < 2; disk++) {
+		drain_disk(m, disk, VIBEFS_REGION_DRAINING);
+		first = reloc_set(buf);
+		moved += first;
+		CHECK(vibefs_vfs_sync(V) == 0);
+		CHECK(reloc_set(buf) == 0);
+		drain_disk(m, disk, VIBEFS_REGION_ACTIVE);
+		CHECK(read_set());
+		frag_file(1);
+	}
+	CHECK(moved > 10000);
+	CHECK(vibefs_vfs_unmount(V, 0) == 0);
+	V = NULL;
+	CHECK(problems(ti.dev, 2) == 0);
+	CHECK(vmount(ti.dev, 2) == 0);
+	CHECK(read_set());
+	frag_file(1);
+	CHECK(vibefs_vfs_unmount(V, 0) == 0);
+	V = NULL;
+	CHECK(problems(ti.dev, 2) == 0);
+	timg_close(&ti);
+	free(buf);
+}
+
 static void
 test_only_disk(void)
 {
@@ -441,6 +592,7 @@ main(void)
 	run("shrink-d0jw2", 2, 0, 2048, 1200);
 	run("shrink-d0jw3", 2, 0, 128, 1200);
 	wb_ms = 3600000;
+	test_relocate();
 	test_small();
 	return TEST_DONE("test_shrink");
 }

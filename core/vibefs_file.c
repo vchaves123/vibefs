@@ -2928,3 +2928,187 @@ vibefs_file_free_all(struct vibefs_ic *ic)
 	fo_close(&fo);
 	return error;
 }
+
+/*
+ * Relocation.
+ */
+
+/* Old places, freed once the inode says the new ones. */
+#define MOVED_MAX	64
+
+struct moved {
+	struct {
+		vibefs_baddr_t addr;
+		uint32_t n;
+	} run[MOVED_MAX];
+	unsigned	nrun, nnode;
+	vibefs_baddr_t	node[MOVED_MAX];
+};
+
+/* Copies n blocks through the buffer. */
+static int
+reloc_copy(struct fop *fo, struct vibefs_reloc *rl, vibefs_baddr_t from,
+    vibefs_baddr_t to, uint32_t n)
+{
+	struct vibefs_fs *fs = fo->fo_ix->ix_fs;
+	uint32_t k;
+	int error = 0;
+
+	for (; n > 0 && error == 0; n -= k, from += k, to += k) {
+		k = n > VIBEFS_RELOC_BUF ? VIBEFS_RELOC_BUF : n;
+		error = vibefs_fs_read_run(fs, from, k, rl->rl_buf);
+		if (error == 0)
+			error = vibefs_fs_write_run(fs, to, k, rl->rl_buf);
+	}
+	return error;
+}
+
+/*
+ * Moves the start of extent e, or all of it. A part that stays for the
+ * next call becomes an extent of its own first.
+ */
+static int
+reloc_extent(struct fop *fo, struct vibefs_reloc *rl, struct ext *e,
+    struct moved *m, vibefs_baddr_t *goal)
+{
+	struct vibefs_alloc *a = fo->fo_ix->ix_alloc;
+	uint32_t dpb = vibefs_alloc_dpb(a), cap, got;
+	struct ext head, tail;
+	vibefs_baddr_t to;
+	int error;
+
+	cap = dpb > 4 * VIBEFS_RELOC_BUF ? dpb : 4 * VIBEFS_RELOC_BUF;
+	if (cap > rl->rl_blocks)
+		cap = (uint32_t)rl->rl_blocks;
+	cap -= cap % dpb;
+	if (cap == 0)
+		return EAGAIN;
+	if (cap > e->len)
+		cap = e->len;
+	error = vibefs_alloc_blocks(a, *goal, cap, dpb, VIBEFS_ALLOC_DATA, &to,
+	    &got);
+	if (error != 0)
+		return error;
+	head = *e;
+	if (got < e->len) {
+		tail = *e;
+		tail.off += got;
+		tail.addr += got;
+		tail.len -= got;
+		head.len = got;
+		error = em_upd(fo, &head);
+		if (error == 0) {
+			error = em_put(fo, &tail);
+			if (error != 0)
+				(void)em_upd(fo, e);
+		}
+		if (error != 0)
+			goto give_back;
+	}
+	error = reloc_copy(fo, rl, head.addr, to, got);
+	if (error != 0)
+		goto give_back;
+	head.addr = to;
+	error = em_upd(fo, &head);
+	if (error != 0)
+		goto give_back;
+	m->run[m->nrun].addr = e->addr;
+	m->run[m->nrun++].n = got;
+	rl->rl_blocks -= got;
+	rl->rl_moved += got;
+	*goal = to + got;
+	return 0;
+give_back:
+	vibefs_alloc_free(a, to, got, VIBEFS_ALLOC_DATA);
+	return error;
+}
+
+static int
+reloc_picks(void *arg, vibefs_baddr_t addr)
+{
+	return vibefs_alloc_draining(arg, addr);
+}
+
+int
+vibefs_ic_relocate(struct vibefs_ic *ic, struct vibefs_reloc *rl)
+{
+	struct vibefs_alloc *a = ic->ic_ix->ix_alloc;
+	struct moved *m;
+	struct fop fo;
+	struct ext e;
+	vibefs_baddr_t goal = 0;
+	unsigned i, max, nnode = 0, fmt;
+	int error, e2, first = 1;
+
+	m = vibefs_os_alloc(sizeof(*m));
+	if (m == NULL)
+		return ENOMEM;
+	vibefs_rwlock_wrlock(&ic->ic_io);
+	vibefs_mutex_lock(&ic->ic_lock);
+	error = fo_open(&fo, ic);
+	if (error != 0)
+		goto unlock;
+	fmt = ic->ic_di.i_format;
+	if (fmt == VIBEFS_IFMT_DIRTREE)
+		fo.fo_t.bt_type = VIBEFS_T_DIR;
+
+	/* The data: extents in the inode or in the extent tree. */
+	while (error == 0 && (fmt == VIBEFS_IFMT_EXTENTS ||
+	    fmt == VIBEFS_IFMT_EXTTREE)) {
+		/*
+		 * The extent at block 0, then each one past the last: the
+		 * rest of one that was cut starts past it too.
+		 */
+		if (first)
+			error = em_find(&fo, 0, &e);
+		if (!first || error == ENOENT)
+			error = em_next(&fo, first ? 0 : e.off, &e);
+		first = 0;
+		if (error != 0) {
+			if (error == ENOENT)
+				error = 0;
+			break;
+		}
+		if (vibefs_alloc_draining(a, e.addr)) {
+			if (rl->rl_items == 0 || m->nrun == MOVED_MAX) {
+				error = EAGAIN;
+				break;
+			}
+			error = reloc_extent(&fo, rl, &e, m, &goal);
+			if (error != 0)
+				break;
+			rl->rl_items--;
+		}
+	}
+
+	/* The nodes of the tree, if the inode has one now. */
+	fmt = ic->ic_di.i_format;
+	if (error == 0 && (fmt == VIBEFS_IFMT_EXTTREE ||
+	    fmt == VIBEFS_IFMT_DIRTREE)) {
+		max = rl->rl_items < MOVED_MAX ? rl->rl_items : MOVED_MAX;
+		error = vibefs_bt_relocate(&fo.fo_t, reloc_picks, a, m->node,
+		    max, &nnode);
+		rl->rl_items -= nnode;
+		rl->rl_moved += nnode;
+		/* fo_alloc counted the copies; the old ones go. */
+		blocks_sub(ic, nnode);
+	}
+
+	e2 = fo_commit(&fo);
+	if (e2 != 0)
+		error = e2;	/* the old places are leaked, not freed */
+	else {
+		for (i = 0; i < m->nrun; i++)
+			vibefs_alloc_free_now(a, m->run[i].addr, m->run[i].n,
+			    VIBEFS_ALLOC_DATA);
+		for (i = 0; i < nnode; i++)
+			vibefs_alloc_free_now(a, m->node[i], 1,
+			    VIBEFS_ALLOC_META);
+	}
+	fo_close(&fo);
+unlock:
+	vibefs_mutex_unlock(&ic->ic_lock);
+	vibefs_rwlock_unlock(&ic->ic_io);
+	vibefs_os_free(m, sizeof(*m));
+	return error;
+}

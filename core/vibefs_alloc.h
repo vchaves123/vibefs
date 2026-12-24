@@ -147,6 +147,17 @@ void	vibefs_alloc_free(struct vibefs_alloc *a, vibefs_baddr_t addr,
  * cleared inode with its number, version and new generation; the slot
  * is in use from now on, and the caller fills and writes the inode.
  */
+/*
+ * Relocation: frees at once, in the transaction that stops pointing to the
+ * run, not after a sync. Safe only because a region being emptied gives
+ * nothing out; a run of any other region is freed the usual way.
+ */
+void	vibefs_alloc_free_now(struct vibefs_alloc *a, vibefs_baddr_t addr,
+	    uint32_t n, int kind);
+/* Is addr in a region being emptied? */
+int	vibefs_alloc_draining(struct vibefs_alloc *a, vibefs_baddr_t addr);
+/* Blocks of 4 KiB in a data block. */
+uint32_t vibefs_alloc_dpb(const struct vibefs_alloc *a);
 int	vibefs_alloc_inode(struct vibefs_alloc *a, vibefs_ino_t near,
 	    struct vibefs_inode *ino);
 /*
