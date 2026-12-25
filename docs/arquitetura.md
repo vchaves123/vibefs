@@ -1475,7 +1475,7 @@ Falta também conferir o que o `fsck` faz hoje com um bloco de diretório ilegí
 
 ### Lista de pendências pedidas (25/12/2026)
 
-- **Teste:** comparar o desempenho com bloco de 16 KiB (`newfs_vibefs -b 16k`) com o FFS de 16K/2K (sem repetir o teste de 4K, que já existe), medindo o tempo e o espaço ocupado (o Vibe FS não tem fragmentos).
+- **Teste:** comparar o desempenho com bloco de 16 KiB (`newfs_vibefs -b 16k`) com o FFS de 16K/2K (sem repetir o teste de 4K, que já existe), medindo o tempo e o espaço ocupado (o Vibe FS não tem fragmentos). **Feito em 25/12/2026** (`docs/benchmark-py16.md`).
 - **Melhoria, no fim da fila:** remoção de disco em segundo plano, com comando de status (fase, copiado, falta, velocidade), cancelamento e opção de esperar; depois, retomada após um reinício.
 
 ### Riscos e pontos a conferir
