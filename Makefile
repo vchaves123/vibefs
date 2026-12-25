@@ -120,7 +120,7 @@ TESTS=		test_platform test_format test_crc test_siphash test_os_user \
 		test_uuid test_imap test_mkfs test_check test_btree test_cache test_mount \
 		test_alloc test_inode test_dir test_vfs test_model test_crit \
 		test_ctl test_fnode test_remount test_journal test_fsck test_shrink test_subvol \
-		test_delalloc
+		test_delalloc test_reorder
 TEST_PROGS=	$(BUILD)/test_platform $(BUILD)/test_format \
 		$(BUILD)/test_crc $(BUILD)/test_siphash $(BUILD)/test_os_user \
 		$(BUILD)/test_uuid $(BUILD)/test_imap $(BUILD)/test_mkfs $(BUILD)/test_check \
@@ -129,7 +129,7 @@ TEST_PROGS=	$(BUILD)/test_platform $(BUILD)/test_format \
 		$(BUILD)/test_vfs $(BUILD)/test_model $(BUILD)/test_crit \
 		$(BUILD)/test_ctl $(BUILD)/test_fnode $(BUILD)/test_remount \
 		$(BUILD)/test_journal $(BUILD)/test_fsck $(BUILD)/test_shrink $(BUILD)/test_subvol \
-		$(BUILD)/test_delalloc
+		$(BUILD)/test_delalloc $(BUILD)/test_reorder
 TEST_HDRS=	tests/vibefs_test.h tests/vibefs_testimg.h
 # Programs the shell tests use (not tests themselves).
 TEST_HELPERS=	$(BUILD)/ctl_helper
@@ -289,6 +289,12 @@ $(BUILD)/test_remount: tests/test_remount.c $(TEST_DEPS)
 $(BUILD)/test_delalloc: tests/test_delalloc.c $(TEST_DEPS)
 	@mkdir -p $(BUILD)
 	$(CC) $(VFS_CFLAGS) $(CFLAGS) -o $@ tests/test_delalloc.c $(LIB_SRCS) \
+	    $(VFS_LDFLAGS) $(LDFLAGS) $(LIBS)
+	$(SANMARK) $@
+
+$(BUILD)/test_reorder: tests/test_reorder.c $(TEST_DEPS)
+	@mkdir -p $(BUILD)
+	$(CC) $(VFS_CFLAGS) $(CFLAGS) -o $@ tests/test_reorder.c $(LIB_SRCS) \
 	    $(VFS_LDFLAGS) $(LDFLAGS) $(LIBS)
 	$(SANMARK) $@
 
