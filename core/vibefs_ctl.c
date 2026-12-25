@@ -731,6 +731,9 @@ vibefs_recreate(struct vibefs_dev *const *devs, unsigned ndevs,
 		goto out;
 	}
 	ref = rd[st.best].rd_fd.fd_sb;
+	error = vibefs_sb_writable(&ref, msg, msglen);
+	if (error != 0)
+		goto out;
 	if (st.mixed) {
 		name_copy(name, ref.sb_name);
 		old_fs = ref.sb_origin_fs_uuid;
@@ -4373,6 +4376,11 @@ remove_finish(struct vibefs_dev *const *devs, unsigned ndevs,
 			left[n++] = devs[k];
 	if (n == 0 || vibefs_fs_open(left, n, &fs, msg, msglen) != 0)
 		goto out;	/* the usual path says what is wrong */
+	error = vibefs_sb_writable(&fs->fs_sb, msg, msglen);
+	if (error != 0) {
+		*done = 1;
+		goto out;
+	}
 	perr = vibefs_fs_probe_dev(victim, fd, NULL, &nm);
 	labelled = perr == 0;
 	if (perr != 0 && perr != ENOENT) {

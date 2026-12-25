@@ -437,7 +437,7 @@ ok "$B/vibefsdebug" "$T.full" check
 rm -f "$IMG"
 
 # The control channel of the module (vfs.vibefs.ctl): vibefsctl on a native
-# mount that has no socket. Subvolumes, then a grow with a second disk, then
+# mount that has no socket. A grow with a second disk, then
 # the removal of the first disk, all with the file system mounted; the file
 # system that is left on one disk checks clean and has its files.
 ok "$B/newfs_vibefs" -n kctl -M -r 256m -c 160m "$IMG"
@@ -448,19 +448,6 @@ ok "$MV" "$deva" "$MNT"
 ok dd if=/dev/urandom of="$MNT/blob" bs=1m count=20
 ok cp "$MNT/blob" "$T.blob"
 ok sync
-# Subvolumes.
-out "0	root	active" "$B/vibefsctl" subvol list "$MNT"
-ok "$B/vibefsctl" subvol create "$MNT" alpha
-ok "$B/vibefsctl" subvol create "$MNT" beta
-bad "$B/vibefsctl" subvol create "$MNT" alpha
-bad "$B/vibefsctl" subvol create "$MNT" "bad name"
-out "0	root	active
-1	alpha	active
-2	beta	active" "$B/vibefsctl" subvol list "$MNT"
-ok "$B/vibefsctl" subvol delete "$MNT" alpha
-bad "$B/vibefsctl" subvol delete "$MNT" alpha
-out "0	root	active
-2	beta	active" "$B/vibefsctl" subvol list "$MNT"
 # Grow: a plan writes nothing; the real one adds the disk.
 avail0=$(df -k "$MNT" | awk 'NR == 2 { print $4 }')
 bad "$B/vibefsctl" grow -a relative/path "$MNT"
@@ -479,8 +466,6 @@ ok "$B/vibefsctl" remove -N "$MNT" "$deva"
 ok "$B/vibefsctl" remove "$MNT" "$deva"
 bad "$B/vibefsctl" remove "$MNT" "$devb"
 ok cmp "$MNT/blob" "$T.blob"
-out "0	root	active
-2	beta	active" "$B/vibefsctl" subvol list "$MNT"
 ok dd if=/dev/urandom of="$MNT/blob2" bs=1m count=30
 ok cp "$MNT/blob2" "$T.blob2"
 ok dd if=/dev/urandom of="$MNT/blob3" bs=1m count=10
@@ -497,20 +482,8 @@ ok cmp "$MNT/blob" "$T.blob"
 ok cmp "$MNT/blob2" "$T.blob2"
 ok cmp "$MNT/blob3" "$T.blob3"
 ok umount "$MNT"
-# A subvolume, mounted by name: its own empty tree, and the file made in it
-# is not in the first one.
-ok "$MV" -o subvol=beta "$devb" "$MNT"
-out "0" sh -c "ls -A '$MNT' | wc -l | tr -d ' '"
-ok sh -c "echo inside > '$MNT/f'"
-ok umount "$MNT"
-bad "$MV" -o subvol=nosuch "$devb" "$MNT"
-ok "$MV" -o subvol=2 "$devb" "$MNT"
-ok test -f "$MNT/f"
-ok umount "$MNT"
-ok "$MV" "$devb" "$MNT"
-bad test -f "$MNT/f"
-ok test -f "$MNT/blob"
-ok umount "$MNT"
+# The subvol= option is gone: refused as any unknown one.
+bad "$MV" -o subvol=1 "$devb" "$MNT"
 vnd_detach_all
 modwait kmem || fail "the core kept $(cnt kmem) bytes after the control tests"
 rm -f "$IMG" "$T.b" "$T.blob" "$T.blob2" "$T.blob3"
@@ -539,7 +512,7 @@ ok umount "$MNT"
 vnd_detach_all
 modwait kmem || fail "the core kept $(cnt kmem) bytes after the grow that followed a removal"
 rm -f "$IMG" "$T.b" "$T.c" "$T.blob" "$T.blob2"
-echo "  the control channel of the module (grow, remove, subvolumes) passed"
+echo "  the control channel of the module (grow, remove) passed"
 
 # The operations of test_rump_vibefs.sh, on the native mount.
 ok env VIBEFS_NATIVE="$MV" sh "$D/test_rump_vibefs.sh" "$B" -

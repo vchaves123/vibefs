@@ -72,6 +72,22 @@
 #include "vibefs_journal.h"
 #include "vibefs_os.h"
 
+/*
+ * The features this version can write. An ro_compat feature that is not
+ * here (SUBVOL, whose implementation was removed, among them) can only be
+ * mounted read-only, and nothing may write to the disks.
+ */
+#define VIBEFS_INCOMPAT_SUPPORTED	VIBEFS_INCOMPAT_LOG
+#define VIBEFS_RO_COMPAT_SUPPORTED	0ull
+
+/*
+ * 0 if this version can write the file system of sb; EROFS for an
+ * ro_compat feature, ENOTSUP for an incompat one, and msg says which.
+ * For the tools that write without mounting.
+ */
+int	vibefs_sb_writable(const struct vibefs_sb *sb, char *msg,
+	    size_t msglen);
+
 #define VIBEFS_MNT_RDONLY	0x1
 #define VIBEFS_MNT_FORCE	0x2	/* dirty or apparently in use */
 #define VIBEFS_MNT_DEGRADED	0x4	/* missing disks; read-only */
@@ -282,13 +298,6 @@ int	vibefs_mount(struct vibefs_dev *const *devs, unsigned ndevs,
  * mnt_label_lock around each write of the labels, mnt_fail_lock for a
  * moment to change mnt_rdonly; the rest as in an unmount or a mount.
  */
-/*
- * Makes sure the read-only-compatible feature bit is set in the labels:
- * if it is not, sets it and writes the labels (dirty). EROFS on a
- * read-only mount.
- */
-int	vibefs_mount_need_ro_compat(struct vibefs_mount *m, uint64_t bit);
-
 int	vibefs_mount_remount(struct vibefs_mount *m, int rdonly, int flags,
 	    char *msg, size_t msglen);
 

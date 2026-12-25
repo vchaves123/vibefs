@@ -228,6 +228,17 @@ vibefs_fsck(struct vibefs_dev *const *devs, unsigned ndevs,
 	dirty = vibefs_le32_get(&fs->fs_sb.sb_state) != VIBEFS_SB_CLEAN;
 	res->fr_dirty_labels = dirty;
 	if (!a->fa_nowrite) {
+		/*
+		 * Before the journal or anything else is written: what is
+		 * not known cannot be repaired.
+		 */
+		error = vibefs_sb_writable(&fs->fs_sb, msg, msglen);
+		if (error != 0) {
+			vibefs_fs_close(fs);
+			return error;
+		}
+	}
+	if (!a->fa_nowrite) {
 		/* Writing under a mount that is alive would wreck it. */
 		int busy;
 

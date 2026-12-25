@@ -41,7 +41,8 @@
  * "#inode". The check runs again at the end and what is left is said.
  *
  * With fa_nowrite nothing is written: it only checks and says what the
- * repair would do.
+ * repair would do. A file system with a feature that this version cannot
+ * write (vibefs_sb_writable) is only checked: the repair is refused.
  */
 
 #ifndef VIBEFS_FSCK_H

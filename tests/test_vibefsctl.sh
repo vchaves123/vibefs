@@ -363,28 +363,6 @@ has 'plan'
 rc 0 $CTL remove -r "$T.r3" "$T.r1" "$T.r3"
 has 'removed'
 clean_check "$T.r1"
-# Subvolumes, through the daemon.
-$NEWFS -n sv -c 64m "$T.s1" >/dev/null 2>&1 || fail "newfs"
-serve_start "$T.sock" "$T.s1"
-rc 0 $CTL subvol -s "$T.sock" list
-has "^0	root	active"
-rc 0 $CTL subvol -s "$T.sock" create alpha
-has "made subvolume 1"
-rc 0 $CTL subvol -s "$T.sock" create beta
-has "made subvolume 2"
-rc 1 $CTL subvol -s "$T.sock" create alpha
-rc 1 $CTL subvol -s "$T.sock" create "a b"
-rc 0 $CTL subvol -s "$T.sock" list
-has "^1	alpha	active"
-has "^2	beta	active"
-rc 0 $CTL subvol -s "$T.sock" delete alpha
-has "removed subvolume 1"
-rc 1 $CTL subvol -s "$T.sock" delete alpha
-rc 0 $CTL subvol -s "$T.sock" list
-hasnt "alpha"
-rc 2 $CTL subvol -s "$T.sock" bogus x
-serve_stop
-clean_check "$T.s1"
 # Disks of other generations: one of them is an old copy.
 cp "$T.m1" "$T.m1.old"
 serve_start "$T.sock" "$T.m1" "$T.m2" "$T.nd" "$T.mj"

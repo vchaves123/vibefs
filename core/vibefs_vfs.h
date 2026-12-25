@@ -170,9 +170,6 @@ struct vibefs_cred {
 
 struct vibefs_vfs_args {
 	int		va_flags;
-	uint32_t	va_subvol;	/* mounted subvolume (0: the root one) */
-	const char	*va_subvol_name;	/* if not NULL, the subvolume with this
-					   name instead of va_subvol */
 };
 
 struct vibefs_vfs;
@@ -180,7 +177,7 @@ struct vibefs_vfile;
 
 /*
  * Mounts the file system (vibefs_mount, same arguments and errors) and
- * makes the VFS layer of it. ENOENT if the subvolume does not exist.
+ * makes the VFS layer of it.
  */
 int	vibefs_vfs_mount(struct vibefs_dev *const *devs, unsigned ndevs,
 	    const struct vibefs_mount_args *ma,
@@ -618,21 +615,5 @@ void	vibefs_usage_split(struct vibefs_vusage *u, uint64_t reserve);
 struct vibefs_mount;
 /* 0, EFBIG (more disks than VIBEFS_VUSAGE_DISKS), or ENOMEM. */
 int	vibefs_mount_usage(struct vibefs_mount *m, struct vibefs_vusage *u);
-
-/*
- * Subvolumes, made and removed through any mount of the file system
- * (vibefs_subvol.h): the first one turns on the SUBVOL feature in the
- * labels. delete: EBUSY for the subvolume that this mount shows; it
- * returns when the removal is complete. find is by name; list gives every
- * subvolume (struct vibefs_subvol_info).
- */
-struct vibefs_subvol_info;
-int	vibefs_vfs_subvol_create(struct vibefs_vfs *v, const char *name,
-	    uint32_t *idp);
-int	vibefs_vfs_subvol_delete(struct vibefs_vfs *v, uint32_t id);
-int	vibefs_vfs_subvol_find(struct vibefs_vfs *v, const char *name,
-	    uint32_t *idp);
-int	vibefs_vfs_subvol_list(struct vibefs_vfs *v,
-	    int (*fn)(void *arg, const struct vibefs_subvol_info *si), void *arg);
 
 #endif /* !VIBEFS_VFS_H */

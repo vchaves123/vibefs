@@ -80,8 +80,6 @@ struct opts {
 	uint64_t	o_cache;	/* bytes, 0: default */
 	uint64_t	o_cmin, o_cmax;	/* bytes */
 	uint8_t		o_cmin_pct, o_cmax_pct;
-	uint32_t	o_subvol;
-	char		*o_subvol_name;	/* subvol=NAME instead of a number */
 	uint32_t	o_sector;
 	unsigned	o_threads;
 	double		o_attr_to, o_entry_to;
@@ -134,7 +132,6 @@ usage(void)
 	    "  cache=MiB           metadata cache of fixed size\n"
 	    "  cachemin=N[%%]       its floor under memory pressure (64 MiB)\n"
 	    "  cachemax=N[%%]       its ceiling (10%% of the RAM); N in MiB\n"
-	    "  subvol=N|NAME       subvolume to mount (number or name)\n"
 	    "  sector=N            logical sector of image files\n"
 	    "  attr_timeout=S, entry_timeout=S   kernel cache of attributes\n"
 	    "                      and names, in seconds (1)\n"
@@ -375,17 +372,6 @@ parse_option(struct opts *o, char *s)
 		cache_bound(s, val, &o->o_cmin, &o->o_cmin_pct);
 	} else if (strcmp(s, "cachemax") == 0) {
 		cache_bound(s, val, &o->o_cmax, &o->o_cmax_pct);
-	} else if (strcmp(s, "subvol") == 0) {
-		free(o->o_subvol_name);
-		o->o_subvol_name = NULL;
-		if (parse_u64(val, UINT32_MAX, &v) == 0)
-			o->o_subvol = (uint32_t)v;
-		else if (val[0] != '\0' && strlen(val) <= 64 &&
-		    strspn(val, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
-		    "0123456789._-") == strlen(val))
-			o->o_subvol_name = strdup(val);
-		else
-			die("bad value for subvol: %s", val);
 	} else if (strcmp(s, "sector") == 0) {
 		if (parse_u64(val, 65536, &v) != 0 || v == 0)
 			die("bad value for sector: %s", val);
@@ -696,8 +682,6 @@ main(int argc, char **argv)
 	ma.ma_discard = o.o_discard;
 	memset(&va, 0, sizeof(va));
 	va.va_flags = o.o_vflags;
-	va.va_subvol = o.o_subvol;
-	va.va_subvol_name = o.o_subvol_name;
 	error = vibefs_vfs_mount(devs, ndevs, &ma, &va, &G.s_vfs, msg,
 	    sizeof(msg));
 	if (error != 0)
@@ -777,8 +761,6 @@ main(int argc, char **argv)
 	if (!o.o_noctl) {
 		error = vibefs_ctlsrv_start(&ctl, vibefs_vfs_mount_of(G.s_vfs),
 		    mntpath, o.o_ctl, o.o_sector, msg, sizeof(msg));
-		if (error == 0)
-			vibefs_ctlsrv_set_vfs(ctl, G.s_vfs);
 		if (error != 0 && o.o_ctl != NULL) {
 			(void)pthread_kill(sigt, SIGUSR2);
 			(void)pthread_join(sigt, NULL);

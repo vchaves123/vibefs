@@ -33,21 +33,17 @@
  * vfs.vibefs.ctl: the control channel of a file system mounted by the
  * NetBSD kernel (the counterpart of the control socket of the daemons of
  * the other systems). One sysctl(3) call, the request written and the
- * answer read in the same struct: vibefsctl grow, remove and subvol use
+ * answer read in the same struct: vibefsctl grow, remove and others use
  * it when the mount point is a native Vibe FS mount that has no socket.
  *
- * The caller needs the privilege to update the mount (the superuser);
- * the list of subvolumes is open to anyone who can see the mount.
+ * The caller needs the privilege to update the mount (the superuser).
  */
 
 #include "vibefs_ctl.h"
-#include "vibefs_subvol.h"
 
 #define VIBEFS_KCTL_GROW	1	/* kc_path[0..kc_npaths-1]: disks to add */
 #define VIBEFS_KCTL_REMOVE	2	/* kc_path[0]: the disk, or "#N" */
-#define VIBEFS_KCTL_SVCREATE	3	/* kc_name */
-#define VIBEFS_KCTL_SVDELETE	4	/* kc_name */
-#define VIBEFS_KCTL_SVLIST	5
+/* 3, 4 and 5 were the subvolume requests: not to be used again. */
 #define VIBEFS_KCTL_TRIM	6
 #define VIBEFS_KCTL_FREEZE	7	/* kc_path[0]: text; kc_flags: seconds */
 #define VIBEFS_KCTL_THAW	8
@@ -55,14 +51,8 @@
 
 #define VIBEFS_KCTL_PATHS	16
 #define VIBEFS_KCTL_PATHLEN	512
-#define VIBEFS_KCTL_SVMAX	128
+#define VIBEFS_KCTL_NAMELEN	65
 #define VIBEFS_KCTL_MSG		256
-
-struct vibefs_kctl_sv {
-	uint32_t	ks_id;
-	int32_t		ks_state;	/* VIBEFS_SUBVOL_ACTIVE or _DELETING */
-	char		ks_name[VIBEFS_SUBVOL_NAME_MAX + 1];
-};
 
 struct vibefs_kctl {
 	/* In. */
@@ -70,18 +60,14 @@ struct vibefs_kctl {
 	uint32_t	kc_verb;
 	uint32_t	kc_flags;	/* VIBEFS_GROW_* or VIBEFS_REMOVE_* */
 	uint32_t	kc_npaths;
-	char		kc_name[VIBEFS_SUBVOL_NAME_MAX + 1];
+	char		kc_name[VIBEFS_KCTL_NAMELEN];
 	char		kc_path[VIBEFS_KCTL_PATHS][VIBEFS_KCTL_PATHLEN];
 	/* Out. */
 	int32_t		kc_error;	/* an errno; the struct itself comes back */
 	char		kc_msg[VIBEFS_KCTL_MSG];
-	uint32_t	kc_id;		/* SVCREATE, SVDELETE */
-	uint32_t	kc_nsv;		/* SVLIST: entries of kc_sv */
-	uint32_t	kc_more;	/* SVLIST: there are more than fit */
 	uint64_t	kc_bytes;	/* TRIM: discarded */
 	struct vibefs_grow_result	kc_grow;
 	struct vibefs_remove_result	kc_remove;
-	struct vibefs_kctl_sv		kc_sv[VIBEFS_KCTL_SVMAX];
 };
 
 #endif /* VIBEFS_KCTL_H */

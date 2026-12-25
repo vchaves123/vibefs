@@ -1,6 +1,6 @@
 #!/bin/sh
 # Battery of the NetBSD module on vnd(4) disks, with load running the whole
-# time: disks removed and added with the data spread over them, subvolumes,
+# time: disks removed and added with the data spread over them,
 # freeze and thaw, TRIM, a full file system. Every file the load leaves is
 # checked by its checksum at the end, and the file system by vibefsdebug.
 #
@@ -193,12 +193,9 @@ done
 ok sync
 "$B/vibefsctl" usage "$MNT" | sed 's/^/  | /'
 
-step "load on; subvolumes, freeze and thaw, TRIM, cache"
+step "load on; freeze and thaw, TRIM, cache"
 load_start
 sleep 20
-ok "$B/vibefsctl" subvol create "$MNT" sv1
-ok "$B/vibefsctl" subvol create "$MNT" sv2
-ok "$B/vibefsctl" subvol delete "$MNT" sv1
 i=0
 while [ $i -lt 5 ]; do
 	ok "$B/vibefsctl" freeze "$MNT"

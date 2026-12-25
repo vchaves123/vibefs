@@ -35,7 +35,6 @@
 #include "vibefs_alloc.h"
 #include "vibefs_cache.h"
 #include "vibefs_meta.h"
-#include "vibefs_subvol.h"
 #include "vibefs_vfs.h"
 
 #define ALL_SF		(VIBEFS_SF_ARCHIVED | VIBEFS_SF_IMMUTABLE | \
@@ -64,7 +63,6 @@ struct vibefs_vfs {
 	struct vibefs_mount *vv_mnt;
 	struct vibefs_ictx *vv_ix;
 	int		vv_flags;
-	uint32_t	vv_subvol;
 	/* vv_lock: a leaf; protects what follows. */
 	vibefs_mutex_t	vv_lock;
 	int		vv_failed;	/* errno that made it read-only */
@@ -73,7 +71,6 @@ struct vibefs_vfs {
 	unsigned	vv_busy;	/* puts in progress; see release() */
 	/* The gate of a remount (see gate_enter): operations inside, switch. */
 	vibefs_cond_t	vv_gate_cv;
-	struct vibefs_subvol_hooks vv_svhooks;	/* a gate for each step */
 	unsigned	vv_ops;
 	int		vv_switching;
 	struct deferred	*vv_deferred;	/* vv_lock */
@@ -224,18 +221,6 @@ thawed(void *arg)
 	if (!vibefs_mount_frozen(v->vv_mnt))
 		drain_deferred(v);
 	gate_leave(v);
-}
-
-static void
-sv_gate_enter(void *arg)
-{
-	gate_enter_w(arg);
-}
-
-static void
-sv_gate_leave(void *arg)
-{
-	gate_leave(arg);
 }
 
 /*
@@ -393,28 +378,13 @@ vibefs_vfs_mount(struct vibefs_dev *const *devs, unsigned ndevs,
 	v->vv_mnt = m;
 	v->vv_ix = m->mnt_ictx;
 	v->vv_flags = va->va_flags;
-	v->vv_subvol = va->va_subvol;
-	if (va->va_subvol_name != NULL) {
-		error = vibefs_subvol_find(v->vv_ix, va->va_subvol_name,
-		    &v->vv_subvol);
-		if (error != 0) {
-			snprintf(msg, msglen, "no subvolume called %s",
-			    va->va_subvol_name);
-			vibefs_os_free(v, sizeof(*v));
-			(void)vibefs_unmount(m);
-			return vibefs_vfs_errno(error);
-		}
-	}
 	vibefs_mutex_init(&v->vv_lock);
 	vibefs_cond_init(&v->vv_gate_cv);
-	v->vv_svhooks.sh_enter = sv_gate_enter;
-	v->vv_svhooks.sh_leave = sv_gate_leave;
-	v->vv_svhooks.sh_arg = v;
 	vibefs_mount_set_thawed_hook(v->vv_mnt, thawed, v);
-	error = vibefs_dir_root(v->vv_ix, v->vv_subvol, &root);
+	error = vibefs_dir_root(v->vv_ix, VIBEFS_SUBVOL_ROOT_ID, &root);
 	if (error != 0) {
-		snprintf(msg, msglen, "subvolume %u cannot be opened (errno "
-		    "%d)", (unsigned)va->va_subvol, error);
+		snprintf(msg, msglen, "the root directory cannot be opened "
+		    "(errno %d)", error);
 		vibefs_cond_destroy(&v->vv_gate_cv);
 		vibefs_mutex_destroy(&v->vv_lock);
 		vibefs_os_free(v, sizeof(*v));
@@ -422,13 +392,6 @@ vibefs_vfs_mount(struct vibefs_dev *const *devs, unsigned ndevs,
 		return vibefs_vfs_errno(error);
 	}
 	(void)vibefs_ic_put(root);
-	/* A removal of a subvolume that a stop interrupted goes on. */
-	if (!vibefs_mount_rdonly(m)) {
-		error = vibefs_subvol_purge_h(v->vv_ix, &v->vv_svhooks);
-		if (error != 0)
-			vibefs_os_log(VIBEFS_LOG_WARN, "subvolume removal "
-			    "did not finish (errno %d)", error);
-	}
 	*vp = v;
 	return 0;
 }
@@ -538,7 +501,8 @@ vibefs_vfs_root(struct vibefs_vfs *v, struct vibefs_ic **np)
 
 	*np = NULL;
 	gate_enter(v);
-	error = done(v, vibefs_dir_root(v->vv_ix, v->vv_subvol, np), 0);
+	error = done(v, vibefs_dir_root(v->vv_ix, VIBEFS_SUBVOL_ROOT_ID, np),
+	    0);
 	gate_leave(v);
 	return error;
 }
@@ -644,14 +608,17 @@ vibefs_vfs_ino(const struct vibefs_ic *node)
 	return vibefs_ic_ino(node);
 }
 
-/* A node found by number must be in the mounted subvolume. */
+/*
+ * A node found by number must be in the tree that is mounted: a disk can
+ * hold other subvolumes (format), which this version does not show.
+ */
 static int
-in_subvol(struct vibefs_vfs *v, struct vibefs_ic *ic)
+in_subvol(struct vibefs_ic *ic)
 {
 	struct vibefs_iattr a;
 
 	vibefs_ic_getattr(ic, &a);
-	return a.ia_subvol == v->vv_subvol;
+	return a.ia_subvol == VIBEFS_SUBVOL_ROOT_ID;
 }
 
 static int
@@ -665,7 +632,7 @@ vget_ng(struct vibefs_vfs *v, vibefs_ino_t ino, struct vibefs_ic **np)
 		return ENOENT;
 	if (error != 0)
 		return done(v, error, 0);
-	if (!in_subvol(v, *np)) {
+	if (!in_subvol(*np)) {
 		(void)release_ng(v, *np, 0);
 		*np = NULL;
 		return ENOENT;
@@ -673,7 +640,7 @@ vget_ng(struct vibefs_vfs *v, vibefs_ino_t ino, struct vibefs_ic **np)
 	return 0;
 }
 
-/* Inside the gate: the put of a node of another subvolume can delete it. */
+/* Inside the gate: the put of a node that is refused can delete it. */
 int
 vibefs_vfs_vget(struct vibefs_vfs *v, vibefs_ino_t ino, struct vibefs_ic **np)
 {
@@ -719,14 +686,14 @@ fh_get_ng(struct vibefs_vfs *v, const uint8_t *fh, size_t len,
 	}
 	for (i = 0; i < 4; i++)
 		subvol |= (uint32_t)fh[16 + i] << (8 * i);
-	if (subvol != v->vv_subvol)
+	if (subvol != VIBEFS_SUBVOL_ROOT_ID)
 		return ESTALE;
 	error = vibefs_ic_get_gen(v->vv_ix, ino, gen, np);
 	if (error == ENOENT || error == EINVAL || error == EPERM)
 		return ESTALE;
 	if (error != 0)
 		return done(v, error, 0);
-	if (!in_subvol(v, *np)) {
+	if (!in_subvol(*np)) {
 		(void)release_ng(v, *np, 0);
 		*np = NULL;
 		return ESTALE;
@@ -2248,62 +2215,4 @@ vibefs_mount_usage(struct vibefs_mount *m, struct vibefs_vusage *u)
 out:
 	vibefs_mutex_unlock(&m->mnt_grow_lock);
 	return error;
-}
-
-/*
- * Subvolumes (vibefs_subvol.h). Made and removed through any mount of the
- * file system; the one that is mounted cannot be removed.
- */
-
-int
-vibefs_vfs_subvol_create(struct vibefs_vfs *v, const char *name, uint32_t *idp)
-{
-	int error;
-
-	gate_enter_w(v);
-	/*
-	 * The bit first: if a stop comes between the two, a file system with a
-	 * subvolume that does not say so (an older driver would then mount it
-	 * for writing and could link across subvolumes) is the worse case.
-	 */
-	error = vibefs_mount_need_ro_compat(v->vv_mnt, VIBEFS_RO_COMPAT_SUBVOL);
-	if (error == 0)
-		error = vibefs_subvol_create(v->vv_ix, name, idp);
-	gate_leave(v);
-	return vibefs_vfs_errno(error);
-}
-
-int
-vibefs_vfs_subvol_delete(struct vibefs_vfs *v, uint32_t id)
-{
-	int error;
-
-	if (id == v->vv_subvol)
-		return EBUSY;
-	/* One gate for each step, not one for the whole removal. */
-	error = vibefs_subvol_delete_h(v->vv_ix, id, &v->vv_svhooks);
-	return vibefs_vfs_errno(error);
-}
-
-int
-vibefs_vfs_subvol_find(struct vibefs_vfs *v, const char *name, uint32_t *idp)
-{
-	int error;
-
-	gate_enter(v);
-	error = vibefs_subvol_find(v->vv_ix, name, idp);
-	gate_leave(v);
-	return vibefs_vfs_errno(error);
-}
-
-int
-vibefs_vfs_subvol_list(struct vibefs_vfs *v,
-    int (*fn)(void *arg, const struct vibefs_subvol_info *si), void *arg)
-{
-	int error;
-
-	gate_enter(v);
-	error = vibefs_subvol_list(v->vv_ix, fn, arg);
-	gate_leave(v);
-	return vibefs_vfs_errno(error);
 }

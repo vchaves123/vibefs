@@ -50,6 +50,7 @@
 #include "vibefs_journal.h"
 #include "vibefs_label.h"
 #include "vibefs_meta.h"
+#include "vibefs_mount.h"
 #include "vibefs_region.h"
 #include "vibefs_user.h"
 #include "vibefs_uuid.h"
@@ -1336,6 +1337,7 @@ cmd_journal(struct vibefs_fs *fs, int replay)
 	struct vibefs_journal *j;
 	uint64_t seq;
 	uint32_t count;
+	char msg[256];
 	int error, pending;
 
 	error = vibefs_journal_open(fs, &j);
@@ -1369,6 +1371,11 @@ cmd_journal(struct vibefs_fs *fs, int replay)
 		vibefs_journal_close(j);
 		return EX_PROBLEMS;
 	}
+	if (vibefs_sb_writable(&fs->fs_sb, msg, sizeof(msg)) != 0) {
+		fprintf(stderr, PROG ": replay: %s\n", msg);
+		vibefs_journal_close(j);
+		return EX_FAIL;
+	}
 	error = vibefs_journal_replay(j, &count);
 	vibefs_journal_close(j);
 	if (error != 0) {
@@ -1384,6 +1391,7 @@ cmd_critical(struct vibefs_fs *fs, int repair)
 {
 	struct vibefs_crit_repair rp;
 	unsigned nbad, nlost;
+	char msg[256];
 	int rc, error;
 
 	printf("second_copy: disk=%u block=%llu blocks=%u\n",
@@ -1392,6 +1400,11 @@ cmd_critical(struct vibefs_fs *fs, int repair)
 	rc = crit_list(fs, &nbad, &nlost);
 	if (rc != EX_OK)
 		return rc;
+	if (repair && nbad != 0 &&
+	    vibefs_sb_writable(&fs->fs_sb, msg, sizeof(msg)) != 0) {
+		fprintf(stderr, PROG ": repair: %s\n", msg);
+		return EX_FAIL;
+	}
 	if (repair && nbad != 0) {
 		error = vibefs_crit_repair(fs, &rp);
 		if (error != 0) {

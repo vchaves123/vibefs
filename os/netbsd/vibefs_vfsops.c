@@ -705,10 +705,6 @@ vibefs_nb_mount(struct mount *mp, const char *path, void *data, size_t *data_len
 		va.va_flags |= VIBEFS_VFS_NOATIME;
 	else if (!(mp->mnt_flag & MNT_RELATIME))
 		va.va_flags |= VIBEFS_VFS_STRICTATIME;
-	va.va_subvol = args->va_subvol;
-	args->va_subvol_name[sizeof(args->va_subvol_name) - 1] = '\0';
-	va.va_subvol_name = args->va_subvol_name[0] != '\0' ?
-	    args->va_subvol_name : NULL;
 
 	msg[0] = '\0';
 	error = vibefs_vfs_mount(nm->nm_devs, nm->nm_ndevs, &ma, &va,
@@ -911,10 +907,9 @@ vibefs_sysctl_usage(SYSCTLFN_ARGS)
 
 /*
  * vfs.vibefs.ctl: the control channel of a native mount (vibefs_kctl.h):
- * grow, remove a disk, subvolumes. The mount is found by its fsid, as in
+ * grow, remove a disk and others. The mount is found by its fsid, as in
  * vfs.vibefs.usage, and is busy (cannot be unmounted) while this runs.
- * Everything that changes the file system wants the privilege to update
- * the mount; the list of subvolumes does not.
+ * Every request wants the privilege to update the mount.
  */
 
 /* Are the two paths the same device (or the same file)? */
@@ -1126,71 +1121,6 @@ vibefs_kctl_quiet(struct mount *mp, struct vibefs_nbmount *nm,
 	return error;
 }
 
-struct vibefs_kctl_svarg {
-	struct vibefs_kctl *sa_k;
-	int sa_full;
-};
-
-static int
-vibefs_kctl_svfn(void *arg, const struct vibefs_subvol_info *si)
-{
-	struct vibefs_kctl_svarg *sa = arg;
-	struct vibefs_kctl *k = sa->sa_k;
-
-	if (k->kc_nsv >= VIBEFS_KCTL_SVMAX) {
-		sa->sa_full = 1;
-		return 1;
-	}
-	k->kc_sv[k->kc_nsv].ks_id = si->si_id;
-	k->kc_sv[k->kc_nsv].ks_state = si->si_state;
-	strlcpy(k->kc_sv[k->kc_nsv].ks_name, si->si_name,
-	    sizeof(k->kc_sv[k->kc_nsv].ks_name));
-	k->kc_nsv++;
-	return 0;
-}
-
-static int
-vibefs_kctl_subvol(struct vibefs_nbmount *nm, struct vibefs_kctl *k)
-{
-	struct vibefs_kctl_svarg sa;
-	uint32_t id = 0;
-	int error;
-
-	k->kc_name[sizeof(k->kc_name) - 1] = '\0';
-	switch (k->kc_verb) {
-	case VIBEFS_KCTL_SVCREATE:
-		error = vibefs_vfs_subvol_create(nm->nm_vfs, k->kc_name, &id);
-		if (error == 0)
-			k->kc_id = id;
-		else
-			snprintf(k->kc_msg, sizeof(k->kc_msg), "the subvolume "
-			    "was not made");
-		return error;
-	case VIBEFS_KCTL_SVDELETE:
-		error = vibefs_vfs_subvol_find(nm->nm_vfs, k->kc_name, &id);
-		if (error == 0)
-			error = vibefs_vfs_subvol_delete(nm->nm_vfs, id);
-		if (error == 0)
-			k->kc_id = id;
-		else
-			snprintf(k->kc_msg, sizeof(k->kc_msg), "the subvolume "
-			    "was not removed");
-		return error;
-	default:
-		sa.sa_k = k;
-		sa.sa_full = 0;
-		k->kc_nsv = 0;
-		error = vibefs_vfs_subvol_list(nm->nm_vfs, vibefs_kctl_svfn,
-		    &sa);
-		/* More than fit: the first ones are given, and it is said. */
-		if (sa.sa_full) {
-			k->kc_more = 1;
-			return 0;
-		}
-		return error;
-	}
-}
-
 static int
 vibefs_sysctl_ctl(SYSCTLFN_ARGS)
 {
@@ -1226,11 +1156,9 @@ vibefs_sysctl_ctl(SYSCTLFN_ARGS)
 			break;
 		}
 		nm = VFSTOVIBEFS(mp);
-		error = 0;
-		if (k->kc_verb != VIBEFS_KCTL_SVLIST)
-			error = kauth_authorize_system(l->l_cred,
-			    KAUTH_SYSTEM_MOUNT, KAUTH_REQ_SYSTEM_MOUNT_UPDATE,
-			    mp, NULL, NULL);
+		error = kauth_authorize_system(l->l_cred,
+		    KAUTH_SYSTEM_MOUNT, KAUTH_REQ_SYSTEM_MOUNT_UPDATE,
+		    mp, NULL, NULL);
 		if (error != 0)
 			break;
 		k->kc_msg[0] = '\0';
@@ -1259,23 +1187,6 @@ vibefs_sysctl_ctl(SYSCTLFN_ARGS)
 			break;
 		case VIBEFS_KCTL_REMOVE:
 			k->kc_error = vibefs_kctl_remove(nm, k);
-			break;
-		case VIBEFS_KCTL_SVCREATE:
-		case VIBEFS_KCTL_SVDELETE:
-		case VIBEFS_KCTL_SVLIST:
-			/*
-			 * Every freeze takes nm_ctllock: the answer holds
-			 * until this is done.
-			 */
-			if (k->kc_verb != VIBEFS_KCTL_SVLIST &&
-			    vibefs_mount_frozen(
-			    vibefs_vfs_mount_of(nm->nm_vfs))) {
-				snprintf(k->kc_msg, sizeof(k->kc_msg),
-				    "the file system is frozen");
-				k->kc_error = EBUSY;
-				break;
-			}
-			k->kc_error = vibefs_kctl_subvol(nm, k);
 			break;
 		default:
 			error = EINVAL;
@@ -1327,7 +1238,7 @@ vibefs_sysctl_setup(void)
 	(void)sysctl_createv(&vibefs_sysctllog, 0, &node, NULL,
 	    CTLFLAG_PERMANENT | CTLFLAG_READWRITE | CTLFLAG_ANYWRITE,
 	    CTLTYPE_STRUCT, "ctl",
-	    SYSCTL_DESCR("Grow, remove a disk, subvolumes of a file system"),
+	    SYSCTL_DESCR("Grow, remove a disk and others of a file system"),
 	    vibefs_sysctl_ctl, 0, NULL, sizeof(struct vibefs_kctl),
 	    CTL_CREATE, CTL_EOL);
 }

@@ -70,7 +70,6 @@
 #include "vibefs_meta.h"
 #include "vibefs_mount.h"
 #include "vibefs_region.h"
-#include "vibefs_subvol.h"
 #include "vibefs_gpt.h"
 #include "vibefs_label.h"
 #include "vibefs_mkfs.h"
@@ -95,7 +94,6 @@ usage(void)
 	    "       " PROG " grow [-NUfp] [-S sector] [-s socket] [-a disk]... "
 	    "target ...\n"
 	    "       " PROG " remove [-Np] [-S sector] [-s socket] [-r disk] target ...\n"
-	    "       " PROG " subvol [-s socket] create|delete|list [MOUNTPOINT] [name]\n"
 	    "       " PROG " recreate [-Nfp] [-n name] [-S sector] disk ...\n"
 	    "       " PROG " journal add [-s size] [-S sector] disk ...\n"
 	    "       " PROG " journal remove [-S sector] disk ...\n"
@@ -132,9 +130,6 @@ help(void)
 	    "    used. -N shows the plan and writes nothing. -U (unmounted):\n"
 	    "    go on although the labels say the file system was not\n"
 	    "    unmounted cleanly, to finish a grow that was interrupted.\n\n"
-	    "subvol [-s socket] create|delete|list [MOUNTPOINT] [name]\n"
-	    "        make, remove or list the subvolumes of a mounted file system\n"
-	    "        (mount one with mount_vibefs -o subvol=NAME)\n"
 	    "remove [-Np] [-S sector] [-s socket] [-r disk] target ...\n"
 	    "    Takes a disk out of the file system, its data staying and the\n"
 	    "    file system in use.\n"
@@ -1042,117 +1037,6 @@ remove_kernel(const char *dir, const char *what, int dry)
 	return 1;
 }
 #endif
-
-#ifdef __NetBSD__
-static int
-subvol_kernel(const char *dir, const char *verb, const char *name, int list)
-{
-	struct vibefs_kctl *k;
-	char msg[512];
-	unsigned i;
-	int error, create = strcmp(verb, "create") == 0;
-
-	k = calloc(1, sizeof(*k));
-	if (k == NULL)
-		fail("out of memory");
-	if (list) {
-		k->kc_verb = VIBEFS_KCTL_SVLIST;
-	} else {
-		if (strlen(name) >= sizeof(k->kc_name))
-			fail("the name is too long");
-		strlcpy(k->kc_name, name, sizeof(k->kc_name));
-		k->kc_verb = create ? VIBEFS_KCTL_SVCREATE :
-		    VIBEFS_KCTL_SVDELETE;
-	}
-	error = kctl_call(dir, k, msg, sizeof(msg));
-	if (error != 0)
-		fail("%s (errno %d)", msg, error);
-	if (list) {
-		for (i = 0; i < k->kc_nsv; i++)
-			printf("%u\t%s\t%s\n", k->kc_sv[i].ks_id,
-			    k->kc_sv[i].ks_name, k->kc_sv[i].ks_state ==
-			    VIBEFS_SUBVOL_ACTIVE ? "active" : "deleting");
-		if (k->kc_more)
-			fprintf(stderr, PROG ": the list is cut at %u subvolumes\n",
-			    k->kc_nsv);
-	} else
-		printf("%s subvolume %u\n", create ? "made" : "removed",
-		    k->kc_id);
-	free(k);
-	return 0;
-}
-#else
-static int
-subvol_kernel(const char *dir, const char *verb, const char *name, int list)
-{
-	(void)dir; (void)verb; (void)name; (void)list;
-	fail("no kernel channel on this system");
-	return 1;
-}
-#endif
-
-static int
-cmd_subvol(int argc, char **argv)
-{
-	struct vibefs_subvol_info *si;
-	char msg[512], sock[PATH_MAX];
-	const char *sockpath = NULL, *verb;
-	unsigned i, n;
-	uint32_t id;
-	int ch, error, list;
-
-	optind = 1;
-	while ((ch = getopt(argc, argv, "s:")) != -1) {
-		if (ch != 's')
-			usage();
-		sockpath = optarg;
-	}
-	argc -= optind;
-	argv += optind;
-	if (argc < 1)
-		usage();
-	verb = argv[0];
-	list = strcmp(verb, "list") == 0;
-	if (!list && strcmp(verb, "create") != 0 && strcmp(verb, "delete") != 0)
-		usage();
-	/* [MOUNTPOINT] name, or just name with -s; list takes the mountpoint only. */
-	if (list ? argc != (sockpath != NULL ? 1 : 2) :
-	    argc != (sockpath != NULL ? 2 : 3))
-		usage();
-	if (sockpath == NULL && chan_kernel(argv[1], sock, sizeof(sock)))
-		return subvol_kernel(argv[1], verb, argv[argc - 1], list);
-	if (sockpath == NULL) {
-		error = vibefs_ctlsock_path(argv[1], 0, sock, sizeof(sock));
-		if (error != 0)
-			fail("%s: no control socket (%s); was it mounted by "
-			    "this user with mount_vibefs? else name it with -s",
-			    argv[1], strerror(error));
-		sockpath = sock;
-	}
-	(void)signal(SIGPIPE, SIG_IGN);
-	if (list) {
-		si = calloc(256, sizeof(*si));
-		if (si == NULL)
-			fail("out of memory");
-		error = vibefs_ctlsock_subvol_list(sockpath, si, 256, &n, msg,
-		    sizeof(msg));
-		if (error != 0)
-			fail("%s (errno %d)", msg, error);
-		for (i = 0; i < n; i++)
-			printf("%u\t%s\t%s\n", si[i].si_id, si[i].si_name,
-			    si[i].si_state == VIBEFS_SUBVOL_ACTIVE ? "active" :
-			    "deleting");
-		free(si);
-		return 0;
-	}
-	error = vibefs_ctlsock_subvol(sockpath, strcmp(verb, "create") == 0 ?
-	    "SVCREATE" : "SVDELETE", argv[argc - 1], &id, msg, sizeof(msg));
-	if (error != 0)
-		fail("%s (errno %d)", msg, error);
-	printf("%s subvolume %u\n", strcmp(verb, "create") == 0 ? "made" :
-	    "removed", id);
-	return 0;
-}
 
 static int
 cmd_remove(int argc, char **argv)
@@ -2351,8 +2235,6 @@ main(int argc, char **argv)
 		return cmd_grow(argc, argv);
 	if (strcmp(argv[0], "remove") == 0)
 		return cmd_remove(argc, argv);
-	if (strcmp(argv[0], "subvol") == 0)
-		return cmd_subvol(argc, argv);
 	if (strcmp(argv[0], "freeze") == 0)
 		return cmd_freeze(argc, argv, 0);
 	if (strcmp(argv[0], "thaw") == 0)

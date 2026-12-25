@@ -1488,6 +1488,13 @@ sv_rec(void *arg, uint64_t key, const uint8_t *rec, unsigned size)
 
 	root = vibefs_le64_get(&sv.sv_root);
 	u = used_find(k, root);
+	/*
+	 * A removal that a stop left half done: the root is gone, the record
+	 * not yet. Nothing here finishes it, and nothing is lost by it.
+	 */
+	if (u == NULL && sv.sv_state == VIBEFS_SUBVOL_DELETING &&
+	    key != VIBEFS_SUBVOL_ROOT_ID)
+		return 0;
 	if (u == NULL) {
 		problem(k, "subvolume %llu: root " INO_FMT " is not in use",
 		    (unsigned long long)key, INO(root));

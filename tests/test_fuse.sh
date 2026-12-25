@@ -563,32 +563,6 @@ else
 	skipped "vibefsctl not built"
 fi
 
-# --- 2b. Subvolumes: made through the daemon, mounted by name or number.
-
-if [ -x "$CTL" ]; then
-	do_mount "$M" defaults "$IMG" || fail "mount for subvolumes: $(cat "$T/mount.out")"
-	ok "make a subvolume" "$CTL" subvol create "$M" work
-	ok "list subvolumes" "$CTL" subvol list "$M"
-	grep -q "work" "$T/out" || fail "list does not show work"
-	bad "a name taken is refused" "$CTL" subvol create "$M" work
-	do_umount "$M"
-	do_mount "$M" subvol=work "$IMG" || fail "mount by name: $(cat "$T/mount.out")"
-	eq "a new subvolume is empty" "" "$(ls -A "$M")"
-	echo inside >"$M/f" || fail "write in the subvolume"
-	bad "the mounted subvolume is busy" "$CTL" subvol delete "$M" work
-	do_umount "$M"
-	do_mount "$M" subvol=1 "$IMG" || fail "mount by number"
-	eq "the file is in the subvolume" inside "$(cat "$M/f")"
-	do_umount "$M"
-	bad "no such name" "$MOUNT" -o subvol=nothere "$IMG" "$M"
-	do_mount "$M" defaults "$IMG" || fail "mount for removal"
-	eq "the root does not see it" "" "$(ls -A "$M" | grep -x f)"
-	ok "remove the subvolume" "$CTL" subvol delete "$M" work
-	do_umount "$M"
-	bad "a removed subvolume cannot be mounted" "$MOUNT" -o subvol=work "$IMG" "$M"
-	check_image "$IMG"
-fi
-
 # --- 3. Options and refusals.
 
 do_mount "$M" ro "$IMG" || fail "ro mount: $(cat "$T/mount.out")"
@@ -605,6 +579,7 @@ bad "no mountpoint" "$MOUNT" -o foreground
 bad "mountpoint that does not exist" "$MOUNT" -o ro "$IMG" "$T/nowhere"
 bad "image that does not exist" "$MOUNT" -o ro "$T/none.img" "$M"
 bad "unknown option" "$MOUNT" -o nonsense "$IMG" "$M"
+bad "subvol= is no option any more" "$MOUNT" -o subvol=1 "$IMG" "$M"
 bad "not a vibefs image" "$MOUNT" -o ro /dev/null "$M"
 "$MOUNT" -o ro "$IMG" "$T/nowhere" >/dev/null 2>&1; rc=$?
 eq "exit status of a failed mount" 1 $rc

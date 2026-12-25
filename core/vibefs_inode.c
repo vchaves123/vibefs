@@ -56,7 +56,6 @@ vibefs_ictx_create(struct vibefs_fs *fs, struct vibefs_cache *c,
 	ix->ix_alloc = a;
 	ix->ix_dpb = fs->fs_dpb;
 	ix->ix_orphan_ino = vibefs_le64_get(&fs->fs_sb.sb_orphans);
-	ix->ix_sv_ino = vibefs_le64_get(&fs->fs_sb.sb_subvols);
 	vibefs_mutex_init(&ix->ix_lock);
 	vibefs_cond_init(&ix->ix_cv);
 	vibefs_mutex_init(&ix->ix_orphan_lock);

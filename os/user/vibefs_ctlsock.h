@@ -47,10 +47,6 @@
  *   request:  "INFO"
  *             "USAGE"                the space of each disk, as the
  *                                    kernel counts it for df
- *             "SVCREATE" name        make a subvolume (reply: OK id)
- *             "SVDELETE" name        remove it, all of it (reply: OK id)
- *             "SVLIST"               reply: OK n, then for each id name root
- *                                    state (1 active, 2 deleting)
  *             "FREEZE" seconds text, "THAW"
  *             "TRIM"                        TRIM of the free space (reply:
  *                                    OK bytes)
@@ -97,7 +93,6 @@
 
 #include "vibefs_ctl.h"
 #include "vibefs_mount.h"
-#include "vibefs_subvol.h"
 #include "vibefs_vfs.h"
 
 /* Disks one daemon takes in all (a test builds with a smaller number). */
@@ -131,12 +126,6 @@ int	vibefs_ctlsrv_start(struct vibefs_ctlsrv **sp, struct vibefs_mount *m,
 /* Stops serving (a request in progress finishes) and removes the socket. */
 void	vibefs_ctlsrv_stop(struct vibefs_ctlsrv *s);
 
-/*
- * Lets the daemon answer SVCREATE, SVDELETE and SVLIST on this mount (the
- * vfs of it). Without it those verbs give ENOTSUP.
- */
-void	vibefs_ctlsrv_set_vfs(struct vibefs_ctlsrv *s, struct vibefs_vfs *v);
-
 /* After the file system was unmounted: closes the devices it opened. */
 void	vibefs_ctlsrv_destroy(struct vibefs_ctlsrv *s);
 
@@ -154,13 +143,6 @@ int	vibefs_ctlsock_usage(const char *sockpath, struct vibefs_vusage *u,
 int	vibefs_ctlsock_grow(const char *sockpath, const char *const *paths,
 	    unsigned npaths, int flags, struct vibefs_grow_result *res,
 	    char *msg, size_t msglen);
-/* verb is "SVCREATE" or "SVDELETE"; *idp is the number of the subvolume */
-struct vibefs_subvol_info;
-int	vibefs_ctlsock_subvol(const char *sockpath, const char *verb,
-	    const char *name, uint32_t *idp, char *msg, size_t msglen);
-int	vibefs_ctlsock_subvol_list(const char *sockpath,
-	    struct vibefs_subvol_info *out, unsigned cap, unsigned *np, char *msg,
-	    size_t msglen);
 /* disk: a path of one of its devices, or #N for the disk of that number */
 /* Freeze for a snapshot (thaw: 0), or thaw; seconds 0: the default. */
 int	vibefs_ctlsock_freeze(const char *sockpath, int thaw, const char *text,

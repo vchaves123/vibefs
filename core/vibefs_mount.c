@@ -33,10 +33,6 @@
 #include "vibefs_os.h"
 #include "vibefs_uuid.h"
 
-/* Features this driver handles; any other is refused (the journal). */
-#define INCOMPAT_SUPPORTED	VIBEFS_INCOMPAT_LOG
-#define RO_COMPAT_SUPPORTED	VIBEFS_RO_COMPAT_SUBVOL
-
 /* Where the part of a label that belongs to its disk starts. */
 #define SB_DISK_PART		offsetof(struct vibefs_sb, sb_dev_uuid)
 
@@ -1076,6 +1072,14 @@ mount_journal_open(struct vibefs_mount *m, char *msg, size_t msglen)
 		    error);
 		return error;
 	}
+	if (pending && (vibefs_le64_get(&m->mnt_fs->fs_sb.sb_ro_compat) &
+	    ~VIBEFS_RO_COMPAT_SUPPORTED) != 0) {
+		snprintf(msg, msglen, "the journal has a committed "
+		    "transaction of %u blocks that is not yet in place, and "
+		    "this version does not write to this file system: use "
+		    "the version that wrote it", count);
+		return EBUSY;
+	}
 	if (pending) {
 		snprintf(msg, msglen, "the journal has a committed "
 		    "transaction of %u blocks that is not yet in place: mount "
@@ -1253,6 +1257,27 @@ cache_bounds(const struct vibefs_mount_args *a, uint64_t *minp,
 }
 
 int
+vibefs_sb_writable(const struct vibefs_sb *sb, char *msg, size_t msglen)
+{
+	uint64_t bits;
+
+	bits = vibefs_le64_get(&sb->sb_incompat) & ~VIBEFS_INCOMPAT_SUPPORTED;
+	if (bits != 0) {
+		snprintf(msg, msglen, "incompat features %#llx not supported",
+		    (unsigned long long)bits);
+		return ENOTSUP;
+	}
+	bits = vibefs_le64_get(&sb->sb_ro_compat) & ~VIBEFS_RO_COMPAT_SUPPORTED;
+	if (bits != 0) {
+		snprintf(msg, msglen, "ro_compat features %#llx: this version "
+		    "does not write to this file system",
+		    (unsigned long long)bits);
+		return EROFS;
+	}
+	return 0;
+}
+
+int
 vibefs_mount(struct vibefs_dev *const *devs, unsigned ndevs,
     const struct vibefs_mount_args *a, struct vibefs_mount **mp, char *msg,
     size_t msglen)
@@ -1317,14 +1342,14 @@ vibefs_mount(struct vibefs_dev *const *devs, unsigned ndevs,
 		    vibefs_le32_get(&sb->sb_format));
 		goto fail;
 	}
-	bits = vibefs_le64_get(&sb->sb_incompat) & ~INCOMPAT_SUPPORTED;
+	bits = vibefs_le64_get(&sb->sb_incompat) & ~VIBEFS_INCOMPAT_SUPPORTED;
 	if (bits != 0) {
 		error = ENOTSUP;
 		snprintf(msg, msglen, "incompat features %#llx not supported",
 		    (unsigned long long)bits);
 		goto fail;
 	}
-	bits = vibefs_le64_get(&sb->sb_ro_compat) & ~RO_COMPAT_SUPPORTED;
+	bits = vibefs_le64_get(&sb->sb_ro_compat) & ~VIBEFS_RO_COMPAT_SUPPORTED;
 	if (bits != 0 && !m->mnt_rdonly) {
 		error = EROFS;
 		snprintf(msg, msglen, "ro_compat features %#llx: read-only "
@@ -1681,7 +1706,7 @@ mount_to_rdwr(struct vibefs_mount *m, int flags, char *msg, size_t msglen)
 		    "unmount, run vibefsdebug check and mount it again", e);
 		return EROFS;
 	}
-	bits = vibefs_le64_get(&sb->sb_ro_compat) & ~RO_COMPAT_SUPPORTED;
+	bits = vibefs_le64_get(&sb->sb_ro_compat) & ~VIBEFS_RO_COMPAT_SUPPORTED;
 	if (bits != 0) {
 		snprintf(msg, msglen, "ro_compat features %#llx: read-only "
 		    "mount only", (unsigned long long)bits);
@@ -1788,30 +1813,6 @@ vibefs_mount_drop(struct vibefs_mount *m)
 		vibefs_cache_stop(m->mnt_cache);
 	hb_stop(m);
 	mount_free(m);
-}
-
-int
-vibefs_mount_need_ro_compat(struct vibefs_mount *m, uint64_t bit)
-{
-	struct vibefs_fs *fs = m->mnt_fs;
-	uint64_t cur;
-	uint32_t d;
-	int error;
-
-	if (vibefs_mount_rdonly(m))
-		return EROFS;
-	vibefs_mount_label_lock(m);
-	cur = vibefs_le64_get(&fs->fs_sb.sb_ro_compat);
-	if ((cur & bit) != 0) {
-		vibefs_mount_label_unlock(m);
-		return 0;
-	}
-	vibefs_le64_set(&fs->fs_sb.sb_ro_compat, cur | bit);
-	for (d = 0; d < fs->fs_ndisks; d++)
-		vibefs_le64_set(&fs->fs_disks[d].fd_sb.sb_ro_compat, cur | bit);
-	error = vibefs_mount_labels_write(m, VIBEFS_SB_DIRTY);
-	vibefs_mount_label_unlock(m);
-	return error;
 }
 
 int
