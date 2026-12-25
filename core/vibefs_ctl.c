@@ -86,6 +86,9 @@ vibefs_scan_free(struct vibefs_scan *sc)
 				    s->ss_nmembers * sizeof(*s->ss_members));
 			if (s->ss_have != NULL)
 				vibefs_os_free(s->ss_have, s->ss_nmembers);
+			if (s->ss_gone != NULL)
+				vibefs_os_free(s->ss_gone, (size_t)s->ss_ngone *
+				    sizeof(*s->ss_gone));
 		}
 		vibefs_os_free(sc->sc_sets,
 		    sc->sc_ndisks * sizeof(*sc->sc_sets));
@@ -146,6 +149,22 @@ scan_set_members(struct vibefs_scan_set *ss, uint64_t gen,
 	/* A disk that was taken out is no longer a member that can be missing. */
 	for (i = 0; i < nm; i++)
 		k += vibefs_le32_get(&mem[i].m_state) != VIBEFS_DEV_REMOVED;
+	if (ss->ss_gone != NULL)
+		vibefs_os_free(ss->ss_gone, (size_t)ss->ss_ngone *
+		    sizeof(*ss->ss_gone));
+	ss->ss_gone = NULL;
+	ss->ss_ngone = 0;
+	if (nm > k) {
+		ss->ss_gone = vibefs_os_alloc((size_t)(nm - k) *
+		    sizeof(*ss->ss_gone));
+		if (ss->ss_gone == NULL)
+			return ENOMEM;
+		for (i = 0; i < nm; i++)
+			if (vibefs_le32_get(&mem[i].m_state) ==
+			    VIBEFS_DEV_REMOVED)
+				ss->ss_gone[ss->ss_ngone++] =
+				    mem[i].m_dev_uuid;
+	}
 	nm = k;
 	nmem = vibefs_os_alloc((size_t)(nm != 0 ? nm : 1) * sizeof(*nmem));
 	have = vibefs_os_alloc(nm != 0 ? nm : 1);
@@ -179,13 +198,20 @@ static void
 scan_set_finish(struct vibefs_scan *sc, unsigned s)
 {
 	struct vibefs_scan_set *ss = &sc->sc_sets[s];
-	const struct vibefs_scan_disk *sd;
+	struct vibefs_scan_disk *sd;
 	unsigned k, first = 1;
 	uint32_t i;
 
 	for (k = 0; k < sc->sc_ndisks; k++) {
 		sd = &sc->sc_disks[k];
 		if (sd->sd_set != s)
+			continue;
+		/* Removed and not wiped: told apart, and counts for nothing. */
+		for (i = 0; i < ss->ss_ngone; i++)
+			if (vibefs_uuid_equal(&ss->ss_gone[i],
+			    &sd->sd_dev_uuid))
+				sd->sd_removed = 1;
+		if (sd->sd_removed)
 			continue;
 		ss->ss_present++;
 		if (first) {
@@ -654,7 +680,7 @@ vibefs_recreate(struct vibefs_dev *const *devs, unsigned ndevs,
 	vibefs_uuid_t old_fs;
 	char name[VIBEFS_FS_NAME_FIELD + 1];
 	uint64_t gen, old_freeze;
-	uint32_t nm = 0, idx;
+	uint32_t nm = 0, idx, nact;
 	unsigned i, j;
 	int error, resumed;
 	int dry = a != NULL && (a->ra_flags & VIBEFS_RECREATE_DRYRUN) != 0;
@@ -725,11 +751,25 @@ vibefs_recreate(struct vibefs_dev *const *devs, unsigned ndevs,
 		error = EINVAL;
 		goto out;
 	}
-	if (ndevs != nm) {
-		setmsg(msg, msglen, ndevs < nm ? "%u disks given, the file "
+	nact = 0;
+	for (i = 0; i < nm; i++)
+		nact += vibefs_le32_get(&mem[i].m_state) != VIBEFS_DEV_REMOVED;
+	for (i = 0; i < ndevs; i++) {
+		idx = vibefs_le32_get(&rd[i].rd_fd.fd_sb.sb_dev_index);
+		if (idx < nm && vibefs_le32_get(&mem[idx].m_state) ==
+		    VIBEFS_DEV_REMOVED) {
+			setmsg(msg, msglen, "%s was removed from the file "
+			    "system: leave it out", devs[i]->dv_name);
+			error = EINVAL;
+			goto out;
+		}
+	}
+	if (ndevs != nact) {
+		setmsg(msg, msglen, ndevs < nact ? "%u disks given, the file "
 		    "system has %u: every disk of the copy is needed" :
-		    "%u disks given, the file system has only %u", ndevs, nm);
-		error = ndevs < nm ? ENXIO : EINVAL;
+		    "%u disks given, the file system has only %u", ndevs,
+		    nact);
+		error = ndevs < nact ? ENXIO : EINVAL;
 		goto out;
 	}
 	if (st.dirty && !force && !resumed) {
@@ -1149,6 +1189,24 @@ clear_new(struct vibefs_dev *dev)
 	return error;
 }
 
+static int	gpt_only_ours(struct vibefs_dev *, const vibefs_uuid_t *);
+static int	labels_ours(struct vibefs_dev *, uint64_t, uint64_t,
+		    const vibefs_uuid_t *, int *);
+
+/*
+ * Is this label what a removal left behind? Not a frozen copy, nor one of
+ * a recreate under way, nor as new as the file system itself: any of those
+ * may still be wanted.
+ */
+static int
+stale_label(const struct vibefs_fs *fs, const struct vibefs_fs_disk *fd)
+{
+	return vibefs_le64_get(&fd->fd_sb.sb_freeze_id) == 0 &&
+	    vibefs_uuid_is_nil(&fd->fd_sb.sb_pending_dev_uuid) &&
+	    vibefs_le64_get(&fd->fd_sb.sb_hdr.h_version) <
+	    vibefs_le64_get(&fs->fs_sb.sb_hdr.h_version);
+}
+
 /* May this device become a new disk of fs? */
 static int
 new_disk_check_1(struct vibefs_fs *fs, struct vibefs_dev *dev, int force,
@@ -1167,15 +1225,41 @@ new_disk_check_1(struct vibefs_fs *fs, struct vibefs_dev *dev, int force,
 	perr = vibefs_fs_probe_dev(dev, fd, NULL, &nm);
 	if (perr == 0 && vibefs_uuid_equal(&fd->fd_sb.sb_fs_uuid,
 	    &fs->fs_sb.sb_fs_uuid)) {
-		for (i = 0; i < fs->fs_ndisks; i++)
-			if (vibefs_uuid_equal(&fs->fs_members[i].m_dev_uuid,
-			    &fd->fd_sb.sb_dev_uuid)) {
+		/* A grow that stopped halfway: the disk is ours, go on. */
+		ours = 1;
+		for (i = 0; i < fs->fs_ndisks; i++) {
+			if (!vibefs_uuid_equal(&fs->fs_members[i].m_dev_uuid,
+			    &fd->fd_sb.sb_dev_uuid))
+				continue;
+			if (vibefs_le32_get(&fs->fs_members[i].m_state) !=
+			    VIBEFS_DEV_REMOVED) {
 				setmsg(msg, msglen, "%s is already disk %u of "
 				    "this file system", dev->dv_name, i);
 				return EEXIST;
 			}
-		/* A grow that stopped halfway: the disk is ours, go on. */
-		ours = 1;
+			/*
+			 * Removed and not wiped, perhaps with only one of its
+			 * labels left: ours to take again, unless something
+			 * else was put on it since.
+			 */
+			int inside = 0;
+
+			error = vibefs_mkfs_probe_part(dev, fd->fd_part_off,
+			    fd->fd_part_blocks * VIBEFS_META_SIZE, &inside);
+			if (error == 0)
+				error = labels_ours(dev, fd->fd_part_off,
+				    fd->fd_part_blocks, &fd->fd_sb.sb_dev_uuid,
+				    &inside);
+			if (error != 0) {
+				setmsg(msg, msglen, "%s: cannot be read "
+				    "(errno %d)", dev->dv_name, error);
+				return error;
+			}
+			ours = stale_label(fs, fd) &&
+			    ((found | inside) & VIBEFS_PROBE_OTHER) == 0 &&
+			    ((found & VIBEFS_PROBE_GPT) == 0 ||
+			    gpt_only_ours(dev, &fd->fd_sb.sb_dev_uuid));
+		}
 	} else if (perr == ENOMEM)
 		return ENOMEM;
 	if (!ours) {
@@ -1520,21 +1604,32 @@ plan_strip(struct gplan *p, struct vibefs_fs *fs, char *msg, size_t msglen)
 {
 	const struct vibefs_crit *c = &fs->fs_crit;
 	uint32_t n = vibefs_crit_count(fs), home = UINT32_MAX, blk, i;
-	uint32_t nbm = vibefs_bitmap_blocks(fs->fs_full);
+	uint32_t nbm = vibefs_bitmap_blocks(fs->fs_full), nact, nareg;
 
 	if (n == 0 || !c->cr_on)
 		return 0;
 	if (region_of(fs, c->cr_dev, c->cr_pos, &home, &blk) != 0)
 		home = UINT32_MAX;
-	/* The rules of vibefs_check (R31) for the new shape. */
-	p->p_move = (p->p_nd_new > 1 && c->cr_dev == fs->fs_r0_dev) ||
-	    (p->p_nd_new == 1 && p->p_nr_old + p->p_nr_new > 1 && home == 0);
+	/*
+	 * The rules of vibefs_check (R31) for the new shape: disks and
+	 * regions that were removed do not count.
+	 */
+	nact = p->p_nnew;
+	for (i = 0; i < p->p_nd_old; i++)
+		nact += vibefs_le32_get(&fs->fs_members[i].m_state) !=
+		    VIBEFS_DEV_REMOVED;
+	nareg = p->p_nr_new;
+	for (i = 0; i < p->p_nr_old; i++)
+		nareg += fs->fs_rmap[i].rm_state == VIBEFS_REGION_ACTIVE ||
+		    fs->fs_rmap[i].rm_state == VIBEFS_REGION_DRAINING;
+	p->p_move = (nact > 1 && c->cr_dev == fs->fs_r0_dev) ||
+	    (nact == 1 && nareg > 1 && home == 0);
 	if (!p->p_move)
 		return 0;
 	for (i = p->p_nr_new; i-- > 0; ) {
 		const struct gnew *g = &p->p_reg[i];
 
-		if (p->p_nd_new > 1 && g->gn_dev == fs->fs_r0_dev)
+		if (nact > 1 && g->gn_dev == fs->fs_r0_dev)
 			continue;
 		if (g->gn_size < 1 + nbm + n)
 			continue;
@@ -2162,8 +2257,18 @@ vibefs_mount_grow(struct vibefs_mount *m, const struct vibefs_grow_args *a,
 			nd[d].fd_dev = g->gd_dev;
 			nd[d].fd_gpt = !g->gd_dev->dv_part;
 			nd[d].fd_lchk[0] = nd[d].fd_lchk[1] = VIBEFS_CHK_OK;
-			nd[d].fd_sb = fs->fs_disks[0].fd_sb;
+			/*
+			 * Not from another disk: disk 0 may have been
+			 * removed, and its slot says nothing.
+			 */
+			nd[d].fd_sb = fs->fs_sb;
 			nd[d].fd_sb.sb_dev_uuid = g->gd_dev_uuid;
+			vibefs_le32_set(&nd[d].fd_sb.sb_region0_dev,
+			    fs->fs_r0_dev);
+			vibefs_le64_set(&nd[d].fd_sb.sb_region0_pos,
+			    fs->fs_r0_pos);
+			memset(&nd[d].fd_sb.sb_pending_dev_uuid, 0,
+			    sizeof(nd[d].fd_sb.sb_pending_dev_uuid));
 			vibefs_le32_set(&nd[d].fd_sb.sb_dev_index, d);
 			vibefs_le32_set(&nd[d].fd_sb.sb_dev_sector,
 			    g->gd_dev->dv_sector);
@@ -3000,8 +3105,36 @@ found:
 }
 
 /* Zeroes the labels and the GPT of a disk that left. */
+/*
+ * Is there a GPT, and does it hold only the partition of disk dev_uuid?
+ * A table with anything else is somebody's: it is left alone.
+ */
 static int
-rmv_wipe(struct vibefs_dev *dev, uint64_t part_off, uint64_t part_blocks)
+gpt_only_ours(struct vibefs_dev *dev, const vibefs_uuid_t *dev_uuid)
+{
+	struct vibefs_gpt_info *gi = vibefs_os_alloc(sizeof(*gi));
+	int b, error, ours = 0, other = 0;
+
+	if (gi == NULL)
+		return 0;
+	for (b = 0; b < 2; b++) {
+		error = vibefs_gpt_read(dev, dev->dv_sector, b, gi);
+		if (error == 0 && gi->gi_others == 0 &&
+		    vibefs_uuid_equal(&gi->gi_part_guid, dev_uuid))
+			ours = 1;
+		else if (error == 0 || error == ENXIO)
+			other = 1;
+	}
+	vibefs_os_free(gi, sizeof(*gi));
+	if (other)
+		vibefs_os_log(VIBEFS_LOG_WARN, "%s: the partition table holds "
+		    "more than the removed disk: left as it is", dev->dv_name);
+	return ours && !other;
+}
+
+static int
+rmv_wipe(struct vibefs_dev *dev, uint64_t part_off, uint64_t part_blocks,
+    const vibefs_uuid_t *dev_uuid)
 {
 	struct vibefs_gpt_layout gl;
 	uint8_t *z;
@@ -3021,8 +3154,8 @@ rmv_wipe(struct vibefs_dev *dev, uint64_t part_off, uint64_t part_blocks)
 	if (error == 0)
 		error = vibefs_dev_flush(dev);
 	/* The GPT: the protective MBR, the header and the entries, twice. */
-	if (error == 0 && vibefs_gpt_layout(dev->dv_size, dev->dv_sector,
-	    &gl) == 0) {
+	if (error == 0 && gpt_only_ours(dev, dev_uuid) &&
+	    vibefs_gpt_layout(dev->dv_size, dev->dv_sector, &gl) == 0) {
 		uint64_t first = (2 + gl.gl_entry_sectors) * gl.gl_sector;
 		uint64_t last = (1 + gl.gl_entry_sectors) * gl.gl_sector;
 
@@ -3467,6 +3600,7 @@ vibefs_mount_remove(struct vibefs_mount *m, const struct vibefs_remove_args *a,
 	uint32_t *need = NULL, *donors = NULL;
 	struct vibefs_dev *gone = NULL;
 	uint64_t gone_off = 0, gone_blocks = 0;
+	vibefs_uuid_t gone_uuid;
 	uint32_t r, i, j, nneed = 0, ndon = 0, d = a->ra_disk, nact = 0;
 	uint32_t npairs = 0, nreloc = 0;
 	uint8_t *from = NULL, *pin = NULL;
@@ -4053,6 +4187,7 @@ done:
 		goto out;
 	}
 	gone = fs->fs_disks[d].fd_dev;
+	gone_uuid = fs->fs_members[d].m_dev_uuid;
 	gone_off = fs->fs_disks[d].fd_part_off;
 	gone_blocks = fs->fs_disks[d].fd_part_blocks;
 	error = rmv_install(&v, 1, VIBEFS_DEV_REMOVED);
@@ -4087,10 +4222,11 @@ done:
 	frozen = 0;
 
 	/* 6. Nothing there says that a file system lived on it. */
-	error = rmv_wipe(gone, gone_off, gone_blocks);
+	error = rmv_wipe(gone, gone_off, gone_blocks, &gone_uuid);
 	if (error != 0)
 		setmsg(msg, msglen, "the disk left the file system but could "
-		    "not be wiped (errno %d)", error);
+		    "not be wiped (errno %d): unmount and run \"vibefsctl "
+		    "remove -r\" for it again", error);
 	else
 		res->rr_wiped = 1;
 	res->rr_done = 1;
@@ -4162,17 +4298,172 @@ vibefs_mount_disk_name(struct vibefs_mount *m, uint32_t d)
 	return fs->fs_disks[d].fd_dev->dv_name;
 }
 
+/*
+ * Are the places of the two labels still this disk's: zero, or a label with
+ * its dev_uuid? Anything else was written since: marks VIBEFS_PROBE_OTHER.
+ */
+static int
+labels_ours(struct vibefs_dev *dev, uint64_t off, uint64_t blocks,
+    const vibefs_uuid_t *dev_uuid, int *found)
+{
+	struct vibefs_sb *sb;
+	const uint8_t *p;
+	uint64_t pos;
+	size_t k;
+	int l, error = 0;
+
+	if (blocks < 2 * VIBEFS_LABEL_BLOCKS + VIBEFS_LABEL_PRIMARY)
+		return 0;
+	sb = vibefs_os_alloc(sizeof(*sb));
+	if (sb == NULL)
+		return ENOMEM;
+	p = (const uint8_t *)sb;
+	for (l = 0; l < 2 && error == 0; l++) {
+		pos = l == 0 ? VIBEFS_LABEL_PRIMARY :
+		    vibefs_label_backup_pos(blocks);
+		error = vibefs_dev_read(dev, off + pos * VIBEFS_META_SIZE,
+		    sb, sizeof(*sb));
+		if (error != 0 || (vibefs_le32_get(&sb->sb_hdr.h_magic) ==
+		    VIBEFS_MAGIC_SB &&
+		    vibefs_uuid_equal(&sb->sb_dev_uuid, dev_uuid)))
+			continue;
+		for (k = 0; k < sizeof(*sb); k++)
+			if (p[k] != 0) {
+				*found |= VIBEFS_PROBE_OTHER;
+				break;
+			}
+	}
+	vibefs_os_free(sb, sizeof(*sb));
+	return error;
+}
+
+/*
+ * A removal that stopped before the disk was wiped is ended by naming the
+ * disk again, never by itself: a storage copy of the disk taken before the
+ * removal looks just like it. *done: the victim was such a disk, and the
+ * returned value is the outcome. Nothing is written to the disks that stay.
+ */
+static int
+remove_finish(struct vibefs_dev *const *devs, unsigned ndevs,
+    struct vibefs_dev *victim, int flags, struct vibefs_remove_result *res,
+    int *done, char *msg, size_t msglen)
+{
+	struct vibefs_fs_disk *fd = NULL;
+	struct vibefs_gpt_info *gi = NULL;
+	struct vibefs_dev **left = NULL;
+	struct vibefs_fs *fs = NULL;
+	const vibefs_uuid_t *uuid;
+	uint64_t off = 0, blocks = 0;
+	uint32_t i, nm;
+	unsigned k, n = 0;
+	int error = 0, found = 0, inside = 0, labelled, perr;
+
+	*done = 0;
+	fd = vibefs_os_alloc(sizeof(*fd));
+	gi = vibefs_os_alloc(sizeof(*gi));
+	left = vibefs_os_alloc(ndevs * sizeof(*left));
+	if (fd == NULL || gi == NULL || left == NULL) {
+		error = ENOMEM;
+		*done = 1;
+		setmsg(msg, msglen, "out of memory");
+		goto out;
+	}
+	for (k = 0; k < ndevs; k++)
+		if (devs[k] != victim)
+			left[n++] = devs[k];
+	if (n == 0 || vibefs_fs_open(left, n, &fs, msg, msglen) != 0)
+		goto out;	/* the usual path says what is wrong */
+	perr = vibefs_fs_probe_dev(victim, fd, NULL, &nm);
+	labelled = perr == 0;
+	if (perr != 0 && perr != ENOENT) {
+		*done = 1;
+		error = perr;
+		setmsg(msg, msglen, "%s: cannot be read (errno %d)",
+		    victim->dv_name, error);
+		goto out;
+	}
+	if (labelled) {
+		if (!vibefs_uuid_equal(&fd->fd_sb.sb_fs_uuid,
+		    &fs->fs_sb.sb_fs_uuid))
+			goto out;
+		uuid = &fd->fd_sb.sb_dev_uuid;
+		off = fd->fd_part_off;
+		blocks = fd->fd_part_blocks;
+	} else {
+		/* The labels went, the GPT stayed. */
+		if (vibefs_gpt_read(victim, victim->dv_sector, 0, gi) != 0 &&
+		    vibefs_gpt_read(victim, victim->dv_sector, 1, gi) != 0)
+			goto out;
+		uuid = &gi->gi_part_guid;
+		off = gi->gi_part_first * victim->dv_sector;
+		blocks = (gi->gi_part_last - gi->gi_part_first + 1) *
+		    victim->dv_sector / VIBEFS_META_SIZE;
+	}
+	for (i = 0; i < fs->fs_ndisks; i++)
+		if (vibefs_le32_get(&fs->fs_members[i].m_state) ==
+		    VIBEFS_DEV_REMOVED &&
+		    vibefs_uuid_equal(&fs->fs_members[i].m_dev_uuid, uuid))
+			break;
+	if (i == fs->fs_ndisks)
+		goto out;
+	*done = 1;
+	error = vibefs_mkfs_probe(victim, &found);
+	if (error == 0)
+		error = vibefs_mkfs_probe_part(victim, off,
+		    blocks * VIBEFS_META_SIZE, &inside);
+	if (error == 0)
+		error = labels_ours(victim, off, blocks, uuid, &inside);
+	if (error != 0) {
+		setmsg(msg, msglen, "%s: cannot be read (errno %d)",
+		    victim->dv_name, error);
+	} else if (((found | inside) & VIBEFS_PROBE_OTHER) != 0 ||
+	    (labelled && !stale_label(fs, fd))) {
+		setmsg(msg, msglen, "%s was removed, but holds something that "
+		    "may still be wanted: not wiped", victim->dv_name);
+		error = EBUSY;
+	} else if ((flags & VIBEFS_REMOVE_DRYRUN) == 0) {
+		error = rmv_wipe(victim, off, blocks, uuid);
+		if (error != 0)
+			setmsg(msg, msglen, "%s: could not be wiped (errno %d)",
+			    victim->dv_name, error);
+		else {
+			res->rr_done = 1;
+			res->rr_wiped = 1;
+		}
+	}
+out:
+	if (fs != NULL)
+		vibefs_fs_close(fs);
+	if (fd != NULL)
+		vibefs_os_free(fd, sizeof(*fd));
+	if (gi != NULL)
+		vibefs_os_free(gi, sizeof(*gi));
+	if (left != NULL)
+		vibefs_os_free(left, ndevs * sizeof(*left));
+	return error;
+}
+
 int
 vibefs_remove_offline(struct vibefs_dev *const *devs, unsigned ndevs,
     const struct vibefs_dev *victim, int flags,
     struct vibefs_remove_result *res, char *msg, size_t msglen)
 {
 	struct vibefs_mount_args ma;
+	int done;
 	struct vibefs_remove_args ra;
 	struct vibefs_mount *m;
 	uint32_t d;
 	int error, uerror;
 
+	memset(res, 0, sizeof(*res));
+	for (d = 0; d < ndevs; d++)
+		if (devs[d] == victim) {
+			error = remove_finish(devs, ndevs, devs[d], flags, res,
+			    &done, msg, msglen);
+			if (done)
+				return error;
+			break;
+		}
 	vibefs_mount_defaults(&ma);
 	error = vibefs_mount(devs, ndevs, &ma, &m, msg, msglen);
 	if (error != 0)

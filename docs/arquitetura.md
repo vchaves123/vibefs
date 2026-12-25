@@ -585,7 +585,7 @@ Ficam para depois, registrados aqui para não se perder: acrescentar ou retirar 
 3. Região que ficou vazia é retirada, e o número lógico dela morre.
 4. Região que ainda tem grupos de inodes é movida inteira para uma vaga física em outro disco, e o mapa é atualizado. O número lógico continua o mesmo, então nenhum número de inode muda.
 5. Se faltar vaga, uma região sem inodes num disco que fica é esvaziada antes e cede a vaga.
-. **O disco que saiu é limpo** (decisão de 18/12/2026): depois de tirado da lista de membros nos rótulos dos que ficam, a ferramenta apaga nele os rótulos (primário e reserva) e o GPT protetor, com flush, para nenhuma ferramenta nem pessoa achar que há uma partição ou um sistema de arquivos ali. A ordem importa: primeiro os discos que ficam deixam de listá-lo, só então ele é apagado; se cair no meio, a operação continua na montagem seguinte e termina a limpeza.
+. **O disco que saiu é limpo** (decisão de 18/12/2026): depois de tirado da lista de membros nos rótulos dos que ficam, a ferramenta apaga nele os rótulos (primário e reserva) e o GPT protetor, com flush, para nenhuma ferramenta nem pessoa achar que há uma partição ou um sistema de arquivos ali. A ordem importa: primeiro os discos que ficam deixam de listá-lo, só então ele é apagado; se cair no meio, a limpeza **nunca é retomada sozinha** (uma cópia de segurança do disco feita pelo storage é idêntica a ele): quem a termina é o administrador, nomeando o disco, com `vibefsctl remove -r DISCO DISCOS...` com o sistema desmontado. Isso só apaga o que ainda é do disco removido: é recusado se o rótulo é de uma cópia congelada, de um `recreate` em andamento ou não é mais antigo que o do sistema, e se há outro sistema de arquivos na partição ou algo gravado no lugar dos rótulos. A tabela GPT só é apagada se contém apenas a partição do disco removido. Um disco removido e não apagado também pode voltar com `grow -a`, pelas mesmas regras.
 
 Cada passo é uma sequência de transações pequenas, com o progresso gravado no mapa de regiões; depois de uma queda, a operação continua. O passo 4 é o caro; o tipo de região (só metadados ou só dados), quando existir, concentra os inodes em poucas regiões e torna esse passo raro.
 
@@ -1472,6 +1472,11 @@ Registradas em 24/12/2026. Ainda não têm fase definida.
 - **Recuperar pedaços.** Tentar montar arquivos a partir do que sobrou quando o inode ou os nós da árvore se perderam. Os blocos internos trazem no cabeçalho o número do dono (nós de árvore e de diretório) e têm checksum; os blocos de dados não têm cabeçalho, então um bloco de dados solto não diz de quem é. Precisa definir até onde vale a pena, e não pode devolver a um usuário conteúdo apagado de outro, nem confiar em um bloco forjado numa imagem maliciosa.
 
 Falta também conferir o que o `fsck` faz hoje com um bloco de diretório ilegível.
+
+### Lista de pendências pedidas (25/12/2026)
+
+- **Teste:** comparar o desempenho com bloco de 16 KiB (`newfs_vibefs -b 16k`) com o FFS de 16K/2K (sem repetir o teste de 4K, que já existe), medindo o tempo e o espaço ocupado (o Vibe FS não tem fragmentos).
+- **Melhoria, no fim da fila:** remoção de disco em segundo plano, com comando de status (fase, copiado, falta, velocidade), cancelamento e opção de esperar; depois, retomada após um reinício.
 
 ### Riscos e pontos a conferir
 

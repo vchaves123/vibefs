@@ -385,7 +385,8 @@ scan_expand(struct vibefs_args *args, const char *first)
 	set = sc.sc_disks[0].sd_set;
 	for (i = 1; i < n; i++) {
 		if (sc.sc_disks[i].sd_err != 0 ||
-		    sc.sc_disks[i].sd_set != set)
+		    sc.sc_disks[i].sd_set != set ||
+		    sc.sc_disks[i].sd_removed)
 			continue;
 		if (cooked(cand[i], blk, sizeof(blk)) != 0)
 			continue;

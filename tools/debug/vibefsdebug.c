@@ -514,7 +514,11 @@ cmd_summary(struct vibefs_fs *fs)
 	for (i = 0; i < fs->fs_ndisks; i++) {
 		uuid_text(&fs->fs_members[i].m_dev_uuid, buf);
 		printf("disk: index=%u uuid=%s image=%s size=%llu\n", i, buf,
-		    fs->fs_disks[i].fd_dev->dv_name, (unsigned long long)
+		    fs->fs_disks[i].fd_dev != NULL ?
+		    fs->fs_disks[i].fd_dev->dv_name :
+		    vibefs_le32_get(&fs->fs_members[i].m_state) ==
+		    VIBEFS_DEV_REMOVED ? "(removed)" : "(missing)",
+		    (unsigned long long)
 		    vibefs_le64_get(&fs->fs_members[i].m_size));
 	}
 	for (r = 0; r < fs->fs_nregions; r++) {
@@ -630,7 +634,9 @@ cmd_region(struct vibefs_fs *fs, uint32_t r)
 	printf("map.size: %u\n", vibefs_le32_get(&e->rm_size));
 	printf("map.progress: %llu\n",
 	    (unsigned long long)vibefs_le64_get(&e->rm_progress));
-	if (e->rm_state == VIBEFS_REGION_UNUSED || dev >= fs->fs_ndisks)
+	if (e->rm_state == VIBEFS_REGION_UNUSED ||
+	    e->rm_state == VIBEFS_REGION_RETIRED || dev >= fs->fs_ndisks ||
+	    fs->fs_disks[dev].fd_dev == NULL)
 		return EX_OK;
 	fd = &fs->fs_disks[dev];
 	if (vibefs_region_img_read(&ri, fd->fd_dev, fd->fd_part_off +

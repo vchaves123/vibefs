@@ -1184,6 +1184,253 @@ write_error_at(long k, uint32_t victim, int stop, unsigned *total)
 	ti_journal_blocks = 0;
 }
 
+/*
+ * A disk joins a file system one of whose disks was removed and that was
+ * mounted again since: its labels must say what the others say, whatever
+ * the order the disks are given in.
+ */
+static void
+test_grow_after_remove(uint32_t victim)
+{
+	struct vibefs_remove_args ra;
+	struct vibefs_remove_result rr;
+	struct vibefs_grow_args ga;
+	struct vibefs_grow_result gr;
+	struct vibefs_dev *old[2], *both[2], *nv[1];
+	struct timg nt;
+	int o;
+
+	fprintf(stderr, "grow after removing disk %u\n", victim);
+	ti_journal_blocks = 0;
+	timg_make(&ti, "regrow", 2, 1200 * MIB, 0);
+	CHECK(vmount(ti.dev, 2) == 0);
+	write_set();
+	CHECK(vibefs_vfs_sync(V) == 0);
+	memset(&ra, 0, sizeof(ra));
+	ra.ra_disk = victim;
+	CHECK(vibefs_mount_remove(vibefs_vfs_mount_of(V), &ra, &rr, msg,
+	    sizeof(msg)) == 0);
+	CHECK(vibefs_vfs_unmount(V, 0) == 0);
+	old[0] = ti.dev[1 - victim];
+	CHECK(vmount(old, 1) == 0);
+
+	/* A blank disk, from another image that is wiped. */
+	timg_make(&nt, "regrownew", 1, 1200 * MIB, 0);
+	nv[0] = nt.dev[0];
+	memset(&ga, 0, sizeof(ga));
+	ga.ga_new = nv;
+	ga.ga_nnew = 1;
+	ga.ga_flags = VIBEFS_GROW_FORCE;
+	CHECK(vibefs_mount_grow(vibefs_vfs_mount_of(V), &ga, &gr, msg,
+	    sizeof(msg)) == 0);
+	CHECK(vibefs_vfs_unmount(V, 0) == 0);
+	V = NULL;
+
+	for (o = 0; o < 2; o++) {
+		both[0] = o == 0 ? old[0] : nv[0];
+		both[1] = o == 0 ? nv[0] : old[0];
+		CHECK(problems(both, 2) == 0);
+		CHECK(vmount(both, 2) == 0);
+		if (V == NULL) {
+			fprintf(stderr, "order %d: %s\n", o, msg);
+			continue;
+		}
+		CHECK(read_set());
+		CHECK(vibefs_vfs_unmount(V, 0) == 0);
+		V = NULL;
+	}
+	timg_close(&nt);
+	timg_close(&ti);
+}
+
+static unsigned
+finish_writes(void)
+{
+	unsigned n = 0;
+	int i;
+
+	for (i = 0; i < ti.n; i++)
+		n += wdev_writes(ti.w[i]);
+	return n;
+}
+
+/* Marks the labels of one disk as those of a frozen copy, or unmarks. */
+static void
+set_frozen(struct vibefs_dev *dev, uint64_t id)
+{
+	struct vibefs_fs_disk *fd = malloc(sizeof(*fd));
+	struct vibefs_sb *sb = malloc(sizeof(*sb));
+	struct vibefs_member *mem = malloc(VIBEFS_MEMBERS_MAX * sizeof(*mem));
+	uint64_t pos;
+	uint32_t n;
+	int l, chk;
+
+	CHECK(vibefs_fs_probe_dev(dev, fd, NULL, &n) == 0);
+	for (l = 0; l < 2; l++) {
+		pos = l == 0 ? VIBEFS_LABEL_PRIMARY :
+		    vibefs_label_backup_pos(fd->fd_part_blocks);
+		if (vibefs_label_read(dev, fd->fd_part_off, pos, sb, mem, &n,
+		    &chk) != 0 || chk != VIBEFS_CHK_OK)
+			continue;
+		vibefs_le64_set(&sb->sb_freeze_id, id);
+		CHECK(vibefs_label_write(dev, fd->fd_part_off, pos, sb, mem,
+		    n) == 0);
+	}
+	free(mem);
+	free(sb);
+	free(fd);
+}
+
+/*
+ * A removal stopped at every write near its end: whatever is left on the
+ * disk that goes, the same command (offline) ends it, without writing to
+ * the disks that stay; a disk left with labels may also join again.
+ */
+static void
+test_finish_wipe(int join)
+{
+	struct vibefs_remove_args ra;
+	struct vibefs_remove_result rr;
+	struct vibefs_grow_args ga;
+	struct vibefs_grow_result gr;
+	struct vibefs_dev *all[2], *left[1], *nv[1];
+	struct vibefs_fs_disk *fd = malloc(sizeof(*fd));
+	uint32_t nm;
+	unsigned long n, total, seen = 0;
+	int error, labelled;
+
+	fprintf(stderr, "finishing the wipe of a removed disk%s\n",
+	    join ? " (it joins again)" : "");
+	ti_journal_blocks =  2048;
+	for (n = 1; n < 40; n++) {
+		timg_make(&ti, "finish", 2, 1200 * MIB, 0);
+		CHECK(vmount(ti.dev, 2) == 0);
+		write_set();
+		CHECK(vibefs_vfs_sync(V) == 0);
+		memset(&ra, 0, sizeof(ra));
+		ra.ra_disk = 0;
+		total = finish_writes();
+		CHECK(vibefs_mount_remove(vibefs_vfs_mount_of(V), &ra, &rr,
+		    msg, sizeof(msg)) == 0);
+		total = finish_writes() - total;
+		CHECK(vibefs_vfs_unmount(V, 0) == 0);
+		V = NULL;
+		timg_close(&ti);
+		if (n >= total)
+			break;
+
+		/* Again, stopping n writes before the end. */
+		timg_make(&ti, "finish", 2, 1200 * MIB, 0);
+		CHECK(vmount(ti.dev, 2) == 0);
+		write_set();
+		CHECK(vibefs_vfs_sync(V) == 0);
+		ti_budget = (long)(total - n);
+		error = vibefs_mount_remove(vibefs_vfs_mount_of(V), &ra, &rr,
+		    msg, sizeof(msg));
+		(void)error;
+		ti_budget = 0;
+		vibefs_mount_drop(vibefs_vfs_mount_of(V));
+		V = NULL;
+		ti_budget = -1;
+
+		left[0] = ti.dev[1];
+		all[0] = ti.dev[0];
+		all[1] = ti.dev[1];
+		/* Only once the disk that stays says it is gone. */
+		if (problems(left, 1) >= 0) {
+			seen++;
+			labelled = vibefs_fs_probe_dev(ti.dev[0], fd, NULL,
+			    &nm) == 0;
+			/* A frozen copy is neither wiped nor taken. */
+			if (labelled) {
+				set_frozen(ti.dev[0], 7);
+				CHECK(vibefs_remove_offline(all, 2, ti.dev[0],
+				    0, &rr, msg, sizeof(msg)) == EBUSY);
+				CHECK(vmount(left, 1) == 0);
+				if (V != NULL) {
+					nv[0] = ti.dev[0];
+					memset(&ga, 0, sizeof(ga));
+					ga.ga_new = nv;
+					ga.ga_nnew = 1;
+					CHECK(vibefs_mount_grow(
+					    vibefs_vfs_mount_of(V), &ga, &gr,
+					    msg, sizeof(msg)) != 0);
+					CHECK(vibefs_vfs_unmount(V, 0) == 0);
+					V = NULL;
+				}
+				CHECK(vibefs_fs_probe_dev(ti.dev[0], fd, NULL,
+				    &nm) == 0);
+				set_frozen(ti.dev[0], 0);
+			}
+			if (join && labelled) {
+				CHECK(vmount(left, 1) == 0 || vmount(all, 2) == 0);
+				if (V != NULL) {
+					nv[0] = ti.dev[0];
+					memset(&ga, 0, sizeof(ga));
+					ga.ga_new = nv;
+					ga.ga_nnew = 1;
+					error = vibefs_mount_grow(
+					    vibefs_vfs_mount_of(V), &ga, &gr,
+					    msg, sizeof(msg));
+					if (error != 0)
+						fprintf(stderr, "%lu: %s\n", n,
+						    msg);
+					CHECK(error == 0);
+					CHECK(read_set());
+					CHECK(vibefs_vfs_unmount(V, 0) == 0);
+					V = NULL;
+					CHECK(problems(all, 2) == 0);
+				}
+			} else {
+				struct vibefs_gpt_info gi;
+
+				/* Something put there since is not wiped. */
+				if (vibefs_gpt_read(ti.dev[0], 512, 0,
+				    &gi) == 0) {
+					uint8_t sec[4096];
+
+					memset(sec, 0, sizeof(sec));
+					memcpy(sec, "XFSB", 4);
+					CHECK(vibefs_dev_write(ti.dev[0], MIB,
+					    sec, sizeof(sec)) == 0);
+					CHECK(vibefs_remove_offline(all, 2,
+					    ti.dev[0], 0, &rr, msg,
+					    sizeof(msg)) == EBUSY);
+					CHECK(vibefs_gpt_read(ti.dev[0], 512,
+					    0, &gi) == 0);
+					memset(sec, 0, sizeof(sec));
+					CHECK(vibefs_dev_write(ti.dev[0], MIB,
+					    sec, sizeof(sec)) == 0);
+				}
+				if (labelled || vibefs_gpt_read(ti.dev[0],
+				    512, 0, &gi) == 0 || vibefs_gpt_read(
+				    ti.dev[0], 512, 1, &gi) == 0) {
+					error = vibefs_remove_offline(all, 2,
+					    ti.dev[0], 0, &rr, msg,
+					    sizeof(msg));
+					if (error != 0)
+						fprintf(stderr, "%lu: %s\n", n,
+						    msg);
+					CHECK(error == 0 && rr.rr_wiped);
+				}
+				CHECK(disk_is_clean(ti.dev[0]));
+				CHECK(vibefs_fs_probe_dev(ti.dev[0], fd, NULL,
+				    &nm) != 0);
+				CHECK(vmount(left, 1) == 0);
+				if (V != NULL) {
+					CHECK(read_set());
+					CHECK(vibefs_vfs_unmount(V, 0) == 0);
+					V = NULL;
+				}
+			}
+		}
+		timg_close(&ti);
+	}
+	fprintf(stderr, "%u stops after the disk was out\n", (unsigned)seen);
+	CHECK(seen > 0);
+	free(fd);
+}
+
 static void
 test_write_error(void)
 {
@@ -1431,6 +1678,10 @@ main(void)
 	test_reloc_batch_error();
 	test_reloc_flush_error();
 	test_load();
+	test_grow_after_remove(0);
+	test_grow_after_remove(1);
+	test_finish_wipe(0);
+	test_finish_wipe(1);
 	test_write_error();
 	test_reloc_crash();
 	return TEST_DONE("test_shrink");

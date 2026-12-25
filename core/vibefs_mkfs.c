@@ -992,8 +992,8 @@ vibefs_mkfs_clear(struct vibefs_dev *dev, const void *zero)
 
 /* Signatures of what a partition or a volume is likely to hold. */
 static int
-probe_other(struct vibefs_dev *dev, const uint8_t *first, uint8_t *buf,
-    int *found)
+probe_other(struct vibefs_dev *dev, uint64_t base, uint64_t size,
+    const uint8_t *first, uint8_t *buf, int *found)
 {
 	static const uint8_t ffs1[4] = { 0x54, 0x19, 0x01, 0x00 };
 	static const uint8_t ffs2[4] = { 0x19, 0x01, 0x54, 0x19 };
@@ -1013,28 +1013,28 @@ probe_other(struct vibefs_dev *dev, const uint8_t *first, uint8_t *buf,
 		*found |= VIBEFS_PROBE_OTHER;
 	/* A Linux RAID member: superblock 1.2, then 1.0 and 0.90 at the end. */
 	at[0] = 4096;
-	at[1] = dev->dv_size >= 16 * 512 ?
-	    ((dev->dv_size / 512 - 16) & ~7ull) * 512 : 0;
-	at[2] = dev->dv_size >= 128 * 1024 ?
-	    (dev->dv_size & ~65535ull) - 65536 : 0;
+	at[1] = size >= 16 * 512 ?
+	    ((size / 512 - 16) & ~7ull) * 512 : 0;
+	at[2] = size >= 128 * 1024 ?
+	    (size & ~65535ull) - 65536 : 0;
 	for (i = 0; i < 3; i++) {
-		if (at[i] == 0 || at[i] + VIBEFS_META_SIZE > dev->dv_size)
+		if (at[i] == 0 || at[i] + VIBEFS_META_SIZE > size)
 			continue;
-		error = vibefs_dev_read(dev, at[i], buf, VIBEFS_META_SIZE);
+		error = vibefs_dev_read(dev, base + at[i], buf, VIBEFS_META_SIZE);
 		if (error != 0)
 			return error;
 		if (memcmp(buf, md, 4) == 0)
 			*found |= VIBEFS_PROBE_OTHER;
 	}
-	if (dev->dv_size >= 8192 + VIBEFS_META_SIZE) {
-		error = vibefs_dev_read(dev, 8192, buf, VIBEFS_META_SIZE);
+	if (size >= 8192 + VIBEFS_META_SIZE) {
+		error = vibefs_dev_read(dev, base + 8192, buf, VIBEFS_META_SIZE);
 		if (error != 0)
 			return error;
 		if (memcmp(buf + 1372, ffs1, 4) == 0)
 			*found |= VIBEFS_PROBE_OTHER;
 	}
-	if (dev->dv_size >= 65536 + VIBEFS_META_SIZE) {
-		error = vibefs_dev_read(dev, 65536, buf, VIBEFS_META_SIZE);
+	if (size >= 65536 + VIBEFS_META_SIZE) {
+		error = vibefs_dev_read(dev, base + 65536, buf, VIBEFS_META_SIZE);
 		if (error != 0)
 			return error;
 		if (memcmp(buf + 1372, ffs2, 4) == 0 ||
@@ -1045,6 +1045,35 @@ probe_other(struct vibefs_dev *dev, const uint8_t *first, uint8_t *buf,
 			*found |= VIBEFS_PROBE_LABEL;
 	}
 	return 0;
+}
+
+/*
+ * Another file system inside the partition that starts at byte base: what
+ * probe looks for on a whole device, and a boot sector.
+ */
+int
+vibefs_mkfs_probe_part(struct vibefs_dev *dev, uint64_t base, uint64_t size,
+    int *found)
+{
+	uint8_t *buf;
+	int error;
+
+	*found = 0;
+	if (size < 2 * VIBEFS_META_SIZE || base > dev->dv_size ||
+	    size > dev->dv_size - base)
+		return 0;
+	buf = vibefs_os_alloc(3 * VIBEFS_META_SIZE);
+	if (buf == NULL)
+		return ENOMEM;
+	error = vibefs_dev_read(dev, base, buf, 2 * VIBEFS_META_SIZE);
+	if (error == 0) {
+		if (buf[510] == 0x55 && buf[511] == 0xaa)
+			*found |= VIBEFS_PROBE_OTHER;
+		error = probe_other(dev, base, size, buf,
+		    buf + VIBEFS_META_SIZE * 2, found);
+	}
+	vibefs_os_free(buf, 3 * VIBEFS_META_SIZE);
+	return error;
 }
 
 int
@@ -1069,8 +1098,8 @@ vibefs_mkfs_probe(struct vibefs_dev *dev, int *found)
 		if (memcmp(buf + 512, "EFI PART", 8) == 0 ||
 		    memcmp(buf + 4096, "EFI PART", 8) == 0)
 			*found |= VIBEFS_PROBE_GPT;
-		error = probe_other(dev, buf, buf + VIBEFS_META_SIZE * 2,
-		    found);
+		error = probe_other(dev, 0, dev->dv_size, buf,
+		    buf + VIBEFS_META_SIZE * 2, found);
 		if (error != 0)
 			goto out;
 	}

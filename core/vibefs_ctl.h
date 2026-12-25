@@ -113,6 +113,7 @@ struct vibefs_scan_disk {
 	vibefs_uuid_t	sd_origin;	/* nil: not a copy made by recreate */
 	vibefs_uuid_t	sd_pending;	/* nil: no recreate under way */
 	unsigned	sd_set;		/* index in sc_sets, UINT_MAX: none */
+	int		sd_removed;		/* removed, still with labels */
 };
 
 #define VIBEFS_SCAN_DUPLICATE	0x001	/* another set has this fs_uuid */
@@ -141,6 +142,8 @@ struct vibefs_scan_set {
 	uint32_t	ss_nmembers;		/* disks the newest label lists */
 	struct vibefs_member *ss_members;	/* ss_nmembers, newest label */
 	uint8_t		*ss_have;		/* ss_nmembers: found here? */
+	vibefs_uuid_t	*ss_gone;		/* dev_uuids that were removed */
+	uint32_t	ss_ngone;
 };
 
 struct vibefs_scan {

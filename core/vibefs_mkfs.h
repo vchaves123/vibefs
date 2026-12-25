@@ -126,6 +126,8 @@ int	vibefs_mkfs(const struct vibefs_mkfs_params *p,
 #define VIBEFS_PROBE_OTHER	0x8	/* another file system, swap or LVM */
 
 int	vibefs_mkfs_clear(struct vibefs_dev *dev, const void *zero);
+int	vibefs_mkfs_probe_part(struct vibefs_dev *dev, uint64_t base,
+	    uint64_t size, int *found);
 int	vibefs_mkfs_probe(struct vibefs_dev *dev, int *found);
 
 #endif /* !VIBEFS_MKFS_H */

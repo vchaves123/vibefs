@@ -474,6 +474,15 @@ scan_print_human(const struct vibefs_scan *sc, struct vibefs_dev *const *devs)
 			if (sd->sd_set != s)
 				continue;
 			uuid_text(&sd->sd_dev_uuid, u2);
+			if (sd->sd_removed) {
+				printf("    removed disk  %s  %s  still has "
+				    "its labels: \"vibefsctl remove -r %s "
+				    "DISKS... %s\" wipes it\n", u2,
+				    devs[sd->sd_dev]->dv_name,
+				    devs[sd->sd_dev]->dv_name,
+				    devs[sd->sd_dev]->dv_name);
+				continue;
+			}
 			human(sd->sd_part_blocks * VIBEFS_META_SIZE, sz,
 			    sizeof(sz));
 			printf("    disk %u  %s  %s  %s  %s, generation %llu%s\n",
@@ -553,6 +562,11 @@ scan_print_script(const struct vibefs_scan *sc, struct vibefs_dev *const *devs)
 			if (sd->sd_set != s)
 				continue;
 			uuid_text(&sd->sd_dev_uuid, u2);
+			if (sd->sd_removed) {
+				printf("removed\t%u\t%s\t%s\n", s, u2,
+				    devs[sd->sd_dev]->dv_name);
+				continue;
+			}
 			printf("disk\t%u\t%s\t%u\t%s\t%s\t%llu\n", s, u2,
 			    sd->sd_index, devs[sd->sd_dev]->dv_name,
 			    state_word(sd->sd_state),
@@ -1559,7 +1573,8 @@ disks_of_first(const char *first, const char *what, char ***namesp)
 		fail("%s: not a Vibe FS disk", first);
 	set = sc.sc_disks[0].sd_set;
 	for (i = 0; i < n; i++)
-		if (sc.sc_disks[i].sd_err == 0 && sc.sc_disks[i].sd_set == set)
+		if (sc.sc_disks[i].sd_err == 0 && sc.sc_disks[i].sd_set == set &&
+		    !sc.sc_disks[i].sd_removed)
 			names[nm++] = names[i];
 	if (sc.sc_sets[set].ss_present < sc.sc_sets[set].ss_nmembers)
 		fail("%s: %u of %u disks found; name the disks", what,
