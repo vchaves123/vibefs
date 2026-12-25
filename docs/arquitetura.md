@@ -4,14 +4,13 @@ Dec 5, 2026 · @Vicente
 
 ## Resumo
 
-O Vibe FS é um sistema de arquivos POSIX para NetBSD e Linux (via FUSE), com licença BSD. Ele foi desenhado para começar simples, numa máquina só, e crescer até vários servidores compartilhando os mesmos discos, sem nunca mudar o formato.
+O Vibe FS é um sistema de arquivos POSIX para NetBSD e Linux (via FUSE), com licença BSD. Ele foi desenhado para uma máquina por vez: não há, nem está planejado, cluster de discos compartilhados.
 
 - Endereços de 64 bits; arquivos de até 8 EiB.
 - Vários discos num só sistema de arquivos, que aumenta e diminui com ele montado.
 - Journal físico de metadados, com dados em modo ordenado.
 - Subvolumes montáveis individualmente.
 - Autossuficiente: os discos bastam para importá-lo em outra máquina, sem nenhum arquivo de configuração externo.
-- Formato pronto desde o início para cluster de discos compartilhados.
 
 Este documento consolida as decisões de arquitetura tomadas até agora. É um projeto sem criticidade, construído aos poucos; por isso não há estimativas de esforço.
 
@@ -23,7 +22,7 @@ Todos foram confirmados, exceto o R10, adiado. "Formato desde a 1" significa que
 | --- | --- | --- | --- | --- |
 | R01 | Redimensionamento | Aumentar e diminuir o sistema de arquivos montado, inclusive acrescentar e remover discos | 1 (aumentar); 2 (diminuir) | Confirmado |
 | R02 | Integridade | Journal de metadados: recuperação em segundos depois de uma queda | 2 | Confirmado |
-| R03 | Paralelismo | Vários servidores montando os mesmos discos ao mesmo tempo, sem mudar o layout nem reescrever o núcleo | Formato desde a 1; função na 3 | Confirmado |
+| R03 | Paralelismo | Vários servidores montando os mesmos discos ao mesmo tempo | — | Abandonado (25/12/2026) |
 | R04 | Capacidade | Endereços de 64 bits; arquivos até o limite do `off_t` (8 EiB) e volumes de exabytes | 1 | Confirmado |
 | R05 | Capacidade | Número de arquivos sem limite fixado no `newfs` (inodes alocados sob demanda) | 1 | Confirmado |
 | R06 | Capacidade | Diretórios com milhões de entradas, busca logarítmica e `readdir` estável durante alterações | 1 | Confirmado |
@@ -128,7 +127,7 @@ Quando recebe um disco inteiro, o Vibe FS o ocupa dentro de uma partição GPT p
 
 ### GPT protetor
 
-Como no GPFS, todo disco usado pelo Vibe FS aparece para qualquer ferramenta como uma partição ocupada, nunca como disco vazio. Isso evita que alguém use o disco sem saber que ele pertence a um sistema de arquivos, possivelmente em cluster.
+Como no GPFS, todo disco usado pelo Vibe FS aparece para qualquer ferramenta como uma partição ocupada, nunca como disco vazio. Isso evita que alguém use o disco sem saber que ele pertence a um sistema de arquivos.
 
 - Quando `newfs_vibefs` ou `vibefsctl` recebem um disco inteiro, gravam eles mesmos um GPT completo, com a tabela padrão de 128 entradas e uma única partição. Ela começa em 1 MiB e termina no último limite de 1 MiB antes da cópia de reserva do GPT.
 - **Tipo da partição:** `340CE0FB-831E-4607-98EB-45A4EB1CB6D5`, GUID próprio do Vibe FS.
@@ -170,7 +169,7 @@ O mapa de bits ocupa sempre o espaço de uma região cheia, mesmo na última reg
 
 O alinhamento dos extents de dados ao bloco de dados conta a partir do início da região; como as regiões começam alinhadas no disco, isso equivale ao alinhamento físico.
 
-O cabeçalho da região guarda: magic, checksum, número lógico, versão, estado, tipo (reservado), dono (slot do nó, reservado para a fase 3), blocos livres, inodes livres, dica do maior trecho livre e raiz da árvore de grupos de inodes.
+O cabeçalho da região guarda: magic, checksum, número lógico, versão, estado, tipo (reservado), dono (reservado), blocos livres, inodes livres, dica do maior trecho livre e raiz da árvore de grupos de inodes.
 
 A **região 0** guarda os inodes de sistema: mapa de regiões, resumo de espaço livre, tabela de dispositivos, tabela de subvolumes, lista de órfãos, tabela de logs, tabela de nós e área de batimento.
 
@@ -202,14 +201,14 @@ Todo disco carrega o superbloco completo no rótulo primário e no de reserva. A
 | --- | --- | --- |
 | `LOG` | incompat | Há journal; um driver sem suporte a journal não monta |
 | `RECOVER` | incompat | O journal precisa de replay antes de montar |
-| `CLUSTER` | incompat | Sistema de arquivos em modo cluster; driver de nó único não monta |
+| `CLUSTER` | incompat | Reservado (era o modo cluster, abandonado); o driver não monta |
 | `SUBVOL` | ro\_compat | Há subvolumes; driver antigo só monta como somente leitura, para não criar links entre subvolumes |
 | `XATTR` | ro\_compat | Reservada para atributos estendidos |
 | `MULTIHOST` | compat | Batimento ativo contra montagem dupla; ligada por padrão no `newfs` |
 
 ## Regiões e alocação
 
-A região é a unidade de alocação, a unidade que se move ao diminuir o sistema de arquivos e, na fase 3, a unidade de posse de cada servidor.
+A região é a unidade de alocação e a unidade que se move ao diminuir o sistema de arquivos.
 
 ### Mapa de regiões
 
@@ -227,7 +226,7 @@ Arquivo de sistema na região 0: um vetor indexado pelo número lógico da regi�
 
 Arquivo de sistema próprio, separado do mapa de regiões: um vetor indexado pelo número lógico da região, com blocos livres, inodes livres e maior trecho livre de cada uma.
 
-O resumo é só uma dica e não passa pelo journal. Os contadores oficiais ficam no cabeçalho de cada região. Se o sistema caiu sujo, o resumo é recalculado na montagem. Isso evita que toda alocação grave num bloco disputado, o que pesaria muito na fase 3.
+O resumo é só uma dica e não passa pelo journal. Os contadores oficiais ficam no cabeçalho de cada região. Se o sistema caiu sujo, o resumo é recalculado na montagem. Isso evita que toda alocação grave num bloco disputado.
 
 Ele fica fora do mapa de regiões porque um bloco gravado no lugar, sem journal, não pode conter também dados que passam pelo journal: a gravação levaria para o disco alterações ainda não confirmadas.
 
@@ -275,7 +274,6 @@ Não são críticos, e portanto não têm cópia: o resumo de espaço livre (é 
 
 - Diretório novo vai para a região com mais espaço livre.
 - Arquivos e seus inodes ficam na região do diretório pai, nos mesmos grupos de inodes, para manter tudo próximo.
-- Na fase 3, cada servidor aloca nas regiões que possui.
 - **Reserva.** O alocador guarda uma reserva que dado de arquivo nunca usa: 1/256 das regiões ativas, entre 1 MiB e 1 GiB e no máximo 1/8 do total (calculada na montagem e de novo quando o disco cresce; não está no formato). Num sistema de arquivos que grava a árvore nova antes de soltar a antiga, apagar um arquivo, truncar e o reparo do `fsck_vibefs` (fase 2) precisam de blocos livres justamente quando o disco está cheio. Os metadados podem usar a reserva; criar nome ou inode (`create`, `mkdir`, `mknod`, `symlink`, `link`) devolve `ENOSPC` quando só ela resta, para uma sequência de criações não comê-la. `statvfs`: `bfree` é o livre de verdade e `bavail` é `bfree` menos a reserva (zero num disco cheio), como o `minfree` do FFS. Os testes que contam cada bloco montam com `ma_no_reserve`.
 
 ### Alocador
@@ -329,7 +327,7 @@ Cada inode tem 512 bytes: 192 de cabeçalho e 320 de área de dados.
 | 136 | `xattr_root` | 8 | Reservado (R15) |
 | 144 | época da última cópia | 8 | Reservado para snapshots; zero = nenhum snapshot |
 | 152 | `subvol_id` | 4 | R24 |
-| 156 | reservado | 36 | Folga para cotas, projeto, cluster |
+| 156 | reservado | 36 | Folga para cotas e projeto |
 
 ### Formatos da área de dados (320 bytes)
 
@@ -491,7 +489,7 @@ Independente do sistema operacional, em cima da camada de inodes. As operações
 
 **Guardas das remoções e da troca de nome.** `vibefs_dir_unlink_g`, `vibefs_dir_rmdir_g` e `vibefs_dir_rename_g` recebem uma função de guarda que roda sob `ix_nslock`, depois de achar o nome e conferir os tipos (`EISDIR`, `ENOTDIR`) e antes da conferência de diretório vazio, de ciclo e de tipos do `rename`. A camada de operações usa a guarda para as permissões, as flags e o bit sticky do arquivo que de fato sai ou é substituído; uma guarda que devolve erro cancela a operação sem mudar nada. `vibefs_dir_unlink`, `vibefs_dir_rmdir` e `vibefs_dir_rename` são as mesmas funções com guarda nula.
 
-### Contrapartidas e fase 3
+### Contrapartidas
 
 - O `readdir` devolve as entradas na ordem do hash. Num diretório enorme, `ls -l` lê inodes em ordem aleatória; a mitigação é alocar os inodes de um diretório nos mesmos grupos.
 - O hash espalha as inserções por igual entre as folhas. Com uma trava por folha, servidores criando arquivos no mesmo diretório quase nunca disputam o mesmo bloco.
@@ -508,7 +506,6 @@ Sem cópia-na-escrita nem snapshots, um subvolume é uma árvore de diretórios 
 - **Remoção** de um subvolume inteiro acontece em segundo plano, em transações pequenas, retomada depois de uma queda.
 - **Flag `SUBVOL`** (ro\_compat): driver antigo só monta como somente leitura.
 - **Como está implementado (fase 2).** `core/vibefs_subvol.c`. Criar: acha o próximo ID (maior + 1), faz a raiz (diretório com `i_parent` igual a si mesmo, `nlink` 2, `i_subvol` = ID), insere o registro na tabela e liga `RO_COMPAT_SUBVOL` nos rótulos (`vibefs_mount_need_ro_compat`); nome de 1 a 64 bytes em `[A-Za-z0-9._-]`, `EEXIST` se já existe (também "root"). Apagar: marca o registro `DELETING` (some de `find` e de `vibefs_dir_root`, que só abre subvolume ativo), esvazia a árvore com as operações comuns da camada de nomes (uma transação por entrada, sem recursão: pilha explícita de diretórios), depois zera o `nlink` da raiz (o inode sai quando a última referência cai) e apaga o registro. Uma queda no meio deixa uma árvore só menor e o registro `DELETING`; a próxima montagem para leitura e escrita termina o serviço (`vibefs_subvol_purge`, chamado em `vibefs_vfs_mount`). O subvolume montado não pode ser apagado (`EBUSY`) nem o 0 (`EINVAL`). Os IDs não são reaproveitados enquanto houver um maior. Pelo canal de controle: verbos `SVCREATE`, `SVDELETE`, `SVLIST`; `vibefsctl subvol create|delete|list MONTAGEM [nome]`; `mount_vibefs -o subvol=NOME|N` (FUSE e NetBSD nativo: `mount_vibefs -o subvol=NOME`; no nativo o nome vai em `va_subvol_name` dos argumentos, versão 2, e o núcleo o resolve). `test_subvol` cobre criar, listar, `EXDEV`, apagar com árvore grande, espaço devolvido, retomada de remoção interrompida, com e sem journal.
-- **Fase 3:** subvolumes são a forma natural de dividir o trabalho entre servidores; cada um pode ter preferência de regiões.
 
 ### Escopo da primeira implementação (fase 2)
 
@@ -576,7 +573,7 @@ A segurança vem da ordem das escritas, na seção acima. Uma queda no meio deix
 
 ### O que o `vibefsctl` da fase 1 não faz
 
-Ficam para depois, registrados aqui para não se perder: acrescentar ou retirar disco de um sistema de arquivos em cluster; remover ou diminuir disco (fase 2, a seção seguinte); subvolumes; `freeze` e `thaw` (fase 2); `--single-node` do `recreate` e tudo do cluster (fase 3); avisar o kernel do tamanho novo da partição (`BLKPG`); o canal de controle do NetBSD (ioctl no ponto de montagem); `scan` automático de discos fora do Linux.
+Ficam para depois, registrados aqui para não se perder: remover ou diminuir disco (fase 2, a seção seguinte); subvolumes; `freeze` e `thaw` (fase 2); `--single-node` do `recreate` e avisar o kernel do tamanho novo da partição (`BLKPG`); o canal de controle do NetBSD (ioctl no ponto de montagem); `scan` automático de discos fora do Linux.
 
 ### Diminuir ou remover um disco (montado)
 
@@ -610,13 +607,8 @@ Esvazia, com o sistema montado, as regiões que não têm vaga.
 - **NetBSD.** Os pedidos ao módulo são um `sysctl`; um de escrita segura a árvore de `sysctl` da máquina, então o módulo a solta nas operações longas. Um `umount`, `mount -u` ou snapshot pedido durante uma remoção espera por ela, e enquanto espera as operações novas também.
 - **Falha.** Se o commit de um lote falhar, a montagem passa a só leitura: a memória já dá o lugar antigo como livre.
 - **Depois de uma queda**, o que foi movido fica movido; repetir o comando termina. Não há retomada automática, e a marca "esvaziando" não é gravada em disco. A segunda cópia dos metadados críticos muda de lugar em duas gravações (rótulos, depois a liberação do lugar antigo); uma queda entre as duas deixa esses blocos marcados sem dono, a remoção recusa com "run vibefsck", e depois do `vibefsck` (desmontado) ela termina. Nenhum dado se perde.
-- **Quem usa.** Hoje só a remoção de disco. Abrir um trecho contíguo para o journal de um nó novo (fase 3) e desfragmentar ficam para depois.
+- **Quem usa.** Hoje só a remoção de disco. Desfragmentar fica para depois.
 
-#### Journals da fase 3 (desenho preliminar)
-
-Com mais de um nó o journal é obrigatório: um nó sem journal que caísse deixaria estruturas compartilhadas pela metade, sem nada para os outros reaplicarem. Não há sistema com uns nós com journal e outros sem, e o journal não pode ser removido enquanto houver mais de um nó (`journal remove` terá de recusar). Os journals dos demais nós usam inodes próprios, então a exigência de hoje de que o log seja o inode 12 passa a valer só para o primeiro.
-
-Um journal por nó (a tabela de logs já tem uma entrada por servidor), cada um numa região própria, de preferência em discos diferentes, para não disputarem a mesma fila. Sem um trecho contíguo livre em `node add`: primeiro uma região vazia, depois um journal menor (até 32 MiB), por último a relocação.
 
 ### Arquivo de inodes (em implementação)
 
@@ -626,7 +618,7 @@ Decidido em 23/12/2026: o número do inode deixa de ser um endereço. Ele passa 
 
 **Mapa: tabela plana e duplicada, não árvore.** Um nó de árvore perdido esconderia milhares de inodes, e a árvore copy-on-write não tem cópia.
 
-- *Bloco de mapa*: cabeçalho comum, número `k`, dono (fase 3) e 126 entradas de 32 bytes {endereço do chunk (0 = nenhum), máscara de livres, época, flags}: 8 064 inodes por bloco. Cada bloco existe **duas vezes**, em discos diferentes quando há dois ou mais; na leitura vale a versão maior, e a outra é refeita.
+- *Bloco de mapa*: cabeçalho comum, número `k`, dono (reservado) e 126 entradas de 32 bytes {endereço do chunk (0 = nenhum), máscara de livres, época, flags}: 8 064 inodes por bloco. Cada bloco existe **duas vezes**, em discos diferentes quando há dois ou mais; na leitura vale a versão maior, e a outra é refeita.
 - *Índice do mapa*: arquivo de sistema com um par de endereços por bloco de mapa, na região 0, com os extents no inode e no conjunto crítico (R31). O `newfs` pré-aloca blocos, e o índice cresce pelo mesmo caminho do `grow`.
 - Cada inode grava a **época** do chunk, para uma cópia velha, com número e CRC válidos, ser recusada.
 
@@ -640,8 +632,6 @@ Decidido em 23/12/2026: o número do inode deixa de ser um endereço. Ele passa 
 
 **Relocação.** Ver "Relocação de arquivos". Não há mapa de bloco para dono: esvaziar uma região varre todos os inodes (inclusive órfãos abertos) e as árvores de subvolumes e órfãos.
 
-**Fase 3.** A posse é por bloco de mapa (campo dono): cada nó aloca só nos seus blocos e cria chunks nas suas regiões, sem estrutura global disputada.
-
 **Etapas**, cada uma com os testes passando:
 
 1. Isolar a tradução de número para endereço, sem mudar o formato.
@@ -650,13 +640,12 @@ Decidido em 23/12/2026: o número do inode deixa de ser um endereço. Ele passa 
 4. Robustez: queda injetada em cada gravação, corrupção dirigida, reconstrução no `fsck`.
 5. Relocação de extents e nós de árvore.
 6. Relocação de chunks e blocos de mapa; remover disco com tudo espalhado.
-7. Preparação da fase 3.
 
 ### Autossuficiência e importação (R25)
 
 - Cada disco se apresenta sozinho: `fs_uuid`, nome, `dev_uuid`, índice e a lista de todos os membros.
 - Nada depende de caminho ou de ordem: os discos podem voltar como `sd` em vez de `wd`, em outra controladora, como iSCSI ou como arquivo de imagem.
-- Journal, subvolumes, propriedades e configuração do cluster ficam dentro do sistema de arquivos.
+- Journal, subvolumes e propriedades ficam dentro do sistema de arquivos.
 - A segunda cópia dos metadados críticos da região 0 (R31) é achada pelo superbloco de qualquer disco, por disco e posição física, sem depender do mapa de regiões nem de caminhos.
 - `vibefsctl scan [-pv] [-S setor] [disco...]` lê os discos e lista os sistemas de arquivos encontrados, agrupados por `fs_uuid`, sem gravar nada: os discos presentes (índice, `dev_uuid`, caminho, tamanho, estado, geração) e os que faltam (índice e `dev_uuid` vindos da lista de membros dos rótulos). Sem discos na linha de comando, no Linux ele percorre `/proc/partitions`, lê só discos inteiros cujo GPT é nosso ou que não têm GPT, e partições de discos sem GPT nosso; em outros sistemas os discos são nomeados. Além de presentes e faltando, marca: duplicatas (outro conjunto com o mesmo `fs_uuid`, o caso da cópia do storage), cópia de snapshot (marca de congelamento), marcas de congelamento diferentes entre discos (cópia incompleta), recreate que não terminou (identidade pendente), gerações diferentes, sujo e rótulo danificado. `-p` dá uma linha por fato, campos separados por tab (`fs`, `disk`, `missing`, e `other` com `-v`), para scripts; `-v` mostra também o que não é Vibe FS. Código de saída 0 se a varredura rodou, 1 em erro.
 - `mount -t vibefs NOME /mnt` funciona direto: o `mount_vibefs` faz a varredura em espaço de usuário e entrega a lista de discos ao kernel. Também aceita a lista explícita, por exemplo `-o dev=/dev/wd2,/dev/wd3`.
@@ -670,7 +659,7 @@ Decidido em 23/12/2026: o número do inode deixa de ser um endereço. Ele passa 
 
 ### Proteção multihost
 
-Enquanto montado, o rótulo registra a máquina que montou e o slot 0 da área de batimento recebe um contador atualizado a cada poucos segundos. Se o sistema de arquivos está sujo e o batimento se move, a montagem é recusada, em outra máquina ou na mesma. Na fase 3, o controle de membros do cluster assume esse papel.
+Enquanto montado, o rótulo registra a máquina que montou e o slot 0 da área de batimento recebe um contador atualizado a cada poucos segundos. Se o sistema de arquivos está sujo e o batimento se move, a montagem é recusada, em outra máquina ou na mesma.
 
 - O slot 0 é o bloco 0 do arquivo da área de batimento. A cada intervalo (5 s por padrão, ajustável), o contador e a versão do bloco sobem, e entram a data, o UUID e o nome da máquina. A gravação vai direto ao disco, com flush, sem passar pelo cache nem pelo journal.
 - O batimento só roda em montagem de gravação com `MULTIHOST`. A primeira batida vem logo depois dos rótulos sujos, e a última, antes de os rótulos ficarem limpos na desmontagem.
@@ -694,12 +683,12 @@ Registrar só os bytes alterados, como o JFS, é uma otimização futura, como n
 
 ### Regra da versão
 
-Todo bloco de metadados e todo inode têm um contador de versão que sobe a cada alteração. Na recuperação, um registro só é aplicado se a versão dele for maior que a do disco. O replay fica idempotente e seguro mesmo repassando o log de um servidor morto enquanto outros continuam trabalhando (fase 3).
+Todo bloco de metadados e todo inode têm um contador de versão que sobe a cada alteração. Na recuperação, um registro só é aplicado se a versão dele for maior que a do disco. O replay fica idempotente e seguro.
 
 ### Onde fica
 
 - Arquivo de sistema com extents pré-alocados e contíguos, apontado pela tabela de logs. Fica dentro do sistema de arquivos (R25).
-- A tabela de logs nasce com uma entrada; na fase 3, uma por slot de servidor.
+- A tabela de logs nasce com uma entrada.
 - Tamanho padrão: 0,1% do sistema de arquivos, entre 32 MiB e 1 GiB, ajustável no `newfs`.
 - Log num disco separado (SSD), como membro com papel "log", fica para depois.
 
@@ -770,7 +759,7 @@ Portar para outro sistema operacional significa escrever só a camada de SO e a 
 | Cache de metadados e journal | O núcleo, com cache próprio, igual em todos os sistemas |
 | Cache de dados | O sistema operacional: page cache do kernel no FUSE; no NetBSD, `write` e `mmap` pelo UBC com gravação por trás (ver "Caminho de escrita com cache") |
 | Vnodes | `vcache` do NetBSD, com o número do inode (64 bits) como chave |
-| Travas | Por inode, por região e do journal, dentro do núcleo; desenhadas para virar tokens na fase 3 |
+| Travas | Por inode, por região e do journal, dentro do núcleo |
 
 O WAPBL do NetBSD (`vfs_wapbl.c`) serve de estudo sobre integração com o buffer cache, mas não é reaproveitado: não tem a regra de versão por bloco nem o modo ordenado de dados.
 
@@ -810,7 +799,7 @@ Os 64 MiB fixos são pouco para um sistema com milhões de arquivos em uso (cada
 
 ### Possível melhoria: repensar as travas
 
-Anotação para desempenho, sem compromisso e fora dos requisitos. Hoje duas travas únicas por montagem cobrem operações inteiras: a de nomes (`ix_nslock`, exclusiva para toda mudança de diretório, em qualquer diretório) e a do cache de metadados (`c_lock`). O FFS trava por diretório. No build do Enlightenment o `sys` do Vibe FS é cerca de 1,55 vez o do FFS; quanto disso é disputa de trava não foi medido.
+Anotação para desempenho, sem compromisso e fora dos requisitos. Hoje duas travas únicas por montagem cobrem operações inteiras: a de nomes (`ix_nslock`, exclusiva para toda mudança de diretório, em qualquer diretório) e a do cache de metadados (`c_lock`). O FFS trava por diretório. No build do Enlightenment o `sys` do Vibe FS é cerca de 1,55 vez o do FFS; quanto disso é disputa de trava não se sabia. Medido depois com `lockstat` durante o build: cerca de 0,25 s de disputa em 2 minutos, ou seja, as travas globais não são o gargalo (as esperas em variáveis de condição não entraram na medida). Decidido em 25/12/2026 não mexer nas travas por ora.
 
 Antes de mudar, medir com `lockstat` durante o build. Candidatas: trava por diretório (com uma ordem definida para o `rename` entre diretórios), trava do cache dividida por faixas de endereço, leitura sem trava nos caminhos de consulta (RCU ou `pserialize` no NetBSD, contadores de sequência) e faixas do alocador por CPU. A proteção contra ciclos de diretório e a ordem das travas têm de continuar valendo.
 
@@ -847,25 +836,12 @@ Ordem de escrita:
 - O trabalho em segundo plano roda em threads do kernel: commit e checkpoint do journal, órfãos, esvaziamento de regiões, remoção de subvolumes, batimento multihost.
 - As ferramentas de usuário rodam só quando chamadas: `mount_vibefs` faz a varredura e entrega a lista de discos ao kernel; `vibefsctl` pede operações ao kernel por ioctl no ponto de montagem, e o kernel executa.
 
-**Fase 3 (cluster)**
-
-| Parte | Onde | Por quê |
-| --- | --- | --- |
-| RPC de metadados ao mestre, empréstimos de extents, invalidação de cache | Kernel, com sockets do kernel | Está no caminho de toda operação; um desvio pelo espaço de usuário custaria uma ida e volta a cada `open` ou `create` |
-| Batimento e autocercamento | Kernel | Precisa funcionar mesmo com o daemon travado ou morto |
-| Membros, quórum, eleição do mestre, comandos SCSI-3 PR, `cluster enable`, `node add` | Daemon `vibefsd` em espaço de usuário | Lógica complexa, fora do caminho de cada operação; mais fácil de escrever, depurar e reiniciar |
-
-- Se o `vibefsd` morre, o kernel para de renovar o batimento, e o nó sai do cluster de forma segura; os outros o cercam e seguem.
-- É um meio-termo entre o GPFS (quase tudo no daemon `mmfsd`) e o OCFS2 (quase tudo no kernel).
-- As chamadas de rede também passam pela camada de SO do núcleo, então o mesmo código de cluster roda no kernel do NetBSD e no daemon FUSE do Linux, onde o `vibefsd` pode ser o mesmo processo.
-
 ### mmap, DIO e CIO (R27)
 
 **mmap**
 
 - NetBSD: vem do UBC/genfs (o `rump_vibefs`, pelo p2k, não tem `mmap` próprio). Em `MAP_SHARED` com escrita, o bloco é alocado na falha de página; buracos e extents "não escritos" já são tratados pelo formato.
 - FUSE: pelo page cache do kernel Linux.
-- Cluster: revogar um empréstimo também invalida páginas mapeadas. Funciona, mas dois nós gravando via mmap no mesmo trecho ficam disputando e ficam lentos.
 
 **DIO (`O_DIRECT`)**
 
@@ -873,7 +849,6 @@ Ordem de escrita:
 - Pedidos desalinhados seguem o mesmo caminho; o núcleo lê e regrava os blocos parciais. Na leitura, um trecho que tenha páginas em memória é lido delas, sem gravar nada antes: elas têm o dado mais novo, e forçar a gravação prenderia a leitura durante um freeze.
 - Espaço novo: como na escrita sem cache, o dado vai para o disco antes da transação que o torna visível (modo ordenado).
 - FUSE: opção `direct_io` do libfuse por abertura com `O_DIRECT`; o daemon grava no disco antes de responder.
-- Cluster: melhor caso, sem coerência de cache a manter.
 
 **CIO (Concurrent I/O)**
 
@@ -1127,7 +1102,6 @@ A camada de SO do NetBSD (`vibefs_os_nb.c`), as `vfsops` (`vibefs_vfsops.c`) e a
 | `vibefsctl` | Fase 1 (`tools/ctl/`): `scan`, `grow` (disco novo e disco que cresceu, montado ou não), `recreate`, `help`. Código de saída 0 ok, 1 falhou ou recusado, 2 uso; `-p` em todos dá saída para script. Fase 2: `freeze`, `thaw` (e `thaw --force`), `trim`. Fase 2 e depois: remover e diminuir disco, adicionar disco a um cluster, subvolumes, cluster e nós, freeze e thaw no cluster |
 | `vibefsdebug` | Inspecionar o formato e conferir o sistema de arquivos inteiro, sem gravar nada (só `critical -r` grava, e só as cópias dos metadados críticos) |
 | `fsck_vibefs` | Fase 2 (`tools/fsck/`): `fsck_vibefs [-n] [-S setor] disco...`, com o sistema desmontado. Aplica a transação pendente do journal; reescreve o mapa de bits e os contadores de uma região quando o resto lê sem problema (blocos marcados e sem dono são devolvidos; blocos em uso e marcados livres são marcados); monta uma vez com `FORCE` e `RECOUNT` (segunda cópia dos metadados críticos, lista de órfãos, resumo de livres, rótulos limpos), e nessa montagem corrige a contagem de links e põe o que está em uso e sem nome em `/lost+found` do subvolume (`#inode`). Confere de novo no fim. `-n` só confere. Saída 0 nada errado, 3 consertado, 1 sobraram problemas, 2 erro de uso ou E/S. O que ele não conserta (nó de árvore com checksum ruim, extents que se cruzam, entrada de diretório para inode livre, diretório sem caminho) é dito e fica |
-| vibefsd | Daemon de gerência do cluster (fase 3): membros, quórum, eleição do mestre, cercamento |
 
 O `vibefsdebug` segue estas regras:
 
@@ -1162,74 +1136,17 @@ Cada problema sai numa linha `problem:`, com endereços no formato `região:bloc
 - No NetBSD, `src/tests/fs/vfs/` roda via rump uma bateria de testes genéricos contra todos os sistemas de arquivos cadastrados; o vibefs entra por `tests/netbsd/fstest_vibefs.c`, e `tests/netbsd/build_atf_vfs.sh` monta uma cópia da bateria num diretório de trabalho (sem tocar em `/usr/src`) com o vibefs em todos os testes, e `run_atf_vfs.sh` roda só os casos `vibefs_*`, um por vez. Na máquina de desenvolvimento (NetBSD 11.1): os 74 casos passam, os 8 `t_rwtoro` inclusive (a troca de modo, ver "Troca de modo de uma montagem"). A bateria é do rump: o framework monta por `rump_sys_mount` num kernel rump, então não há como apontá-la para o módulo do kernel; no kernel valem `test_kmod_vibefs.sh` (que roda o `test_rump_vibefs.sh` com `VIBEFS_NATIVE`, a troca de modo por `mount_vibefs -o update,ro` e `-o update,rw` e o stress) e os testes do núcleo.
 - `tests/netbsd/test_rump_vibefs.sh` (NetBSD, como root; `make test-rump`): monta imagens com o `rump_vibefs` e usa as ferramentas do sistema: nomes, links, atributos e flags, `dd` de vários tamanhos comparado por `cmp`, sobrescrita e acréscimo contra uma referência, truncamento, arquivo esparso de 1 GB, execução de um script do sistema de arquivos, fifo usado de verdade e nós de dispositivo com `rdev` conferido (maior e menor diferentes, bloco e caracter, também depois de remontar), diretório de 600 nomes com remoção parcial, `rename` (sobre nome existente, diretório entre pais com `nlink` e `..`, para dentro de si mesmo, sobre diretório cheio, dois nomes do mesmo arquivo, `link` e `unlink` de diretório, nomes movidos de um lado a outro com consultas no meio), tempos (`ctime` do `chmod`, truncar ao mesmo tamanho), flags (só-acréscimo com o arquivo de escrita aberto antes e depois, imutável), grupos BSD e System V, `atime` estrito e `noatime`, processos em paralelo sobre nomes e sobre regiões de um arquivo, o `rump_helper.c` (mapa com escrita e `write(2)` sobre as mesmas páginas, dados sujos no mapa gravados pela desmontagem, `O_APPEND`, tamanhos e deslocamentos perto de 2^63, handles de arquivo com `ESTALE` depois de apagar, disco cheio), desmontagem, `vibefsdebug check` limpo, uma segunda sessão de leitura e escrita sobre a imagem usada (inclusive depois de apagar e escrever 12 MiB), remontagem só leitura com uma bateria de operações que têm de falhar (e os dados iguais depois), duas imagens (montar, gravar, conferir, montar degradado com uma bateria igual, recusar sem o primeiro disco e sem a opção, com a mensagem), e montagens que têm de falhar (zeros, imagem cortada, arquivo que não existe, cache absurdo, discos de dois sistemas de arquivos) em laço, sem deixar nada na tabela de montagens. O que o script não alcança por ser montagem do puffs: o puffs tem a própria cache de páginas (então `getpages` e `gop_write` do driver nunca rodam no rump, só no módulo do kernel, 4b, que precisa do seu teste de `mmap` com escrita; pelo mesmo motivo o caso "mapa só de leitura não muda os tempos" (`mapro`) roda só no módulo: o puffs guarda os tempos do nó e, no `fsync`, devolve o `mtime` ao sistema de arquivos com `setattr`, que muda o `ctime`), não confere acesso por usuário (`t_unpriv`, do ATF, faz isso), não repassa `statvfs` (`df` mostra zeros em qualquer sistema de arquivos montado assim) nem `posix_fallocate`, e adia a escrita (um disco cheio dá `EIO` no lugar de `ENOSPC`, e a contagem exata é do `t_full`). Por isso `make test-rump` roda em seguida os casos ATF `vibefs_*` da bateria `tests/fs/vfs` do NetBSD (`build_atf_vfs.sh` e `run_atf_vfs.sh`, em `ATFDIR`, com os `t_rwtoro` como falha esperada por desenho: `VFSTEST_XFAIL`). Onde não pode rodar (sem root, fora do NetBSD, sem `/dev/puffs`) o script sai com 1 e diz o que falta; `VIBEFS_RUMP_SKIP_OK=1` o faz sair com 0 (um gate que não rodou não é aprovação). Não está em `make test` porque precisa do `rump_vibefs` feito pelo make do BSD (`os/netbsd/README.md`). Com `VIBEFS_NATIVE=<mount_vibefs>` o mesmo script roda sobre o módulo do kernel (cada imagem num `vnd`), e `tests/netbsd/test_kmod_vibefs.sh` (`make test-kmod`) faz o ciclo `modload`/`modunload` (quatro vezes, com o `sysctl` conferido), recusa de `modunload` montado, duas montagens do mesmo disco ao mesmo tempo (só uma vence, 8 vezes) e o mesmo disco duas vezes numa montagem, montagem só leitura, 25 montagens e desmontagens em laço, `fsx_vibefs` em paralelo e longo (`mmap` com e sem `msync`), `cp -R`, `diff -r`, `tar` e `mv`/`rm` em paralelo, coerência entre mapa e `write`, `vibefsdebug check`, remontagem com os dados iguais e a conferência de que os contadores voltam a zero. `check_kmod_stack.sh` confere a pilha.
 
-## Paralelismo (fase 3)
+## Cluster (abandonado)
 
-### Modelo
+Decidido em 25/12/2026: o Vibe FS não terá a fase 3 (vários servidores montando os mesmos discos). Saem o mestre de metadados, os empréstimos de extents, o quórum, o cercamento, o daemon `vibefsd`, o modo simétrico e os journals por nó.
 
-Todos os servidores enxergam todos os discos (SAN, iSCSI ou NVMe-oF) e se coordenam pela rede. Não há servidor de dados no meio: cada nó lê e grava direto nos discos. A fase 3 tem dois degraus.
-
-| Degrau | Como funciona |
-| --- | --- |
-| **3a: mestre de metadados** | Um nó eleito faz todas as alterações de metadados. Os outros pedem essas operações por RPC, mas leem e gravam dados direto no disco, com mapas de extents emprestados pelo mestre por prazo. Se o mestre cai, outro assume e repassa o log dele |
-| **3b: simétrico** | Todo nó altera metadados, coordenado por tokens distribuídos, como no GPFS. Só será feito se o mestre virar gargalo |
-
-### Membros, quórum e batimento
-
-- **Tabela de nós** dentro do sistema de arquivos: UUID, nome, endereços e slot de cada nó. Endereços podem ser sobrepostos na máquina.
-- **Área de batimento:** arquivo de sistema reservado desde o `newfs`, um bloco de 4 KiB por slot, 64 slots por padrão, pode crescer. O slot de 4 KiB, e não de um setor, garante que cada nó grave num setor só dele mesmo em discos 4Kn, sem ler e regravar o slot do vizinho. Cada nó grava ali um contador a cada segundo; os outros sabem quem está vivo mesmo com a rede partida.
-- **Quórum:** maioria dos nós, com o disco desempatando. Permite clusters de 2 nós.
-
-### Cercamento (fencing)
-
-Antes de repassar o log de um nó morto, é preciso garantir que ele não grava mais nada.
-
-- **Com reservas SCSI-3 PR ou NVMe:** os sobreviventes retiram a chave do nó morto, e o storage recusa as escritas dele.
-- **Sem reservas:** autocercamento por prazo. O nó que não renova o batimento para toda a E/S e, se preciso, reinicia por watchdog.
-
-### Empréstimos de extents (3a)
-
-O cliente recebe do mestre o mapa de extents de um trecho de arquivo, com prazo e direito de leitura ou escrita. Para gravar além do alocado, pede alocação ao mestre. Quando o arquivo muda, o mestre revoga o empréstimo, e o cliente descarta o cache daquele trecho (`uvm` no NetBSD, `notify_inval_inode` no FUSE).
-
-Com o arquivo pré-alocado, o mestre pode emprestar o mesmo trecho para escrita a vários nós ao mesmo tempo: o CIO passa a funcionar entre servidores, não só entre threads. No 3b, os tokens por faixa de bytes fazem o mesmo papel.
-
-### Recuperação
-
-O novo mestre, depois de cercar o antigo, repassa o log dele pela regra de versão, processa os órfãos, retoma operações longas e reemite os empréstimos.
-
-### Daemon de cluster
-
-A gerência do cluster (membros, quórum, eleição, cercamento) roda no daemon `vibefsd`, em espaço de usuário. O caminho de dados, os empréstimos e o batimento ficam no kernel. Detalhes em "Integração com sistemas operacionais".
-
-### 3b, para não fechar portas
-
-- Tokens de leitura e escrita em inodes, folhas de diretório e regiões; tokens por faixa de bytes nos dados.
-- Gerência de tokens espalhada entre os nós, por hash do objeto.
-- Antes de soltar um token, o nó força o log e grava o bloco.
-- Metanode: um nó fica com a autoridade de um arquivo gravado por muitos ao mesmo tempo.
-- Cada nó tem seu log e possui regiões para alocar sem conversar com ninguém.
-
-### Evolução de um nó para vários
-
-1. **Hoje:** uma máquina, flag `CLUSTER` desligada, um log, tabela de nós com uma entrada, área de batimento reservada.
-2. **Storage compartilhado:** se os discos forem locais, acrescentam-se as LUNs do SAN e removem-se os discos locais com tudo montado (R01, R07).
-3. **Ligar o cluster:** `vibefsctl cluster enable` liga a flag, registra a máquina como nó 1 e define o quórum. Pede uma remontagem rápida.
-4. **Acrescentar nós, montado:** `vibefsctl node add` reserva o slot e cria o log; a máquina nova monta e entra.
-5. **Para trás:** remover nós e voltar ao modo de nó único também funciona.
-
-### Reservado no formato desde a fase 1
-
-- Versão por bloco e por inode.
-- Tabela de logs por slot.
-- Resumo de espaço livre fora do journal.
-- Tabela de nós e área de batimento.
-- Campo "dono" no cabeçalho da região.
-- Flag `CLUSTER`.
+O formato não muda: a flag `CLUSTER`, o campo "dono" do cabeçalho de região e do bloco de mapa, a tabela de logs e a área de batimento continuam reservados. A área de batimento segue servindo à proteção multihost, que só impede que duas máquinas montem o mesmo sistema de arquivos ao mesmo tempo.
 
 ## Snapshots
 
 ### Snapshots externos (fase 2)
 
-O sistema de arquivos sabe congelar: bloqueia o que modifica (a leitura continua), esvazia o journal e grava tudo no disco. Com o disco consistente, o storage, o LVM ou o `fss(4)` do NetBSD tiram o snapshot, e o sistema é descongelado. Comandos `vibefsctl freeze` e `vibefsctl thaw`; o `fss` usa a suspensão do VFS. No cluster (fase 3), o congelamento é coordenado entre os nós. Nada muda no formato.
+O sistema de arquivos sabe congelar: bloqueia o que modifica (a leitura continua), esvazia o journal e grava tudo no disco. Com o disco consistente, o storage, o LVM ou o `fss(4)` do NetBSD tiram o snapshot, e o sistema é descongelado. Comandos `vibefsctl freeze` e `vibefsctl thaw`; o `fss` usa a suspensão do VFS. Nada muda no formato.
 
 **Fluxo:** `vibefsctl freeze`, snapshot no storage, `vibefsctl thaw`.
 
@@ -1255,7 +1172,6 @@ O sistema de arquivos sabe congelar: bloqueia o que modifica (a leitura continua
 2. Gera `fs_uuid` novo, `dev_uuid` novo para cada disco e o nome novo.
 3. Regrava a identidade nos rótulos primário e de reserva (com a lista de membros), na tabela de dispositivos e no GPT (GUID do disco, GUID da partição, nome `vibefs:vendas_copia`). Os metadados não são tocados, porque carregam o `meta_uuid`, que não muda; a operação leva segundos.
 4. Apaga a marca de congelamento e o "montado por", e grava no superbloco a origem da cópia.
-5. Com `--single-node`, desliga a flag `CLUSTER` e esvazia a tabela de nós, para montar a cópia de um cluster numa máquina só.
 6. Pode ser repetido se cair no meio: o primeiro passo grava em todos os rótulos a identidade nova pretendida.
 
 **Na fase 1** (`vibefs_recreate`, `core/vibefs_ctl.c`): `-n` dá o nome (sem ele, o do original); `-N` só mostra o plano; `-f` deixa passar rótulos sujos (o conjunto é uma cópia consistente de queda, e a montagem fará a recuperação). O conjunto tem de estar completo, todo desmontado, e só ele. Ordem de gravação, cada etapa com flush: (1) a identidade pretendida (`sb_pending_fs_uuid`, `sb_pending_name`, `sb_pending_dev_uuid`) em todos os rótulos, primário em todos e depois reserva; (2) as duas cópias da tabela de dispositivos; (3) as identidades do GPT (GUID do disco, da partição, nome), cópia de reserva antes da primária; (4) os rótulos finais, sem a marca pendente e com a origem da cópia. Os rótulos sozinhos dizem até onde foi, então repetir o comando termina o que ficou (inclusive com uns discos já no estado final e outros ainda no pendente); o conjunto, num estado intermediário, aparece no `scan` como recreate pendente e a montagem é recusada. Como o `meta_uuid` não muda, nenhum metadado é regravado, e o original e a cópia montam juntos na mesma máquina. `--single-node` fica para a fase 3, com o cluster.
@@ -1274,7 +1190,6 @@ Somente leitura, em cadeia linear por subvolume. Método: redirect-on-write nos 
 - **Lista de mortos:** um bloco substituído entra na lista do snapshot mais recente, com sua época de nascimento. Cada bloco tem um único dono (sistema vivo ou lista de um snapshot), então o mapa de bits continua servindo.
 - **Apagar um snapshot**, em qualquer posição da cadeia: percorre a lista de mortos dele; o que nasceu depois do snapshot anterior é liberado, o resto passa para a lista do snapshot seguinte. Só metadados, proporcional ao que mudou, em segundo plano e retomável depois de uma queda. Agrupar a lista por época de nascimento, como o ZFS, deixa a passagem de um grupo inteiro em uma operação.
 - **Contrapartida:** arquivos vivos se fragmentam onde foram reescritos depois de snapshots. Mitigação futura: desfragmentação em segundo plano.
-- **Cluster:** no 3a, o empréstimo de escrita de um trecho antigo vem marcado como "precisa redirecionar", e o cliente pede blocos novos ao mestre.
 
 ### Reservado no formato desde a fase 1
 
@@ -1362,9 +1277,7 @@ O fuzzing com AFL++ ou libFuzzer fica para depois, fora do `make test`, que prec
 | --- | --- | --- |
 | 1 | Formato completo; núcleo; `newfs_vibefs` e `vibefsdebug` contra imagens; driver FUSE no Linux; depois módulo NetBSD, primeiro como `rump_vibefs` e depois no kernel. Nó único, sem journal, aumentar montado, vibefsctl recreate, só leitura na desconexão de disco, cópia dupla dos metadados críticos da região 0 | Bateria `tests/fs/vfs` passando via rump; imagens sobrevivem a testes de carga com desmontagem limpa |
 | 2 | Journal; garantia do R09 depois de quedas; subvolumes; diminuir e remover disco; TRIM; congelamento (freeze/thaw) para snapshots externos | Testes de queda simulada (processo morto, escrita cortada) sempre recuperam um sistema de arquivos consistente |
-| 2b | Relocação de arquivos (ver "Relocação de arquivos"), antes da fase 3 | Remover um disco com os dados espalhados por todas as regiões funciona com carga, e uma queda no meio se recupera |
-| 3a | Cluster com mestre de metadados, empréstimos de extents, quórum, batimento e cercamento | Dois e três nós sob carga, com queda do mestre recuperada sem perda |
-| 3b | Cluster simétrico com tokens distribuídos | Só se o mestre virar gargalo |
+| 2b | Relocação de arquivos (ver "Relocação de arquivos") | Remover um disco com os dados espalhados por todas as regiões funciona com carga, e uma queda no meio se recupera |
 
 Na fase 1, uma queda sem journal pode deixar o sistema de arquivos inconsistente e sem `fsck` para consertar. É aceitável nessa etapa de desenvolvimento: recria-se a imagem.
 
@@ -1438,14 +1351,9 @@ Pontos a decidir antes de implementar:
 - **Do quê.** Blocos, inodes ou os dois.
 - **Limites.** Só rígido, ou também flexível com prazo de tolerância.
 - **Contagem.** Atualizada na mesma transação que aloca e libera, e refeita pelo `fsck`.
-- **Cluster (fase 3).** Como os nós dividem o saldo sem consultar um único ponto a cada alocação.
 - **Ferramentas.** Comandos do `vibefsctl` e as interfaces de cota do Linux e do NetBSD.
 
 ACLs e atributos estendidos (R15) seguem reservados no formato e adiados, também sem fase definida.
-
-### Remoção de discos dividida entre nós (fase 3, a especificar)
-
-Registrado em 24/12/2026. Num cluster com dezenas de discos, pode-se querer retirar vários de uma vez, com cada nó esvaziando uma parte. O desenho da remoção não deve fechar essa porta: a unidade de trabalho é a região (ou o trecho de arquivo), e o estado gravado em disco é por região, sem marca global de "há uma remoção em andamento". Hoje há um só espelho em memória e uma remoção por vez; coordenar quem faz o quê fica para a fase 3.
 
 ### Setores defeituosos: arquivo fantasma (ideia registrada, não implementada)
 
@@ -1490,8 +1398,6 @@ Falta também conferir o que o `fsck` faz hoje com um bloco de diretório ilegí
 
 - **Vários discos no genfs:** confirmar no código do NetBSD 11 se o `VOP_BMAP` por trecho basta (plano A) ou se precisa de estratégia própria (plano B).
 - **Ordem do `readdir` pelo hash:** `ls -l` em diretórios enormes lê inodes fora de ordem.
-- **Autocercamento sem SCSI-3 PR** depende de tempo e é mais fraco; para cluster em produção, preferir storage com reservas.
-- **Complexidade da fase 3b** muito maior que a das outras fases; por isso ela só entra se for necessária.
 - **Crescer partição em uso no NetBSD 11:** conferir se um wedge GPT pode ser redimensionado com o sistema montado; se não puder, o crescimento de LUN no NetBSD pede uma remontagem rápida.
 - **Montagem FUSE dentro do WSL2:** conferido, funciona (ver "Driver FUSE"). O teste de integração roda lá, em `make test-fuse`; se `/dev/fuse` ou `fusermount3` faltarem, o script avisa que não rodou e sai com 0.
 - **Estado do `buildrump.sh`:** se formos rodar componentes rump no Linux, conferir se a ferramenta ainda compila com o NetBSD 11 e com os compiladores atuais. A alternativa é rodar o `rump_vibefs` e a bateria `tests/fs/vfs` só na VM NetBSD.
@@ -1650,7 +1556,7 @@ Específico do cabeçalho: índice da primeira entrada do bloco (u32, offset 52)
 | 68 | tamanho, em blocos de 4 KiB | u32 |
 | 72 | estado: 1 ativa, 2 esvaziando, 3 retirada | u8 |
 | 73 | tipo (reservado): 0 misto | u8 |
-| 74 | dono: slot do nó (reservado, fase 3) | u16 |
+| 74 | dono: dono (reservado) | u16 |
 | 76 | número de blocos do mapa de bits | u32 |
 | 80 | blocos livres (oficial) | u32 |
 | 84 | inodes livres (oficial) | u32 |
