@@ -26,7 +26,22 @@ Limites:
 | Desmontar | 2,5 s | 9,6 s | 3,8 |
 | Espaço ocupado (`df`) | 1.317.546 KiB | 2.595.616 KiB | 1,97 |
 
-O `fsck` dos dois passou sem erros.
+A verificação de integridade está na seção seguinte.
+
+## Integridade
+
+Conferida depois, nos discos deixados pela última rodada (a com DTrace), com o sistema montado de novo, somente para leitura.
+
+| Verificação | FFS | Vibe FS |
+|---|---|---|
+| Estrutura (`fsck_ffs -fn`, `fsck_vibefs -n`) | sem erros | sem erros |
+| Arquivos dos pacotes instalados (`pkg_admin check`, 6.596 arquivos de 18 pacotes) | sem erros | sem erros |
+| Árvore do pkgsrc (234.925 arquivos, SHA-256) | igual à do Vibe FS | igual à do FFS |
+
+- A árvore do pkgsrc dos dois é igual byte a byte, e tem os mesmos nomes do pacote original. Faltam só 5 arquivos da pasta `distfiles`, que o script troca por um link. O conteúdo não foi comparado direto com o pacote.
+- No fim das rodadas, o script chamava o `fsck_ffs -n`, que no FFS com journal só responde que o sistema está limpo e não verifica nada. Por isso a verificação do FFS foi refeita com `-f`.
+- O Vibe FS tem checksum nos metadados, **não no conteúdo dos arquivos**: um dado trocado pelo disco não seria percebido por ele nem pelo `fsck`.
+- Isto não testa queda de energia nem disco com defeito.
 
 ## Onde está o tempo
 
