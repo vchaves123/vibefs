@@ -122,6 +122,10 @@ struct vibefs_cache {
 	uint64_t	c_wepoch;	/* blocks handed to the disk */
 	void		(*c_synced)(void *, uint64_t);
 	void		*c_synced_arg;
+	int		(*c_prepare)(void *, uint64_t);
+	/* Bits cleared by c_prepare that no commit has taken yet. */
+	int		c_cleared;	/* c_flush */
+	void		*c_prepare_arg;
 
 	/* The journal. */
 	struct vibefs_journal *c_journal;
@@ -1138,6 +1142,27 @@ vibefs_cache_set_synced(struct vibefs_cache *c,
 	vibefs_mutex_unlock(&c->c_lock);
 }
 
+void
+vibefs_cache_set_prepare(struct vibefs_cache *c,
+    int (*fn)(void *arg, uint64_t seq), void *arg)
+{
+	vibefs_mutex_lock(&c->c_lock);
+	c->c_prepare = fn;
+	c->c_prepare_arg = arg;
+	vibefs_mutex_unlock(&c->c_lock);
+}
+
+unsigned
+vibefs_cache_room(struct vibefs_cache *c)
+{
+	unsigned n;
+
+	vibefs_mutex_lock(&c->c_lock);
+	n = c->c_cap > c->c_ndirty ? (unsigned)(c->c_cap - c->c_ndirty) : 0;
+	vibefs_mutex_unlock(&c->c_lock);
+	return n;
+}
+
 uint64_t
 vibefs_cache_sync_seq(struct vibefs_cache *c)
 {
@@ -1586,7 +1611,24 @@ sync_journal(struct vibefs_cache *c)
 		vibefs_mutex_lock(&c->c_lock);
 		seq = ++c->c_sync_seq;
 		vibefs_mutex_unlock(&c->c_lock);
+		/* What can join this transaction, while all is still. */
+		if (c->c_prepare != NULL &&
+		    c->c_prepare(c->c_prepare_arg, seq) != 0)
+			c->c_cleared = 1;
 		error = txn_gather(c, &more);
+		/*
+		 * Bits of a commit that failed are still to be written, and
+		 * a split now could put them on the disk ahead of the change
+		 * that dropped the blocks: no more is written.
+		 */
+		if (error == 0 && more && c->c_cleared) {
+			vibefs_os_log(VIBEFS_LOG_ERR, "freed blocks of a "
+			    "failed commit do not fit in one transaction: "
+			    "nothing more is written");
+			vibefs_mutex_lock(&c->c_lock);
+			c->c_dead = 1;
+			vibefs_mutex_unlock(&c->c_lock);
+		}
 		if (c->c_resume != NULL)
 			c->c_resume(c->c_qarg);
 		if (error != 0) {
@@ -1629,6 +1671,8 @@ sync_journal(struct vibefs_cache *c)
 		vibefs_mutex_lock(&c->c_lock);
 		c->c_wepoch += c->c_tcount;
 		vibefs_mutex_unlock(&c->c_lock);
+		/* The bits are in the journal: replay takes them there. */
+		c->c_cleared = 0;
 		first = txn_checkpoint(c);
 	} while (first == 0 && more);
 	vibefs_mutex_unlock(&c->c_flush);

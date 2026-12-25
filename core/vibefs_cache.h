@@ -205,6 +205,17 @@ void	vibefs_cache_hold(struct vibefs_cache *c);
 void	vibefs_cache_release(struct vibefs_cache *c);
 void	vibefs_cache_set_synced(struct vibefs_cache *c,
 	    void (*fn)(void *arg, uint64_t seq), void *arg);
+/*
+ * With a journal, the function set here is called by every commit with the
+ * operations held, before the transaction is taken: what it makes dirty
+ * goes in it. seq is the number of the sync. It returns nonzero if it cleared
+ * bitmap bits, which must then reach the disk in a transaction that is not
+ * split from what it took before. It must not sync.
+ */
+void	vibefs_cache_set_prepare(struct vibefs_cache *c,
+	    int (*fn)(void *arg, uint64_t seq), void *arg);
+/* How many more dirty blocks the next transaction takes. */
+unsigned vibefs_cache_room(struct vibefs_cache *c);
 /* How many syncs have started. */
 uint64_t vibefs_cache_sync_seq(struct vibefs_cache *c);
 /*

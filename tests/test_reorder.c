@@ -36,15 +36,6 @@
  * subset, maybe torn at sector boundaries.  Each image must mount (the
  * journal replayed), pass the check, and hold exactly what the file system
  * held after the last sync that had returned, or after the next one.
- *
- * One thing known to differ is counted and reported, not failed: blocks
- * freed just before the cut stay marked in use until fsck.
- *
- * Not covered: a cut during the recovery itself, and in the workload no
- * overwrite in place, holes, links, attributes or trees of many nodes.
- *
- * VIBEFS_REORDER_TRIALS: random images per scenario (default 100).
- * VIBEFS_REORDER_SEED: seed of the workload and of the choices.
  */
 
 #include <errno.h>
@@ -544,13 +535,7 @@ differs(const struct model *m)
 	return why[0] != '\0' ? why : NULL;
 }
 
-/*
- * Space marked in use that nothing uses is counted apart: blocks freed by a
- * transaction go back to the bitmap only in a later one, so a cut between
- * the two leaves them for fsck to give back.  Nothing is lost or shared.
- */
-static unsigned nleaks, nother;
-static unsigned long nleaky;
+static unsigned nproblems;
 
 static void
 report(void *arg, const char *problem)
@@ -558,11 +543,7 @@ report(void *arg, const char *problem)
 	static unsigned said;
 
 	(void)arg;
-	if (strstr(problem, "marked in use but used by nothing") != NULL) {
-		nleaks++;
-		return;
-	}
-	nother++;
+	nproblems++;
 	if (said++ < 20)
 		fprintf(stderr, "check: %s\n", problem);
 }
@@ -577,11 +558,11 @@ fs_problems(void)
 		fprintf(stderr, "open: %s\n", msg);
 		return 1;
 	}
-	nleaks = nother = 0;
+	nproblems = 0;
 	if (vibefs_check(fs, report, &n, &np) != 0)
-		nother++;
+		nproblems++;
 	vibefs_fs_close(fs);
-	return nother;
+	return nproblems;
 }
 
 /* ---- The crash images ------------------------------------------------ */
@@ -684,8 +665,6 @@ trial(size_t c, enum pick pick, size_t which)
 		CHECK(vibefs_vfs_unmount(V, 0) == 0);
 		V = NULL;
 		problems = fs_problems();
-		if (nleaks != 0)
-			nleaky++;
 		if (why == NULL && problems != 0)
 			why = "the check finds problems";
 	}
@@ -731,7 +710,7 @@ scenario(const char *tag, int ndisks, unsigned dshift, unsigned long random,
 	unsigned long r;
 
 	rng = seed;
-	ntrials = nfailed = npending_max = nleaky = 0;
+	ntrials = nfailed = npending_max = 0;
 	ti_journal_blocks = 2048;
 	timg_make_ex(&ti, tag, ndisks, 300 * MIB, 0, dshift);
 	wrap_disks();
@@ -765,8 +744,8 @@ scenario(const char *tag, int ndisks, unsigned dshift, unsigned long random,
 		trial(rnd((unsigned)work.n + 1), PICK_RANDOM, 0);
 
 	fprintf(stderr, "reorder %s: %zu writes, %zu flushes, up to %lu "
-	    "pending, %lu images, %lu bad, %lu with space leaked\n", tag,
-	    nwrite, nflush, npending_max, ntrials, nfailed, nleaky);
+	    "pending, %lu images, %lu bad\n", tag,
+	    nwrite, nflush, npending_max, ntrials, nfailed);
 	CHECK(nfailed == 0);
 	free_log(&work);
 	timg_close(&ti);

@@ -39,12 +39,21 @@
 /* Free blocks a region needs for a new inode group and its tree. */
 #define GROUP_NEED	GROUP
 
-/* Blocks freed, waiting for sync number p_tag + 1 or later. */
+/*
+ * Blocks freed, waiting for sync number p_tag + 1 or later. With a journal
+ * the bits are cleared in the transaction of that sync (p_held, see
+ * prepare), and what waits is only the reuse of the blocks.
+ */
 struct pend {
 	vibefs_baddr_t	p_addr;
 	uint32_t	p_n;
 	uint64_t	p_tag;
+	uint8_t		p_held;		/* HELD_* */
 };
+
+#define HELD_NO		0	/* in use in the bitmap */
+#define HELD_YES	1	/* free there, held in memory */
+#define HELD_PART	2	/* held, clearing the bits failed */
 
 /* Blocks allocated while nothing went to the disk. */
 struct fresh {
@@ -71,6 +80,14 @@ struct areg {
 	int		r_hdrdirty;	/* header still to write (it failed) */
 	int		r_extpend;	/* header smaller than the map says */
 	uint32_t	r_free, r_ifree, r_largest;
+	/*
+	 * Blocks free in the bitmap that must not be allocated yet: the
+	 * transaction that frees them is not on the disk. r_nheld of them
+	 * are counted in r_free.
+	 */
+	uint64_t	*r_held;
+	uint32_t	r_heldsz;	/* blocks that r_held covers */
+	uint32_t	r_nheld;
 	uint32_t	r_igcursor;	/* chunk with free inodes, + 1 */
 	uint32_t	*r_bmfree;	/* free bits in each bitmap block */
 	int64_t		r_bbidx;	/* bitmap block in r_bb, -1 none */
@@ -128,6 +145,7 @@ struct vibefs_alloc {
 	unsigned	a_inflight;	/* claimed runs being released */
 	struct pend	*a_pend;
 	size_t		a_npend, a_cappend;
+	int		a_preparing;	/* prepare() walks a_pend: no claim */
 	uint64_t	a_pending;	/* blocks */
 	uint64_t	a_released;	/* blocks freed by syncs, in all */
 	uint64_t	a_lost;		/* blocks that cannot be freed */
@@ -215,6 +233,66 @@ bm_load(struct vibefs_alloc *a, struct areg *g, uint32_t r, uint32_t idx)
 	if (error == 0)
 		g->r_bbidx = idx;
 	return error;
+}
+
+/* The held blocks of the 64 from pos (rounded down) on. */
+static uint64_t
+held_word(const struct areg *g, uint32_t pos)
+{
+	return g->r_nheld != 0 && pos < g->r_heldsz ? g->r_held[pos / 64] : 0;
+}
+
+/* Region lock held. */
+static int
+held_set(struct areg *g, uint32_t start, uint32_t n)
+{
+	uint64_t *h, m;
+	uint32_t i, words, old;
+
+	if (start + n > g->r_heldsz) {
+		words = (g->r_size + 63) / 64;
+		old = g->r_heldsz / 64;
+		h = vibefs_os_alloc(words * sizeof(*h));
+		if (h == NULL)
+			return ENOMEM;
+		memset(h, 0, words * sizeof(*h));
+		if (g->r_held != NULL) {
+			memcpy(h, g->r_held, old * sizeof(*h));
+			vibefs_os_free(g->r_held, old * sizeof(*h));
+		}
+		g->r_held = h;
+		g->r_heldsz = words * 64;
+	}
+	for (i = start; i < start + n; i++) {
+		m = (uint64_t)1 << (i % 64);
+		if (!(g->r_held[i / 64] & m)) {
+			g->r_held[i / 64] |= m;
+			g->r_nheld++;
+		}
+	}
+	return 0;
+}
+
+static void
+held_clear(struct areg *g, uint32_t start, uint32_t n)
+{
+	uint64_t m;
+	uint32_t i;
+
+	for (i = start; i < start + n && i < g->r_heldsz; i++) {
+		m = (uint64_t)1 << (i % 64);
+		if (g->r_held[i / 64] & m) {
+			g->r_held[i / 64] &= ~m;
+			g->r_nheld--;
+		}
+	}
+}
+
+/* Free blocks that can be allocated now. */
+static uint32_t
+free_usable(const struct areg *g)
+{
+	return g->r_free > g->r_nheld ? g->r_free - g->r_nheld : 0;
 }
 
 /*
@@ -555,7 +633,8 @@ bit_used(struct vibefs_alloc *a, struct areg *g, uint32_t r, uint32_t pos,
 	}
 	error = bm_load(a, g, r, pos / BITS);
 	if (error == 0)
-		*used = bm_bit(bm_bits(g->r_bb), pos % BITS);
+		*used = bm_bit(bm_bits(g->r_bb), pos % BITS) ||
+		    (held_word(g, pos) >> (pos % 64) & 1) != 0;
 	return error;
 }
 
@@ -677,8 +756,9 @@ scan_range(struct vibefs_alloc *a, struct areg *g, uint32_t r,
 		/* A word of 64 blocks at a time; a set bit is a used one. */
 		while (pos < bend) {
 			i = pos % BITS;
-			w = vibefs_le64_get((const vibefs_le64_t *)
-			    (const void *)(bits + i / 64 * 8)) >> (i % 64);
+			w = (vibefs_le64_get((const vibefs_le64_t *)
+			    (const void *)(bits + i / 64 * 8)) |
+			    held_word(g, pos)) >> (i % 64);
 			avail = 64 - i % 64;
 			if (avail > bend - pos)
 				avail = bend - pos;
@@ -862,6 +942,7 @@ pend_add(struct vibefs_alloc *a, vibefs_baddr_t addr, uint32_t n,
 	a->a_pend[a->a_npend].p_addr = addr;
 	a->a_pend[a->a_npend].p_n = n;
 	a->a_pend[a->a_npend].p_tag = tag;
+	a->a_pend[a->a_npend].p_held = HELD_NO;
 	a->a_npend++;
 	a->a_pending += n;
 	return 0;
@@ -1023,7 +1104,9 @@ vibefs_alloc_trim(struct vibefs_alloc *a, uint32_t *regionp, uint32_t *blockp,
 				break;
 			bits = bm_bits(g->r_bb);
 		}
-		if (bits != NULL && !bm_bit(bits, i % BITS)) {
+		/* Held: the disk may still have something that uses it. */
+		if (bits != NULL && !bm_bit(bits, i % BITS) &&
+		    !(held_word(g, i) >> (i % 64) & 1)) {
 			if (start == end)
 				start = i;
 			end = i + 1;
@@ -1052,6 +1135,72 @@ vibefs_alloc_trim(struct vibefs_alloc *a, uint32_t *regionp, uint32_t *blockp,
 }
 
 /*
+ * The journal is about to take transaction seq, with the operations held:
+ * the runs freed before have the change that dropped them in it, or in an
+ * earlier one, so their bits can be cleared in it too, and a cut never
+ * leaves blocks marked in use that nothing uses. The blocks stay held, not
+ * to be allocated, until the transaction is in place (release_ready). A
+ * run that does not fit in this transaction waits as before: were it split,
+ * the bitmap could reach the disk ahead of the map that uses the blocks.
+ */
+static int
+prepare(void *arg, uint64_t seq)
+{
+	struct vibefs_alloc *a = arg;
+	struct pend p;
+	struct areg *g;
+	uint32_t r, b;
+	size_t i;
+	uint8_t held;
+	int cleared = 0;
+
+	/*
+	 * No release takes an entry out while this walks them: the one of
+	 * the previous sync may be under way, or about to start.
+	 */
+	vibefs_mutex_lock(&a->a_pend_lock);
+	a->a_preparing = 1;
+	while (a->a_inflight != 0)
+		vibefs_cond_wait(&a->a_pend_cv, &a->a_pend_lock);
+	vibefs_mutex_unlock(&a->a_pend_lock);
+
+	for (i = 0;; i++) {
+		vibefs_mutex_lock(&a->a_pend_lock);
+		if (i >= a->a_npend) {
+			vibefs_mutex_unlock(&a->a_pend_lock);
+			break;
+		}
+		p = a->a_pend[i];
+		vibefs_mutex_unlock(&a->a_pend_lock);
+		if (p.p_held != HELD_NO || p.p_tag >= seq)
+			continue;
+		r = vibefs_baddr_region(p.p_addr);
+		b = vibefs_baddr_block(p.p_addr);
+		/* Its bitmap blocks and the region header. */
+		if (vibefs_cache_room(a->a_cache) <
+		    (b + p.p_n - 1) / BITS - b / BITS + 2)
+			continue;
+		g = areg_at(a, r);
+		vibefs_mutex_lock(&g->r_lock);
+		held = HELD_NO;
+		if (held_set(g, b, p.p_n) == 0) {
+			held = release_locked(a, g, r, b, p.p_n) == 0 ?
+			    HELD_YES : HELD_PART;
+			cleared = 1;
+		}
+		vibefs_mutex_unlock(&g->r_lock);
+		vibefs_mutex_lock(&a->a_pend_lock);
+		a->a_pend[i].p_held = held;
+		vibefs_mutex_unlock(&a->a_pend_lock);
+	}
+	vibefs_mutex_lock(&a->a_pend_lock);
+	a->a_preparing = 0;
+	vibefs_cond_broadcast(&a->a_pend_cv);
+	vibefs_mutex_unlock(&a->a_pend_lock);
+	return cleared;
+}
+
+/*
  * Frees the pending runs whose sync is done. A claimed run stays in
 
  * as_pending, and in a_inflight, until it is back in the bitmap, so
@@ -1069,6 +1218,8 @@ release_ready(struct vibefs_alloc *a)
 	int error;
 
 	vibefs_mutex_lock(&a->a_pend_lock);
+	while (a->a_preparing)
+		vibefs_cond_wait(&a->a_pend_cv, &a->a_pend_lock);
 	for (i = 0; i < a->a_npend; i++)
 		if (a->a_pend[i].p_tag < a->a_done)
 			n++;
@@ -1092,8 +1243,14 @@ release_ready(struct vibefs_alloc *a)
 		g = areg_at(a, r);
 		discard_freed(a, ready[i].p_addr, ready[i].p_n);
 		vibefs_mutex_lock(&g->r_lock);
-		error = release_locked(a, g, r,
-		    vibefs_baddr_block(ready[i].p_addr), ready[i].p_n);
+		error = 0;
+		if (ready[i].p_held != HELD_YES)
+			error = release_locked(a, g, r,
+			    vibefs_baddr_block(ready[i].p_addr), ready[i].p_n);
+		/* Whatever its state: a failed run comes back as HELD_NO. */
+		if (error == 0)
+			held_clear(g, vibefs_baddr_block(ready[i].p_addr),
+			    ready[i].p_n);
 		vibefs_mutex_unlock(&g->r_lock);
 		/* A failed run is pending again before it stops being. */
 		if (error != 0)
@@ -1414,7 +1571,7 @@ data_room(struct vibefs_alloc *a, uint64_t need)
 			if (!g->r_valid)
 				sum = goal;
 			else
-				sum += g->r_free;
+				sum += free_usable(g);
 		}
 		vibefs_mutex_unlock(&g->r_lock);
 	}
@@ -1756,8 +1913,8 @@ vibefs_alloc_region_used(struct vibefs_alloc *a, uint32_t r, uint32_t *used,
 	vibefs_mutex_lock(&g->r_lock);
 	error = region_load(a, g, r);
 	if (error == 0) {
-		*nfree = g->r_free;
-		*used = g->r_size - 1 - a->a_nbm - g->r_free;
+		*nfree = free_usable(g);
+		*used = g->r_size - 1 - a->a_nbm - *nfree;
 	}
 	vibefs_mutex_unlock(&g->r_lock);
 	return error;
@@ -3025,6 +3182,8 @@ areg_free(struct vibefs_alloc *a, struct areg *g)
 		vibefs_os_free(g->r_bmfree, a->a_nbm * sizeof(uint32_t));
 	if (g->r_bb != NULL)
 		vibefs_os_free(g->r_bb, VIBEFS_META_SIZE);
+	if (g->r_held != NULL)
+		vibefs_os_free(g->r_held, g->r_heldsz / 64 * sizeof(uint64_t));
 	if (g->r_hb != NULL)
 		vibefs_os_free(g->r_hb, VIBEFS_META_SIZE);
 	if (g->r_ino != NULL)
@@ -3121,6 +3280,7 @@ vibefs_alloc_create(struct vibefs_fs *fs, struct vibefs_cache *c,
 	}
 	reserve_set(a);
 	vibefs_cache_set_synced(c, synced, a);
+	vibefs_cache_set_prepare(c, prepare, a);
 	*ap = a;
 	return 0;
 }
@@ -3131,6 +3291,7 @@ vibefs_alloc_destroy(struct vibefs_alloc *a)
 	uint32_t r;
 
 	vibefs_cache_set_synced(a->a_cache, NULL, NULL);
+	vibefs_cache_set_prepare(a->a_cache, NULL, NULL);
 	if (a->a_reg != NULL) {
 		for (r = 0; r < a->a_nreg; r++)
 			areg_free(a, a->a_reg[r]);
@@ -3177,7 +3338,7 @@ vibefs_alloc_region_free(struct vibefs_alloc *a, uint32_t nreg,
 		g = areg_at(a, r);
 		vibefs_mutex_lock(&g->r_lock);
 		if (g->r_active && !g->r_bad && g->r_valid)
-			freev[r] = g->r_free;
+			freev[r] = free_usable(g);
 		vibefs_mutex_unlock(&g->r_lock);
 	}
 	vibefs_mutex_lock(&a->a_pend_lock);
@@ -3201,7 +3362,7 @@ vibefs_alloc_get_stats(struct vibefs_alloc *a, struct vibefs_alloc_stats *s)
 		g = areg_at(a, r);
 		vibefs_mutex_lock(&g->r_lock);
 		if (g->r_active && !g->r_bad && g->r_valid) {
-			s->as_free_blocks += g->r_free;
+			s->as_free_blocks += free_usable(g);
 			s->as_free_inodes += g->r_ifree;
 		}
 		vibefs_mutex_unlock(&g->r_lock);
@@ -3427,7 +3588,7 @@ vibefs_alloc_region_empty(struct vibefs_alloc *a, uint32_t r, uint32_t extra)
 		(void)from_header(a, g, r);
 	/* Only the header and the bitmap are used: no inode group either. */
 	empty = !g->r_bad && g->r_valid && g->r_size != 0 &&
-	    g->r_free + extra == g->r_size - 1 - a->a_nbm;
+	    g->r_nheld == 0 && g->r_free + extra == g->r_size - 1 - a->a_nbm;
 	vibefs_mutex_unlock(&g->r_lock);
 	vibefs_mutex_unlock(&a->a_sum_lock);
 	return empty;

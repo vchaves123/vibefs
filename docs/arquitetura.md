@@ -1235,9 +1235,9 @@ Nenhum projeto cobre tudo sozinho; a validação combina suítes conhecidas com 
 **Escritas fora de ordem (feito em 25/12/2026, `tests/test_reorder.c`).** Grava cada escrita e flush de uma carga e monta imagens como um disco com cache volátil poderia deixar: o que um flush cobriu está lá, e do resto qualquer subconjunto, às vezes com uma escrita pela metade. Cada imagem tem de montar, passar no check e ter exatamente o conteúdo do último `sync` ou do seguinte. Roda com um disco, dois discos e blocos de 16 KiB, no `make test`. Com o flush do commit retirado de propósito, o teste falha. Não cobre queda durante a própria recuperação, sobrescrita no lugar, buracos, links, atributos nem árvores de muitos nós. No NetBSD, com três sementes, todas as imagens montaram. O teste achou dois defeitos:
 
 - **Truncar antes do commit (corrigido em 25/12/2026).** O `truncate` zerava o resto do último bloco no lugar antes de o tamanho novo estar no journal, e uma queda no meio mostrava o tamanho antigo com zeros depois do ponto de corte. Agora o bloco é copiado, com os zeros, para um bloco novo, que entra no mapa na mesma transação do tamanho; o antigo é liberado depois. Continua zerando no lugar, com a mesma exposição, quando não há como alocar o bloco (disco cheio) e sempre em montagem sem journal, onde nada garante que a cópia chegue ao disco antes do mapa que aponta para ela.
-- **Espaço preso depois de queda.** Um bloco liberado sai do mapa de bits numa transação posterior à que o liberou. Uma queda entre as duas o deixa marcado como usado e sem dono, até o `fsck_vibefs`. Nada é perdido nem usado duas vezes. Fechar a janela exige mudar o alocador ou o formato do journal.
+- **Espaço preso depois de queda (corrigido em 25/12/2026).** Um bloco liberado saía do mapa de bits numa transação posterior à que o liberou, e uma queda entre as duas o deixava marcado como usado e sem dono. Agora o bit é limpo na própria transação que libera, e o bloco fica retido em memória até a transação estar no disco, para não ser reusado antes. Resta um caso: se o trecho não couber no journal ou faltar memória, vale o caminho antigo e a janela existe para esse trecho.
 
-O teste falha se um arquivo mostrar zeros indevidos. O espaço preso ele só conta; quando for corrigido, a contagem tem de virar falha.
+O teste falha se um arquivo mostrar zeros indevidos ou se o check achar qualquer problema, inclusive bloco marcado como usado e sem dono.
 
 ### Robustez contra disco corrompido (R08)
 
@@ -1392,7 +1392,8 @@ Falta também conferir o que o `fsck` faz hoje com um bloco de diretório ilegí
 
 - **Teste:** comparar o desempenho com bloco de 16 KiB (`newfs_vibefs -b 16k`) com o FFS de 16K/2K (sem repetir o teste de 4K, que já existe), medindo o tempo e o espaço ocupado (o Vibe FS não tem fragmentos). **Feito em 25/12/2026** (`docs/benchmark-py16.md`).
 - **Melhoria, no fim da fila:** remoção de disco em segundo plano, com comando de status (fase, copiado, falta, velocidade), cancelamento e opção de esperar; depois, retomada após um reinício.
-- **Defeito achado pelo teste de queda (25/12/2026), a decidir:** espaço preso depois de queda (ver "Consistência depois de queda").
+- **Ideia: desfragmentador online.** Usar a relocação de arquivos (a mesma da remoção de disco) para juntar arquivos em poucos extents e abrir trechos livres contíguos, com o sistema montado.
+- **Ideia: cauda em passos de 4 KiB com bloco de dados grande.** Com bloco de 16 KiB ou mais, o último pedaço do arquivo ocuparia só os blocos de 4 KiB necessários, seguidos e dentro do mesmo bloco de dados (salvo disco quase cheio); caudas de arquivos diferentes podem dividir um bloco, mas cada unidade de 4 KiB é de um arquivo só. Com bloco de 4 KiB nada muda.
 
 ### Riscos e pontos a conferir
 
