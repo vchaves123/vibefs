@@ -2524,10 +2524,8 @@ vibefs_inactive(void *v)
 		bool *a_recycle;
 	} */ *ap = v;
 	struct vnode *vp = ap->a_vp;
-	struct vibefs_vattr a;
 
-	vibefs_vfs_getattr(NVFS(vp), VTOVN(vp)->vn_ic, &a);
-	if (a.va_nlink == 0) {
+	if (vibefs_vfs_nlink(VTOVN(vp)->vn_ic) == 0) {
 		/* Deleted: its pages are of no use, do not write them. */
 		if (vp->v_type == VREG) {
 			/* A write under way ends before the blocks go. */

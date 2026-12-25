@@ -647,14 +647,17 @@ consider(struct scan *s, uint32_t rs, uint32_t re)
 	return 0;
 }
 
+_Static_assert(VIBEFS_BITMAP_BITS % 64 == 0, "bitmap in whole words");
+
 /* Scans [lo, hi) of the region for free runs. */
 static int
 scan_range(struct vibefs_alloc *a, struct areg *g, uint32_t r,
     struct scan *s, uint32_t lo, uint32_t hi)
 {
-	uint32_t pos = lo, idx, i, bend;
+	uint32_t pos = lo, idx, i, bend, n, avail;
 	int64_t run = -1;
-	uint8_t byte, *bits;
+	uint64_t w;
+	uint8_t *bits;
 	int error;
 
 	while (pos < hi) {
@@ -671,30 +674,25 @@ scan_range(struct vibefs_alloc *a, struct areg *g, uint32_t r,
 		if (error != 0)
 			return error;
 		bits = bm_bits(g->r_bb);
+		/* A word of 64 blocks at a time; a set bit is a used one. */
 		while (pos < bend) {
 			i = pos % BITS;
-			byte = bits[i / 8];
-			if (i % 8 == 0 && bend - pos >= 8 &&
-			    (byte == 0 || byte == 0xff)) {
-				if (byte == 0) {
-					if (run < 0)
-						run = pos;
-				} else {
-					if (run >= 0 && consider(s,
-					    (uint32_t)run, pos))
-						return 0;
-					run = -1;
-				}
-				pos += 8;
-				continue;
-			}
-			if ((byte >> (i % 8)) & 1) {
+			w = vibefs_le64_get((const vibefs_le64_t *)
+			    (const void *)(bits + i / 64 * 8)) >> (i % 64);
+			avail = 64 - i % 64;
+			if (avail > bend - pos)
+				avail = bend - pos;
+			if (w & 1) {
 				if (run >= 0 && consider(s, (uint32_t)run, pos))
 					return 0;
 				run = -1;
-			} else if (run < 0)
-				run = pos;
-			pos++;
+				n = ~w == 0 ? 64 : (uint32_t)__builtin_ctzll(~w);
+			} else {
+				if (run < 0)
+					run = pos;
+				n = w == 0 ? 64 : (uint32_t)__builtin_ctzll(w);
+			}
+			pos += n < avail ? n : avail;
 		}
 	}
 	if (run >= 0)

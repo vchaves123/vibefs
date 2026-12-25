@@ -673,9 +673,7 @@ vibefs_ic_create(struct vibefs_ictx *ix, const struct vibefs_icreate *cr,
 	vibefs_le32_set(&di.i_nlink, cr->cr_nlink);
 	vibefs_le32_set(&di.i_iflags, cr->cr_iflags);
 	vibefs_ic_time_now(&di.i_atime);
-	vibefs_ic_time_now(&di.i_mtime);
-	vibefs_ic_time_now(&di.i_ctime);
-	vibefs_ic_time_now(&di.i_btime);
+	di.i_mtime = di.i_ctime = di.i_btime = di.i_atime;
 	vibefs_le32_set(&di.i_rdev_major, cr->cr_rdev_major);
 	vibefs_le32_set(&di.i_rdev_minor, cr->cr_rdev_minor);
 	vibefs_le64_set(&di.i_parent, cr->cr_parent);
@@ -734,6 +732,31 @@ vibefs_ic_getattr_locked(struct vibefs_ic *ic, struct vibefs_iattr *a)
 	a->ia_rdev_minor = vibefs_le32_get(&di->i_rdev_minor);
 	a->ia_parent = vibefs_le64_get(&di->i_parent);
 	a->ia_subvol = vibefs_le32_get(&di->i_subvol);
+}
+
+void
+vibefs_ic_getperm(struct vibefs_ic *ic, struct vibefs_iattr *a)
+{
+	const struct vibefs_inode *di = &ic->ic_di;
+
+	memset(a, 0, sizeof(*a));
+	vibefs_mutex_lock(&ic->ic_lock);
+	a->ia_mode = vibefs_le16_get(&di->i_mode);
+	a->ia_flags = vibefs_le32_get(&di->i_flags);
+	a->ia_uid = vibefs_le32_get(&di->i_uid);
+	a->ia_gid = vibefs_le32_get(&di->i_gid);
+	vibefs_mutex_unlock(&ic->ic_lock);
+}
+
+uint32_t
+vibefs_ic_nlink(struct vibefs_ic *ic)
+{
+	uint32_t n;
+
+	vibefs_mutex_lock(&ic->ic_lock);
+	n = vibefs_le32_get(&ic->ic_di.i_nlink);
+	vibefs_mutex_unlock(&ic->ic_lock);
+	return n;
 }
 
 void

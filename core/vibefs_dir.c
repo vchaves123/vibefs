@@ -967,7 +967,7 @@ dir_change(struct vibefs_ic *dir, int what, const char *name, size_t len,
 		if (dnlink != 0)
 			nlink_add(dir, dnlink);
 		vibefs_ic_time_now(&dir->ic_di.i_mtime);
-		vibefs_ic_time_now(&dir->ic_di.i_ctime);
+		dir->ic_di.i_ctime = dir->ic_di.i_mtime;
 	}
 	*serr = d_end(&d, error);
 	if (error == 0 && *serr == 0 &&

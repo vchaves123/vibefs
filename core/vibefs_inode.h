@@ -205,6 +205,9 @@ struct vibefs_iattr {
 };
 
 void	vibefs_ic_getattr(struct vibefs_ic *ic, struct vibefs_iattr *a);
+/* Only ia_mode, ia_flags, ia_uid and ia_gid: what a permission check reads. */
+void	vibefs_ic_getperm(struct vibefs_ic *ic, struct vibefs_iattr *a);
+uint32_t vibefs_ic_nlink(struct vibefs_ic *ic);
 vibefs_ino_t vibefs_ic_ino(const struct vibefs_ic *ic);
 
 /* What vibefs_ic_setattr changes; the others fields of ia_* are ignored. */

@@ -65,7 +65,8 @@ vibefs_bt_node_check_fields(const struct vibefs_bt_node *n,
 	    (const struct vibefs_hdr_btree *)n->bt_hdr.h_specific;
 	unsigned i, nitems, lvl, off, size, start;
 	uint64_t key, prev = 0;
-	uint8_t used[VIBEFS_META_SIZE / 8];
+	uint64_t used[VIBEFS_META_SIZE / 64], mask;
+	unsigned span;
 
 	*why = NULL;
 	lvl = vibefs_le16_get(&n->bt_hdr.h_level);
@@ -131,12 +132,17 @@ vibefs_bt_node_check_fields(const struct vibefs_bt_node *n,
 			*why = "record outside the record area";
 			return VIBEFS_CHK_FIELD;
 		}
-		for (; size > 0; size--, off++) {
-			if (used[off / 8] & (1u << (off % 8))) {
+		for (; size > 0; off += span, size -= span) {
+			span = 64 - off % 64;
+			if (span > size)
+				span = size;
+			mask = (span == 64 ? ~0ULL : (1ULL << span) - 1) <<
+			    (off % 64);
+			if (used[off / 64] & mask) {
 				*why = "records overlap";
 				return VIBEFS_CHK_FIELD;
 			}
-			used[off / 8] |= (uint8_t)(1u << (off % 8));
+			used[off / 64] |= mask;
 		}
 	}
 	return VIBEFS_CHK_OK;

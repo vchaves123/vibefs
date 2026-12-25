@@ -1225,7 +1225,7 @@ static void
 touch_mc(struct vibefs_ic *ic)
 {
 	vibefs_ic_time_now(&ic->ic_di.i_mtime);
-	vibefs_ic_time_now(&ic->ic_di.i_ctime);
+	ic->ic_di.i_ctime = ic->ic_di.i_mtime;
 }
 
 /* What data operations accept. */

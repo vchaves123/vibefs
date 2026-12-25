@@ -274,6 +274,8 @@ struct vibefs_vattr {
 	struct vibefs_timespec va_atime, va_mtime, va_ctime, va_btime;
 };
 
+/* The link count alone: 0 once the last name is gone. */
+uint32_t vibefs_vfs_nlink(struct vibefs_ic *node);
 void	vibefs_vfs_getattr(struct vibefs_vfs *v, struct vibefs_ic *node,
 	    struct vibefs_vattr *a);
 

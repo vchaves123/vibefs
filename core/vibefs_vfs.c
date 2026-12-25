@@ -750,6 +750,12 @@ vibefs_vfs_fh_get(struct vibefs_vfs *v, const uint8_t *fh, size_t len,
  * Attributes.
  */
 
+uint32_t
+vibefs_vfs_nlink(struct vibefs_ic *node)
+{
+	return vibefs_ic_nlink(node);
+}
+
 void
 vibefs_vfs_getattr(struct vibefs_vfs *v, struct vibefs_ic *node,
     struct vibefs_vattr *va)
@@ -986,7 +992,7 @@ vibefs_vfs_access(struct vibefs_vfs *v, const struct vibefs_cred *cr,
 {
 	struct vibefs_iattr a;
 
-	vibefs_ic_getattr(node, &a);
+	vibefs_ic_getperm(node, &a);
 	return access_check(v, cr, &a, mode);
 }
 
