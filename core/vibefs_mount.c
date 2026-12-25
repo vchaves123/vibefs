@@ -267,6 +267,55 @@ vibefs_mount_label_disk(struct vibefs_mount *m, uint32_t d)
 	return error;
 }
 
+/*
+ * A disk without a GPT grew: its labels are what says how big it is. The
+ * backup at the new end goes first, so that a torn write of the primary
+ * leaves a label.
+ */
+int
+vibefs_mount_label_resize(struct vibefs_mount *m, uint32_t d, uint64_t blocks)
+{
+	struct vibefs_fs *fs = m->mnt_fs;
+	struct vibefs_fs_disk *fd;
+	struct vibefs_sb *s;
+	int round, error = 0;
+
+	if (d >= fs->fs_ndisks || fs->fs_disks[d].fd_dev == NULL)
+		return EINVAL;
+	fd = &fs->fs_disks[d];
+	s = vibefs_os_alloc(sizeof(*s));
+	if (s == NULL)
+		return ENOMEM;
+	vibefs_mount_label_lock(m);
+	fd->fd_part_blocks = blocks;
+	vibefs_le64_set(&fd->fd_sb.sb_dev_size, blocks);
+	/*
+	 * The member list keeps the old size until the new regions are
+	 * recorded: that is how a grow that stopped here is planned again.
+	 * A generation of its own: labels with the new topology must be
+	 * newer than this one.
+	 */
+	vibefs_le64_set(&fs->fs_sb.sb_hdr.h_version,
+	    vibefs_le64_get(&fs->fs_sb.sb_hdr.h_version) + 1);
+	memcpy(s, &fs->fs_sb, SB_DISK_PART);
+	memcpy((uint8_t *)s + SB_DISK_PART,
+	    (const uint8_t *)&fd->fd_sb + SB_DISK_PART,
+	    sizeof(*s) - SB_DISK_PART);
+	s->sb_last_host = m->mnt_host;
+	memcpy(s->sb_last_hostname, m->mnt_hostname,
+	    sizeof(s->sb_last_hostname));
+	for (round = 0; round < 2 && error == 0; round++) {
+		error = vibefs_label_write(fd->fd_dev, fd->fd_part_off,
+		    round == 0 ? vibefs_label_backup_pos(blocks) :
+		    VIBEFS_LABEL_PRIMARY, s, fs->fs_members, fs->fs_ndisks);
+		if (error == 0)
+			error = vibefs_dev_flush(fd->fd_dev);
+	}
+	vibefs_mount_label_unlock(m);
+	vibefs_os_free(s, sizeof(*s));
+	return error;
+}
+
 /* Heartbeat slot 0: the first block of the heartbeat area. */
 static int
 hb_locate(struct vibefs_mount *m)

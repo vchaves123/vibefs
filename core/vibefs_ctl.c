@@ -1135,6 +1135,20 @@ out:
 	return error;
 }
 
+static int
+clear_new(struct vibefs_dev *dev)
+{
+	uint8_t *z = vibefs_os_alloc(VIBEFS_LABEL_SIZE);
+	int error;
+
+	if (z == NULL)
+		return ENOMEM;
+	memset(z, 0, VIBEFS_LABEL_SIZE);
+	error = vibefs_mkfs_clear(dev, z);
+	vibefs_os_free(z, VIBEFS_LABEL_SIZE);
+	return error;
+}
+
 /* May this device become a new disk of fs? */
 static int
 new_disk_check_1(struct vibefs_fs *fs, struct vibefs_dev *dev, int force,
@@ -1187,7 +1201,9 @@ new_disk_check_1(struct vibefs_fs *fs, struct vibefs_dev *dev, int force,
 			    "to be lost", dev->dv_name, perr == 0 ?
 			    "it holds a Vibe FS label of another file system" :
 			    (found & (VIBEFS_PROBE_GPT | VIBEFS_PROBE_MBR)) ?
-			    "it has a partition table" : (found != 0) ?
+			    "it has a partition table" :
+			    (found & VIBEFS_PROBE_OTHER) ?
+			    "it holds another file system" : (found != 0) ?
 			    "it has a Vibe FS label" : "it holds data");
 			return EEXIST;
 		}
@@ -1297,14 +1313,17 @@ plan_existing(struct gplan *p, struct vibefs_fs *fs, uint32_t d, char *msg,
 		return EINVAL;
 	}
 	if (!fd->fd_gpt) {
-		/* No partition table to move: nothing to grow here. */
-		if (dev->dv_size / VIBEFS_META_SIZE > g->gd_old_blocks) {
-			setmsg(msg, msglen, "%s has no GPT and grew: growing "
-			    "a disk without a partition table is not "
-			    "supported", dev->dv_name);
-			return ENOTSUP;
+		/* No partition table: the device itself is what grew. */
+		target = dev->dv_size / VIBEFS_META_SIZE;
+		if (target < g->gd_old_blocks) {
+			setmsg(msg, msglen, "%s is smaller than the file "
+			    "system uses: shrinking is not supported",
+			    dev->dv_name);
+			return EINVAL;
 		}
-		return 0;
+		if (target == g->gd_old_blocks)
+			return 0;
+		goto grown;
 	}
 	error = vibefs_gpt_layout(dev->dv_size, dev->dv_sector, &gl);
 	if (error != 0) {
@@ -1379,16 +1398,35 @@ plan_existing(struct gplan *p, struct vibefs_fs *fs, uint32_t d, char *msg,
 			g->gd_zlen[1] = oldend - oldtail;
 		}
 	}
-	g->gd_grown = 1;
 	g->gd_gl = gl;
 	g->gd_part_off = vibefs_gpt_part_offset(&gl);
-	g->gd_part_blocks = target;
 	g->gd_disk_guid = gi.gi_disk_guid;
 	g->gd_part_guid = gi.gi_part_guid;
+grown:
+	g->gd_grown = 1;
+	g->gd_part_blocks = target;
 	/* The old backup label sits where space is going to be. */
 	g->gd_zoff[0] = fd->fd_part_off + (g->gd_old_blocks -
 	    VIBEFS_LABEL_BLOCKS) * VIBEFS_META_SIZE;
 	g->gd_zlen[0] = (uint64_t)VIBEFS_LABEL_BLOCKS * VIBEFS_META_SIZE;
+	/*
+	 * A grow that stopped after recording its regions left the old size
+	 * in the member list: the old tail is theirs now, not to be zeroed.
+	 */
+	for (r = 0; r < fs->fs_nregions; r++) {
+		const struct vibefs_rmap_entry *re = &fs->fs_rmap[r];
+		uint64_t rend;
+		int i;
+
+		if (vibefs_le32_get(&re->rm_dev) != d ||
+		    vibefs_le32_get(&re->rm_size) == 0)
+			continue;
+		rend = fd->fd_part_off + (vibefs_le64_get(&re->rm_pos) +
+		    vibefs_le32_get(&re->rm_size)) * VIBEFS_META_SIZE;
+		for (i = 0; i < 2; i++)
+			if (g->gd_zlen[i] != 0 && rend > g->gd_zoff[i])
+				g->gd_zlen[i] = 0;
+	}
 
 	for (r = 0; r < fs->fs_nregions; r++) {
 		if (vibefs_le32_get(&fs->fs_rmap[r].rm_dev) != d)
@@ -1459,7 +1497,7 @@ plan_new(struct gplan *p, struct vibefs_fs *fs, uint32_t d,
 		return error;
 	g->gd_dev = dev;
 	g->gd_new = 1;
-	g->gd_gpt = 1;
+	g->gd_gpt = !dev->dv_part;
 	g->gd_gl = md.md_gpt;
 	g->gd_part_off = md.md_part_off;
 	g->gd_part_blocks = md.md_part_blocks;
@@ -1820,9 +1858,13 @@ undevs_fn(void *arg, uint32_t blk, struct vibefs_sysfile_block *sf)
 			}
 		} else if (ua->ua_plan->p_disk[d].gd_grown &&
 		    vibefs_le64_get(&de->d_size) !=
-		    ua->ua_fs->fs_disks[d].fd_part_blocks) {
-			vibefs_le64_set(&de->d_size,
-			    ua->ua_fs->fs_disks[d].fd_part_blocks);
+		    vibefs_le64_get(&ua->ua_fs->fs_members[d].m_size)) {
+			/*
+			 * The member list, put back before this: a disk
+			 * without a GPT already says its new size elsewhere.
+			 */
+			vibefs_le64_set(&de->d_size, vibefs_le64_get(
+			    &ua->ua_fs->fs_members[d].m_size));
 			changed = 1;
 		}
 	}
@@ -2036,6 +2078,18 @@ vibefs_mount_grow(struct vibefs_mount *m, const struct vibefs_grow_args *a,
 		if (g->gd_gpt)
 			error = vibefs_gpt_write(g->gd_dev, &g->gd_gl,
 			    &g->gd_disk_guid, &g->gd_part_guid, name);
+		else if (!fs->fs_disks[d].fd_gpt) {
+			uint64_t at;
+
+			error = vibefs_mount_label_resize(m, d,
+			    g->gd_part_blocks);
+			/* Of the old backup, what the new one left. */
+			at = vibefs_label_backup_pos(g->gd_part_blocks) *
+			    VIBEFS_META_SIZE;
+			if (g->gd_zoff[0] + g->gd_zlen[0] > at)
+				g->gd_zlen[0] = at > g->gd_zoff[0] ?
+				    at - g->gd_zoff[0] : 0;
+		}
 		for (i = 0; i < 2 && error == 0; i++)
 			if (g->gd_zlen[i] != 0)
 				error = zero_range(g->gd_dev, g->gd_zoff[i],
@@ -2052,8 +2106,12 @@ vibefs_mount_grow(struct vibefs_mount *m, const struct vibefs_grow_args *a,
 	for (d = p.p_nd_old; d < p.p_nd_new; d++) {
 		struct gdisk *g = &p.p_disk[d];
 
-		error = vibefs_gpt_write(g->gd_dev, &g->gd_gl,
-		    &g->gd_disk_guid, &g->gd_dev_uuid, name);
+		/* Nothing of an earlier use may pass for this disk. */
+		memset(buf, 0, VIBEFS_META_SIZE);
+		error = clear_new(g->gd_dev);
+		if (error == 0 && g->gd_gpt)
+			error = vibefs_gpt_write(g->gd_dev, &g->gd_gl,
+			    &g->gd_disk_guid, &g->gd_dev_uuid, name);
 		if (error == 0)
 			error = vibefs_dev_flush(g->gd_dev);
 		if (error != 0) {
@@ -2102,7 +2160,7 @@ vibefs_mount_grow(struct vibefs_mount *m, const struct vibefs_grow_args *a,
 		if (g->gd_new) {
 			memset(&nd[d], 0, sizeof(nd[d]));
 			nd[d].fd_dev = g->gd_dev;
-			nd[d].fd_gpt = 1;
+			nd[d].fd_gpt = !g->gd_dev->dv_part;
 			nd[d].fd_lchk[0] = nd[d].fd_lchk[1] = VIBEFS_CHK_OK;
 			nd[d].fd_sb = fs->fs_disks[0].fd_sb;
 			nd[d].fd_sb.sb_dev_uuid = g->gd_dev_uuid;

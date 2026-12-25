@@ -451,7 +451,7 @@ cmd_label(struct vibefs_dev *dev, int backup)
 	pos = backup ? vibefs_label_backup_pos(fd.fd_part_blocks) :
 	    VIBEFS_LABEL_PRIMARY;
 	printf("image: %s\n", dev->dv_name);
-	printf("partition: %s\n", fd.fd_gpt ? "gpt" : "whole image");
+	printf("partition: %s\n", fd.fd_gpt ? "gpt" : "none (no GPT)");
 	printf("partition_offset: %llu\n", (unsigned long long)fd.fd_part_off);
 	printf("partition_blocks: %llu\n",
 	    (unsigned long long)fd.fd_part_blocks);

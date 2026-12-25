@@ -31,6 +31,7 @@
  *
  * Each argument is a whole disk (a block or character device, or an image
  * file standing for one): it gets a GPT with a single Vibe FS partition.
+ * A partition or an LVM volume is used as it is, without a GPT.
  * Partitions are not formatted on their own. A disk that is mounted, or
  * holds a partition table or a file system, is refused without -f.
  */
@@ -386,6 +387,8 @@ main(int argc, char **argv)
 			what = (found & VIBEFS_PROBE_LABEL) ?
 			    "a Vibe FS file system" :
 			    (found & VIBEFS_PROBE_GPT) ? "a GPT partition table" :
+			    (found & VIBEFS_PROBE_OTHER) ?
+			    "another file system, swap or LVM" :
 			    "an MBR boot sector";
 			fprintf(stderr, PROG ": %s: holds %s; use -f to "
 			    "overwrite it\n", argv[i], what);

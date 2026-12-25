@@ -3256,11 +3256,281 @@ t_flush_order(void)
 	timg_close(&ti);
 }
 
+/*
+ * A partition or an LVM volume (dv_part): no GPT, the file system from the
+ * first byte, and the labels say how far it goes.
+ */
+static void
+volume_mkfs(struct disk *d, const char *tag, int idx, uint64_t size)
+{
+	struct vibefs_mkfs_params p;
+	struct vibefs_mkfs_result res;
+	struct vibefs_dev *dev;
+
+	disk_make(d, tag, idx, size);
+	dv(d)->dv_part = 1;
+	dev = dv(d);
+	vibefs_mkfs_defaults(&p);
+	p.mp_name = "test";
+	CHECK(vibefs_mkfs(&p, &dev, 1, &res, msg, sizeof(msg)) == 0);
+}
+
+static void
+volume_is(struct vibefs_dev *dev, uint64_t bytes)
+{
+	struct vibefs_fs_disk *fd = malloc(sizeof(*fd));
+	struct vibefs_gpt_info gi;
+	uint32_t nm;
+
+	CHECK(vibefs_gpt_read(dev, 512, 0, &gi) != 0);
+	CHECK(vibefs_gpt_read(dev, 512, 1, &gi) != 0);
+	CHECK(vibefs_fs_probe_dev(dev, fd, NULL, &nm) == 0);
+	CHECK(!fd->fd_gpt && fd->fd_part_off == 0);
+	CHECK(fd->fd_part_blocks == bytes / VIBEFS_META_SIZE);
+	free(fd);
+}
+
+static void
+t_volume(void)
+{
+	struct disk d, d2, other;
+	struct vibefs_dev *devs[2], *nv[1];
+	struct vibefs_mount *m;
+	struct vibefs_grow_args ga;
+	struct vibefs_grow_result res;
+	uint64_t f0, f1;
+	uint8_t sec[4096];
+	int found;
+
+	printf("  volume: no GPT, grown and joined by another\n");
+	volume_mkfs(&d, "volume", 0, 250 * MIB);
+	devs[0] = dv(&d);
+	volume_is(devs[0], 250 * MIB);
+	CHECK(problems(devs, 1) == 0);
+	CHECK(vibefs_mkfs_probe(devs[0], &found) == 0 &&
+	    found == VIBEFS_PROBE_LABEL);
+	CHECK(mount_flags(devs, 1, 0, &m) == 0);
+	if (m == NULL)
+		return;
+	populate(m, "a", 7);
+	f0 = free_blocks(m);
+
+	/* The volume is extended (lvextend) under the mounted file system. */
+	CHECK(truncate(d.path, (off_t)(600 * MIB)) == 0);
+	memset(&ga, 0, sizeof(ga));
+	CHECK(vibefs_mount_grow(m, &ga, &res, msg, sizeof(msg)) == 0);
+	f1 = free_blocks(m);
+	CHECK(res.gr_blocks_added != 0 && f1 > f0 + 300 * MIB /
+	    VIBEFS_META_SIZE);
+
+	/* And a second volume joins. */
+	disk_make(&d2, "volume", 1, 250 * MIB);
+	dv(&d2)->dv_part = 1;
+	nv[0] = dv(&d2);
+	ga.ga_new = nv;
+	ga.ga_nnew = 1;
+	CHECK(vibefs_mount_grow(m, &ga, &res, msg, sizeof(msg)) == 0);
+	CHECK(res.gr_disks_added == 1);
+	populate(m, "b", 7);
+	CHECK(vibefs_unmount(m) == 0);
+	devs[1] = dv(&d2);
+	volume_is(devs[0], 600 * MIB);
+	volume_is(devs[1], 250 * MIB);
+	CHECK(problems(devs, 2) == 0);
+	CHECK(verify_ro(devs, 2, "a", 7) == 0);
+	CHECK(verify_ro(devs, 2, "b", 7) == 0);
+
+	/* A volume with another file system on it is not taken. */
+	disk_make(&other, "volume", 2, 250 * MIB);
+	dv(&other)->dv_part = 1;
+	memset(sec, 0, sizeof(sec));
+	sec[1080] = 0x53;
+	sec[1081] = 0xef;
+	CHECK(vibefs_dev_write(dv(&other), 0, sec, sizeof(sec)) == 0);
+	CHECK(vibefs_mkfs_probe(dv(&other), &found) == 0 &&
+	    found == VIBEFS_PROBE_OTHER);
+	CHECK(mount_flags(devs, 2, 0, &m) == 0);
+	if (m != NULL) {
+		nv[0] = dv(&other);
+		CHECK(vibefs_mount_grow(m, &ga, &res, msg, sizeof(msg)) ==
+		    EEXIST);
+		CHECK(vibefs_unmount(m) == 0);
+	}
+	disk_close(&other);
+	disk_close(&d2);
+	disk_close(&d);
+}
+
+/*
+ * A stop at every write of the growing of a volume, alone or with another
+ * one joining in the same grow: the file system mounts, whatever the order
+ * of the disks, and the same command again ends the work.
+ */
+static void
+t_volume_crash(int join)
+{
+	struct disk d, d2;
+	struct vibefs_dev *devs[2], *rev[2], *nv[1];
+	struct vibefs_mount *m;
+	struct vibefs_grow_args ga;
+	struct vibefs_grow_result res;
+	uint64_t want = 0, got;
+	unsigned long n;
+	unsigned nd;
+	int done = 0, f0, error;
+
+	printf("  volume: a stop at every write of a grow%s\n",
+	    join ? " with a new volume" : "");
+	for (n = 0; n < CRASH_MAX && !done; n++) {
+		f0 = vt_failures;
+		ti_budget = -1;
+		volume_mkfs(&d, "volcrash", 0, 250 * MIB);
+		devs[0] = dv(&d);
+		disk_make(&d2, "volcrash", 1, 250 * MIB);
+		dv(&d2)->dv_part = 1;
+		devs[1] = nv[0] = dv(&d2);
+		CHECK(mount_flags(devs, 1, 0, &m) == 0);
+		if (m == NULL)
+			return;
+		populate(m, "a", 3);
+		CHECK(vibefs_mount_sync(m) == 0);
+		CHECK(truncate(d.path, (off_t)(600 * MIB)) == 0);
+		memset(&ga, 0, sizeof(ga));
+		if (join) {
+			ga.ga_new = nv;
+			ga.ga_nnew = 1;
+		}
+		ti_budget = (long)n;
+		if (vibefs_mount_grow(m, &ga, &res, msg, sizeof(msg)) == 0 &&
+		    ti_budget != 0)
+			done = 1;
+		ti_budget = 0;
+		vibefs_mount_drop(m);
+		ti_budget = -1;
+
+		/* The new disk is a member when the labels say so. */
+		rev[0] = dv(&d2);
+		rev[1] = dv(&d);
+		nd = 1;
+		error = mount_flags(devs, 1, VIBEFS_MNT_FORCE, &m);
+		if (error != 0 && join) {
+			nd = 2;
+			error = mount_flags(devs, 2, VIBEFS_MNT_FORCE, &m);
+			if (error == 0) {
+				vibefs_mount_drop(m);
+				error = mount_flags(rev, 2, VIBEFS_MNT_FORCE,
+				    &m);
+			}
+		}
+		CHECK(error == 0);
+		if (error == 0) {
+			CHECK(verify(m, "a", 3) == 0);
+			if (nd == 2)
+				ga.ga_nnew = 0;
+			CHECK(vibefs_mount_grow(m, &ga, &res, msg,
+			    sizeof(msg)) == 0);
+			CHECK(verify(m, "a", 3) == 0);
+			got = vibefs_fs_nregions(m->mnt_fs);
+			/* The first stop lets nothing through: a clean grow. */
+			if (want == 0)
+				want = got;
+			CHECK(got == want);
+			if (got != want)
+				fprintf(stderr, "stop %lu: %llu regions, %llu "
+				    "expected\n", n, (unsigned long long)got,
+				    (unsigned long long)want);
+			CHECK(free_blocks(m) * VIBEFS_META_SIZE >
+			    (join ? 800u : 560u) * MIB);
+			CHECK(vibefs_unmount(m) == 0);
+			volume_is(devs[0], 600 * MIB);
+			CHECK(problems(devs, join ? 2 : 1) == leaks());
+		} else
+			fprintf(stderr, "stop %lu: %s\n", n, msg);
+		disk_close(&d2);
+		disk_close(&d);
+		if (vt_failures != f0) {
+			fprintf(stderr, "stop at write %lu, check:\n%s", n,
+			    probs);
+			return;
+		}
+	}
+	CHECK(done);
+}
+
+/*
+ * One write of the grow of a volume, with another joining, fails and the
+ * grow is undone with the file system mounted: the device table says what
+ * the member list says, and the same command again ends the work.
+ */
+static void
+t_volume_error(void)
+{
+	struct disk d, d2;
+	struct vibefs_dev *devs[2], *nv[1];
+	struct vibefs_mount *m;
+	struct vibefs_grow_args ga;
+	struct vibefs_grow_result res;
+	unsigned long n;
+	int done = 0, f0;
+
+	printf("  volume: an error at every write of a grow\n");
+	for (n = 0; n < CRASH_MAX && !done; n++) {
+		f0 = vt_failures;
+		volume_mkfs(&d, "volerr", 0, 250 * MIB);
+		devs[0] = dv(&d);
+		disk_make(&d2, "volerr", 1, 250 * MIB);
+		dv(&d2)->dv_part = 1;
+		devs[1] = nv[0] = dv(&d2);
+		CHECK(mount_flags(devs, 1, 0, &m) == 0);
+		if (m == NULL)
+			return;
+		populate(m, "a", 3);
+		CHECK(vibefs_mount_sync(m) == 0);
+		CHECK(truncate(d.path, (off_t)(600 * MIB)) == 0);
+		memset(&ga, 0, sizeof(ga));
+		ga.ga_new = nv;
+		ga.ga_nnew = 1;
+		ti_once = (long)n;
+		if (vibefs_mount_grow(m, &ga, &res, msg, sizeof(msg)) == 0) {
+			done = ti_once >= 0;
+		} else if (m->mnt_fs->fs_ndisks == 1) {
+			ti_once = -1;
+			CHECK(vibefs_unmount(m) == 0);
+			(void)problems(devs, 1);
+			CHECK(strstr(probs, "device table") == NULL);
+			CHECK(mount_flags(devs, 1, 0, &m) == 0);
+			if (m == NULL)
+				return;
+			CHECK(vibefs_mount_grow(m, &ga, &res, msg,
+			    sizeof(msg)) == 0);
+			CHECK(verify(m, "a", 3) == 0);
+			CHECK(vibefs_unmount(m) == 0);
+			CHECK(problems(devs, 2) == leaks());
+			m = NULL;
+		}
+		ti_once = -1;
+		if (m != NULL)
+			vibefs_mount_drop(m);
+		disk_close(&d2);
+		disk_close(&d);
+		if (vt_failures != f0) {
+			fprintf(stderr, "error at write %lu: %s\n%s", n, msg,
+			    probs);
+			return;
+		}
+	}
+	CHECK(done);
+}
+
 int
 main(void)
 {
 	unsigned i;
 
+	t_volume();
+	t_volume_crash(0);
+	t_volume_crash(1);
+	t_volume_error();
 	t_scan();
 	t_scan_labels();
 	for (i = 0; i < NGCASE; i++) {

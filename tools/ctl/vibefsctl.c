@@ -72,6 +72,7 @@
 #include "vibefs_region.h"
 #include "vibefs_subvol.h"
 #include "vibefs_gpt.h"
+#include "vibefs_label.h"
 #include "vibefs_mkfs.h"
 #include "vibefs_user.h"
 #include "vibefs_vfs.h"
@@ -332,6 +333,24 @@ candidate(const char *path, int *has_gpt_vibefs)
 	error = vibefs_user_dev_open(path, VIBEFS_USER_RDONLY, 0, &dev);
 	if (error != 0)
 		return 0;
+	/* A label at 64 KiB: no GPT, whatever an older use left of one. */
+	{
+		struct vibefs_sb *sb = malloc(sizeof(*sb));
+		uint32_t nm;
+		int chk, raw;
+
+		if (sb == NULL)
+			fail("out of memory");
+		raw = dev->dv_size >= 2 * VIBEFS_LABEL_PRIMARY *
+		    VIBEFS_META_SIZE && vibefs_label_read(dev, 0,
+		    VIBEFS_LABEL_PRIMARY, sb, NULL, &nm, &chk) == 0 &&
+		    chk == VIBEFS_CHK_OK;
+		free(sb);
+		if (raw) {
+			vibefs_dev_close(dev);
+			return 1;
+		}
+	}
 	error = vibefs_gpt_read(dev, dev->dv_sector, 0, &gi);
 	if (error == ENOENT || error == EBADMSG || error == ENXIO ||
 	    error == EINVAL)

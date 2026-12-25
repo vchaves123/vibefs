@@ -188,6 +188,11 @@ struct vibefs_dev {
 	const struct vibefs_dev_ops *dv_ops;
 	uint64_t	dv_size;	/* bytes */
 	uint32_t	dv_sector;	/* logical sector, bytes */
+	/*
+	 * A partition or a volume (LVM), not a whole disk: a file system
+	 * made on it gets no GPT and starts at its first byte.
+	 */
+	int		dv_part;
 	void		*dv_priv;	/* owned by the implementation */
 	char		dv_name[64];	/* for messages */
 };

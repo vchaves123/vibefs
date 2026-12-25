@@ -46,7 +46,7 @@ Todos foram confirmados, exceto o R10, adiado. "Formato desde a 1" significa que
 | R23 | Licença | Licença BSD, sem código copiado do Linux | Todas | Confirmado |
 | R24 | Organização | Subvolumes: árvores independentes, montáveis individualmente, compartilhando o espaço livre | Formato desde a 1; função na 2 | Confirmado |
 | R25 | Portabilidade | Autossuficiente: os discos bastam para achar todos os membros e montar em outra máquina; proteção contra montagem dupla (multihost) | 1 | Confirmado |
-| R26 | Proteção | Todo disco usado aparece como partição GPT do tipo Vibe FS, com o nome do sistema de arquivos, para nunca parecer vazio; crescimento de LUN com tudo montado | 1 | Confirmado |
+| R26 | Proteção | Disco inteiro usado aparece como partição GPT do tipo Vibe FS, com o nome do sistema de arquivos, para nunca parecer vazio; partição e LV são usados direto, sem GPT; crescimento de LUN e de LV com tudo montado | 1 | Confirmado |
 | R27 | Desempenho | mmap, E/S direta (O\_DIRECT) e Concurrent I/O (CIO), ativado por opção de montagem ou por flag no inode | 1 (mmap e DIO); 2 (CIO) | Confirmado |
 | R28 | Snapshots | Congelamento para snapshots de storage, LVM e fss; snapshots nativos somente leitura por redirect-on-write, com espaço reservado no formato | 2 (congelamento); formato desde a 1; nativo depois | Confirmado (nativo adiado) |
 | R29 | Snapshots | Snapshot por storage: congelamento com prazo máximo e marca nos rótulos; vibefsctl recreate para montar cópias, inclusive na mesma máquina do original; detecção de duplicatas e de cópias incompletas | 1 (recreate, detecção, formato); 2 (congelamento) | Confirmado |
@@ -114,7 +114,7 @@ Cada tipo de estrutura tem um magic de 4 caracteres ASCII, gravados nessa ordem 
 
 ### Layout de cada disco
 
-Por padrão, o Vibe FS ocupa o disco inteiro dentro de uma partição GPT própria, criada pelas ferramentas. Os endereços do Vibe FS contam a partir do início da partição.
+Quando recebe um disco inteiro, o Vibe FS o ocupa dentro de uma partição GPT própria, criada pelas ferramentas; numa partição ou num LV, ocupa o dispositivo desde o primeiro byte, sem GPT (ver "Partições e LVs"). Os endereços do Vibe FS contam a partir do início da partição ou do volume. A tabela abaixo é a do disco inteiro; sem GPT, faltam a primeira e a última linha.
 
 | Posição | Conteúdo |
 | --- | --- |
@@ -137,7 +137,24 @@ Como no GPFS, todo disco usado pelo Vibe FS aparece para qualquer ferramenta com
 - **Nome da partição:** `vibefs:<nome do sistema de arquivos>`. `gpt show`, `lsblk`, `fdisk` e `parted` mostram a quem o disco pertence. O GPT limita o nome a 36 caracteres; por isso o nome do sistema de arquivos tem no máximo 29 caracteres, de `[A-Za-z0-9._-]`.
 - **Setor lógico:** o do disco, informado pelo sistema operacional; em arquivos de imagem, 512 bytes por padrão, ou 4096 por opção.
 - O `vibefsctl scan` filtra os discos candidatos pelo tipo GPT antes de ler rótulos.
-- **Sempre o disco inteiro** (decisão de 18/12/2026): o Vibe FS não trabalha sobre partição, LV do LVM ou volume de outro gerenciador; quem quiser isso entrega o dispositivo inteiro (uma LUN, um disco virtual) e o `newfs` grava o GPT dentro. Imagens em arquivo servem para teste e se tratam como disco inteiro.
+- Imagens em arquivo servem para teste e se tratam como disco inteiro.
+
+### Partições e LVs
+
+Decisão de 25/12/2026, que substitui a de 18/12 ("sempre o disco inteiro"): o Vibe FS trabalha também sobre uma partição ou um volume lógico, e ali um GPT não faz sentido. As ferramentas decidem pelo dispositivo que receberam:
+
+- **Disco inteiro** (disco, LUN, multipath, MD, loop, arquivo de imagem): grava o GPT, como acima.
+- **Partição ou volume** (no Linux, partição do kernel ou volume do device mapper que não seja multipath; no NetBSD, wedge, volume `dm` ou partição de disklabel diferente da partição do disco inteiro): usa o dispositivo direto, sem GPT.
+
+Sem GPT:
+
+- O rótulo primário fica a 64 KiB do começo do dispositivo e o de reserva nos últimos 64 KiB do tamanho que o **primário registra** (`sb_dev_size`). Assim um volume ampliado, e ainda não crescido pelo `vibefsctl grow`, continua abrindo. Limite: se o volume foi ampliado e o primário está danificado, a reserva não é procurada no lugar antigo; e, se o volume já teve um sistema maior e depois foi reduzido, formatado e ampliado de novo, a reserva do sistema antigo pode estar no novo fim e ser aceita quando o primário do novo falha.
+- A lista de membros guarda o tamanho antigo do volume até as regiões novas estarem registradas: é assim que um grow interrompido é planejado de novo.
+- Ao abrir, um rótulo válido a 64 KiB do dispositivo diz que não há GPT; um GPT que ainda apareça é resto antigo e é ignorado.
+- **Crescer** (`lvextend` e depois `vibefsctl grow`, montado ou não): grava primeiro a reserva no novo fim, depois o primário com o tamanho novo, e só então zera a reserva antiga. Só depois entram as regiões novas, na ordem normal do grow.
+- **Formatar** apaga o começo do volume (até o rótulo), para um GPT, rótulo ou superbloco antigo não valer depois. Sem `-f`, a ferramenta recusa um dispositivo com rótulo do Vibe FS, tabela de partições ou outro sistema de arquivos reconhecido (ext2/3/4, XFS, btrfs, F2FS, NTFS, FFS, swap, LVM, LUKS, RAID do Linux).
+- Ferramentas que não conhecem o Vibe FS podem mostrar o volume como vazio. É o preço de não haver GPT; o `vibefsctl scan` o reconhece.
+- Os discos de um mesmo sistema de arquivos podem ser misturados: discos inteiros, partições e LVs.
 
 ### Layout de uma região (exemplo com 1 GiB)
 
@@ -521,7 +538,7 @@ Sem cópia-na-escrita nem snapshots, um subvolume é uma árvore de diretórios 
 - **Erro com a montagem viva** (passo 5, 6 ou 7): o comando desfaz o que pôs em memória e em disco, para que nada que o disco não tenha apareça no próximo rótulo e para que repetir o comando planeje do estado de antes: a topologia em memória volta ao que era, o mapa de regiões e a tabela de dispositivos gravados voltam sem as entradas novas (e com o tamanho antigo dos discos que cresceram), e a segunda cópia dos metadados críticos é refeita. Se esse desfazer também falha, o erro é registrado e o próximo grow sobrescreve o que sobrou. Uma LUN que cresceu e já teve a cópia de reserva do GPT movida continua com o GPT novo (é válido para os dois tamanhos). Falta de memória no passo 8 não desfaz nada: o alocador é o único que não viu as regiões novas, a faixa antiga já foi liberada, a mensagem diz isso e o mesmo comando, repetido, termina o trabalho. Se a liberação da faixa antiga não achar memória, o `vibefs_alloc_free` registra os blocos como vazados e a desmontagem deixa o sistema sujo para o próximo `vibefs_check`.
 - **Ordem de travas:** `mnt_grow_lock` (só um grow por vez, mais externa), `mnt_label_lock`, `fs_topo`, `cr_lock` (metadados críticos) e, dentro do alocador, `a_topo_lock` dentro de `a_sum_lock`; as travas de soma, região, pendência e cache vêm depois, como antes.
 - **Recusas** (nada é gravado): disco sem espaço para uma região com 64 blocos de dados; setor diferente do sistema; disco novo que já é membro ou dado duas vezes (por caminho e por arquivo); disco novo que não está em branco (rótulo de outro sistema de arquivos Vibe FS, tabela de partições ou dados), a menos que seja a sobra de um grow interrompido deste mesmo sistema ou que se dê `-f`, que o sobrescreve; sistema montado só leitura, ou que falhou em execução (o VFS passou a só leitura depois de um erro de disco: o grow montado é recusado, e o comando só é aceito de novo depois de desmontar e montar); mapa de regiões cheio. O mapa tem teto de 126 regiões nesta versão (cabe no inode de sistema, até 14 extents, na região 0); acima disso o espaço que sobra fica sem uso e o plano avisa (`capped`).
-- Um disco membro sem GPT que cresceu é recusado (não há onde mover a cópia de reserva do GPT); como membro do mesmo tamanho ele continua servindo.
+- Um disco membro sem GPT (partição, LV) que cresceu não tem cópia de reserva do GPT a mover: o passo 1 regrava os rótulos dele com o tamanho novo (reserva no novo fim antes do primário) e zera a reserva antiga (ver "Partições e LVs"). Disco novo que é partição ou LV entra sem GPT, e o passo 2 só apaga o que um uso anterior deixou.
 
 ### Canal de controle do daemon FUSE
 

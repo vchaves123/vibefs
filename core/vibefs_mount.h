@@ -243,6 +243,8 @@ int	vibefs_mount_labels_write(struct vibefs_mount *m, uint32_t state);
  * the superblock in memory: a disk the others list but that has no label
  * yet must never exist, so the grow gives a new disk its label first.
  */
+int	vibefs_mount_label_resize(struct vibefs_mount *m, uint32_t d,
+	    uint64_t blocks);
 int	vibefs_mount_label_disk(struct vibefs_mount *m, uint32_t d);
 
 /*

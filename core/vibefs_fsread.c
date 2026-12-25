@@ -38,6 +38,7 @@ int
 vibefs_fs_probe_dev(struct vibefs_dev *dev, struct vibefs_fs_disk *fd,
     struct vibefs_member *members, uint32_t *nmembers)
 {
+	uint64_t raw_blocks;
 	struct vibefs_gpt_info gi;
 	struct vibefs_sb *sb;
 	uint64_t pos[2];
@@ -48,14 +49,41 @@ vibefs_fs_probe_dev(struct vibefs_dev *dev, struct vibefs_fs_disk *fd,
 	*nmembers = 0;
 	fd->fd_dev = dev;
 
+	/*
+	 * A label at 64 KiB of the device: a file system without a GPT (on a
+	 * partition or a volume). It says how far it goes, since the device
+	 * may have grown under it. Whatever GPT is found then is an old one.
+	 */
+	raw_blocks = 0;
+	sb = vibefs_os_alloc(2 * sizeof(*sb));
+	if (sb == NULL)
+		return ENOMEM;
+	if (dev->dv_size / VIBEFS_META_SIZE >=
+	    VIBEFS_LABEL_PRIMARY + 2 * VIBEFS_LABEL_BLOCKS) {
+		int chk;
+
+		if (vibefs_label_read(dev, 0, VIBEFS_LABEL_PRIMARY, &sb[0],
+		    NULL, &nm, &chk) == 0 && chk == VIBEFS_CHK_OK) {
+			raw_blocks = vibefs_le64_get(&sb[0].sb_dev_size);
+			if (raw_blocks > dev->dv_size / VIBEFS_META_SIZE ||
+			    raw_blocks < VIBEFS_LABEL_PRIMARY +
+			    2 * VIBEFS_LABEL_BLOCKS)
+				raw_blocks = 0;
+		}
+	}
+
 	/* The Vibe FS partition of a GPT, or else the whole device. */
-	error = vibefs_gpt_read(dev, dev->dv_sector, 0, &gi);
-	if (error == ENOENT || error == EBADMSG || error == ENXIO)
+	error = raw_blocks != 0 ? ENOENT :
+	    vibefs_gpt_read(dev, dev->dv_sector, 0, &gi);
+	if (raw_blocks == 0 &&
+	    (error == ENOENT || error == EBADMSG || error == ENXIO))
 		error = vibefs_gpt_read(dev, dev->dv_sector, 1, &gi);
 	if (error == 0 && (dev->dv_sector == 0 ||
 	    gi.gi_part_first > gi.gi_part_last ||
-	    gi.gi_part_last >= dev->dv_size / dev->dv_sector))
-		return ENOENT;
+	    gi.gi_part_last >= dev->dv_size / dev->dv_sector)) {
+		error = ENOENT;
+		goto out;
+	}
 	if (error == 0) {
 		fd->fd_gpt = 1;
 		fd->fd_part_off = gi.gi_part_first * dev->dv_sector;
@@ -63,17 +91,18 @@ vibefs_fs_probe_dev(struct vibefs_dev *dev, struct vibefs_fs_disk *fd,
 		    dev->dv_sector / VIBEFS_META_SIZE;
 	} else if (error == ENOENT || error == EBADMSG || error == ENXIO) {
 		fd->fd_part_off = 0;
-		fd->fd_part_blocks = dev->dv_size / VIBEFS_META_SIZE;
+		fd->fd_part_blocks = raw_blocks != 0 ? raw_blocks :
+		    dev->dv_size / VIBEFS_META_SIZE;
 	} else
-		return error;
+		goto out;
 	if (fd->fd_part_off + fd->fd_part_blocks * VIBEFS_META_SIZE >
 	    dev->dv_size ||
-	    fd->fd_part_blocks < VIBEFS_LABEL_PRIMARY + 2 * VIBEFS_LABEL_BLOCKS)
-		return ENOENT;
+	    fd->fd_part_blocks < VIBEFS_LABEL_PRIMARY +
+	    2 * VIBEFS_LABEL_BLOCKS) {
+		error = ENOENT;
+		goto out;
+	}
 
-	sb = vibefs_os_alloc(2 * sizeof(*sb));
-	if (sb == NULL)
-		return ENOMEM;
 	pos[0] = VIBEFS_LABEL_PRIMARY;
 	pos[1] = fd->fd_part_blocks - VIBEFS_LABEL_BLOCKS;
 	for (l = 0; l < 2; l++) {

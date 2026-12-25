@@ -152,7 +152,14 @@ vibefs_mkfs_layout(const struct vibefs_mkfs_params *p,
 	if (error != 0)
 		return error;
 	memset(md, 0, sizeof(*md));
-	error = vibefs_gpt_layout(dev->dv_size, dev->dv_sector, &md->md_gpt);
+	if (dev->dv_part) {
+		/* No GPT: the file system is the whole device given. */
+		error = dev->dv_sector < 512 || dev->dv_sector > 4096 ||
+		    (dev->dv_sector & (dev->dv_sector - 1)) != 0 ? EINVAL : 0;
+		md->md_gpt.gl_sector = dev->dv_sector;
+	} else
+		error = vibefs_gpt_layout(dev->dv_size, dev->dv_sector,
+		    &md->md_gpt);
 	if (error == EINVAL) {
 		snprintf(msg, msglen, "%s: unsupported sector size %u",
 		    dev->dv_name, dev->dv_sector);
@@ -160,9 +167,14 @@ vibefs_mkfs_layout(const struct vibefs_mkfs_params *p,
 	}
 	if (error != 0)
 		goto small;
-	md->md_part_off = vibefs_gpt_part_offset(&md->md_gpt);
-	md->md_part_blocks = vibefs_gpt_part_bytes(&md->md_gpt) /
-	    VIBEFS_META_SIZE;
+	if (dev->dv_part) {
+		md->md_part_off = 0;
+		md->md_part_blocks = dev->dv_size / VIBEFS_META_SIZE;
+	} else {
+		md->md_part_off = vibefs_gpt_part_offset(&md->md_gpt);
+		md->md_part_blocks = vibefs_gpt_part_bytes(&md->md_gpt) /
+		    VIBEFS_META_SIZE;
+	}
 
 	full = 1ull << (p->mp_region_shift - VIBEFS_META_SHIFT);
 	dpb = 1ull << (p->mp_data_shift - VIBEFS_META_SHIFT);
@@ -776,6 +788,11 @@ vibefs_mkfs(const struct vibefs_mkfs_params *p,
 
 	/* Old labels go first, so that a failure leaves no valid label. */
 	for (d = 0; d < ndevs; d++) {
+		error = vibefs_mkfs_clear(devs[d], zero);
+		if (error != 0) {
+			io_fail(error, "write", devs[d], msg, msglen);
+			goto out;
+		}
 		error = vibefs_dev_write(devs[d], md[d].md_part_off +
 		    VIBEFS_LABEL_PRIMARY * VIBEFS_META_SIZE, zero,
 		    VIBEFS_LABEL_SIZE);
@@ -907,7 +924,7 @@ vibefs_mkfs(const struct vibefs_mkfs_params *p,
 			error = vibefs_label_write(devs[d], md[d].md_part_off,
 			    vibefs_label_backup_pos(md[d].md_part_blocks), sb,
 			    members, ndevs);
-		if (error == 0) {
+		if (error == 0 && !devs[d]->dv_part) {
 			vibefs_uuid_generate(&disk_guid);
 			error = vibefs_gpt_write(devs[d], &md[d].md_gpt,
 			    &disk_guid, &members[d].m_dev_uuid, p->mp_name);
@@ -946,6 +963,90 @@ out:
 	return error;
 }
 
+/*
+ * What an earlier use of the device could leave that vibefs_fs_open would
+ * take for this file system's: the label of one without a GPT, at 64 KiB,
+ * and, when there will be no GPT, the pieces of an old one at both ends.
+ * zero holds VIBEFS_LABEL_SIZE zeros.
+ */
+int
+vibefs_mkfs_clear(struct vibefs_dev *dev, const void *zero)
+{
+	const uint64_t at = (uint64_t)VIBEFS_LABEL_PRIMARY * VIBEFS_META_SIZE;
+	uint64_t tail;
+	int error = 0;
+
+	if (dev->dv_size < at + VIBEFS_LABEL_SIZE)
+		return 0;
+	if (!dev->dv_part)
+		return vibefs_dev_write(dev, at, zero, VIBEFS_LABEL_SIZE);
+	error = vibefs_dev_write(dev, 0, zero, (size_t)at);
+	if (error == 0)
+		error = vibefs_dev_write(dev, at, zero, VIBEFS_LABEL_SIZE);
+	tail = dev->dv_size % VIBEFS_META_SIZE;
+	if (error == 0 && tail != 0)
+		error = vibefs_dev_write(dev, dev->dv_size - tail, zero,
+		    (size_t)tail);
+	return error;
+}
+
+/* Signatures of what a partition or a volume is likely to hold. */
+static int
+probe_other(struct vibefs_dev *dev, const uint8_t *first, uint8_t *buf,
+    int *found)
+{
+	static const uint8_t ffs1[4] = { 0x54, 0x19, 0x01, 0x00 };
+	static const uint8_t ffs2[4] = { 0x19, 0x01, 0x54, 0x19 };
+	static const uint8_t md[4] = { 0xfc, 0x4e, 0x2b, 0xa9 };
+	static const uint8_t f2fs[4] = { 0x10, 0x20, 0xf5, 0xf2 };
+	uint64_t at[3];
+	int error, i;
+
+	if ((first[1080] == 0x53 && first[1081] == 0xef) ||	/* ext */
+	    memcmp(first, "XFSB", 4) == 0 ||
+	    memcmp(first + 3, "NTFS    ", 8) == 0 ||
+	    memcmp(first + 512, "LABELONE", 8) == 0 ||	/* LVM */
+	    memcmp(first + 4086, "SWAPSPACE2", 10) == 0 ||
+	    memcmp(first, "LUKS\xba\xbe", 6) == 0 ||
+	    memcmp(first, md, 4) == 0 ||	/* Linux RAID 1.1 */
+	    memcmp(first + 1024, f2fs, 4) == 0)
+		*found |= VIBEFS_PROBE_OTHER;
+	/* A Linux RAID member: superblock 1.2, then 1.0 and 0.90 at the end. */
+	at[0] = 4096;
+	at[1] = dev->dv_size >= 16 * 512 ?
+	    ((dev->dv_size / 512 - 16) & ~7ull) * 512 : 0;
+	at[2] = dev->dv_size >= 128 * 1024 ?
+	    (dev->dv_size & ~65535ull) - 65536 : 0;
+	for (i = 0; i < 3; i++) {
+		if (at[i] == 0 || at[i] + VIBEFS_META_SIZE > dev->dv_size)
+			continue;
+		error = vibefs_dev_read(dev, at[i], buf, VIBEFS_META_SIZE);
+		if (error != 0)
+			return error;
+		if (memcmp(buf, md, 4) == 0)
+			*found |= VIBEFS_PROBE_OTHER;
+	}
+	if (dev->dv_size >= 8192 + VIBEFS_META_SIZE) {
+		error = vibefs_dev_read(dev, 8192, buf, VIBEFS_META_SIZE);
+		if (error != 0)
+			return error;
+		if (memcmp(buf + 1372, ffs1, 4) == 0)
+			*found |= VIBEFS_PROBE_OTHER;
+	}
+	if (dev->dv_size >= 65536 + VIBEFS_META_SIZE) {
+		error = vibefs_dev_read(dev, 65536, buf, VIBEFS_META_SIZE);
+		if (error != 0)
+			return error;
+		if (memcmp(buf + 1372, ffs2, 4) == 0 ||
+		    memcmp(buf + 64, "_BHRfS_M", 8) == 0)
+			*found |= VIBEFS_PROBE_OTHER;
+		if (vibefs_le32_get(&((const struct vibefs_hdr *)
+		    (const void *)buf)->h_magic) == VIBEFS_MAGIC_SB)
+			*found |= VIBEFS_PROBE_LABEL;
+	}
+	return 0;
+}
+
 int
 vibefs_mkfs_probe(struct vibefs_dev *dev, int *found)
 {
@@ -956,7 +1057,7 @@ vibefs_mkfs_probe(struct vibefs_dev *dev, int *found)
 	int error = 0;
 
 	*found = 0;
-	buf = vibefs_os_alloc(2 * VIBEFS_META_SIZE);
+	buf = vibefs_os_alloc(3 * VIBEFS_META_SIZE);
 	if (buf == NULL)
 		return ENOMEM;
 	if (dev->dv_size >= 2 * VIBEFS_META_SIZE) {
@@ -968,6 +1069,10 @@ vibefs_mkfs_probe(struct vibefs_dev *dev, int *found)
 		if (memcmp(buf + 512, "EFI PART", 8) == 0 ||
 		    memcmp(buf + 4096, "EFI PART", 8) == 0)
 			*found |= VIBEFS_PROBE_GPT;
+		error = probe_other(dev, buf, buf + VIBEFS_META_SIZE * 2,
+		    found);
+		if (error != 0)
+			goto out;
 	}
 	if (dev->dv_size >= label + VIBEFS_META_SIZE) {
 		error = vibefs_dev_read(dev, label, buf, VIBEFS_META_SIZE);
@@ -978,6 +1083,6 @@ vibefs_mkfs_probe(struct vibefs_dev *dev, int *found)
 			*found |= VIBEFS_PROBE_LABEL;
 	}
 out:
-	vibefs_os_free(buf, 2 * VIBEFS_META_SIZE);
+	vibefs_os_free(buf, 3 * VIBEFS_META_SIZE);
 	return error;
 }

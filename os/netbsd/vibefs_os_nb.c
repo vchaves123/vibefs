@@ -49,8 +49,8 @@
 #include <sys/conf.h>
 #include <sys/cprng.h>
 #include <sys/disk.h>
-#include <sys/dkio.h>
 #include <sys/disklabel.h>
+#include <sys/dkio.h>
 #include <sys/kernel.h>
 #include <sys/fcntl.h>
 #include <sys/kauth.h>
@@ -741,6 +741,20 @@ static const struct vibefs_dev_ops nbdev_ops = {
 	.d_refresh = nbdev_refresh,
 };
 
+/* A wedge, an LVM volume or a partition of a disklabel: not a whole disk. */
+static int
+is_volume(dev_t dev)
+{
+	const char *name = devsw_blk2name(major(dev));
+	const struct bdevsw *bd = bdevsw_lookup(dev);
+
+	if (name != NULL && (strcmp(name, "dk") == 0 ||
+	    strcmp(name, "dm") == 0))
+		return 1;
+	/* Any disk with a disklabel: its partitions but the whole-disk one. */
+	return bd != NULL && (bd->d_flag & D_TYPEMASK) == D_DISK && DISKPART(dev) != RAW_PART;
+}
+
 int
 vibefs_nbdev_open(struct mount *mp, const char *path, int rdonly,
     uint32_t sector_hint, struct vibefs_dev **devp)
@@ -810,6 +824,7 @@ vibefs_nbdev_open(struct mount *mp, const char *path, int rdonly,
 	nd->nd_dev.dv_ops = &nbdev_ops;
 	nd->nd_dev.dv_size = size;
 	nd->nd_dev.dv_sector = sector;
+	nd->nd_dev.dv_part = vp->v_type == VBLK && is_volume(vp->v_rdev);
 	nd->nd_dev.dv_priv = nd;
 	strlcpy(nd->nd_dev.dv_name, path, sizeof(nd->nd_dev.dv_name));
 	*devp = &nd->nd_dev;

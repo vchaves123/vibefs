@@ -122,8 +122,10 @@ int	vibefs_mkfs(const struct vibefs_mkfs_params *p,
 /* What vibefs_mkfs_probe can find on a device. */
 #define VIBEFS_PROBE_MBR	0x1	/* boot signature 55 AA */
 #define VIBEFS_PROBE_GPT	0x2	/* "EFI PART" at 512 or 4096 */
-#define VIBEFS_PROBE_LABEL	0x4	/* Vibe FS superblock at 1 MiB + 64 KiB */
+#define VIBEFS_PROBE_LABEL	0x4	/* Vibe FS superblock, with or without GPT */
+#define VIBEFS_PROBE_OTHER	0x8	/* another file system, swap or LVM */
 
+int	vibefs_mkfs_clear(struct vibefs_dev *dev, const void *zero);
 int	vibefs_mkfs_probe(struct vibefs_dev *dev, int *found);
 
 #endif /* !VIBEFS_MKFS_H */

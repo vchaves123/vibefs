@@ -54,8 +54,12 @@
 #if defined(__linux__)
 #include <linux/falloc.h>
 #include <linux/fs.h>
+#include <sys/sysmacros.h>
 #elif defined(__NetBSD__)
 #include <sys/dkio.h>
+#include <sys/disk.h>
+#include <sys/disklabel.h>
+#include <stdlib.h>
 #endif
 
 #include "vibefs_os.h"
@@ -259,6 +263,55 @@ static const struct vibefs_dev_ops user_dev_ops = {
 	.d_refresh = user_refresh,
 };
 
+/*
+ * A partition or a volume, not a whole disk. A multipath device is a disk.
+ */
+static int
+is_volume(int fd)
+{
+	struct stat st;
+
+	if (fstat(fd, &st) != 0)
+		return 0;
+#if defined(__linux__)
+	{
+		char path[96], uuid[8];
+		FILE *f;
+		int part;
+
+		(void)snprintf(path, sizeof(path),
+		    "/sys/dev/block/%u:%u/partition", major(st.st_rdev),
+		    minor(st.st_rdev));
+		if (access(path, F_OK) == 0)
+			return 1;
+		(void)snprintf(path, sizeof(path),
+		    "/sys/dev/block/%u:%u/dm/uuid", major(st.st_rdev),
+		    minor(st.st_rdev));
+		f = fopen(path, "r");
+		if (f == NULL)
+			return 0;
+		part = fgets(uuid, sizeof(uuid), f) == NULL ||
+		    strncmp(uuid, "mpath-", 6) != 0;
+		(void)fclose(f);
+		return part;
+	}
+#elif defined(__NetBSD__)
+	{
+		struct dkwedge_info dkw;
+		devmajor_t dm = getdevmajor("dm",
+		    S_ISCHR(st.st_mode) ? S_IFCHR : S_IFBLK);
+
+		if (ioctl(fd, DIOCGWEDGEINFO, &dkw) == 0)
+			return 1;
+		if (dm != NODEVMAJOR && major(st.st_rdev) == dm)
+			return 1;
+		return DISKPART(st.st_rdev) != RAW_PART;
+	}
+#else
+	return 0;
+#endif
+}
+
 int
 vibefs_user_dev_open(const char *path, int flags, uint32_t sector,
     struct vibefs_dev **devp)
@@ -317,6 +370,7 @@ vibefs_user_dev_open(const char *path, int flags, uint32_t sector,
 	ud->ud_dev.dv_ops = &user_dev_ops;
 	ud->ud_dev.dv_size = size;
 	ud->ud_dev.dv_sector = ssz;
+	ud->ud_dev.dv_part = disk && is_volume(fd);
 	ud->ud_dev.dv_priv = ud;
 	snprintf(ud->ud_dev.dv_name, sizeof(ud->ud_dev.dv_name), "%s", path);
 	*devp = &ud->ud_dev;
