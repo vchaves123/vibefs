@@ -37,10 +37,8 @@
  * journal replayed), pass the check, and hold exactly what the file system
  * held after the last sync that had returned, or after the next one.
  *
- * Two things known to differ are counted and reported, not failed: blocks
- * freed just before the cut stay marked in use until fsck, and a file
- * truncated after the last sync may show its old size with zeros up to the
- * end of the block of the new one.
+ * One thing known to differ is counted and reported, not failed: blocks
+ * freed just before the cut stay marked in use until fsck.
  *
  * Not covered: a cut during the recovery itself, and in the workload no
  * overwrite in place, holes, links, attributes or trees of many nodes.
@@ -272,19 +270,6 @@ struct model {
 
 static struct model snap[NSYNC + 1];
 
-/*
- * The lengths the file of a seed was truncated to in a round.  The end of the
- * block of each is zeroed in place before the new size is committed, so a cut
- * in between shows the old size with zeros there.  Counted apart: it is what
- * this test found.
- */
-#define NSEED		512
-#define NCUT		8
-static uint32_t cuts[NSYNC + 1][NSEED][NCUT];
-static unsigned ncuts[NSYNC + 1][NSEED];
-static int zeroed_tail;		/* differs() found only that */
-static uint32_t dblock;		/* data block of the scenario */
-static unsigned long ntail;
 static size_t sync_end[NSYNC + 1];
 static unsigned nsync;
 
@@ -425,9 +410,6 @@ change(struct model *m, struct vibefs_ic *root, struct vibefs_ic *d,
 			sa.sa_size = rnd(f->len + 1);
 			CHECK(vibefs_vfs_setattr(V, &ROOT, n, &sa) == 0);
 			f->len = (uint32_t)sa.sa_size;
-			if (f->seed < NSEED && ncuts[nsync][f->seed] < NCUT)
-				cuts[nsync][f->seed]
-				    [ncuts[nsync][f->seed]++] = f->len;
 		}
 		put(n);
 	}
@@ -453,7 +435,6 @@ run_workload(void)
 	memset(&m, 0, sizeof(m));
 	memset(snap, 0, sizeof(snap));
 	memset(sync_end, 0, sizeof(sync_end));
-	memset(ncuts, 0, sizeof(ncuts));
 	nsync = 0;
 	CHECK(vmount() == 0);
 	if (V == NULL) {
@@ -482,28 +463,9 @@ run_workload(void)
 
 /* ---- Verification ---------------------------------------------------- */
 
-/*
- * Is byte i in the part of a block that a truncation of the round zeroes in
- * place?  Not when the new length is kept in the inode, or ends a block.
- */
-static int
-in_zeroed(unsigned round, unsigned seed, size_t i)
-{
-	unsigned k;
-
-	for (k = 0; k < ncuts[round][seed]; k++) {
-		size_t c = cuts[round][seed][k];
-
-		if (c > VIBEFS_INODE_DATA_SIZE && c % dblock != 0 && i >= c &&
-		    i < (c / dblock + 1) * dblock)
-			return 1;
-	}
-	return 0;
-}
-
 /* NULL if the mounted file system holds exactly m, else what differs. */
 static const char *
-differs(const struct model *m, unsigned round)
+differs(const struct model *m)
 {
 	static char why[128];
 	struct vibefs_ic *root = NULL, *d = NULL, *n;
@@ -560,26 +522,9 @@ differs(const struct model *m, unsigned round)
 				else if (memcmp(want, got, f->len) != 0) {
 					size_t b = 0;
 
-					size_t i;
-					int cut;
 
 					while (want[b] == got[b])
 						b++;
-					cut = round < nsync && f->seed < NSEED;
-					for (i = b; cut && i < f->len; i++)
-						if (want[i] != got[i])
-							cut = got[i] == 0 &&
-							    in_zeroed(round,
-							    f->seed, i);
-					if (cut) {
-						zeroed_tail = 1;
-						CHECK(vibefs_vfs_close(V,
-						    vf) == 0);
-						free(want);
-						free(got);
-						put(n);
-						continue;
-					}
 					snprintf(why, sizeof(why),
 					    "%s%s: wrong data at byte %zu of %u",
 					    s < NNAMES ? "" : "d/", name, b,
@@ -729,20 +674,13 @@ trial(size_t c, enum pick pick, size_t which)
 		    msg);
 		why = m;
 	} else {
-		zeroed_tail = 0;
-		why = differs(&snap[done], done);
+		why = differs(&snap[done]);
 		if (why != NULL && done < nsync) {
 			static char first[128];
 
 			snprintf(first, sizeof(first), "%s", why);
-			if (differs(&snap[done + 1], nsync) == NULL) {
-				why = NULL;
-				zeroed_tail = 0;
-			} else
-				why = first;
+			why = differs(&snap[done + 1]) == NULL ? NULL : first;
 		}
-		if (zeroed_tail)
-			ntail++;
 		CHECK(vibefs_vfs_unmount(V, 0) == 0);
 		V = NULL;
 		problems = fs_problems();
@@ -793,8 +731,7 @@ scenario(const char *tag, int ndisks, unsigned dshift, unsigned long random,
 	unsigned long r;
 
 	rng = seed;
-	dblock = 1u << dshift;
-	ntrials = nfailed = npending_max = nleaky = ntail = 0;
+	ntrials = nfailed = npending_max = nleaky = 0;
 	ti_journal_blocks = 2048;
 	timg_make_ex(&ti, tag, ndisks, 300 * MIB, 0, dshift);
 	wrap_disks();
@@ -828,9 +765,8 @@ scenario(const char *tag, int ndisks, unsigned dshift, unsigned long random,
 		trial(rnd((unsigned)work.n + 1), PICK_RANDOM, 0);
 
 	fprintf(stderr, "reorder %s: %zu writes, %zu flushes, up to %lu "
-	    "pending, %lu images, %lu bad, %lu with space leaked, "
-	    "%lu with a zeroed tail\n", tag, nwrite, nflush, npending_max,
-	    ntrials, nfailed, nleaky, ntail);
+	    "pending, %lu images, %lu bad, %lu with space leaked\n", tag,
+	    nwrite, nflush, npending_max, ntrials, nfailed, nleaky);
 	CHECK(nfailed == 0);
 	free_log(&work);
 	timg_close(&ti);

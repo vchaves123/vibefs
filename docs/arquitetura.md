@@ -1317,12 +1317,12 @@ Nenhum projeto cobre tudo sozinho; a validação combina suítes conhecidas com 
 - **dm-log-writes** com o xfstests, no Linux: grava cada escrita e flush do disco e remonta o sistema de arquivos em cada ponto de queda.
 - **CrashMonkey/ACE** como fonte de cargas que costumam revelar bugs de consistência.
 
-**Escritas fora de ordem (feito em 25/12/2026, `tests/test_reorder.c`).** Grava cada escrita e flush de uma carga e monta imagens como um disco com cache volátil poderia deixar: o que um flush cobriu está lá, e do resto qualquer subconjunto, às vezes com uma escrita pela metade. Cada imagem tem de montar, passar no check e ter exatamente o conteúdo do último `sync` ou do seguinte. Roda com um disco, dois discos e blocos de 16 KiB, no `make test`. Com o flush do commit retirado de propósito, o teste falha. Não cobre queda durante a própria recuperação, sobrescrita no lugar, buracos, links, atributos nem árvores de muitos nós. No NetBSD, com três sementes, todas as imagens montaram, e fora os dois defeitos abaixo o conteúdo estava certo:
+**Escritas fora de ordem (feito em 25/12/2026, `tests/test_reorder.c`).** Grava cada escrita e flush de uma carga e monta imagens como um disco com cache volátil poderia deixar: o que um flush cobriu está lá, e do resto qualquer subconjunto, às vezes com uma escrita pela metade. Cada imagem tem de montar, passar no check e ter exatamente o conteúdo do último `sync` ou do seguinte. Roda com um disco, dois discos e blocos de 16 KiB, no `make test`. Com o flush do commit retirado de propósito, o teste falha. Não cobre queda durante a própria recuperação, sobrescrita no lugar, buracos, links, atributos nem árvores de muitos nós. No NetBSD, com três sementes, todas as imagens montaram. O teste achou dois defeitos:
 
-- **Truncar antes do commit.** O `truncate` zera o resto do último bloco no lugar antes de o tamanho novo estar no journal. Uma queda no meio mostra o tamanho antigo com zeros depois do ponto de corte. Só atinge o trecho que se pediu para descartar. Correção proposta: copiar o último bloco para um bloco novo (copy-on-write) em vez de zerar no lugar.
+- **Truncar antes do commit (corrigido em 25/12/2026).** O `truncate` zerava o resto do último bloco no lugar antes de o tamanho novo estar no journal, e uma queda no meio mostrava o tamanho antigo com zeros depois do ponto de corte. Agora o bloco é copiado, com os zeros, para um bloco novo, que entra no mapa na mesma transação do tamanho; o antigo é liberado depois. Continua zerando no lugar, com a mesma exposição, quando não há como alocar o bloco (disco cheio) e sempre em montagem sem journal, onde nada garante que a cópia chegue ao disco antes do mapa que aponta para ela.
 - **Espaço preso depois de queda.** Um bloco liberado sai do mapa de bits numa transação posterior à que o liberou. Uma queda entre as duas o deixa marcado como usado e sem dono, até o `fsck_vibefs`. Nada é perdido nem usado duas vezes. Fechar a janela exige mudar o alocador ou o formato do journal.
 
-O teste conta os dois casos e não falha por eles; quando forem corrigidos, a contagem tem de virar falha.
+O teste falha se um arquivo mostrar zeros indevidos. O espaço preso ele só conta; quando for corrigido, a contagem tem de virar falha.
 
 ### Robustez contra disco corrompido (R08)
 
@@ -1484,7 +1484,7 @@ Falta também conferir o que o `fsck` faz hoje com um bloco de diretório ilegí
 
 - **Teste:** comparar o desempenho com bloco de 16 KiB (`newfs_vibefs -b 16k`) com o FFS de 16K/2K (sem repetir o teste de 4K, que já existe), medindo o tempo e o espaço ocupado (o Vibe FS não tem fragmentos). **Feito em 25/12/2026** (`docs/benchmark-py16.md`).
 - **Melhoria, no fim da fila:** remoção de disco em segundo plano, com comando de status (fase, copiado, falta, velocidade), cancelamento e opção de esperar; depois, retomada após um reinício.
-- **Defeitos achados pelo teste de queda (25/12/2026), a decidir:** truncar antes do commit e espaço preso depois de queda (ver "Consistência depois de queda").
+- **Defeito achado pelo teste de queda (25/12/2026), a decidir:** espaço preso depois de queda (ver "Consistência depois de queda").
 
 ### Riscos e pontos a conferir
 

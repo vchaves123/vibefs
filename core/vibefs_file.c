@@ -1795,6 +1795,98 @@ fo_zero_tail(struct fop *fo, uint64_t newsize)
 }
 
 /*
+ * The same for a file being cut, whose old size is still what the disk
+ * says: the zeros must not be seen before the new size is.  The data block
+ * the new end is in is copied, with the zeros, to a new one, which takes its
+ * place in the map in the same commit as the size; the old block is freed
+ * after that.  With no room for the copy the block is zeroed where it is,
+ * as fo_zero_tail: a truncate must work on a full disk.
+ *
+ * Only with a journal.  Without one nothing puts the copy on the disk before
+ * the map that points to it, and a cut could lose bytes the file keeps.
+ */
+static int
+fo_cut_tail(struct fop *fo, uint64_t newsize)
+{
+	struct vibefs_ictx *ix = fo->fo_ix;
+	struct vibefs_fs *fs = ix->ix_fs;
+	uint32_t dpb = ix->ix_dpb, got = 0, i, off, len;
+	uint64_t fb = newsize >> BSHIFT, ufb;
+	vibefs_baddr_t addr = 0, old;
+	struct ext e, ne, pre;
+	int error;
+
+	if (newsize % ((uint64_t)dpb << BSHIFT) == 0)
+		return 0;
+	if (!vibefs_cache_has_journal(ix->ix_cache))
+		return fo_zero_tail(fo, newsize);
+	ufb = fb - fb % dpb;
+	error = em_find(fo, fb, &e);
+	if (error == ENOENT)
+		return 0;
+	if (error != 0)
+		return error;
+	if (e.flags & VIBEFS_EXT_UNWRITTEN)
+		return 0;
+	/* An extent is made of whole data blocks. */
+	if (e.off > ufb || e.off + e.len < ufb + dpb)
+		return fo_zero_tail(fo, newsize);
+	error = vibefs_alloc_blocks(ix->ix_alloc, fo_goal(fo, ufb), dpb, dpb,
+	    VIBEFS_ALLOC_DATA, &addr, &got);
+	/* No block for any reason: truncate needed none before. */
+	if (error != 0)
+		return fo_zero_tail(fo, newsize);
+	if (got != dpb) {
+		vibefs_alloc_free(ix->ix_alloc, addr, got, VIBEFS_ALLOC_DATA);
+		return EIO;
+	}
+	old = e.addr + (ufb - e.off);
+	off = (uint32_t)(newsize - (ufb << BSHIFT));
+	for (i = 0; i < dpb; i++) {
+		len = off > i * BSIZE ? off - i * BSIZE : 0;
+		if (len != 0) {
+			error = vibefs_fs_read(fs, old + i, fo->fo_buf);
+			if (error != 0)
+				goto undo;
+		}
+		if (len < BSIZE)
+			memset(fo->fo_buf + len, 0, BSIZE - len);
+		error = vibefs_fs_write(fs, addr + i, fo->fo_buf);
+		if (error != 0)
+			goto undo;
+	}
+	/*
+	 * The blocks of the extent from this one on leave the map: they are
+	 * the block copied and others past the new end.
+	 */
+	ne.off = ufb;
+	ne.addr = addr;
+	ne.len = dpb;
+	ne.flags = 0;
+	len = (uint32_t)(e.off + e.len - ufb);
+	if (e.off == ufb) {
+		error = em_upd(fo, &ne);
+	} else {
+		error = em_put(fo, &ne);
+		if (error == 0) {
+			pre = e;
+			pre.len = (uint32_t)(ufb - e.off);
+			error = em_upd(fo, &pre);
+			if (error != 0)
+				(void)em_del(fo, ne.off);
+		}
+	}
+	if (error != 0)
+		goto undo;
+	blocks_add(fo->fo_ic, dpb);
+	return fo_queue_free(fo, old, len);
+undo:
+	vibefs_alloc_free(ix->ix_alloc, addr, got, VIBEFS_ALLOC_DATA);
+	/* No room for a node of the map: the block stays where it is. */
+	return error == ENOSPC ? fo_zero_tail(fo, newsize) : error;
+}
+
+/*
  * A file with extents shrinks to at most INLINE_MAX bytes: its first
  * bytes go into the inode, which then has no blocks.
  */
@@ -1875,7 +1967,7 @@ fo_shrink(struct fop *fo, uint64_t newsize)
 	if (newsize <= INLINE_MAX)
 		error = fo_shrink_inline(fo, newsize);
 	else {
-		error = fo_zero_tail(fo, newsize);
+		error = fo_cut_tail(fo, newsize);
 		if (error == 0) {
 			set_isize(ic, newsize);
 			touch_mc(ic);
