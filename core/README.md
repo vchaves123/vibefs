@@ -1,28 +1,28 @@
 # core/
 
-Núcleo portátil do Vibe FS em C11: formato no disco, árvores B+, alocador,
-diretórios, inodes, cache de metadados e journal. Não chama o sistema
-operacional diretamente; tudo passa pela interface da camada de SO.
+Portable core of Vibe FS in C11: on-disk format, B+ trees, allocator,
+directories, inodes, metadata cache and journal. It does not call the operating
+system directly; everything goes through the OS layer interface.
 
-Inodes em memória, atributos, lista de órfãos e dados de arquivo (leitura,
-gravação, truncamento, `fallocate`): `vibefs_inode.h` (interface),
-`vibefs_inode.c`, `vibefs_file.c` e `vibefs_inode_priv.h` (interno).
+In-memory inodes, attributes, orphan list and file data (read,
+write, truncate, `fallocate`): `vibefs_inode.h` (interface),
+`vibefs_inode.c`, `vibefs_file.c` and `vibefs_inode_priv.h` (internal).
 
-Diretórios (`lookup`, criar arquivo, diretório, link simbólico e dispositivo,
-`link`, `unlink`, `rmdir`, `rename`, `readdir` com cookies estáveis) sobre os
-inodes: `vibefs_dir.h` e `vibefs_dir.c`. Uma trava de nomes por montagem
-(`ix_nslock`) serializa as alterações.
+Directories (`lookup`, create file, directory, symbolic link and device,
+`link`, `unlink`, `rmdir`, `rename`, `readdir` with stable cookies) on top of the
+inodes: `vibefs_dir.h` and `vibefs_dir.c`. One name lock per mount
+(`ix_nslock`) serializes changes.
 
-Operações para os clientes do núcleo (NetBSD, `rump_vibefs`, FUSE), com
-credenciais e permissões POSIX, arquivos abertos, identificadores NFS,
-`statvfs` e o estado só leitura de um disco que sai (R30): `vibefs_vfs.h`
-(interface e regras) e `vibefs_vfs.c`.
+Operations for the core's clients (NetBSD, `rump_vibefs`, FUSE), with
+POSIX credentials and permissions, open files, NFS identifiers,
+`statvfs` and the read-only state of a disk that is leaving (R30): `vibefs_vfs.h`
+(interface and rules) and `vibefs_vfs.c`.
 
-Segunda cópia dos metadados críticos da região 0 (R31: bloco de inodes de
-sistema, mapa de regiões e tabela de dispositivos): onde fica, como se grava
-(original, flush, cópia, flush), como se lê (a cópia válida de versão maior,
-inode por inode) e o reparo: `vibefs_crit.h` (regras) e `vibefs_crit.c`.
-`vibefs_fs_read` e `vibefs_fs_write` de um bloco crítico passa por ele; o
-`newfs` grava a cópia, a montagem de gravação repara e o `vibefs_check` confere.
+Second copy of the critical metadata of region 0 (R31: system inode
+block, region map and device table): where it lives, how it is written
+(original, flush, copy, flush), how it is read (the valid copy with the higher version,
+inode by inode) and the repair: `vibefs_crit.h` (rules) and `vibefs_crit.c`.
+`vibefs_fs_read` and `vibefs_fs_write` of a critical block go through it;
+`newfs` writes the copy, the read-write mount repairs it and `vibefs_check` verifies it.
 
-O `vibefsctl` está em `vibefs_ctl.h` e `vibefs_ctl.c`: `vibefs_scan` (agrupa os discos por `fs_uuid`, sem gravar), `vibefs_mount_grow` e `vibefs_grow_offline` (disco novo e disco que cresceu, com a ordem de escritas descrita no cabeçalho), e `vibefs_recreate` (identidade nova, retomável); o canal de controle do daemon fica em `os/user/vibefs_ctlsock.[ch]`. Todo
+`vibefsctl` is in `vibefs_ctl.h` and `vibefs_ctl.c`: `vibefs_scan` (groups the disks by `fs_uuid`, without writing), `vibefs_mount_grow` and `vibefs_grow_offline` (new disk and disk that has grown, with the write order described in the header), and `vibefs_recreate` (new identity, resumable); the daemon's control channel is in `os/user/vibefs_ctlsock.[ch]`.

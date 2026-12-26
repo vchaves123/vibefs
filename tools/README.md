@@ -1,68 +1,68 @@
 # tools/
 
-Ferramentas de usuário: `newfs_vibefs` (criar), `vibefsdebug` (inspecionar
-e conferir), `vibefsctl` (varrer, crescer e recriar), `mount_vibefs` (Linux, FUSE) e, mais tarde, `fsck_vibefs`.
+User tools: `newfs_vibefs` (create), `vibefsdebug` (inspect
+and check), `vibefsctl` (scan, grow and recreate), `mount_vibefs` (Linux, FUSE) and, later, `fsck_vibefs`.
 
-Todas são geradas em `build/` por `make`.
+All of them are generated in `build/` by `make`.
 
 ## newfs_vibefs
 
-    build/newfs_vibefs -n nome [-b bloco] [-r região] [-S setor] [-c tamanho] \
-        [-u uid:gid] [-M] [-f] imagem_ou_disco...
+    build/newfs_vibefs -n name [-b block] [-r region] [-S sector] [-c size] \
+        [-u uid:gid] [-M] [-f] image_or_disk...
 
-Aceita arquivos de imagem e discos (dispositivo de bloco ou de caractere),
-cada um tratado como disco inteiro, com GPT próprio. O tamanho e o setor
-de um disco vêm do sistema (`-c` só vale para imagem). Um disco montado
-(no NetBSD, também pelo nome do par bloco e bruto, `ld2d` e `rld2d`) é
-recusado; um disco com tabela de partição ou sistema de arquivos só é
-formatado com `-f`. Só grava os metadados: formatar um disco de 100 GiB
-leva uma fração de segundo. Exemplo: dois discos de 2 GiB criados na hora,
-com regiões de 256 MiB:
+Accepts image files and disks (block or character device),
+each one treated as a whole disk, with its own GPT. The size and the sector
+of a disk come from the system (`-c` is only valid for an image). A mounted disk
+(on NetBSD, also by the name of the block and raw pair, `ld2d` and `rld2d`) is
+refused; a disk with a partition table or file system is only
+formatted with `-f`. It writes only the metadata: formatting a 100 GiB disk
+takes a fraction of a second. Example: two 2 GiB disks created on the spot,
+with 256 MiB regions:
 
-    build/newfs_vibefs -n teste -r 256m -c 2g disco0.img disco1.img
+    build/newfs_vibefs -n test -r 256m -c 2g disk0.img disk1.img
 
 ## vibefsdebug
 
-    build/vibefsdebug [-S setor] imagem... [comando [args]]
+    build/vibefsdebug [-S sector] image... [command [args]]
 
-Mostra as estruturas e confere o sistema de arquivos, sem gravar
-nas imagens (a não ser com `critical -r`, abaixo). Os discos podem vir em
-qualquer ordem. Sem comando, mostra o resumo (`summary`). Exemplos com o sistema de arquivos acima:
+Shows the structures and checks the file system, without writing
+to the images (except with `critical -r`, below). The disks can come in
+any order. Without a command, it shows the summary (`summary`). Examples with the file system above:
 
-    build/vibefsdebug disco1.img disco0.img
-    build/vibefsdebug disco0.img disco1.img check
-    build/vibefsdebug disco0.img disco1.img inode 0:5.0
-    build/vibefsdebug disco0.img gpt
+    build/vibefsdebug disk1.img disk0.img
+    build/vibefsdebug disk0.img disk1.img check
+    build/vibefsdebug disk0.img disk1.img inode 0:5.0
+    build/vibefsdebug disk0.img gpt
 
-`critical [-r]` mostra as duas cópias dos metadados críticos da região 0 e o
-estado de cada uma; com `-r` (o único comando que grava, e só essas cópias;
-com o sistema de arquivos desmontado) regrava a que perdeu.
+`critical [-r]` shows the two copies of the critical metadata of region 0 and the
+state of each one; with `-r` (the only command that writes, and only those copies;
+with the file system unmounted) it rewrites the one that lost.
 
-`build/vibefsdebug` sem argumentos lista os comandos. Código de saída: 0
-sucesso, 1 o `check` achou problemas, 2 erro de uso, de E/S ou nenhum
-rótulo legível.
+`build/vibefsdebug` without arguments lists the commands. Exit code: 0
+success, 1 `check` found problems, 2 usage error, I/O error or no
+readable label.
 
 ## vibefsctl
 
-    build/vibefsctl scan [-pv] [-S setor] [disco...]
-    build/vibefsctl grow [-NUfp] [-S setor] [-s socket] [-a disco]... alvo...
-    build/vibefsctl recreate [-Nfp] [-n nome] [-S setor] disco...
+    build/vibefsctl scan [-pv] [-S sector] [disk...]
+    build/vibefsctl grow [-NUfp] [-S sector] [-s socket] [-a disk]... target...
+    build/vibefsctl recreate [-Nfp] [-n name] [-S sector] disk...
     build/vibefsctl help
 
-- **scan** lista os sistemas de arquivos que os discos formam, sem gravar: discos presentes e faltando, duplicatas (cópia do storage), cópia de snapshot, recreate que não terminou, gerações diferentes, sujo. Sem discos nomeados, no Linux olha os discos da máquina. `-p`: uma linha por fato, campos separados por tab; `-v`: também o que não é Vibe FS.
-- **grow** dá mais espaço: `-a disco` acrescenta um disco em branco (`-f` toma um que tem outra coisa); disco membro que cresceu (LUN, ou `truncate` numa imagem) é relido e o espaço novo usado. Montado: `grow /mnt -a disco` (o daemon do `mount_vibefs` faz, por um socket Unix; `-s` nomeia o socket). Desmontado: `grow disco... -a novo` (todos os discos do sistema de arquivos). `-N` só mostra o plano; `-U` termina um grow interrompido.
-- **recreate** dá identidade nova (`fs_uuid`, `dev_uuid`, nome) a uma cópia feita pelo storage, para o original e a cópia montarem na mesma máquina; todos os discos da cópia, desmontados. `-n` dá o nome; pode ser repetido se cair no meio.
+- **scan** lists the file systems that the disks form, without writing: present and missing disks, duplicates (storage copy), snapshot copy, a recreate that did not finish, different generations, dirty. With no disks named, on Linux it looks at the machine's disks. `-p`: one line per fact, tab-separated fields; `-v`: also what is not Vibe FS.
+- **grow** gives more space: `-a disk` adds a blank disk (`-f` takes one that has something else on it); a member disk that has grown (LUN, or `truncate` on an image) is re-read and the new space used. Mounted: `grow /mnt -a disk` (the `mount_vibefs` daemon does it, through a Unix socket; `-s` names the socket). Unmounted: `grow disk... -a new` (all the disks of the file system). `-N` only shows the plan; `-U` finishes an interrupted grow.
+- **recreate** gives a new identity (`fs_uuid`, `dev_uuid`, name) to a copy made by the storage, so that the original and the copy can be mounted on the same machine; all the disks of the copy, unmounted. `-n` gives the name; it can be repeated if it fails halfway.
 
-Exemplo, imagens `a.img` e `b.img` (um sistema de arquivos de dois discos) e um disco novo `n.img`:
+Example, images `a.img` and `b.img` (a two-disk file system) and a new disk `n.img`:
 
     build/vibefsctl scan a.img b.img n.img
     build/vibefsctl grow -N -a n.img a.img b.img
     build/vibefsctl grow -a n.img a.img b.img
 
-Código de saída: 0 sucesso, 1 falhou ou foi recusado (nada gravado, exceto o que o texto de erro disser), 2 uso. As regras e a ordem das escritas estão em `docs/arquitetura.md`, "Aumentar" e "Canal de controle".
+Exit code: 0 success, 1 failed or was refused (nothing written, except what the error text says), 2 usage. The rules and the write order are in `docs/architecture.md`, "Grow" and "Control channel".
 
 ## mount_vibefs (Linux)
 
-    build/mount_vibefs [-dfhr] [-o opções] disco... ponto
+    build/mount_vibefs [-dfhr] [-o options] disk... mountpoint
 
-Gerado por `make fuse` (precisa de libfuse 3 e `pkg-config`), não por `make`. Monta uma ou várias imagens (em qualquer ordem) por FUSE, como daemon; `-f` fica em primeiro plano. Opções: `ro`, `degraded`, `force`, `noatime`, `relatime`, `allow_other`, `foreground`, `debug` e outras (ver `-h` e `docs/arquitetura.md`, "Driver FUSE"). Desmonta com `fusermount3 -u ponto` ou com `SIGTERM`/`SIGINT`/`SIGHUP` no daemon. Código de saída: 0 sucesso, 1 erro de montagem, 2 uso.
+Generated by `make fuse` (needs libfuse 3 and `pkg-config`), not by `make`. Mounts one or several images (in any order) through FUSE, as a daemon; `-f` stays in the foreground. Options: `ro`, `degraded`, `force`, `noatime`, `relatime`, `allow_other`, `foreground`, `debug` and others (see `-h` and `docs/architecture.md`, "FUSE driver"). Unmounts with `fusermount3 -u mountpoint` or with `SIGTERM`/`SIGINT`/`SIGHUP` to the daemon. Exit code: 0 success, 1 mount error, 2 usage.

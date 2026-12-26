@@ -1,212 +1,212 @@
-# Comparação FFS e Vibe FS: build do Enlightenment 16 pelo pkgsrc
+# FFS and Vibe FS compared: building Enlightenment 16 through pkgsrc
 
-Teste de carga real da fase 1: compilar `wm/enlightenment16` e todas as suas
-dependências (129 pacotes, inclusive `gcc14`, `python313`, `cmake`, `perl` e
-`pulseaudio`) com o pkgsrc 2026Q3, uma vez num disco com o FFS do NetBSD e
-outra num disco com o Vibe FS (módulo do kernel `vibefs.kmod`, mount nativo
-no disco).
+Real workload test of phase 1: compile `wm/enlightenment16` and all of its
+dependencies (129 packages, including `gcc14`, `python313`, `cmake`, `perl` and
+`pulseaudio`) with pkgsrc 2026Q3, once on a disk with NetBSD's FFS and
+once on a disk with Vibe FS (kernel module `vibefs.kmod`, native mount
+on the disk).
 
-## Ambiente
+## Environment
 
-- NetBSD 11.1 amd64, VM com 4 CPUs e 32 GB de RAM; discos virtio de 100 GB.
-- FFS: `newfs -O 2` com os padrões, sem journal (sem WAPBL), em `ld1`.
-- Vibe FS: `newfs_vibefs` com os padrões (bloco de 4 KiB, região de 1 GiB),
-  em `ld2`. O formatador só aceita imagem; a imagem foi gravada no disco com
+- NetBSD 11.1 amd64, VM with 4 CPUs and 32 GB of RAM; 100 GB virtio disks.
+- FFS: `newfs -O 2` with the defaults, without journal (no WAPBL), on `ld1`.
+- Vibe FS: `newfs_vibefs` with the defaults (4 KiB block, 1 GiB region),
+  on `ld2`. The formatter only accepts an image; the image was written to the disk with
   `dd conv=sparse`.
-- Os dois montados em `/build` com `noatime`, um de cada vez.
-- `MAKE_JOBS=8` (o dobro das CPUs), para manter a fila de I/O cheia.
-- No disco comum (o de boot) ficaram só os fontes (`DISTDIR`, 131 arquivos,
-  419 MB, com checksum conferido), o tarball do pkgsrc e os pacotes
-  produzidos. No disco de teste ficaram a árvore do pkgsrc extraída, o
-  bootstrap, o prefixo, o banco de pacotes, o `WRKOBJDIR` e o `TMPDIR`.
-- Os fontes foram lidos uma vez antes de cada rodada, para que o cache
-  começasse igual.
+- Both mounted on `/build` with `noatime`, one at a time.
+- `MAKE_JOBS=8` (twice the number of CPUs), to keep the I/O queue full.
+- Only the sources (`DISTDIR`, 131 files,
+  419 MB, with checksum verified), the pkgsrc tarball and the produced
+  packages stayed on the common disk (the boot disk). The test disk held the extracted pkgsrc tree, the
+  bootstrap, the prefix, the package database, `WRKOBJDIR` and `TMPDIR`.
+- The sources were read once before each run, so that the cache
+  started out the same.
 
-## Resultado
+## Result
 
-| Fase | FFS | Vibe FS | Vibe FS / FFS |
+| Phase | FFS | Vibe FS | Vibe FS / FFS |
 |---|---|---|---|
-| Extrair o pkgsrc (tar.gz) | 547 s | 343 s | 0,63 |
-| Bootstrap | 308 s | 350 s | 1,14 |
-| Build do e16 (tempo real) | 21 279 s (5 h 55) | 26 263 s (7 h 18) | 1,23 |
-| Build: `user` | 49 698 s | 50 963 s | 1,03 |
-| Build: `sys` | 8 898 s | 14 960 s | 1,68 |
-| `umount` ao fim | 2,4 s | 10,2 s | |
+| Extract pkgsrc (tar.gz) | 547 s | 343 s | 0.63 |
+| Bootstrap | 308 s | 350 s | 1.14 |
+| e16 build (wall-clock time) | 21,279 s (5 h 55) | 26,263 s (7 h 18) | 1.23 |
+| Build: `user` | 49,698 s | 50,963 s | 1.03 |
+| Build: `sys` | 8,898 s | 14,960 s | 1.68 |
+| `umount` at the end | 2.4 s | 10.2 s | |
 
-Os dois terminaram sem erro, com os mesmos 129 pacotes e 327 989 e 327 995
-arquivos no disco. O `vibefs_check` (via `vibefsdebug check`) não achou
-problemas no disco do Vibe FS depois de desmontar.
+Both finished without errors, with the same 129 packages and 327,989 and 327,995
+files on the disk. `vibefs_check` (via `vibefsdebug check`) found no
+problems on the Vibe FS disk after unmounting.
 
-## Os binários
+## The binaries
 
-Dos 24 291 arquivos dos pacotes, 4 738 diferem entre as duas rodadas; 70 dos
-129 pacotes são idênticos byte a byte. As diferenças são as habituais de um
-build sem `PKGSRC_MKREPRO` (que quebrava o build aqui, sem mensagem):
+Of the 24,291 files in the packages, 4,738 differ between the two runs; 70 of the
+129 packages are identical byte for byte. The differences are the usual ones of a
+build without `PKGSRC_MKREPRO` (which broke the build here, with no message):
 
-- 4 579 arquivos `.pyc`: 3 bytes do cabeçalho, a data do fonte;
-- 76 bibliotecas `.a` (data gravada pelo `ar`) e 62 páginas de manual;
-- 13 executáveis e bibliotecas: por exemplo, o `libjpeg` difere em 1 byte, a
-  data do build (`build 20261216` contra `20261217`).
+- 4,579 `.pyc` files: 3 bytes of the header, the date of the source;
+- 76 `.a` libraries (date recorded by `ar`) and 62 manual pages;
+- 13 executables and libraries: for example, `libjpeg` differs in 1 byte, the
+  build date (`build 20261216` versus `20261217`).
 
-Nada indica dado corrompido.
+Nothing indicates corrupted data.
 
 ## Microbenchmark
 
-Medido depois, nos mesmos discos, com os mesmos sistemas de arquivos
-formatados de novo (`dd` com blocos de 1 MiB, cache frio depois de
-desmontar e montar).
+Measured afterwards, on the same disks, with the same file systems
+formatted again (`dd` with 1 MiB blocks, cold cache after
+unmounting and mounting).
 
-| Teste | FFS | Vibe FS | Vibe FS / FFS |
+| Test | FFS | Vibe FS | Vibe FS / FFS |
 |---|---|---|---|
-| Escrever 4 GiB e `sync` | 73,7 s | 191,4 s | 2,6 |
-| Ler 4 GiB, cache frio | 35,7 s | 454,1 s | 12,7 |
-| Ler 4 GiB, cache quente | 4,1 s | 5,2 s | 1,3 |
-| `cp` de 4 GiB no mesmo sistema e `sync` | 115,4 s | 1040,7 s | 9,0 |
-| Criar 20 000 arquivos de 8 KiB | 99,8 s | 107,0 s | 1,07 |
-| `find` e `ls -l` dos 20 000, frio | 1,0 s | 4,2 s | 4,2 |
-| `rm -rf` dos 20 000 | 20,4 s | 23,9 s | 1,17 |
-| `rm` de 8 GiB | 1,06 s | 0,24 s | 0,23 |
+| Write 4 GiB and `sync` | 73.7 s | 191.4 s | 2.6 |
+| Read 4 GiB, cold cache | 35.7 s | 454.1 s | 12.7 |
+| Read 4 GiB, warm cache | 4.1 s | 5.2 s | 1.3 |
+| `cp` of 4 GiB within the same file system and `sync` | 115.4 s | 1040.7 s | 9.0 |
+| Create 20,000 files of 8 KiB | 99.8 s | 107.0 s | 1.07 |
+| `find` and `ls -l` of the 20,000, cold | 1.0 s | 4.2 s | 4.2 |
+| `rm -rf` of the 20,000 | 20.4 s | 23.9 s | 1.17 |
+| `rm` of 8 GiB | 1.06 s | 0.24 s | 0.23 |
 
-## Leitura dos números
+## Reading the numbers
 
-- Criar e apagar muitos arquivos pequenos, e a metadata em geral, está no
-  mesmo nível do FFS (a extração do pkgsrc foi até mais rápida).
-- O ponto fraco é a E/S sequencial de arquivos grandes: a leitura a frio é
-  12 vezes mais lenta (9 MB/s) e a escrita 2,6 vezes. A especificação manda
-  os dados direto ao disco em blocos de 4 KiB, sem leitura antecipada nem
-  junção de pedidos; um disco virtio paga cada pedido. Isso explica o `sys`
-  maior do build e a espera de I/O na instalação dos binários grandes do
-  `gcc14` (vários minutos de `biowait`).
-- Com o cache quente a leitura é quase igual, então o custo não é da camada
-  de nomes nem do núcleo, e sim do caminho até o disco.
+- Creating and deleting many small files, and metadata in general, is at the
+  same level as FFS (the pkgsrc extraction was even faster).
+- The weak point is sequential I/O of large files: cold reads are
+  12 times slower (9 MB/s) and writes 2.6 times. The specification sends
+  data straight to disk in 4 KiB blocks, without read-ahead or
+  request merging; a virtio disk pays for every request. This explains the higher
+  `sys` of the build and the I/O wait while installing the large binaries of
+  `gcc14` (several minutes of `biowait`).
+- With a warm cache reading is almost equal, so the cost is not in the name
+  layer or in the core, but in the path to the disk.
 
-## Limites do teste
+## Limits of the test
 
-- Uma rodada de cada, em discos diferentes (`ld1` e `ld2`, do mesmo tipo).
-  Não se separou o efeito do disco do efeito do sistema de arquivos.
-- Os 32 GB de RAM guardam muita escrita em cache; um disco ou uma memória
-  menores aumentariam o peso do I/O.
-- O build é em boa parte limitado por CPU (`user` quase igual nos dois).
+- One run of each, on different disks (`ld1` and `ld2`, of the same type).
+  The effect of the disk was not separated from the effect of the file system.
+- The 32 GB of RAM hold a lot of writes in cache; a smaller disk or memory
+  would increase the weight of I/O.
+- The build is largely CPU-bound (`user` almost equal in both).
 
-## O que o teste achou
+## What the test found
 
-- `bind(2)` de um socket Unix criava um arquivo comum em vez de um socket:
-  o Python (`multiprocessing`) falhou ao empacotar. Corrigido em `aec3dce`,
-  com um caso de teste novo (`sock`).
-- O formatador só aceitava imagem; passou a formatar disco real (fração de segundo, em vez de 6 a 7 minutos com a imagem esparsa e `dd`).
-- A E/S sequencial de arquivos grandes é o ponto a melhorar (leitura
-  antecipada e pedidos maiores).
+- `bind(2)` of a Unix socket created a regular file instead of a socket:
+  Python (`multiprocessing`) failed while packaging. Fixed in `aec3dce`,
+  with a new test case (`sock`).
+- The formatter only accepted an image; it now formats a real disk (a fraction of a second, instead of 6 to 7 minutes with the sparse image and `dd`).
+- Sequential I/O of large files is the point to improve (read-ahead
+  and larger requests).
 
-## Otimização da E/S de arquivo grande e cache de leitura (NetBSD)
+## Large-file I/O optimization and read cache (NetBSD)
 
-Depois do benchmark acima, a E/S sequencial de arquivo grande foi corrigida em duas etapas (commit `acb0ab8` e o seguinte). Causas: o núcleo fazia um pedido ao disco por bloco de 4 KiB, e o `vn_rdwr` no dispositivo de bloco passava pelo buffer cache, que corta em 2 KiB. Agora blocos seguidos vão num pedido só, o módulo usa buffers de `MAXPHYS` direto no disco, e `read(2)` passa pelo cache de páginas (`ubc_uiomove`), com as páginas que faltam lidas em corridas.
+After the benchmark above, sequential I/O of large files was fixed in two steps (commit `acb0ab8` and the following one). Causes: the core issued one disk request per 4 KiB block, and `vn_rdwr` on the block device went through the buffer cache, which cuts at 2 KiB. Now consecutive blocks go in a single request, the module uses `MAXPHYS` buffers directly to disk, and `read(2)` goes through the page cache (`ubc_uiomove`), with the missing pages read in runs.
 
-Microbenchmark, mesmo disco (FFS / Vibe FS antes / Vibe FS depois):
+Microbenchmark, same disk (FFS / Vibe FS before / Vibe FS after):
 
-| Teste | FFS | Antes | Depois |
+| Test | FFS | Before | After |
 |---|---|---|---|
-| Escrever 4 GiB + sync | 74 s | 191 s | 78 s |
-| Ler 4 GiB frio | 36 s | 454 s | 39 s |
-| Ler 4 GiB quente | 4,1 s | 5,2 s | 4,2 s |
+| Write 4 GiB + sync | 74 s | 191 s | 78 s |
+| Read 4 GiB cold | 36 s | 454 s | 39 s |
+| Read 4 GiB warm | 4.1 s | 5.2 s | 4.2 s |
 | `cp` 4 GiB + sync | 115 s | 1041 s | 107 s |
 
-Build de `devel/cmake` (extrair, bootstrap, compilar; FFS / Vibe FS sem cache de leitura / com cache): 3079 s / 4252 s / 4036 s. O cache ajudou pouco no build: o tempo extra está em `sys` (metadados, arquivos pequenos, `exec`), não na releitura de dados. Desempenho fica para depois da fase 2 (o journal pode mudar estes caminhos).
+Build of `devel/cmake` (extract, bootstrap, compile; FFS / Vibe FS without read cache / with cache): 3079 s / 4252 s / 4036 s. The cache helped little in the build: the extra time is in `sys` (metadata, small files, `exec`), not in rereading data. Performance is left for after phase 2 (the journal may change these paths).
 
-## Segunda rodada: os dois com journal (18 e 19/12/2026)
+## Second run: both with journal (2026-12-18 and 2026-12-19)
 
-Mesma máquina, mesmos discos, mesmo pkgsrc e `MAKE_JOBS=8`. FFS com WAPBL
-(`mount -o log,noatime`) em `ld1`; Vibe FS com journal (`newfs_vibefs -M`,
-102,4 MiB) em `ld2`. O código do Vibe FS é o da fase 2, portanto a diferença
-para a primeira rodada não vem só do journal.
+Same machine, same disks, same pkgsrc and `MAKE_JOBS=8`. FFS with WAPBL
+(`mount -o log,noatime`) on `ld1`; Vibe FS with journal (`newfs_vibefs -M`,
+102.4 MiB) on `ld2`. The Vibe FS code is that of phase 2, so the difference
+from the first run does not come only from the journal.
 
-| Fase | FFS sem journal | FFS com journal | Vibe FS sem journal | Vibe FS com journal | Vibe / FFS (com journal) |
+| Phase | FFS without journal | FFS with journal | Vibe FS without journal | Vibe FS with journal | Vibe / FFS (with journal) |
 |---|---|---|---|---|---|
-| Extrair o pkgsrc | 547 s | 190 s | 343 s | 360 s | 1,89 |
-| Bootstrap | 308 s | 285 s | 350 s | 412 s | 1,44 |
-| Build do e16 (tempo real) | 21 279 s (5 h 55) | 20 940 s (5 h 49) | 26 263 s (7 h 18) | 27 659 s (7 h 41) | **1,32** |
-| Build: `user` | 49 698 s | 50 204 s | 50 963 s | 51 598 s | 1,03 |
-| Build: `sys` | 8 898 s | 9 293 s | 14 960 s | 14 892 s | 1,60 |
-| `umount` | 2,4 s | 2,7 s | 10,2 s | 10,4 s | |
+| Extract pkgsrc | 547 s | 190 s | 343 s | 360 s | 1.89 |
+| Bootstrap | 308 s | 285 s | 350 s | 412 s | 1.44 |
+| e16 build (wall-clock time) | 21,279 s (5 h 55) | 20,940 s (5 h 49) | 26,263 s (7 h 18) | 27,659 s (7 h 41) | **1.32** |
+| Build: `user` | 49,698 s | 50,204 s | 50,963 s | 51,598 s | 1.03 |
+| Build: `sys` | 8,898 s | 9,293 s | 14,960 s | 14,892 s | 1.60 |
+| `umount` | 2.4 s | 2.7 s | 10.2 s | 10.4 s | |
 
-A distância no build passou de 23% para 32%: o FFS ficou 1,6% mais rápido e o
-Vibe FS 5,3% mais lento. O `sys` do Vibe FS não mudou, então o tempo a mais é
-de espera; onde se espera não foi medido.
+The gap in the build went from 23% to 32%: FFS got 1.6% faster and
+Vibe FS 5.3% slower. The `sys` of Vibe FS did not change, so the extra time is
+waiting; where it waits was not measured.
 
-### Integridade
+### Integrity
 
-Os dois builds terminaram sem erro, com 129 pacotes. No disco do Vibe FS,
-`vibefsdebug check` achou 0 problemas e `fsck_vibefs -n` respondeu `clean`.
+Both builds finished without errors, with 129 packages. On the Vibe FS disk,
+`vibefsdebug check` found 0 problems and `fsck_vibefs -n` answered `clean`.
 
-Os 24 291 arquivos dos pacotes têm os mesmos caminhos nos dois. 72 pacotes são
-idênticos e 5 257 arquivos diferem. Entre duas compilações no próprio FFS
-diferem 5 266.
+The 24,291 files of the packages have the same paths in both. 72 packages are
+identical and 5,257 files differ. Between two compilations on FFS itself,
+5,266 differ.
 
-- 4 579 `.pyc`: 4 577 só no cabeçalho (data do fonte); 2 (`test_text`) mudam 15
-  bytes de tamanho, o que também acontece entre as duas rodadas do FFS.
-- 590 páginas de manual e `info`: datas.
-- 76 bibliotecas `.a`: 74 só no cabeçalho do `ar`; 2 têm a hora do build.
-- `cc1*`, `libperl.so` e `libpython3.13.so`: de 5 a 16 bytes, que diferem na
-  mesma posição e quantidade entre duas compilações no FFS.
-- `libgdbm`, `config.h`, `Config_heavy.pl`, `perlbug` e `perlthanks`: data do build.
-- `libgettextlib-1.0.so`: ver abaixo.
+- 4,579 `.pyc`: 4,577 only in the header (date of the source); 2 (`test_text`) change 15
+  bytes in size, which also happens between the two FFS runs.
+- 590 manual and `info` pages: dates.
+- 76 `.a` libraries: 74 only in the `ar` header; 2 contain the build time.
+- `cc1*`, `libperl.so` and `libpython3.13.so`: from 5 to 16 bytes, which differ at the
+  same position and in the same quantity between two compilations on FFS.
+- `libgdbm`, `config.h`, `Config_heavy.pl`, `perlbug` and `perlthanks`: build date.
+- `libgettextlib-1.0.so`: see below.
 
-Tipo, modo, dono, caminho e destino de link das 26 798 entradas dos pacotes são
-iguais, menos o modo dos links simbólicos.
+Type, mode, owner, path and link target of the 26,798 entries of the packages are
+equal, except for the mode of symbolic links.
 
-### Diferenças de comportamento entre os sistemas de arquivos
+### Behavior differences between the file systems
 
-- **`utimes`.** O `configure` do gettext responde `no` a "whether the utimes
-  function works" no FFS e `yes` no Vibe FS, e por isso a `libgettextlib` usa
-  funções diferentes. O programa do teste, rodado nos dois (com e sem WAPBL,
-  `noatime`): num arquivo recém-criado, o FFS devolve a hora atual no `atime`
-  logo depois de `utimes`; o Vibe FS devolve o valor gravado, como o POSIX pede.
-- **Modo de link simbólico (corrigido depois desta rodada).** O FFS cria os
-  links com `rwxr-xr-x` (`0777` menos a `umask`) e o Vibe FS criava com
-  `rwxrwxrwx`, nos 1 445 links dos pacotes: o núcleo gravava `0777` fixo e o
-  módulo do NetBSD ignorava o modo recebido. Agora o módulo passa o modo
-  (`vibefs_vfs_symlink_mode`); o FUSE continua com `0777`, o normal no Linux.
+- **`utimes`.** The gettext `configure` answers `no` to "whether the utimes
+  function works" on FFS and `yes` on Vibe FS, and for that reason `libgettextlib` uses
+  different functions. The test program, run on both (with and without WAPBL,
+  `noatime`): on a newly created file, FFS returns the current time in `atime`
+  right after `utimes`; Vibe FS returns the stored value, as POSIX requires.
+- **Symbolic link mode (fixed after this run).** FFS creates
+  links with `rwxr-xr-x` (`0777` minus the `umask`) and Vibe FS created them with
+  `rwxrwxrwx`, on the 1,445 links of the packages: the core stored a fixed `0777` and the
+  NetBSD module ignored the mode it received. Now the module passes the mode
+  (`vibefs_vfs_symlink_mode`); FUSE keeps `0777`, which is normal on Linux.
 
-## Terceira rodada: só o Vibe FS, com gravação por trás (23/12/2026)
+## Third run: Vibe FS only, with write-behind (2026-12-23)
 
-Mesmos discos, mesmo pkgsrc e `MAKE_JOBS=8`, só o Vibe FS com journal em
-`ld2`; o FFS é o da segunda rodada. **A máquina passou a ter 16 GB de RAM**
-(32 GB nas rodadas anteriores), então a comparação não é exata. O código
-inclui o furo com TRIM, o congelamento, a gravação por trás, o CIO e o
-equilíbrio entre discos.
+Same disks, same pkgsrc and `MAKE_JOBS=8`, only Vibe FS with journal on
+`ld2`; the FFS numbers are those of the second run. **The machine now had 16 GB of RAM**
+(32 GB in the previous runs), so the comparison is not exact. The code
+includes hole punching with TRIM, freeze, write-behind, CIO and
+balancing between disks.
 
-| Fase | FFS com journal | Vibe FS antes | Vibe FS agora | Agora / FFS |
+| Phase | FFS with journal | Vibe FS before | Vibe FS now | Now / FFS |
 |---|---|---|---|---|
-| Extrair o pkgsrc | 190 s | 360 s | 326 s | 1,72 |
-| Bootstrap | 285 s | 412 s | 327 s | 1,15 |
-| Build do e16 (tempo real) | 20 940 s (5 h 49) | 27 659 s (7 h 41) | 23 777 s (6 h 36) | **1,14** |
-| Build: `user` | 50 204 s | 51 598 s | 51 199 s | 1,02 |
-| Build: `sys` | 9 293 s | 14 892 s | 14 430 s | 1,55 |
-| `umount` | 2,7 s | 10,4 s | 10,8 s | |
+| Extract pkgsrc | 190 s | 360 s | 326 s | 1.72 |
+| Bootstrap | 285 s | 412 s | 327 s | 1.15 |
+| e16 build (wall-clock time) | 20,940 s (5 h 49) | 27,659 s (7 h 41) | 23,777 s (6 h 36) | **1.14** |
+| Build: `user` | 50,204 s | 51,598 s | 51,199 s | 1.02 |
+| Build: `sys` | 9,293 s | 14,892 s | 14,430 s | 1.55 |
+| `umount` | 2.7 s | 10.4 s | 10.8 s | |
 
-O `sys` quase não mudou; o ganho no build é de menos espera. A causa não foi
-isolada.
+The `sys` hardly changed; the gain in the build comes from less waiting. The cause was not
+isolated.
 
-### Integridade
+### Integrity
 
-129 pacotes, `vibefsdebug check` com 0 problemas, `fsck_vibefs -n` `clean`.
-A instalação do `gcc14` fez 3 compilações, o normal. Tipo, modo, dono,
-caminho e destino de link das 25 763 entradas dos pacotes são iguais aos do
-FFS, inclusive o modo dos links simbólicos.
+129 packages, `vibefsdebug check` with 0 problems, `fsck_vibefs -n` `clean`.
+The `gcc14` installation did 3 compilations, which is normal. Type, mode, owner,
+path and link target of the 25,763 entries of the packages are equal to those of
+FFS, including the mode of symbolic links.
 
-70 pacotes são idênticos aos do FFS e 5 289 arquivos diferem: os mesmos tipos
-da segunda rodada (`.pyc`, `.a`, manuais e `info`, binários com a hora do
-build) e mais:
+70 packages are identical to those of FFS and 5,289 files differ: the same kinds
+as in the second run (`.pyc`, `.a`, manuals and `info`, binaries with the build
+time) and also:
 
-- `libjpeg-turbo`, `nasm` e `speex`: os binários têm a data da compilação
-  (`20261223` contra `20261219`).
-- A documentação HTML do `nasm` saiu sem o número da versão. É uma corrida do
-  `Makefile` do próprio `nasm` em build paralelo: o alvo `html` chama outro
-  `make`, e os dois geram `version.src` ao mesmo tempo. O log mostra a geração
-  dupla também no FFS; nesta rodada o HTML foi montado enquanto o arquivo era
-  reescrito.
+- `libjpeg-turbo`, `nasm` and `speex`: the binaries contain the compilation date
+  (`20261223` versus `20261219`).
+- The HTML documentation of `nasm` came out without the version number. It is a race in
+  `nasm`'s own `Makefile` under parallel build: the `html` target calls another
+  `make`, and both generate `version.src` at the same time. The log shows the double
+  generation on FFS too; in this run the HTML was assembled while the file was being
+  rewritten.
 
-### O que as rodadas acharam
+### What the runs found
 
-A rodada anterior a esta (não usada na tabela) achou um defeito: a gravação
-por trás mudava `mtime` e `ctime` na hora de gravar, e o `make` recompilava
-545 arquivos na instalação do `gcc14`. Corrigido antes desta rodada.
+The run before this one (not used in the table) found a defect: write-behind
+changed `mtime` and `ctime` at the moment of writing, and `make` recompiled
+545 files during the `gcc14` installation. Fixed before this run.

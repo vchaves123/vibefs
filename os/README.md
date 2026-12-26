@@ -1,12 +1,12 @@
 # os/
 
-Camadas finas de sistema operacional abaixo do núcleo: E/S de bloco,
-travas, memória, tempo, threads e números aleatórios.
+Thin operating system layers below the core: block I/O,
+locks, memory, time, threads and random numbers.
 
-- `user/`: espaço de usuário (POSIX), sobre arquivo de imagem ou disco.
-  Usada pelas ferramentas, pelos testes e pelo driver FUSE.
-- `fuse/`: driver FUSE do Linux.
-- `netbsd/`: camada de SO, `vfsops` e `vnodeops` do NetBSD (kernel e rump),
-  `mount_vibefs`, `rump_vibefs` e as instruções de build contra `/usr/src`
-  (`os/netbsd/README.md`). Tem Makefiles do BSD próprios: o Makefile da raiz
-  não os usa.
+- `user/`: user space (POSIX), on an image file or disk.
+  Used by the tools, the tests and the FUSE driver.
+- `fuse/`: Linux FUSE driver.
+- `netbsd/`: OS layer, `vfsops` and `vnodeops` for NetBSD (kernel and rump),
+  `mount_vibefs`, `rump_vibefs` and the build instructions against `/usr/src`
+  (`os/netbsd/README.md`). It has its own BSD Makefiles: the root Makefile
+  does not use them.
