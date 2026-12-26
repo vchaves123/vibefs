@@ -27,8 +27,8 @@
  */
 
 /*
- * Write-behind of file data on NetBSD (docs/arquitetura.md, "Caminho de
- * escrita com cache"): the pages of a file go to the disk through
+ * Write-behind of file data on NetBSD (docs/architecture.md, "Cached write
+ * path"): the pages of a file go to the disk through
  * vibefs_wb_gop_write without waiting, and a thread concludes each request
  * in the core before its pages are released, so a page whose writeback is
  * over is on the disk and in the map.

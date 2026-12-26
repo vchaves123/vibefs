@@ -1,84 +1,84 @@
 # tests/
 
-Testes do núcleo e das ferramentas, contra arquivos de imagem. Todos rodam
-com `make test`, no build normal e no build com AddressSanitizer e
+Tests of the core and of the tools, against image files. All of them run with
+`make test`, on the normal build and on the build with AddressSanitizer and
 UndefinedBehaviorSanitizer.
 
-| Teste | O que confere |
+| Test | What it checks |
 | --- | --- |
-| `test_platform`, `test_format` | Plataforma e layout de cada estrutura do disco |
-| `test_crc`, `test_siphash`, `test_uuid` | Funções de base contra vetores conhecidos |
-| `test_os_user` | Camada de SO de espaço de usuário |
-| `test_mkfs` | Criação do sistema de arquivos: layouts, recusas e danos |
-| `test_check` | Conferência completa: sem problemas em sistemas íntegros, o problema certo para cada dano, dano aleatório com semente fixa |
-| `test_btree` | Gravação na árvore B+ contra um modelo em memória, com semente fixa: casos de borda, raiz no inode e em bloco, altura máxima, falta de espaço, rebalanceamento; cada estado conferido pelo percurso completo, sem vazamento de blocos |
-| `test_cache` | Cache de metadados: versões e checksums na ida ao disco, slots de inode isolados, blocos danificados recusados, despejo, erros de escrita, thread de gravação, árvore B+ sobre o cache, várias threads |
-| `test_mount` | Montagem e desmontagem: rótulos sujos e limpos em todos os discos e nas duas cópias, batimento, montagem dupla, queda, `-f`, só leitura sem nenhuma escrita, bits de recurso, discos faltando, falhas de escrita |
-| `test_inode` | Inodes em memória e dados do arquivo: atributos e erros de `get`, inline (320/321 bytes) e volta, extents no inode, árvore (14º extent, nível interno, volta com até 10), junção de extents, buracos, `fallocate` e extents não escritos com bloco de dados de 4 e de 64 KiB, resto do bloco zerado ao diminuir e aumentar, apagar com última referência, lista de órfãos (queda e nova montagem, truncamento interrompido, registros errados descartados, centenas de registros), falta de espaço (inclusive a conversão para árvore desfeita), erros de E/S (escrita, leitura, inode que não grava e `flush` depois), dano que o `vibefs_check` precisa achar (e o que não deve acusar), modelo aleatório com arquivo em memória conferido no disco, várias threads, a trava do arquivo (truncar e `fallocate` esperam uma leitura em andamento, com leitura e escrita do disco retardadas de propósito), criar e apagar o mesmo inode contra threads que o pedem (inclusive com a geração), limites exatos do que `ic_validate` aceita, resto do bloco de 64 KiB zerado, leitura parcial seguida de erro, criação com cada leitura e escrita do disco falhando, montagem só de leitura sem apagar nem gravar um inode sem links e mensagem exata de cada dano do `vibefs_check` |
-| `test_dir` | Diretórios: raiz do `mkfs`, nomes (1 a 255 bytes, recusas), todos os tipos, inline e árvore com conversão nos dois sentidos, colisões de hash (hash trocado por função de teste, sequência cheia), `readdir` com cookies estáveis e retomada, `rename` (mesmo diretório, entre diretórios, com substituição, ciclos, regras do POSIX, formatos e colisões), `unlink`/`rmdir` com arquivo aberto, queda e recuperação de órfãos, só leitura, `EMLINK`, falta de espaço e erros de E/S (cada leitura e escrita da operação falhando uma vez, tudo desfeito e conferido pelo `vibefs_check`), dano que o `vibefs_check` precisa achar, modelo aleatório contra oráculo com cinco sementes e quatro funções de hash, e várias threads. `VIBEFS_TEST_VERBOSE=1` mostra a cobertura do modelo |
-| `test_alloc` | Alocador: liberação adiada até o `sync` (e na hora para bloco recém-alocado), alinhamento de dados e preenchimento de blocos de dados já usados, troca de região, falta de espaço, grupos de inodes criados e devolvidos, gerações em lotes, depois de queda e acima de 32 bits, resumo refeito depois de queda, cabeçalho corrigido pelo mapa de bits, bloco danificado do resumo refeito, montagem forçada que falha deixando os rótulos sujos, versão que não volta com cópia antiga, busca que dá a volta sem partir um trecho, grupo e folha da árvore de inodes que ficam perdidos quando o cabeçalho não pode ser gravado (e rótulos sujos na desmontagem), região com a árvore de grupos danificada deixada de lado (na montagem e no uso), árvore ilegível só por ora que não tira a região de uso, desfazer de uma mudança da árvore que segue a raiz nova, trecho curto na região do alvo, região sem contadores lida no uso, cabeçalho de região corrigido na montagem forçada, erro de leitura numa região que passa para a seguinte, cabeçalho ilegível depois de queda lido no `sync`, bloco do resumo com campo errado refeito, empate de regiões, limite de blocos livres para criar um grupo, modelo aleatório conferido no disco e com `vibefs_check`, várias threads |
-| `test_vfs` | Camada de operações: cada operação com os erros e a ordem das verificações, permissões (dono, grupo, grupos suplementares, superusuário), sticky, flags imutável e só-acréscimo, setuid e setgid, regras de `setattr`, arquivos abertos e apagados abertos, acréscimos, limites, identificadores NFS, `statvfs`, `relatime`, estado só leitura de um disco que sai (R30) e `ENXIO`/`ENODEV` virando `EIO`; `vibefs_check` em cada imagem que sobra |
-| `test_model` | Modelo da camada de operações: oráculo POSIX em memória comparado operação a operação (resultados e erros) com sequências aleatórias de várias sementes, desmontagem e montagem no meio com `vibefs_check`; falha de escrita no dispositivo (só leitura, `EROFS`, estado confirmado intacto), disco cheio (`ENOSPC`) e threads sobre nomes, dados e acréscimos |
-| `test_crit` | Cópia dupla dos metadados críticos da região 0 (R31), em imagens de uma região, de várias regiões num disco e de dois e três discos, com blocos de dados de 4 e 64 KiB: onde o `newfs` põe a cópia, cada bloco crítico e cada cópia danificados (byte trocado, zerado, ilegível) com leitura, `vibefs_check`, montagem só leitura sem escrita e montagem de gravação que repara, as duas cópias ruins, bloco de inodes julgado inode por inode, versão maior vence e o original no empate, queda entre as duas gravações e cópia rasgada em cada ponto, reparo que não toca na única cópia boa, ordem de escritas e flushes entre discos, cópias iguais depois de uma carga de verdade e de uma queda, disco faltando (o da região 0, o da cópia, os dois), superbloco que aponta a cópia para lugar errado |
-| `test_remount` | Troca de modo (`vibefs_vfs_remount`): ciclo leitura e escrita, só leitura, leitura e escrita com dados antes e depois e conferência por `vibefs_check` a cada passo; rótulos limpos e nenhuma escrita em disco em só leitura (com a thread de gravação e o batimento ligados); `EROFS` em toda operação que muda; recusas (falha de execução, degradada, suja, congelada, `ro_compat`, rótulos mudados); arquivos abertos e apagados-abertos atravessando as trocas; disco que para em cada escrita da troca, nos dois sentidos (sem perda e sem rótulo limpo com alocador ligado); operação dentro da porta quando a troca pede; toda operação da camada esperando a troca (uma a uma, com disco lento), desmontagem forçada e segunda troca que não passam pela porta; erro de escrita passageiro e falha de criação da thread em cada passo da troca (rótulos, alocador, cache como estavam); cada campo dos rótulos mudado sob a montagem só leitura (inclusive pelo rótulo de reserva); recontagem de livres, recolhimento de órfãos e lote de gerações na troca para leitura e escrita; várias threads escrevendo enquanto outra alterna o modo |
-| `test_subvol_ro` | Sistema que teve subvolumes (bit `SUBVOL`, segundo subvolume povoado, montado à mão com as camadas de baixo): monta só como somente leitura, `fsck`, `grow`, `remove` e `recreate` recusam sem escrever nada (também com transação pendente no journal), `vibefs_check` não aponta nada |
-| `test_fnode` | Tabela de nós do driver FUSE (sem libfuse): ids e contagens de `lookup`, links, `forget`, arquivo apagado que vive até o último `forget`, destruir com nós retidos, gancho de exportação (o inode pedido por handle não fica na tabela, `vget` que devolve outro inode, arquivo apagado depois do handle é liberado), estouro da contagem, memória reservada antes (`ENOMEM` por injeção de falha de alocação) e várias threads |
-| `test_ctl` | `vibefsctl` no núcleo: `scan` (duplicatas, disco faltando, snapshot, pendente), `grow` com um e vários discos, blocos de 4 e 64 KiB, recusas, teto do mapa, LUN ampliada, grow com thread escrevendo, parada em toda escrita (`vibefs_check`, montagem e repetição depois de cada uma), `recreate` (inclusive original e cópia montados juntos, e parada em toda escrita) e o canal de controle por socket em processo |
-| `test_newfs.sh` | `newfs_vibefs` pela linha de comando e o GPT visto pelo `sfdisk` |
-| `test_vibefsdebug.sh` | Todos os comandos do `vibefsdebug` e seus códigos de saída, inclusive `critical` e `critical -r` |
-| `test_vibefsctl.sh` | `vibefsctl` pela linha de comando: uso, `scan`, `recreate`, `grow` desmontado, recusas, disco não em branco, disco que cresceu; `vibefsdebug check` depois de cada gravação |
-| `test_matrix.sh` | Matriz de bloco de dados × região, com um e com três discos, validada pelo `vibefsdebug` |
+| `test_platform`, `test_format` | Platform and layout of each on-disk structure |
+| `test_crc`, `test_siphash`, `test_uuid` | Base functions against known vectors |
+| `test_os_user` | User space OS layer |
+| `test_mkfs` | File system creation: layouts, refusals and damage |
+| `test_check` | Full check: no problems on intact file systems, the right problem for each damage, random damage with a fixed seed |
+| `test_btree` | Writing to the B+ tree against an in-memory model, with a fixed seed: edge cases, root in the inode and in a block, maximum height, out of space, rebalancing; each state checked by a full traversal, with no leaked blocks |
+| `test_cache` | Metadata cache: versions and checksums on the way to disk, isolated inode slots, damaged blocks refused, eviction, write errors, writer thread, B+ tree over the cache, several threads |
+| `test_mount` | Mount and unmount: dirty and clean labels on all disks and in both copies, heartbeat, double mount, crash, `-f`, read-only without any write, feature bits, missing disks, write failures |
+| `test_inode` | In-memory inodes and file data: attributes and errors of `get`, inline (320/321 bytes) and back, extents in the inode, tree (14th extent, internal level, back with up to 10), extent merging, holes, `fallocate` and unwritten extents with a data block of 4 and of 64 KiB, rest of the block zeroed on shrinking and growing, deleting with the last reference, orphan list (crash and new mount, interrupted truncation, wrong records discarded, hundreds of records), out of space (including the conversion to a tree undone), I/O errors (write, read, inode that does not write and `flush` afterwards), damage that `vibefs_check` must find (and what it must not report), random model with a file in memory checked on disk, several threads, the file lock (truncate and `fallocate` wait for a read in progress, with disk reads and writes delayed on purpose), creating and deleting the same inode against threads that request it (including with the generation), exact limits of what `ic_validate` accepts, rest of the 64 KiB block zeroed, partial read followed by an error, creation with each disk read and write failing, read-only mount that neither deletes nor writes an inode without links, and the exact message of each damage of `vibefs_check` |
+| `test_dir` | Directories: root from `mkfs`, names (1 to 255 bytes, refusals), all types, inline and tree with conversion both ways, hash collisions (hash replaced by a test function, full sequence), `readdir` with stable cookies and resumption, `rename` (same directory, between directories, with replacement, cycles, POSIX rules, formats and collisions), `unlink`/`rmdir` with an open file, crash and orphan recovery, read-only, `EMLINK`, out of space and I/O errors (each read and write of the operation failing once, everything undone and checked by `vibefs_check`), damage that `vibefs_check` must find, random model against an oracle with five seeds and four hash functions, and several threads. `VIBEFS_TEST_VERBOSE=1` shows the model's coverage |
+| `test_alloc` | Allocator: freeing deferred until `sync` (and immediate for a newly allocated block), data alignment and filling of data blocks already in use, region switch, out of space, inode groups created and returned, generations in batches, after a crash and above 32 bits, summary rebuilt after a crash, header corrected from the bitmap, damaged summary block rebuilt, forced mount that fails leaving the labels dirty, version that does not go back with an old copy, search that wraps around without splitting a run, inode tree group and leaf that are lost when the header cannot be written (and dirty labels at unmount), region with a damaged group tree set aside (at mount and in use), tree unreadable only for now that does not take the region out of use, undo of a tree change that follows the new root, short run in the target's region, region without counters read in use, region header corrected on forced mount, read error in one region that moves on to the next, header unreadable after a crash read at `sync`, summary block with a wrong field rebuilt, tie between regions, limit of free blocks to create a group, random model checked on disk and with `vibefs_check`, several threads |
+| `test_vfs` | Operations layer: each operation with its errors and the order of the checks, permissions (owner, group, supplementary groups, superuser), sticky, immutable and append-only flags, setuid and setgid, `setattr` rules, open files and files deleted while open, appends, limits, NFS handles, `statvfs`, `relatime`, read-only state of a disk that goes away (R30) and `ENXIO`/`ENODEV` turned into `EIO`; `vibefs_check` on every remaining image |
+| `test_model` | Model of the operations layer: in-memory POSIX oracle compared operation by operation (results and errors) with random sequences from several seeds, unmount and mount in the middle with `vibefs_check`; device write failure (read-only, `EROFS`, committed state intact), full disk (`ENOSPC`) and threads over names, data and appends |
+| `test_crit` | Double copy of the critical metadata of region 0 (R31), on images with one region, with several regions on one disk and with two and three disks, with data blocks of 4 and 64 KiB: where `newfs` puts the copy, each critical block and each copy damaged (byte changed, zeroed, unreadable) with reading, `vibefs_check`, read-only mount without writing and read-write mount that repairs, both copies bad, inode block judged inode by inode, higher version wins and the original on a tie, crash between the two writes and torn copy at each point, repair that does not touch the only good copy, order of writes and flushes across disks, copies equal after a real workload and after a crash, missing disk (the one with region 0, the one with the copy, both), superblock that points the copy to a wrong place |
+| `test_remount` | Changing the mode (`vibefs_vfs_remount`): cycle read-write, read-only, read-write with data before and after and checking by `vibefs_check` at each step; clean labels and no disk write in read-only (with the writer thread and the heartbeat on); `EROFS` on every operation that changes something; refusals (execution failure, degraded, dirty, frozen, `ro_compat`, changed labels); open and deleted-while-open files going through the switches; disk that stops at each write of the switch, in both directions (no loss and no clean label with the allocator on); operation inside the gate when the switch asks; every operation of the layer waiting for the switch (one by one, with a slow disk), forced unmount and a second switch that do not pass the gate; transient write error and thread creation failure at each step of the switch (labels, allocator, cache as they were); each field of the labels changed under the read-only mount (including through the backup label); recount of free space, orphan collection and generation batch on the switch to read-write; several threads writing while another toggles the mode |
+| `test_subvol_ro` | File system that had subvolumes (`SUBVOL` bit, second subvolume populated, built by hand with the lower layers): mounts only as read-only, `fsck`, `grow`, `remove` and `recreate` refuse without writing anything (also with a transaction pending in the journal), `vibefs_check` reports nothing |
+| `test_fnode` | Node table of the FUSE driver (without libfuse): ids and `lookup` counts, links, `forget`, deleted file that lives until the last `forget`, destroy with nodes held, export hook (the inode requested by handle does not stay in the table, `vget` that returns another inode, file deleted after the handle is released), count overflow, memory reserved in advance (`ENOMEM` by allocation fault injection) and several threads |
+| `test_ctl` | `vibefsctl` in the core: `scan` (duplicates, missing disk, snapshot, pending), `grow` with one and several disks, 4 and 64 KiB blocks, refusals, map ceiling, enlarged LUN, grow with a thread writing, stop at every write (`vibefs_check`, mount and repetition after each one), `recreate` (including original and copy mounted together, and stop at every write) and the control channel over a socket in process |
+| `test_newfs.sh` | `newfs_vibefs` from the command line and the GPT as seen by `sfdisk` |
+| `test_vibefsdebug.sh` | All `vibefsdebug` commands and their exit codes, including `critical` and `critical -r` |
+| `test_vibefsctl.sh` | `vibefsctl` from the command line: usage, `scan`, `recreate`, unmounted `grow`, refusals, non-blank disk, disk that grew; `vibefsdebug check` after each write |
+| `test_matrix.sh` | Matrix of data block × region, with one and with three disks, validated by `vibefsdebug` |
 
-## Integração FUSE (Linux, fora de `make test`)
+## FUSE integration (Linux, outside `make test`)
 
-`make test-fuse` (precisa de libfuse 3, `pkg-config`, `/dev/fuse` e `fusermount3`; sem eles o script avisa que não rodou e sai com 0) roda, nos builds normal e com sanitizers, primeiro `test_fusedrv` e depois `tests/test_fuse.sh`.
+`make test-fuse` (requires libfuse 3, `pkg-config`, `/dev/fuse` and `fusermount3`; without them the script says it did not run and exits with 0) runs, on the normal and sanitizer builds, first `test_fusedrv` and then `tests/test_fuse.sh`.
 
-`tests/test_fusedrv.c` chama as operações do driver direto, com requisições feitas no teste: as funções do libfuse que leem e respondem a requisição são trocadas por outras que registram a resposta (só os cabeçalhos do libfuse, sem kernel nem `/dev/fuse`). Dá para fazer o que o kernel não faria nem sem ser root: qualquer uid e lista de grupos (inclusive mais de 64), criar sobre um nome que existe, resposta que o kernel não aceita, falta de memória no meio da operação (a injeção de `vibefs_user_alloc_fail_after`: a resposta é erro só se nada mudou), disco que recusa gravação (`fsync` e `fsyncdir` devolvem o erro), disco cheio (escrita curta, depois `ENOSPC`, e os dados aceitos conferem), leitura que falha no meio, números de dispositivo, tipos das entradas do `readdir`, contagens de `lookup` (inclusive `.` e `..` do `readdirplus`), `statfs`, `access`, modos de abertura e `O_DIRECT`. Cada teste termina desmontando: referência que uma operação não devolveu dá `EBUSY` ali.
+`tests/test_fusedrv.c` calls the driver operations directly, with requests made in the test: the libfuse functions that read and reply to a request are replaced by others that record the reply (only the libfuse headers, without kernel or `/dev/fuse`). This makes it possible to do what the kernel would not do, even without being root: any uid and group list (including more than 64), creating over a name that exists, a reply the kernel does not accept, out of memory in the middle of an operation (the injection of `vibefs_user_alloc_fail_after`: the reply is an error only if nothing changed), a disk that refuses writes (`fsync` and `fsyncdir` return the error), full disk (short write, then `ENOSPC`, and the accepted data match), a read that fails midway, device numbers, `readdir` entry types, `lookup` counts (including `.` and `..` from `readdirplus`), `statfs`, `access`, open modes and `O_DIRECT`. Each test ends by unmounting: a reference that an operation did not give back yields `EBUSY` there.
 
-`tests/test_fuse.sh` roda ainda, como superusuário, o que depende de ser root (dispositivos, donos, sticky, grupos de outros usuários, mais de 64 grupos); como usuário comum ele diz `SKIPPED` e conta na linha final (`N checks, F failed, S skipped`). Para rodar essa parte: `wsl -u root` no WSL, ou `sudo`. O script monta imagens de verdade (um e três discos) e usa `cp`, `ls`, `mv`, `ln`, `truncate`, `dd`, `find`, `stat`, `cmp`, `fallocate`; esparsos com `SEEK_HOLE`/`SEEK_DATA`, renomeação em lote, árvores profundas, arquivos grandes com `fsync`, `O_APPEND`, `O_DIRECT`, opções, só leitura, degradado, desmontagem por `fusermount3 -u` e por sinal, falha de disco (R30, `SIGUSR1`), `vibefsctl grow` com o sistema montado e `stress_vibefs` escrevendo (disco novo, disco que cresceu e outro novo; `-o noctl` recusa) e `vibefsdebug check` depois. `tests/fuse/fsx.c` (`fsx_vibefs`, aleatório contra um modelo, com `mmap`) e `tests/fuse/stress.c` (`stress_vibefs`, threads sobre nomes, dados e diretórios) são próprios, porque `pjdfstest`, `fsx` e `fsstress` não existem no WSL. A VM do NetBSD roda só `make test`.
+`tests/test_fuse.sh` also runs, as superuser, what depends on being root (devices, owners, sticky, groups of other users, more than 64 groups); as an ordinary user it says `SKIPPED` and counts it in the final line (`N checks, F failed, S skipped`). To run that part: `wsl -u root` on WSL, or `sudo`. The script mounts real images (one and three disks) and uses `cp`, `ls`, `mv`, `ln`, `truncate`, `dd`, `find`, `stat`, `cmp`, `fallocate`; sparse files with `SEEK_HOLE`/`SEEK_DATA`, batch renaming, deep trees, large files with `fsync`, `O_APPEND`, `O_DIRECT`, options, read-only, degraded, unmount by `fusermount3 -u` and by signal, disk failure (R30, `SIGUSR1`), `vibefsctl grow` with the file system mounted and `stress_vibefs` writing (new disk, disk that grew and another new one; `-o noctl` refuses) and `vibefsdebug check` afterwards. `tests/fuse/fsx.c` (`fsx_vibefs`, random against a model, with `mmap`) and `tests/fuse/stress.c` (`stress_vibefs`, threads over names, data and directories) are the project's own, because `pjdfstest`, `fsx` and `fsstress` do not exist on WSL. The NetBSD VM runs only `make test`.
 
-Os scripts recebem o diretório do build como argumento e usam `$TMPDIR`
-(padrão `/tmp`) para as imagens, que são arquivos esparsos.
+The scripts take the build directory as an argument and use `$TMPDIR`
+(default `/tmp`) for the images, which are sparse files.
 
-## NetBSD (fora de `make test`)
+## NetBSD (outside `make test`)
 
-Só rodam no NetBSD, como superusuário, e precisam do rump feito pelo make do
-BSD (`os/netbsd/README.md`); onde não podem rodar o script de rump diz o que
-falta e sai com 1 (com `VIBEFS_RUMP_SKIP_OK=1` sai com 0, "pulou"). `make
-test-rump` roda o script e depois a bateria ATF.
+These run only on NetBSD, as superuser, and need the rump built by BSD make
+(`os/netbsd/README.md`); where they cannot run, the rump script says what is
+missing and exits with 1 (with `VIBEFS_RUMP_SKIP_OK=1` it exits with 0,
+skipped). `make test-rump` runs the script and then the ATF suite.
 
-- `tests/netbsd/test_rump_vibefs.sh BUILD RUMP_VIBEFS` (ou `make test-rump`):
-  monta imagens com o `rump_vibefs` e confere as operações com as ferramentas
-  do sistema e o `rump_helper.c` (516 verificações): nomes, links, `rename` em
-  todos os casos, atributos, tempos, flags, `dd` e `cmp` de vários tamanhos,
-  truncamento, esparso, `mmap` com escrita, `O_APPEND`, fifo usado, dispositivos
-  com `rdev`, deslocamentos perto de 2^63, handles de arquivo, concorrência,
-  disco cheio, diretório grande, montagens que têm de falhar, desmontagem,
-  `vibefsdebug check`, nova sessão de leitura e escrita, só leitura e
-  degradado com uma bateria de operações que têm de falhar, e duas imagens.
-  Limites do puffs (cache de páginas própria, sem checagem de acesso por
-  usuário, sem `statvfs` nem `fallocate`) estão em `docs/arquitetura.md`; o
-  que o puffs esconde fica para os casos ATF abaixo e para o módulo do kernel.
-- `tests/netbsd/fstest_vibefs.c`, `build_atf_vfs.sh` e `run_atf_vfs.sh`: o
-  vibefs na bateria `tests/fs/vfs` do NetBSD (ATF). O primeiro é o gancho do
-  framework (`newfs_vibefs` e montagem por `rump_sys_mount`); o segundo copia
-  a bateria de `/usr/src/tests/fs` para um diretório de trabalho, acrescenta o
-  vibefs a todos os testes e compila; o terceiro roda só os casos `vibefs_*`,
-  um por vez, e conta. Os 74 casos passam, `t_rwtoro` inclusive (troca de modo,
-  ver "Troca de modo de uma montagem" na especificação); `VFSTEST_XFAIL`
-  (vazio por padrão) lista padrões de falha esperada; qualquer outra falha
-  dá status 1.
-- `tests/netbsd/test_kmod_vibefs.sh BUILD KMOD MOUNT_VIBEFS` (ou `make
-  test-kmod`): o módulo do kernel de verdade, como root; um defeito do módulo
-  pode parar a máquina. Quatro ciclos de `modload` e `modunload` com o
-  `sysctl vfs.vibefs` conferido, `modunload` recusado com montagem, imagem pelo
-  `vnd`, só leitura, 25 montagens em laço, a bateria de `test_rump_vibefs.sh`
-  em modo nativo (`VIBEFS_NATIVE=mount_vibefs`, cada imagem num `vnd`),
-  `fsx_vibefs.c` (aleatório contra um modelo: `read`, `write`, `truncate`,
-  `mmap` com e sem `msync`, `fsync`, reabrir, `fallocate`) em paralelo e longo,
-  `cp -R`, `diff -r`, `tar`, `mv` e `rm` em paralelo, `vibefsdebug check`,
-  remontagem com o mesmo `md5`, e os contadores em zero depois de desmontar
-  e antes do `modunload` (vazamento).
-- `tests/netbsd/check_kmod_stack.sh [CADEIA [QUADRO]]` e `stackdepth.awk`:
-  compila o módulo com `-fcallgraph-info=su` e falha se um quadro passa de
-  2048 bytes ou a cadeia estática mais funda passa de 4608.
+- `tests/netbsd/test_rump_vibefs.sh BUILD RUMP_VIBEFS` (or `make test-rump`):
+  mounts images with `rump_vibefs` and checks the operations with the system
+  tools and `rump_helper.c` (516 checks): names, links, `rename` in all cases,
+  attributes, times, flags, `dd` and `cmp` of various sizes, truncation,
+  sparse, `mmap` with writing, `O_APPEND`, fifo in use, devices with `rdev`,
+  offsets close to 2^63, file handles, concurrency, full disk, large
+  directory, mounts that must fail, unmount, `vibefsdebug check`, new
+  read-write session, read-only and degraded with a battery of operations that
+  must fail, and two images. The limits of puffs (its own page cache, no
+  per-user access check, no `statvfs` or `fallocate`) are in
+  `docs/architecture.md`; what puffs hides is left to the ATF cases below and
+  to the kernel module.
+- `tests/netbsd/fstest_vibefs.c`, `build_atf_vfs.sh` and `run_atf_vfs.sh`:
+  vibefs in NetBSD's `tests/fs/vfs` suite (ATF). The first is the framework
+  hook (`newfs_vibefs` and mounting through `rump_sys_mount`); the second
+  copies the suite from `/usr/src/tests/fs` to a working directory, adds vibefs
+  to all the tests and compiles; the third runs only the `vibefs_*` cases, one
+  at a time, and counts. All 74 cases pass, `t_rwtoro` included (changing the
+  mode, see "Changing the mode of a mount" in the specification);
+  `VFSTEST_XFAIL` (empty by default) lists expected failure patterns; any
+  other failure gives status 1.
+- `tests/netbsd/test_kmod_vibefs.sh BUILD KMOD MOUNT_VIBEFS` (or `make
+  test-kmod`): the real kernel module, as root; a defect in the module can
+  crash the machine. Four cycles of `modload` and `modunload` with the
+  `sysctl vfs.vibefs` checked, `modunload` refused while mounted, image through
+  `vnd`, read-only, 25 mounts in a loop, the `test_rump_vibefs.sh` battery in
+  native mode (`VIBEFS_NATIVE=mount_vibefs`, each image on a `vnd`),
+  `fsx_vibefs.c` (random against a model: `read`, `write`, `truncate`, `mmap`
+  with and without `msync`, `fsync`, reopen, `fallocate`) in parallel and for
+  a long run, `cp -R`, `diff -r`, `tar`, `mv` and `rm` in parallel,
+  `vibefsdebug check`, remount with the same `md5`, and the counters at zero
+  after unmounting and before `modunload` (leaks).
+- `tests/netbsd/check_kmod_stack.sh [CHAIN [FRAME]]` and `stackdepth.awk`:
+  compiles the module with `-fcallgraph-info=su` and fails if a frame exceeds
+  2048 bytes or the deepest static chain exceeds 4608.

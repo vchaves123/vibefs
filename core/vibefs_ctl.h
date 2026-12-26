@@ -276,7 +276,7 @@ struct vibefs_remove_result {
  * removed), its regions cease to exist, and a region that holds data
  * takes the place of an empty region of another disk, so that the numbers
  * of its blocks and of its inodes do not change (the specification's
- * "diminuir ou remover um disco"). The operations of the file system are
+ * "Shrinking or removing a disk"). The operations of the file system are
  * held, one region at a time, for as long as that region takes to copy:
  * only the blocks in use are copied.
  *

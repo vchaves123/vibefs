@@ -49,7 +49,7 @@
  * vibefs_cache_sync and from the background writer every interval: a sync
  * is one transaction, the images are logged and committed, then written in
  * place; a full cache of dirty blocks grows instead (see
- * docs/arquitetura.md, A.17).  A cache without a journal is read-only.
+ * docs/architecture.md, A.17).  A cache without a journal is read-only.
  */
 
 #ifndef VIBEFS_CACHE_H

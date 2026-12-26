@@ -1024,8 +1024,8 @@ fo_inline_to_extents(struct fop *fo)
 }
 
 /*
- * Writing through a cache: map, write, conclude (docs/arquitetura.md,
- * "Caminho de escrita com cache").
+ * Writing through a cache: map, write, conclude (docs/architecture.md,
+ * "Cached write path").
  *
  * A data block is pending from the map that covers it until its conclude
  * (or unmap), if concluding changes something: the block is unwritten, or

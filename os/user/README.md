@@ -1,5 +1,4 @@
 # os/user/
 
-Camada de SO para espaço de usuário (POSIX): lê e grava blocos em arquivos
-de imagem ou discos, com travas, memória, tempo e números aleatórios da
-libc.
+OS layer for user space (POSIX): reads and writes blocks in image files or
+disks, with locks, memory, time and random numbers from libc.

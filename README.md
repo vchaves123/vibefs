@@ -1,67 +1,68 @@
 # Vibe FS
 
-Sistema de arquivos POSIX para NetBSD (módulo do kernel e rump) e Linux
-(FUSE), com licença BSD. Começa numa máquina só e cresce até vários
-servidores compartilhando os mesmos discos, sem mudar o formato.
+A POSIX file system for NetBSD (kernel module and rump) and Linux (FUSE),
+under a BSD license. It runs on a single machine; a file system can span
+several disks.
 
-A especificação oficial está em [docs/arquitetura.md](docs/arquitetura.md).
+The official specification is in [docs/architecture.md](docs/architecture.md).
+For administration tasks, see the
+[administrator's manual](docs/manual.md).
 
-## Organização
+## Layout
 
-| Pasta | Conteúdo |
+| Directory | Contents |
 | --- | --- |
-| `core/` | Núcleo portátil em C: formato, árvores B+, alocador, journal |
-| `os/` | Camadas de sistema operacional; `os/user/` para espaço de usuário |
-| `tools/` | `newfs_vibefs`, `vibefsdebug` e demais ferramentas |
-| `tests/` | Testes do núcleo e das ferramentas |
-| `docs/` | Especificação e documentação |
+| `core/` | Portable core in C: format, B+ trees, allocator, journal |
+| `os/` | Operating system layers; `os/user/` for user space |
+| `tools/` | `newfs_vibefs`, `vibefsdebug` and other tools |
+| `tests/` | Tests of the core and of the tools |
+| `docs/` | Specification and documentation |
 
-## Compilar e testar
+## Build and test
 
-Precisa de um compilador C11 (gcc ou clang) e de GNU make ou BSD make.
+Requires a C11 compiler (gcc or clang) and GNU make or BSD make.
 
-    make                # compila em build/
-    make test           # testes no build normal e com ASan e UBSan
-    make test-all       # repete com gcc e clang, GNU make e bmake
-    make CC=clang test  # escolhe o compilador
+    make                # builds into build/
+    make test           # tests on the normal build and with ASan and UBSan
+    make test-all       # repeats with gcc and clang, GNU make and bmake
+    make CC=clang test  # chooses the compiler
     make clean
 
-No NetBSD, só com o sistema base (gcc e BSD make), use `make test`. O
-`test-all` precisa de clang e gmake do pkgsrc: `make test-all
-MAKES="make gmake"`. O AddressSanitizer do NetBSD não roda com ASLR; o
-build de teste marca seus próprios programas com `paxctl +a`, sem mudar
-a configuração do sistema. Os testes criam imagens esparsas grandes em
-`$TMPDIR` (padrão `/tmp`); o tmpfs do NetBSD recusa arquivos maiores que
-ele, então aponte `TMPDIR` para um sistema de arquivos em disco, por
-exemplo `TMPDIR=$HOME/tmp make test`.
+On NetBSD, with only the base system (gcc and BSD make), use `make test`.
+`test-all` needs clang and gmake from pkgsrc: `make test-all
+MAKES="make gmake"`. NetBSD's AddressSanitizer does not run with ASLR; the
+test build marks its own programs with `paxctl +a`, without changing the
+system configuration. The tests create large sparse images in `$TMPDIR`
+(default `/tmp`); NetBSD's tmpfs refuses files larger than itself, so point
+`TMPDIR` to a disk-backed file system, for example
+`TMPDIR=$HOME/tmp make test`.
 
 ### Linux (FUSE)
 
-Precisa do libfuse 3 e de `pkg-config`:
+Requires libfuse 3 and `pkg-config`:
 
-    make fuse           # compila mount_vibefs em build/
-    make test-fuse      # monta de verdade, roda fsx e stress próprios
+    make fuse           # builds mount_vibefs into build/
+    make test-fuse      # really mounts, runs its own fsx and stress
 
-### NetBSD (rump e módulo do kernel)
+### NetBSD (rump and kernel module)
 
-Precisa de `/usr/src` com o `sys`. Os passos (rump, `mount_vibefs`,
-`vibefs.kmod`) e os testes como root estão em
-[os/netbsd/README.md](os/netbsd/README.md); em resumo, `make test-rump` roda
-a bateria `tests/fs/vfs` do NetBSD e `make test-kmod` carrega o módulo.
-Atenção: o módulo roda no kernel; um defeito dele pode parar a máquina.
+Requires `/usr/src` with `sys`. The steps (rump, `mount_vibefs`,
+`vibefs.kmod`) and the tests run as root are in
+[os/netbsd/README.md](os/netbsd/README.md); in short, `make test-rump` runs
+NetBSD's `tests/fs/vfs` suite and `make test-kmod` loads the module.
+Warning: the module runs in the kernel; a defect in it can crash the machine.
 
-## Estado
+## Status
 
-Fase 1 (nó único): pronta. Formato, núcleo, `newfs_vibefs`,
-`vibefsdebug`, `vibefsctl`, driver FUSE e driver NetBSD (rump e kernel),
-inclusive a troca entre leitura e escrita e só leitura numa montagem. O
-journal da fase 2 é obrigatório: o `newfs_vibefs` sempre o faz, um sistema
-sem journal não é montado e o `fsck_vibefs` repara um journal danificado.
-Ficam para
-depois atributos estendidos e ACLs, `RENAME_EXCHANGE` e o
-cluster (fase 3). O que está feito, o que não está e os limites conhecidos
-estão em "Estado da fase 1" na [especificação](docs/arquitetura.md).
+Phase 1 (single node): done. Format, core, `newfs_vibefs`, `vibefsdebug`,
+`vibefsctl`, FUSE driver and NetBSD driver (rump and kernel), including
+switching a mount between read-write and read-only. The journal of phase 2
+is mandatory: `newfs_vibefs` always creates it, a file system without a
+journal is not mounted, and `fsck_vibefs` repairs a damaged journal.
+Extended attributes, ACLs and `RENAME_EXCHANGE` are left for later; a
+cluster of several machines was abandoned. What is done and the limits are in
+"Status of phase 1" in the [specification](docs/architecture.md).
 
-## Licença
+## License
 
-BSD de 2 cláusulas; veja [LICENSE](LICENSE).
+2-clause BSD; see [LICENSE](LICENSE).

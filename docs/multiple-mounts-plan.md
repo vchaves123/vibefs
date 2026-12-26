@@ -11,7 +11,7 @@ This is only the plan. Nothing in the repository has been changed. Everything be
 
 ## How it works today
 
-Only **one mount** per file system, and the root counts as one. The refusal comes from our code (`os/netbsd/vibefs_os_nb.c:779-781`, `:813-820`), and the specification records this as deferred (`docs/architecture.md:515`). Each mount creates its own instance (`core/vibefs_vfs.c:384`), and two instances on the same disk would destroy the data.
+Only **one mount** per file system, and the root counts as one. The refusal comes from our code (`os/netbsd/vibefs_os_nb.c:779-781`, `:813-820`), and the specification records this as deferred (`docs/architecture.md:1348`). Each mount creates its own instance (`core/vibefs_vfs.c:384`), and two instances on the same disk would destroy the data.
 
 ## 1. What it would look like to users
 
@@ -40,7 +40,7 @@ umount /home                          # the others stay
 
 **I recommend A.** Requiring the root protects no data; what protects it is the single instance.
 
-Mounting under the root is still allowed: subvolumes do not appear as directories (`docs/architecture.md:516`), so you create an ordinary directory and mount there. In that case, unmount the child before the parent.
+Mounting under the root is still allowed: subvolumes do not appear as directories (`docs/architecture.md:510`), so you create an ordinary directory and mount there. In that case, unmount the child before the parent.
 
 ## 3. The change on the inside
 
@@ -139,7 +139,7 @@ One point that is **not** a problem on NetBSD: unmounting one mount while a long
 
 ### Failures that already seem to exist today
 
-- **Copy and original mixed.** With several disks, the search may join disks from both (`core/vibefs_ctl.c:287-297`), and `mount_vibefs` does not look at the duplicate warning (`os/netbsd/mount_vibefs/mount_vibefs.c:385-402`). The specification says it would be refused (`docs/architecture.md:1248`).
+- **Copy and original mixed.** With several disks, the search may join disks from both (`core/vibefs_ctl.c:287-297`), and `mount_vibefs` does not look at the duplicate warning (`os/netbsd/mount_vibefs/mount_vibefs.c:385-402`). The specification says it would be refused (`docs/architecture.md:1172`).
 - **`fsck` and `newfs`** recognize "mounted" only by the name of the first disk (`tools/fsck/fsck_vibefs.c:70-93`).
 - **An image in a file** does not receive the busy mark (`vibefs_os_nb.c:777`, `:813`).
 

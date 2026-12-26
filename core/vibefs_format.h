@@ -29,7 +29,7 @@
 /*
  * Vibe FS on-disk format, version 1.
  *
- * This header implements appendix A of docs/arquitetura.md field by
+ * This header implements appendix A of docs/architecture.md field by
  * field. Section numbers in the comments (A.n) refer to that appendix;
  * if the two ever disagree, the specification wins.
  *

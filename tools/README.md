@@ -59,7 +59,7 @@ Example, images `a.img` and `b.img` (a two-disk file system) and a new disk `n.i
     build/vibefsctl grow -N -a n.img a.img b.img
     build/vibefsctl grow -a n.img a.img b.img
 
-Exit code: 0 success, 1 failed or was refused (nothing written, except what the error text says), 2 usage. The rules and the write order are in `docs/architecture.md`, "Grow" and "Control channel".
+Exit code: 0 success, 1 failed or was refused (nothing written, except what the error text says), 2 usage. The rules and the write order are in `docs/architecture.md`, "Grow" and "FUSE daemon control channel".
 
 ## mount_vibefs (Linux)
 
