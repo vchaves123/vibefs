@@ -115,6 +115,9 @@ main(int argc, char **argv)
 		if (error != 0) {
 			fprintf(stderr, PROG ": %s: %s\n", argv[i + d],
 			    vibefs_user_open_error(error));
+			while (d-- > 0)
+				vibefs_dev_close(devs[d]);
+			free(devs);
 			return 2;
 		}
 	}
