@@ -130,6 +130,11 @@ rests on:
   wedge that is mounted), and refuses a read-write mount of the file itself
   while the block device of a `vnd` on it is open. So the file, a `vnd` on it
   and `rump_vibefs` exclude each other in either order, except as listed below.
+- **One image on several `vnd` units (NetBSD):** a writer on a `vnd` disk,
+  partition or wedge (a command, `rump_vibefs`, a read-write mount) is refused
+  while another configured unit has the same image file, in use or not. The
+  message names that unit; unconfigure it (`vnconfig -u vndN`). This is checked
+  when the writer starts: do not attach the image again while it runs.
 
 **Not covered:**
 

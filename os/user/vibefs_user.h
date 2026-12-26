@@ -76,8 +76,8 @@ extern long vibefs_user_thread_fail_after;
  * Open a disk, a partition or an image file.
  *
  * For a disk, size and logical sector come from the system (Linux:
- * BLKGETSIZE64 and BLKSSZGET; NetBSD: DIOCGMEDIASIZE and
- * DIOCGSECTORSIZE). For an image file the size is the file size, and the
+ * BLKGETSIZE64 and BLKSSZGET; NetBSD: the disklabel for a partition
+ * other than the raw one, else DIOCGMEDIASIZE, and DIOCGSECTORSIZE). For an image file the size is the file size, and the
  * sector is `sector`, or 512 if 0.
  *
  * A device opened for writing, or with VIBEFS_USER_HOLD, is claimed
@@ -97,6 +97,13 @@ int	vibefs_user_dev_open(const char *path, int flags, uint32_t sector,
  * if *guardp is not -1, while that descriptor does.
  */
 int	vibefs_user_hold(int fd, int rdonly, int *guardp);
+
+/*
+ * NetBSD, for a block device that somebody else opens for writing (rump,
+ * the kernel): EBUSY if it is a vnd(4) disk, or on one, and another unit has
+ * the same image. vibefs_user_hold checks this by itself.
+ */
+int	vibefs_user_vnd_check(const char *path);
 
 /* strerror, with a word that says more for EBUSY. */
 const char *vibefs_user_open_error(int error);

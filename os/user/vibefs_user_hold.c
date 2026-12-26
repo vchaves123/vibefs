@@ -43,6 +43,10 @@
  *
  * Image files: flock(2), shared for a read-only mount and exclusive for a
  * writer, and the vnd(4) or loop device that may be on top of the file.
+ *
+ * A writer of a vnd(4) disk is refused while another unit has the same
+ * image: each unit has block devices of its own, so none of the above sees
+ * the others.
  */
 
 #if defined(__linux__)
@@ -230,10 +234,85 @@ overlap_busy(int fd, const struct kinfo_drivers *kd, dev_t rdev)
 	return 0;
 }
 
+/* The other unit that made vnd_check say EBUSY, or -1. */
+static int vnd_twin = -1;
+
+/*
+ * For a writer of the disk bdev: EBUSY if it is a vnd(4) disk, a partition
+ * of one or a wedge on one, and another unit has the same file, in use or
+ * not. What cannot be looked at is refused.
+ */
+static int
+vnd_check(const struct kinfo_drivers *kd, dev_t bdev)
+{
+	struct dkwedge_info dkw;
+	struct vnd_user vu;
+	char path[32];
+	uint64_t ino;
+	dev_t dev;
+	int fd, unit, u, error = 0;
+
+	vnd_twin = -1;
+	if (strcmp(kd->d_name, "vnd") == 0)
+		unit = (int)DISKUNIT(bdev);
+	else if (strcmp(kd->d_name, "dk") == 0) {
+		(void)snprintf(path, sizeof(path), "/dev/rdk%u", minor(bdev));
+		fd = open(path, O_RDONLY | O_CLOEXEC);
+		if (fd < 0)
+			return errno;
+		if (ioctl(fd, DIOCGWEDGEINFO, &dkw) != 0)
+			error = errno;
+		(void)close(fd);
+		if (error != 0 ||
+		    sscanf(dkw.dkw_parent, "vnd%d", &unit) != 1)
+			return error;
+	} else
+		return 0;
+
+	(void)snprintf(path, sizeof(path), "/dev/rvnd%d%c", unit,
+	    'a' + RAW_PART);
+	fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return errno;
+	memset(&vu, 0, sizeof(vu));
+	vu.vnu_unit = unit;
+	if (ioctl(fd, VNDIOCGET, &vu) != 0)
+		error = errno;
+	dev = vu.vnu_dev;
+	ino = vu.vnu_ino;
+	/* The list ends with an error; a unit not configured has inode 0. */
+	for (u = 0; error == 0 && ino != 0; u++) {
+		memset(&vu, 0, sizeof(vu));
+		vu.vnu_unit = u;
+		if (ioctl(fd, VNDIOCGET, &vu) != 0)
+			break;
+		if (u != unit && vu.vnu_ino == ino && vu.vnu_dev == dev) {
+			vnd_twin = u;
+			error = EBUSY;
+		}
+	}
+	(void)close(fd);
+	return error;
+}
+
+int
+vibefs_user_vnd_check(const char *path)
+{
+	struct kinfo_drivers kd;
+	struct stat st;
+	int error;
+
+	if (stat(path, &st) != 0 || !S_ISBLK(st.st_mode))
+		return 0;
+	error = driver_of(NODEVMAJOR, major(st.st_rdev), &kd);
+	return error != 0 ? error : vnd_check(&kd, st.st_rdev);
+}
+
 static int
 disk_hold(int fd, const struct stat *st, int rdonly, int *guardp)
 {
 	struct kinfo_drivers kd;
+	dev_t bdev;
 	int error;
 
 	if (S_ISCHR(st->st_mode)) {
@@ -252,8 +331,11 @@ disk_hold(int fd, const struct stat *st, int rdonly, int *guardp)
 		if (error != 0)
 			return error;
 	}
-	return rdonly ? 0 : overlap_busy(fd, &kd,
-	    makedev(kd.d_bmajor, minor(st->st_rdev)));
+	if (rdonly)
+		return 0;
+	bdev = makedev(kd.d_bmajor, minor(st->st_rdev));
+	error = overlap_busy(fd, &kd, bdev);
+	return error != 0 ? error : vnd_check(&kd, bdev);
 }
 
 /* Is the image the file of a vnd(4) disk that is mounted or held? */
@@ -376,6 +458,17 @@ vibefs_user_hold(int fd, int rdonly, int *guardp)
 const char *
 vibefs_user_open_error(int error)
 {
+#if defined(__NetBSD__)
+	static char msg[128];
+
+	if (error == EBUSY && vnd_twin >= 0) {
+		(void)snprintf(msg, sizeof(msg), "in use: the same image is "
+		    "also attached as vnd%d; unconfigure it (vnconfig -u "
+		    "vnd%d)", vnd_twin, vnd_twin);
+		vnd_twin = -1;
+		return msg;
+	}
+#endif
 	if (error == EBUSY)
 		return "in use (mounted, or open by another program)";
 #if defined(__NetBSD__)

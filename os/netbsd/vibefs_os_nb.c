@@ -401,6 +401,7 @@ struct nb_dev {
 	struct vnode	*nd_lkvp;
 	off_t		nd_lkoff;
 	off_t		nd_lklen;
+	int		nd_vndunit;	/* that vnd(4) unit, or -1 */
 };
 
 #define NBDEV(d)	((struct nb_dev *)(d))
@@ -680,12 +681,19 @@ nbdev_geometry(struct vnode *vp, uint32_t sector_hint, uint64_t *sizep,
 	int error;
 
 	if (vp->v_type == VBLK) {
-		error = VOP_IOCTL(vp, DIOCGMEDIASIZE, &bytes, FREAD, cred);
-		if (error != 0 || bytes <= 0) {
-			error = VOP_IOCTL(vp, DIOCGPARTINFO, &pi, FREAD, cred);
+		/*
+		 * The size of the partition: the media size is the one of
+		 * the whole disk. A wedge and an LVM volume have no
+		 * partition to tell of, and their media size is their own.
+		 */
+		error = VOP_IOCTL(vp, DIOCGPARTINFO, &pi, FREAD, cred);
+		if (error == 0 && pi.pi_size != 0)
+			bytes = (off_t)(pi.pi_size * pi.pi_secsize);
+		else {
+			error = VOP_IOCTL(vp, DIOCGMEDIASIZE, &bytes, FREAD,
+			    cred);
 			if (error != 0)
 				return error;
-			bytes = (off_t)((uint64_t)pi.pi_size * pi.pi_secsize);
 		}
 		/* A device that does not say (rumpblk) has the sector of the hint. */
 		if (VOP_IOCTL(vp, DIOCGSECTORSIZE, &ssz, FREAD, cred) != 0 ||
@@ -799,12 +807,13 @@ nbdev_flock(struct nb_dev *nd, short type)
 
 #ifndef VIBEFS_RUMP		/* a rump kernel has no vnd(4) */
 /*
- * Is the file the one of a vnd(4) disk whose block device is open? A
- * mount, a wedge in use or a program such as rump_vibefs holds it, and
- * not all of those lock the file.
+ * The vnd(4) unit that has the file and keeps a writer out, or -1. For a
+ * writer of the file itself (skip -1), a unit whose block device is open: a
+ * mount, a wedge in use or a program such as rump_vibefs holds it, and not
+ * all of those lock the file. For a writer of the unit skip, any other one.
  */
 static int
-nbdev_vnd_holds(struct vnode *vp)
+nbdev_vnd_holds(struct vnode *vp, int skip)
 {
 	cfdriver_t cd = config_cfdriver_lookup("vnd");
 	struct vnd_softc *sc;
@@ -812,22 +821,25 @@ nbdev_vnd_holds(struct vnode *vp)
 	int u, held = 0;
 
 	if (cd == NULL)
-		return 0;
+		return -1;
 	for (u = 0; u < cd->cd_ndevs && !held; u++) {
+		if (u == skip)
+			continue;
 		dv = device_lookup_acquire(cd, u);
 		if (dv == NULL)
 			continue;
 		sc = device_private(dv);
 		held = (sc->sc_flags & VNF_INITED) != 0 && sc->sc_vp == vp &&
-		    sc->sc_dkdev.dk_bopenmask != 0;
+		    (skip >= 0 || sc->sc_dkdev.dk_bopenmask != 0);
 		device_release(dv);
 	}
-	return held;
+	return held ? u - 1 : -1;
 }
 
 /*
  * If the disk is a vnd(4) disk, a partition of one or a wedge on one, the
- * file under it and the bytes of it that the disk is go to nd_lk*.
+ * file under it and the bytes of it that the disk is go to nd_lk*, and the
+ * unit to nd_vndunit.
  */
 static void
 nbdev_vnd_backing(struct nb_dev *nd)
@@ -875,6 +887,7 @@ nbdev_vnd_backing(struct nb_dev *nd)
 		nd->nd_lkvp = sc->sc_vp;
 		nd->nd_lkoff = off;
 		nd->nd_lklen = len;
+		nd->nd_vndunit = unit;
 	}
 	device_release(dv);
 }
@@ -885,9 +898,16 @@ static int
 nbdev_claim(struct nb_dev *nd, int rdonly)
 {
 #ifndef VIBEFS_RUMP
-	if (!rdonly && nd->nd_vp->v_type == VREG &&
-	    nbdev_vnd_holds(nd->nd_vp))
+	int u;
+
+	if (!rdonly && nd->nd_lkvp != NULL &&
+	    (u = nbdev_vnd_holds(nd->nd_lkvp, nd->nd_vndunit)) >= 0) {
+		if (nd->nd_vndunit >= 0)
+			printf("vibefs: vnd%d: the same image is also "
+			    "attached as vnd%d; unconfigure it (vnconfig -u "
+			    "vnd%d)\n", nd->nd_vndunit, u, u);
 		return EBUSY;
+	}
 #endif
 	return nbdev_flock(nd, rdonly ? F_RDLCK : F_WRLCK);
 }
@@ -900,6 +920,55 @@ nbdev_unclaim(struct nb_dev *nd)
 	if (nd->nd_lkvp != NULL && nd->nd_lkvp != nd->nd_vp)
 		vrele(nd->nd_lkvp);
 	nd->nd_lkvp = NULL;
+}
+
+/*
+ * EROFS if the device cannot be written. Asked before anything is, of every
+ * device of a file system: one that refuses the labels after another took
+ * them leaves the disks different and the mount failed.
+ *
+ * A driver says it at the open (a read-only Xen disk, a wedge on one). The
+ * block device can be open once only, and the mount holds that open, so the
+ * character device is opened and closed again instead. vnd(4) takes the
+ * open of a read-only unit and only fails the writes: its flag is read. A
+ * driver that does neither is not noticed before the first write, as in ffs.
+ */
+static int
+nbdev_can_write(struct nb_dev *nd)
+{
+	struct vnode *vp = nd->nd_vp, *cvp;
+	dev_t cdev;
+	int error;
+
+	if (vp->v_type != VBLK)
+		return (vp->v_mount->mnt_flag & MNT_RDONLY) != 0 ? EROFS : 0;
+#ifndef VIBEFS_RUMP
+	if (nd->nd_vndunit >= 0) {
+		cfdriver_t cd = config_cfdriver_lookup("vnd");
+		device_t dv = cd == NULL ? NULL :
+		    device_lookup_acquire(cd, nd->nd_vndunit);
+		int ro = 0;
+
+		if (dv != NULL) {
+			struct vnd_softc *sc = device_private(dv);
+
+			ro = (sc->sc_flags & VNF_READONLY) != 0;
+			device_release(dv);
+		}
+		if (ro)
+			return EROFS;
+	}
+#endif
+	cdev = devsw_blk2chr(vp->v_rdev);
+	if (cdev == NODEV || cdevvp(cdev, &cvp) != 0)
+		return 0;
+	vn_lock(cvp, LK_EXCLUSIVE | LK_RETRY);
+	error = VOP_OPEN(cvp, FREAD | FWRITE, FSCRED);
+	if (error == 0)
+		(void)VOP_CLOSE(cvp, FREAD | FWRITE, NOCRED);
+	vput(cvp);
+	/* Anything else is about the character device, not about writing. */
+	return error == EROFS || error == EACCES ? EROFS : 0;
 }
 
 int
@@ -950,6 +1019,7 @@ vibefs_nbdev_open(struct mount *mp, const char *path, int rdonly,
 	nd = kmem_zalloc(sizeof(*nd), KM_SLEEP);
 	nd->nd_vp = vp;
 	nd->nd_mode = mode;
+	nd->nd_vndunit = -1;
 	/*
 	 * The test above only spares work; this one, with the mark, is the
 	 * one that counts. The disk is taken from here until
@@ -978,10 +1048,11 @@ vibefs_nbdev_open(struct mount *mp, const char *path, int rdonly,
 		nbdev_vnd_backing(nd);
 #endif
 	error = nbdev_claim(nd, rdonly);
+	if (error == 0 && !rdonly && (error = nbdev_can_write(nd)) != 0)
+		printf("vibefs: %s: the device is read-only\n", path);
 	if (error != 0) {
-		/* The lock was not taken: only the reference goes. */
-		if (nd->nd_lkvp != NULL && nd->nd_lkvp != vp)
-			vrele(nd->nd_lkvp);
+		/* Also right when the lock was not taken. */
+		nbdev_unclaim(nd);
 		if (nd->nd_marked) {
 			mutex_enter(&nbdev_lock);
 			spec_node_setmountedfs(vp, NULL);
@@ -1015,19 +1086,34 @@ vibefs_nbdev_writable(struct mount *mp, struct vibefs_dev *dev)
 
 	/* The shared lock becomes exclusive. */
 	error = nbdev_claim(nd, 0);
-	if (error != 0 || (nd->nd_mode & FWRITE) != 0)
+	if (error != 0)
 		return error;
+	/* Every time: an update that failed may have left nd_mode upgraded. */
+	error = nbdev_can_write(nd);
+	if (error != 0) {
+		printf("vibefs: %s: the device is read-only\n", dev->dv_name);
+		vibefs_nbdev_readonly(dev);
+		return error;
+	}
+	if ((nd->nd_mode & FWRITE) != 0)
+		return 0;
 	vn_lock(vp, LK_EXCLUSIVE | LK_RETRY);
 	error = kauth_authorize_system(curlwp->l_cred, KAUTH_SYSTEM_MOUNT,
 	    KAUTH_REQ_SYSTEM_MOUNT_DEVICE, mp, vp,
 	    KAUTH_ARG(VREAD | VWRITE));
-	if (error == 0)
+	/*
+	 * specfs lets a block device be open once only, so the open of the
+	 * mount stays, as in ffs: writes go by the strategy routine, which
+	 * does not ask how it was opened.
+	 */
+	if (error == 0 && vp->v_type != VBLK) {
 		error = VOP_OPEN(vp, FREAD | FWRITE, FSCRED);
-	if (error == 0) {
-		/* The second open holds the device; the first is given back. */
-		(void)VOP_CLOSE(vp, nd->nd_mode, NOCRED);
-		nd->nd_mode = FREAD | FWRITE;
+		/* The second open holds the file; the first is given back. */
+		if (error == 0)
+			(void)VOP_CLOSE(vp, nd->nd_mode, NOCRED);
 	}
+	if (error == 0)
+		nd->nd_mode = FREAD | FWRITE;
 	VOP_UNLOCK(vp);
 	if (error != 0)
 		vibefs_nbdev_readonly(dev);

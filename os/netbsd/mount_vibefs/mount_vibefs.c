@@ -406,15 +406,26 @@ main(int argc, char *argv[])
 {
 	struct vibefs_args args;
 	char canon_dev[MAXPATHLEN], canon_dir[MAXPATHLEN];
-	int mntflags;
+	unsigned i;
+	int mntflags, error;
 
 	setprogname(argv[0]);
 	mount_vibefs_parseargs(argc, argv, &args, &mntflags, canon_dev,
 	    canon_dir);
 	if (!noscan && !(mntflags & MNT_GETARGS) && ndevs == 1)
 		scan_expand(&args, canon_dev);
-	if (mount(MOUNT_VIBEFS, canon_dir, mntflags, &args, sizeof(args)) == -1)
+	if (mount(MOUNT_VIBEFS, canon_dir, mntflags, &args,
+	    sizeof(args)) == -1) {
+		/* The kernel only says busy: name the other vnd(4) unit. */
+		error = errno;
+		for (i = 0; error == EBUSY && !(mntflags & MNT_RDONLY) &&
+		    i < ndevs; i++)
+			if (vibefs_user_vnd_check(devptrs[i]) == EBUSY)
+				errx(1, "%s: %s", devptrs[i],
+				    vibefs_user_open_error(EBUSY));
+		errno = error;
 		err(1, "%s on %s", canon_dev, canon_dir);
+	}
 	if (mntflags & MNT_GETARGS)
 		(void)printf("devices=%u\n", args.va_ndevs);
 	return 0;

@@ -391,6 +391,23 @@ ok umount "$MNT"
 vnd_detach_all
 modwait kmem || fail "the core kept $(cnt kmem) bytes after a read-only mount"
 
+# Mounted read-only, made read-write and back, twice, and mounted again.
+cycle() {
+	ok "$MV" -o ro "$@" "$MNT"
+	for k in 1 2; do
+		ok "$MV" -o update,rw "$@" "$MNT"
+		ok sh -c "echo $k > $MNT/cycle"
+		ok "$MV" -o update,ro "$@" "$MNT"
+		bad touch "$MNT/no"
+		out $k cat "$MNT/cycle"
+	done
+	ok umount "$MNT"
+	ok "$MV" "$@" "$MNT"
+	out 2 cat "$MNT/cycle"
+	ok rm "$MNT/cycle"
+	ok umount "$MNT"
+}
+
 # One image, one writer, by whatever way it is reached: the file itself, a
 # vnd(4) disk on it (its raw partition or a wedge), rump_vibefs.
 busy() {
@@ -400,12 +417,10 @@ busy() {
 }
 ok "$B/newfs_vibefs" -n once -M -c 96m "$T.one"
 dev=$(vnd_attach "$T.one") || fail "vnd"
-dev2=$(vnd_attach "$T.one") || fail "vnd"
 # Through vnd first.
 ok "$MV" "$dev" "$MNT"
 busy "$MV" "$T.one" "$T.mnt2"
 busy "$MV" -o ro "$T.one" "$T.mnt2"
-busy "$MV" "$dev2" "$T.mnt2"
 ok umount "$MNT"
 # The file first.
 ok "$MV" "$T.one" "$MNT"
@@ -451,6 +466,26 @@ ok umount "$MNT"
 ok "$MV" "$T.one" "$MNT"
 busy "$MV" "/dev/$wedge" "$T.mnt2"
 ok umount "$MNT"
+cycle "/dev/$wedge"
+# The same image on a second unit: no writer gets in, mounted or not.
+twin() {
+	busy "$@"
+	grep -q "attached as vnd" "$T.out" || fail "no unit named: $*"
+}
+dev2=$(vnd_attach "$T.one") || fail "vnd"
+twin "$MV" "/dev/$wedge" "$MNT"
+twin "$B/newfs_vibefs" -n oops -M -f "/dev/r$wedge"
+twin "$MV" "$dev2" "$MNT"
+twin "$B/newfs_vibefs" -n oops -M -f "/dev/r${dev2#/dev/}"
+twin "$B/fsck_vibefs" "$dev2"
+[ -z "$RUMPV" ] || twin "$RUMPV" "$dev2" "$MNT"
+ok "$MV" -o ro "$dev2" "$MNT"
+twin "$MV" -o update,rw "$dev2" "$MNT"
+ok umount "$MNT"
+ok vnconfig -u "$(basename "${dev2%d}")"
+sed -i '$d' "$VNDS"
+ok "$MV" "$dev" "$MNT"
+ok umount "$MNT"
 ok dkctl "$(basename "${dev%d}")" delwedge "$wedge"
 if [ -n "$RUMPV" ]; then
 	ok "$RUMPV" "$T.one" "$MNT"
@@ -470,6 +505,69 @@ else
 fi
 vnd_detach_all
 modwait kmem || fail "the core kept $(cnt kmem) bytes after the double mounts"
+
+# Read-only to read-write on block devices: the whole disk of a vnd (above,
+# a wedge), a file system of two disks, and a vnd that cannot be written.
+ok "$B/newfs_vibefs" -n cyc -M -c 96m "$T.c1" "$T.c2"
+c1=$(vnd_attach "$T.c1") || fail "vnd"
+c2=$(vnd_attach "$T.c2") || fail "vnd"
+cycle "$c1"
+cycle "$c1" "$c2"
+vnd_detach_all
+u=0
+while [ $u -lt 8 ] && ! vnconfig -r vnd$u "$T.one" >/dev/null 2>&1; do
+	u=$((u + 1))
+done
+echo $u >>"$VNDS"
+ok "$MV" -o ro "/dev/vnd${u}d" "$MNT"
+bad "$MV" -o update,rw "/dev/vnd${u}d" "$MNT"
+bad touch "$MNT/no"
+ok ls "$MNT"
+ok umount "$MNT"
+vnd_detach_all
+ok "$B/fsck_vibefs" -n "$T.one"
+rm -f "$T.c1" "$T.c2"
+# Two disks, the second one read-only: a read-write mount or update is
+# refused before anything is written, to either disk.
+unchanged() {
+	out "$sum1" md5 -q "$T.c1"
+	out "$sum2" md5 -q "$T.c2"
+}
+ok "$B/newfs_vibefs" -n ro2 -M -c 96m "$T.c1" "$T.c2"
+sum1=$(md5 -q "$T.c1")
+sum2=$(md5 -q "$T.c2")
+c1=$(vnd_attach "$T.c1") || fail "vnd"
+u=0
+while [ $u -lt 8 ] && ! vnconfig -r vnd$u "$T.c2" >/dev/null 2>&1; do
+	u=$((u + 1))
+done
+echo $u >>"$VNDS"
+c2=/dev/vnd${u}d
+bad "$MV" "$c1" "$c2" "$MNT"
+unchanged
+ok "$MV" -o ro "$c1" "$c2" "$MNT"
+for k in 1 2; do
+	bad "$MV" -o update,rw "$c1" "$c2" "$MNT"
+	bad touch "$MNT/no"
+	ok ls "$MNT"
+	unchanged
+done
+ok flock -s -n "$T.c1" true
+ok umount "$MNT"
+unchanged
+ok "$B/fsck_vibefs" -n "$c1" "$c2"
+vnd_detach_all
+# The same disks, nothing repaired, both writable now.
+c1=$(vnd_attach "$T.c1") || fail "vnd"
+c2=$(vnd_attach "$T.c2") || fail "vnd"
+ok "$MV" -o ro "$c1" "$c2" "$MNT"
+ok "$MV" -o update,rw "$c1" "$c2" "$MNT"
+ok touch "$MNT/yes"
+ok umount "$MNT"
+ok "$B/fsck_vibefs" -n "$c1" "$c2"
+vnd_detach_all
+rm -f "$T.c1" "$T.c2"
+modwait kmem || fail "the core kept $(cnt kmem) bytes after the updates"
 
 # An update to read-write that fails on the second disk leaves the first one
 # shared: nothing keeps an exclusive lock on a read-only mount.
@@ -515,6 +613,12 @@ if lvm pvcreate "$rdev" >"$T.out" 2>&1; then
 	ok "$MV" "/dev/$vg/l1" "$MNT"
 	busy "$B/newfs_vibefs" -n oops -M -f "/dev/mapper/r$vg-l1"
 	busy "$B/fsck_vibefs" "/dev/$vg/rl1"
+	ok umount "$MNT"
+	cycle "/dev/$vg/l1"
+	ok "$MV" "/dev/$vg/l1" "$MNT"
+	n=$((n + 1))
+	[ "$(df -k "$MNT" | awk 'NR == 2 { print $2 }')" -le 131072 ] ||
+	    fail "the file system is larger than the volume"
 	ok umount "$MNT"
 	lvm_remove
 	[ -z "$vg$pvdev" ] || fail "the LVM volume was not removed"

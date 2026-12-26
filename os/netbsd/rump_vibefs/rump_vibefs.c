@@ -62,7 +62,8 @@
 /*
  * Claims, on the host, the devices that rump does not: an image file (rump
  * opens it with no lock) and a raw disk (only its block device says it is
- * in use). A block device rump opens itself, and that holds it. The
+ * in use). A block device rump opens itself, and that holds it; a writer
+ * only checks here that no other vnd(4) unit has its image. The
  * descriptors stay open, in the daemon too, until the process ends.
  *
  * The first image file of a read-write mount is different: libukfs takes a
@@ -75,8 +76,14 @@ claim(const char *path, int rdonly, int first)
 	struct stat st;
 	int fd, guard, error;
 
-	if (stat(path, &st) != 0 || S_ISBLK(st.st_mode))
+	if (stat(path, &st) != 0)
 		return;		/* the mount says what is wrong */
+	if (S_ISBLK(st.st_mode)) {
+		error = rdonly ? 0 : vibefs_user_vnd_check(path);
+		if (error != 0)
+			errx(1, "%s: %s", path, vibefs_user_open_error(error));
+		return;
+	}
 	fd = open(path, O_RDONLY | O_CLOEXEC);
 	if (fd < 0)
 		return;

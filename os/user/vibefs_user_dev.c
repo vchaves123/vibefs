@@ -173,11 +173,26 @@ disk_geometry(int fd, uint64_t *size, uint32_t *sector)
 	*sector = (uint32_t)ssz;
 	return 0;
 #elif defined(__NetBSD__)
+	struct disklabel dl;
+	struct stat st;
 	off_t bytes;
 	u_int ssz;
+	unsigned p;
 
-	if (ioctl(fd, DIOCGMEDIASIZE, &bytes) != 0 ||
-	    ioctl(fd, DIOCGSECTORSIZE, &ssz) != 0)
+	/*
+	 * For a disklabel partition the media size is the one of the whole
+	 * disk: the label has its own. A wedge and an LVM volume have no
+	 * label, and their media size is their own.
+	 */
+	if (fstat(fd, &st) != 0)
+		return errno;
+	p = DISKPART(st.st_rdev);
+	if (p != RAW_PART && ioctl(fd, DIOCGDINFO, &dl) == 0 &&
+	    p < dl.d_npartitions)
+		bytes = (off_t)dl.d_partitions[p].p_size * dl.d_secsize;
+	else if (ioctl(fd, DIOCGMEDIASIZE, &bytes) != 0)
+		return errno;
+	if (ioctl(fd, DIOCGSECTORSIZE, &ssz) != 0)
 		return errno;
 	*size = (uint64_t)bytes;
 	*sector = (uint32_t)ssz;

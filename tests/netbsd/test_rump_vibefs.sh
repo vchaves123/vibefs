@@ -642,4 +642,73 @@ umountfs
 n=$((n + 1)); vmount "$IMG" >"$T.out" 2>&1 && fail "mounted with a disk missing"
 n=$((n + 1)); grep -qi "disk" "$T.out" || fail "the refusal does not say that a disk is missing"
 
+# A disklabel partition and a wedge have their own size, not the one of the
+# disk (200 MiB here).
+blkmount() {
+	if [ -z "$NATIVE" ]; then
+		"$RUMP" "$1" "$MNT"
+	else
+		$NATIVE "$1" "$MNT"
+	fi
+}
+
+# sized BLOCK_DEVICE MIB: formats, checks, mounts; MIB is the size at most.
+# (df(1) says nothing of a puffs mount of rump, so newfs is asked.)
+sized() {
+	ok "$B/newfs_vibefs" -n sized -M -f "/dev/r${1#/dev/}"
+	got=$(sed -n 's/^ *size: *\([0-9]*\)\..* MiB,.*/\1/p' "$T.out")
+	n=$((n + 1))
+	[ "${got:-0}" -le "$2" ] && [ "${got:-0}" -gt $(($2 * 3 / 4)) ] ||
+	    fail "$1: ${got:-?} MiB, the partition has $2"
+	ok "$B/fsck_vibefs" -n "/dev/r${1#/dev/}"
+	ok blkmount "$1"
+	ok sh -c "echo x > $MNT/f"
+	if [ -n "$NATIVE" ]; then
+		# The module has the size of the partition too: nothing to grow.
+		"$B/vibefsctl" grow "$MNT" >"$T.out" 2>&1
+		n=$((n + 1))
+		[ "$(df -k "$MNT" | awk 'NR == 2 { print $2 }')" -le $(($2 * 1024)) ] ||
+		    fail "$1: grown past the partition"
+	fi
+	ok umount "$MNT"
+	i=0
+	while pgrep -f "rump_vibefs.*$1 " >/dev/null 2>&1; do
+		i=$((i + 1))
+		[ $i -gt 100 ] && fail "rump_vibefs did not exit"
+		sleep 0.1
+	done
+}
+
+vnd_detach_all
+rm -f "$IMG"
+ok dd if=/dev/zero of="$IMG" bs=1048576 count=0 seek=200
+d=$(vnd_attach "$IMG") || fail "vnd"
+u=${d#/dev/}
+u=${u%d}
+{
+	disklabel "$u" 2>/dev/null | sed -n '1,/partitions:/p'
+	echo ' a: 196608 2048 4.2BSD 0 0 0'
+	echo ' d: 409600 0 unused 0 0'
+	echo ' e: 196608 198656 4.2BSD 0 0 0'
+} >"$T.label"
+ok disklabel -R -r "$u" "$T.label"
+vnd_detach_all
+d=$(vnd_attach "$IMG") || fail "vnd"
+sized "${d%d}a" 96
+sized "${d%d}e" 96
+vnd_detach_all
+
+rm -f "$IMG"
+ok dd if=/dev/zero of="$IMG" bs=1048576 count=0 seek=200
+ok gpt create "$IMG"
+ok gpt add -a 1m -s 100m -t ffs -l vibefstest$$ "$IMG"
+d=$(vnd_attach "$IMG") || fail "vnd"
+u=${d#/dev/}
+u=${u%d}
+dkctl "$u" makewedges >/dev/null 2>&1
+wedge=$(dkctl "$u" listwedges | sed -n 's/^\(dk[0-9]*\):.*/\1/p' | head -1)
+[ -n "$wedge" ] || fail "no wedge on the vnd"
+sized "/dev/$wedge" 100
+vnd_detach_all
+
 echo "test_rump_vibefs: $n checks passed${NATIVE:+ (kernel module)}"
