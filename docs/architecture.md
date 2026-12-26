@@ -718,13 +718,17 @@ Every metadata block and every inode has a version counter that goes up on each 
 
 Commit interval: 5 seconds by default, adjustable at mount time.
 
+**The gate.** A commit takes the dirty blocks of the cache with the operations held, so whatever changes metadata is between `txn_enter` and `txn_leave`. That includes what is not a system call: each repair of names and link counts by `fsck_vibefs`, each record of the orphan list processed at mount, remount and unmount (which may commit between two records, so that a long list does not pile up more than the journal holds), and each inode that a synchronization had still to write (it may hold the last reference and delete the file; the cache may be committed between two inodes too).
+
+**Not yet guaranteed.** An operation is not split into several transactions on purpose, nor does it reserve room beforehand. One that dirties more blocks than the journal holds (a huge `fallocate`, truncate or delete on a small journal) is committed in pieces, with a warning in the log, and a crash between two pieces leaves the file system inconsistent.
+
 ### Data: ordered mode only
 
 The data of a file is written before the commit of the transaction that allocated its blocks, with a disk cache flush (`DIOCCACHESYNC` on NetBSD). If the device does not accept the ioctl (`ENOTTY`, `EOPNOTSUPP`, `ENODEV`), the module goes on and warns in the log, once per disk, at the first flush (that of the mount for writing). After a crash, garbage from another file never shows up inside a file. There is no writeback mode and no data journal; the inline data of the inode goes into the log naturally. Writing through the page cache, not yet implemented, is designed in "Cached write path".
 
 ### Long operations
 
-Truncating a huge file or draining a region become sequences of small transactions, with the progress written in the orphan list or in the region map.
+Draining a region is a sequence of small transactions, with the progress written in the region map. Truncating a huge file is to become one too, with the progress written in the orphan list; today it is a single operation (see "Cycle of a transaction").
 
 ### Recovery at mount
 

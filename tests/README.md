@@ -6,6 +6,7 @@ UndefinedBehaviorSanitizer.
 
 | Test | What it checks |
 | --- | --- |
+| `test_atomic` | Atomicity on small journals, the power cut at a commit: a commit attempted in the middle of the orphan pass or of a delete made by a sync, and the repairs of `fsck`, a long orphan list or the deletes of one sync adding up to more than the journal holds. `test_atomic split` (one operation bigger than the journal) is a known open problem and is not run by `make test` |
 | `test_platform`, `test_format` | Platform and layout of each on-disk structure |
 | `test_crc`, `test_siphash`, `test_uuid` | Base functions against known vectors |
 | `test_os_user` | User space OS layer |

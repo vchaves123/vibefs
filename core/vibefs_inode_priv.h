@@ -78,6 +78,8 @@ struct vibefs_ictx {
 	struct vibefs_fs *ix_fs;
 	struct vibefs_cache *ix_cache;
 	struct vibefs_alloc *ix_alloc;		/* NULL: read-only */
+	const struct vibefs_ictx_gate *ix_gate;	/* NULL: none */
+	void		*ix_gate_arg;
 	uint32_t	ix_dpb;			/* 4 KiB blocks per data block */
 	vibefs_mutex_t	ix_lock;		/* table, refs, states */
 	vibefs_cond_t	ix_cv;

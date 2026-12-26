@@ -151,6 +151,14 @@ vibefs_ictx_set_alloc(struct vibefs_ictx *ix, struct vibefs_alloc *a)
 	vibefs_mutex_unlock(&ix->ix_lock);
 }
 
+void
+vibefs_ictx_set_gate(struct vibefs_ictx *ix,
+    const struct vibefs_ictx_gate *gate, void *arg)
+{
+	ix->ix_gate = gate;
+	ix->ix_gate_arg = arg;
+}
+
 static unsigned
 ic_hash(vibefs_ino_t ino)
 {
@@ -570,6 +578,9 @@ vibefs_ictx_flush(struct vibefs_ictx *ix)
 	vibefs_mutex_unlock(&ix->ix_lock);
 	for (k = 0; k < n; k++) {
 		ic = list[k];
+		/* The put may be the last one and delete the file. */
+		if (ix->ix_gate != NULL)
+			ix->ix_gate->ig_enter(ix->ix_gate_arg);
 		vibefs_mutex_lock(&ic->ic_lock);
 		e = ic->ic_dirty ? vibefs_ic_store(ic) : 0;
 		vibefs_mutex_unlock(&ic->ic_lock);
@@ -578,6 +589,8 @@ vibefs_ictx_flush(struct vibefs_ictx *ix)
 		e = vibefs_ic_put(ic);
 		if (e != 0 && error == 0)
 			error = e;
+		if (ix->ix_gate != NULL)
+			ix->ix_gate->ig_leave(ix->ix_gate_arg);
 	}
 	vibefs_os_free(list, cap * sizeof(*list));
 	return error;
@@ -1197,7 +1210,12 @@ vibefs_orphans_reap(struct vibefs_ictx *ix, unsigned *nreaped)
 	if (error != 0)
 		return error;
 	for (i = 0; i < s.os_n; i++) {
+		/* A delete and its record: one transaction. */
+		if (ix->ix_gate != NULL)
+			ix->ix_gate->ig_enter_room(ix->ix_gate_arg);
 		error = reap_one(ix, &s.os_a[i]);
+		if (ix->ix_gate != NULL)
+			ix->ix_gate->ig_leave(ix->ix_gate_arg);
 		if (error == 0)
 			done++;
 		else if (first == 0)

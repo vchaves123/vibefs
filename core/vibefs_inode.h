@@ -99,6 +99,24 @@ void	vibefs_ictx_destroy(struct vibefs_ictx *ix);
  * first error.
  */
 int	vibefs_ictx_flush(struct vibefs_ictx *ix);
+
+/*
+ * The gate of the transactions, for what this layer changes on its own
+ * account: vibefs_ictx_flush and vibefs_orphans_reap put each item between
+ * enter and leave, so that no commit takes half of it. Both entries may
+ * commit what is pending before they enter, since many items in a row must
+ * not pile up more than the journal holds: enter_room, for the orphan pass,
+ * does a whole sync; enter, used inside a sync, commits the cache only. No
+ * lock of this layer is held at either entry. Without a gate nothing is
+ * done.
+ */
+struct vibefs_ictx_gate {
+	void	(*ig_enter)(void *arg);
+	void	(*ig_enter_room)(void *arg);
+	void	(*ig_leave)(void *arg);
+};
+void	vibefs_ictx_set_gate(struct vibefs_ictx *ix,
+    const struct vibefs_ictx_gate *gate, void *arg);
 /* Inodes in memory. */
 unsigned vibefs_ictx_count(struct vibefs_ictx *ix);
 /*

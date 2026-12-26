@@ -984,15 +984,21 @@ vibefs_mount_ext_thaw(struct vibefs_mount *m)
 	return error;
 }
 
-void
-vibefs_mount_txn_enter(struct vibefs_mount *m)
+/* Too much uncommitted, or freed blocks that are needed: commit. */
+static void
+txn_make_room(struct vibefs_mount *m)
 {
-	/* Too much uncommitted, or freed blocks that are needed: commit. */
 	if (!vibefs_mount_rdonly(m) &&
 	    (vibefs_cache_wants_commit(m->mnt_cache) ||
 	    (m->mnt_alloc != NULL &&
 	    vibefs_alloc_wants_commit(m->mnt_alloc))))
 		(void)vibefs_mount_sync(m);
+}
+
+void
+vibefs_mount_txn_enter(struct vibefs_mount *m)
+{
+	txn_make_room(m);
 	vibefs_mutex_lock(&m->mnt_txn_lock);
 	if (m->mnt_txn_quiescing || m->mnt_frozen) {
 		m->mnt_txn_waiting++;
@@ -1044,6 +1050,43 @@ vibefs_mount_frozen_txn_enter(struct vibefs_mount *m)
 	m->mnt_txn_ops++;
 	vibefs_mutex_unlock(&m->mnt_txn_lock);
 }
+
+/*
+ * The gate as the inode layer uses it. It runs inside syncs made while the
+ * operations are frozen, and as part of the unmount and the remount, so it
+ * does not wait for a thaw.
+ */
+static void
+ictx_gate_enter(void *arg)
+{
+	struct vibefs_mount *m = arg;
+
+	/*
+	 * This one is used inside a sync, so room is made by committing the
+	 * cache alone: a whole sync would come back here.
+	 */
+	if (!vibefs_mount_rdonly(m) &&
+	    vibefs_cache_wants_commit(m->mnt_cache))
+		(void)vibefs_cache_sync(m->mnt_cache);
+	vibefs_mount_frozen_txn_enter(m);
+}
+
+static void
+ictx_gate_enter_room(void *arg)
+{
+	txn_make_room(arg);
+	vibefs_mount_frozen_txn_enter(arg);
+}
+
+static void
+ictx_gate_leave(void *arg)
+{
+	vibefs_mount_txn_leave(arg);
+}
+
+static const struct vibefs_ictx_gate ictx_gate = {
+	ictx_gate_enter, ictx_gate_enter_room, ictx_gate_leave
+};
 
 /*
  * Opens the journal: a file system without one is not mounted.  A read-only
@@ -1435,6 +1478,7 @@ vibefs_mount(struct vibefs_dev *const *devs, unsigned ndevs,
 		    error);
 		goto fail;
 	}
+	vibefs_ictx_set_gate(m->mnt_ictx, &ictx_gate, m);
 	error = vibefs_cache_start(m->mnt_cache);
 	if (error != 0) {
 		snprintf(msg, msglen, "cache cannot start (errno %d)", error);

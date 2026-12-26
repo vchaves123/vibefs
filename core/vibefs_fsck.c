@@ -116,7 +116,11 @@ lost_found(struct vibefs_ictx *ix, uint32_t subvol, struct vibefs_ic **lfp)
 	return error;
 }
 
-/* Applies the namespace repairs to the file system mounted for writing. */
+/*
+ * Applies the namespace repairs to the file system mounted for writing. Each
+ * repair is an operation: it goes whole into one transaction, and a commit is
+ * made between two of them when enough has piled up.
+ */
 static int
 apply_fixes(struct vibefs_mount *m, const struct fixlist *l,
     int parents_only, struct vibefs_fsck_result *res, char *msg, size_t msglen)
@@ -134,8 +138,10 @@ apply_fixes(struct vibefs_mount *m, const struct fixlist *l,
 
 		if (parents_only && f->cf_kind != VIBEFS_FIX_DIRPARENT)
 			continue;
+		vibefs_mount_txn_enter(m);
 		error = vibefs_ic_get(ix, f->cf_ino, &ic);
 		if (error != 0) {
+			vibefs_mount_txn_leave(m);
 			snprintf(msg, msglen, "inode %llu: errno %d",
 			    (unsigned long long)f->cf_ino, error);
 			rc = error;
@@ -188,9 +194,13 @@ apply_fixes(struct vibefs_mount *m, const struct fixlist *l,
 			    "(errno %d)", (unsigned long long)f->cf_ino, error);
 			rc = error;
 		}
+		vibefs_mount_txn_leave(m);
 	}
-	if (lf != NULL)
+	if (lf != NULL) {
+		vibefs_mount_txn_enter(m);
 		(void)vibefs_ic_put(lf);
+		vibefs_mount_txn_leave(m);
+	}
 	return rc;
 }
 
