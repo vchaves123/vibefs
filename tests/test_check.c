@@ -110,6 +110,12 @@ img_make(int n, const uint64_t *sizes, uint32_t sector, unsigned data_shift)
 	}
 	vibefs_mkfs_defaults(&p);
 	p.mp_name = "check";
+	/*
+	 * A journal as small ones of older versions were: the blocks the
+	 * cases below damage and take (200 on) stay free.
+	 */
+	p.mp_journal_blocks = 64;
+	p.mp_journal_small = 1;
 	p.mp_region_shift = 28;
 	p.mp_data_shift = data_shift;
 	CHECK(vibefs_mkfs(&p, im.dev, (unsigned)n, &res, msg, sizeof(msg)) ==

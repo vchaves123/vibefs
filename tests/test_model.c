@@ -1560,7 +1560,7 @@ test_inject(uint64_t seed)
 	{
 		int e = vmount(0);
 
-		/* With a journal the dirty labels are mended by replay. */
+		/* The dirty labels are mended by replay. */
 		if (e == 0) {
 			CHECK(vibefs_vfs_unmount(V, 0) == 0);
 			V = NULL;

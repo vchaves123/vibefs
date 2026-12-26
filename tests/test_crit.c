@@ -1248,7 +1248,7 @@ t_ops(const struct cfg *c)
 	CHECK(open_fs(&fs) == 0);
 	all_ok(fs, "after crash");
 	vibefs_fs_close(fs);
-	CHECK(mount_cycle(0) == EROFS);		/* dirty: refused */
+	CHECK(mount_cycle(0) == 0);		/* dirty: the journal */
 	CHECK(mount_cycle(VIBEFS_MNT_FORCE) == 0);
 	CHECK(fs_problems() == 0);
 	CHECK(open_fs(&fs) == 0);
@@ -2034,6 +2034,8 @@ t_multiext(const struct cfg *c)
  * heartbeat slots moves the line one block at a time.
  */
 #define DIV_UP(a, b)	(((a) + (b) - 1) / (b))
+/* The smallest journal that opens: these images have a few MiB. */
+#define EDGE_JOURNAL	8
 
 static int
 edge_fits(uint64_t region, uint32_t full, uint64_t dpb, uint32_t hb,
@@ -2042,11 +2044,11 @@ edge_fits(uint64_t region, uint32_t full, uint64_t dpb, uint32_t hb,
 	/*
 	 * The same plan as mkfs, with one region and one disk: header and
 	 * bitmap, chunk 0, map block, map index, region map, free summary,
-	 * device table, three tables of one block, heartbeat.
+	 * device table, three tables of one block, heartbeat, journal.
 	 */
 	uint64_t end = 1 + vibefs_bitmap_blocks(full) +
 	    VIBEFS_INODE_GROUP_BLOCKS + 1 + VIBEFS_IMAP_IDX_BLOCKS +
-	    1 + 1 + 1 + 3 + hb;
+	    1 + 1 + 1 + 3 + hb + EDGE_JOURNAL;
 	/* The second copy: inode block, region map, devices, map index. */
 	unsigned copy = VIBEFS_SINO_BLOCKS + 1 + 1 + VIBEFS_IMAP_IDX_BLOCKS;
 
@@ -2091,6 +2093,8 @@ t_mkfs_edge(unsigned dshift)
 	p.mp_name = "test";
 	p.mp_region_shift = 28;
 	p.mp_data_shift = dshift;
+	p.mp_journal_blocks = EDGE_JOURNAL;
+	p.mp_journal_small = 1;
 	full = 1u << (p.mp_region_shift - VIBEFS_META_SHIFT);
 	for (mib = 2; mib <= 12; mib++) {
 		uint64_t region;
@@ -2230,9 +2234,6 @@ run_cfg(const struct cfg *c)
 int
 main(void)
 {
-	/* These tests count blocks and writes of an unjournaled file system, or
-	 * need a dirty one to be refused: test_journal covers the journal. */
-	ti_journal_blocks = 0;
 	size_t i;
 
 	vibefs_user_log_level = -1;

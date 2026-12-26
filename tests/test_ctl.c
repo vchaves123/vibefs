@@ -69,6 +69,7 @@
 #include "vibefs_dir.h"
 #include "vibefs_gpt.h"
 #include "vibefs_inode.h"
+#include "vibefs_journal.h"
 #include "vibefs_meta.h"
 #include "vibefs_mkfs.h"
 #include "vibefs_mount.h"
@@ -2575,6 +2576,58 @@ recreate_refused(struct vibefs_dev *const *cv, unsigned n, int want,
 	CHECK(sum_writes(cv, n) == w);
 }
 
+static void
+drop_log_feature(struct vibefs_sb *sb)
+{
+	vibefs_le64_set(&sb->sb_incompat,
+	    vibefs_le64_get(&sb->sb_incompat) & ~VIBEFS_INCOMPAT_LOG);
+}
+
+/*
+ * With no journal, or a damaged one, nothing is written: no label is left
+ * pending, not even by the plan.
+ */
+static void
+t_recreate_nojournal(void)
+{
+	struct timg ti;
+	struct vibefs_recreate_args ra;
+	struct vibefs_recreate_result rr;
+	struct vibefs_journal *j;
+	struct vibefs_fs *fs;
+	uint8_t blk[VIBEFS_META_SIZE];
+	vibefs_baddr_t base;
+	uint64_t w;
+	int damaged, want;
+
+	for (damaged = 0; damaged < 2; damaged++) {
+		timg_make(&ti, "ctlrj", 2, 300 * MIB, 0);
+		if (!damaged) {
+			timg_edit_labels(&ti, drop_log_feature);
+			want = ENOTSUP;
+		} else {
+			CHECK(vibefs_fs_open(ti.dev, 2, &fs, msg,
+			    sizeof(msg)) == 0);
+			CHECK(vibefs_journal_open(fs, &j) == 0);
+			base = vibefs_journal_base(j);
+			vibefs_journal_close(j);
+			CHECK(vibefs_fs_read(fs, base, blk) == 0);
+			blk[100] ^= 0x5a;
+			CHECK(vibefs_fs_write(fs, base, blk) == 0);
+			vibefs_fs_close(fs);
+			want = EBADMSG;
+		}
+		recreate_refused(ti.dev, 2, want, "journal");
+		memset(&ra, 0, sizeof(ra));
+		ra.ra_flags = VIBEFS_RECREATE_DRYRUN;
+		w = sum_writes(ti.dev, 2);
+		CHECK(vibefs_recreate(ti.dev, 2, &ra, &rr, msg,
+		    sizeof(msg)) == want);
+		CHECK(sum_writes(ti.dev, 2) == w);
+		timg_close(&ti);
+	}
+}
+
 /*
  * Two disks have the result already, one still has the mark: the newest
  * label of the result gives the rest (its name, the identity it came from),
@@ -3566,5 +3619,6 @@ main(void)
 	t_recreate_crash(2);
 	t_recreate_labels();
 	t_recreate_nogpt();
+	t_recreate_nojournal();
 	return TEST_DONE("test_ctl");
 }

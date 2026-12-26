@@ -30,7 +30,7 @@
  * Metadata cache. One mutex (c_lock) guards every list and buffer
  * header; reads and writes of the disks happen with it released, the
  * buffer marked as loading or writing. A second mutex (c_flush), always
- * taken before c_lock, lets one writer at a time use the staging block.
+ * taken before c_lock, lets one sync at a time run.
  *
  * Replacement is 2Q (Johnson and Shasha, VLDB 1994), so that a search or
  * a backup that goes through everything once does not empty the cache. A
@@ -116,7 +116,6 @@ struct vibefs_cache {
 	uint64_t	c_interval;
 	vibefs_thread_t	c_thread;
 	int		c_running, c_stop;
-	uint8_t		*c_stage;
 	struct vibefs_cache_stats c_st;
 	uint64_t	c_sync_seq;	/* syncs started */
 	uint64_t	c_wepoch;	/* blocks handed to the disk */
@@ -348,53 +347,6 @@ drop(struct vibefs_cache *c, struct cbuf *b)
 	c->c_used--;
 }
 
-/*
- * Raises the versions, seals and writes one dirty buffer. Called with
- * c_flush and c_lock held; drops c_lock during the write.
- */
-static int
-write_one(struct vibefs_cache *c, struct cbuf *b)
-{
-	struct vibefs_inode *ino;
-	vibefs_baddr_t addr = b->b_addr;
-	uint8_t mask = b->b_dirty;
-	unsigned s;
-	int error;
-
-	if (b->b_kind == KIND_HDR) {
-		struct vibefs_hdr *h = (struct vibefs_hdr *)(void *)b->b_u->raw;
-
-		vibefs_le64_set(&h->h_version,
-		    vibefs_le64_get(&h->h_version) + 1);
-		vibefs_hdr_seal(b->b_u->raw, c->c_fs->fs_seed);
-	} else {
-		for (s = 0; s < NSLOTS; s++) {
-			if (!(mask & (1u << s)))
-				continue;
-			ino = &b->b_u->ino[s];
-			vibefs_le64_set(&ino->i_version,
-			    vibefs_le64_get(&ino->i_version) + 1);
-			vibefs_inode_seal(ino, c->c_fs->fs_seed);
-		}
-	}
-	memcpy(c->c_stage, b->b_u->raw, VIBEFS_META_SIZE);
-	dirty_remove(c, b);
-	b->b_flags |= B_WRITING;
-	c->c_wepoch++;
-	vibefs_mutex_unlock(&c->c_lock);
-
-	error = vibefs_fs_write(c->c_fs, addr, c->c_stage);
-
-	vibefs_mutex_lock(&c->c_lock);
-	b->b_flags &= (uint8_t)~B_WRITING;
-	if (error != 0)
-		dirty_add(c, b, mask);
-	else
-		c->c_st.cs_writes++;
-	vibefs_cond_broadcast(&c->c_cv);
-	return error;
-}
-
 /* Checks a block just read from the disk; sets b_bad for inode slots. */
 static int
 verify(struct vibefs_cache *c, struct cbuf *b, uint32_t magic)
@@ -492,26 +444,12 @@ get(struct vibefs_cache *c, vibefs_baddr_t addr, int kind, uint32_t magic,
 			c->c_free = nb;
 			continue;
 		}
-		if (c->c_journal != NULL && c->c_dhead != NULL) {
+		if (c->c_dhead != NULL) {
 			vibefs_mutex_unlock(&c->c_lock);
 			vibefs_os_log(VIBEFS_LOG_ERR, "metadata cache full of "
 			    "uncommitted blocks");
 			vibefs_mutex_lock(&c->c_lock);
 			return ENOMEM;
-		}
-		if (c->c_dhead != NULL) {
-			/* Full of dirty blocks: write the oldest. */
-			vibefs_mutex_unlock(&c->c_lock);
-			vibefs_mutex_lock(&c->c_flush);
-			vibefs_mutex_lock(&c->c_lock);
-			b = c->c_dhead;
-			error = 0;
-			if (b != NULL && !(b->b_flags & B_WRITING))
-				error = write_one(c, b);
-			vibefs_mutex_unlock(&c->c_flush);
-			if (error != 0)
-				return error;
-			continue;
 		}
 		/*
 		 * All pinned by a transaction that cannot be put in place:
@@ -567,8 +505,6 @@ free_tables(struct vibefs_cache *c)
 {
 	if (c->c_hash != NULL)
 		vibefs_os_free(c->c_hash, c->c_hsize * sizeof(*c->c_hash));
-	if (c->c_stage != NULL)
-		vibefs_os_free(c->c_stage, VIBEFS_META_SIZE);
 	if (c->c_gaddr != NULL)
 		vibefs_os_free(c->c_gaddr, c->c_gsize * sizeof(*c->c_gaddr));
 	if (c->c_gnext != NULL)
@@ -760,6 +696,10 @@ vibefs_cache_create(struct vibefs_fs *fs, const struct vibefs_cache_params *p,
 	    VIBEFS_CACHE_BYTES_DEF;
 	unsigned max;
 
+	*cp = NULL;
+	/* Only a read-only cache goes without a journal. */
+	if (!p->cp_rdonly && p->cp_journal == NULL)
+		return EINVAL;
 	c = vibefs_os_alloc(sizeof(*c));
 	if (c == NULL)
 		return ENOMEM;
@@ -785,11 +725,10 @@ vibefs_cache_create(struct vibefs_fs *fs, const struct vibefs_cache_params *p,
 	for (c->c_ghsize = 64; c->c_ghsize < c->c_gsize;)
 		c->c_ghsize *= 2;
 	c->c_hash = vibefs_os_alloc(c->c_hsize * sizeof(*c->c_hash));
-	c->c_stage = vibefs_os_alloc(VIBEFS_META_SIZE);
 	c->c_gaddr = vibefs_os_alloc(c->c_gsize * sizeof(*c->c_gaddr));
 	c->c_gnext = vibefs_os_alloc(c->c_gsize * sizeof(*c->c_gnext));
 	c->c_ghash = vibefs_os_alloc(c->c_ghsize * sizeof(*c->c_ghash));
-	if (c->c_hash == NULL || c->c_stage == NULL || c->c_gaddr == NULL ||
+	if (c->c_hash == NULL || c->c_gaddr == NULL ||
 	    c->c_gnext == NULL || c->c_ghash == NULL) {
 		free_tables(c);
 		vibefs_os_free(c, sizeof(*c));
@@ -1051,85 +990,10 @@ static int sync_journal(struct vibefs_cache *c);
 int
 vibefs_cache_sync(struct vibefs_cache *c)
 {
-	vibefs_baddr_t *addrs = NULL;
-	struct cbuf *b;
-	size_t n, i, room = 0;
-	uint64_t seq;
-	int error, first = 0;
-
-	if (c->c_journal != NULL)
-		return sync_journal(c);
-	vibefs_mutex_lock(&c->c_flush);
-	vibefs_mutex_lock(&c->c_lock);
-	/*
-	 * Addresses, not pointers: a buffer may be dropped and reused while
-	 * c_lock is released for a write.
-	 */
-	while (c->c_ndirty > room) {
-		n = c->c_ndirty;
-		vibefs_mutex_unlock(&c->c_lock);
-		if (addrs != NULL)
-			vibefs_os_free(addrs, room * sizeof(*addrs));
-		addrs = vibefs_os_alloc(n * sizeof(*addrs));
-		vibefs_mutex_lock(&c->c_lock);
-		if (addrs == NULL) {
-			vibefs_mutex_unlock(&c->c_lock);
-			vibefs_mutex_unlock(&c->c_flush);
-			return ENOMEM;
-		}
-		room = n;
-	}
-	/* This sync writes everything made dirty before this point. */
-	seq = ++c->c_sync_seq;
-	n = 0;
-	for (b = c->c_dhead; b != NULL; b = b->b_dnext)
-		addrs[n++] = b->b_addr;
-	sort_addrs(addrs, n);
-	for (i = 0; i < n; i++) {
-		b = find(c, addrs[i]);
-		if (b == NULL || b->b_dirty == 0 || (b->b_flags & B_WRITING))
-			continue;
-		error = write_one(c, b);
-		if (error != 0 && first == 0)
-			first = error;
-	}
-	vibefs_mutex_unlock(&c->c_lock);
-	error = vibefs_fs_flush(c->c_fs);
-	if (error != 0 && first == 0)
-		first = error;
-	vibefs_mutex_unlock(&c->c_flush);
-	if (addrs != NULL)
-		vibefs_os_free(addrs, room * sizeof(*addrs));
-	/* Told with no lock held: the listener may use the cache. */
-	if (first == 0 && c->c_synced != NULL)
-		c->c_synced(c->c_synced_arg, seq);
-	return first;
-}
-
-int
-vibefs_cache_barrier(struct vibefs_cache *c, const vibefs_baddr_t *addrs,
-    unsigned n)
-{
-	struct cbuf *b;
-	unsigned i;
-	int error = 0;
-
-	if (c->c_journal != NULL)
+	/* Without a journal the cache is read-only: nothing is ever dirty. */
+	if (c->c_journal == NULL)
 		return 0;
-	vibefs_mutex_lock(&c->c_flush);
-	vibefs_mutex_lock(&c->c_lock);
-	for (i = 0; i < n && error == 0; i++) {
-		while ((b = find(c, addrs[i])) != NULL &&
-		    (b->b_flags & B_WRITING))
-			vibefs_cond_wait(&c->c_cv, &c->c_lock);
-		if (b != NULL && b->b_dirty != 0)
-			error = write_one(c, b);
-	}
-	vibefs_mutex_unlock(&c->c_lock);
-	if (error == 0)
-		error = vibefs_fs_flush(c->c_fs);
-	vibefs_mutex_unlock(&c->c_flush);
-	return error;
+	return sync_journal(c);
 }
 
 void
@@ -1260,6 +1124,8 @@ vibefs_cache_set_rdonly(struct vibefs_cache *c, int rdonly)
 	vibefs_mutex_lock(&c->c_lock);
 	if (rdonly && (c->c_running || c->c_ndirty != 0))
 		error = EBUSY;
+	else if (!rdonly && c->c_journal == NULL)
+		error = EROFS;
 	else
 		c->c_rdonly = rdonly != 0;
 	vibefs_mutex_unlock(&c->c_lock);
@@ -1434,12 +1300,6 @@ txn_checkpoint(struct vibefs_cache *c)
 	txn_unpin(c, 0);
 	txn_free(c);
 	return 0;
-}
-
-int
-vibefs_cache_has_journal(const struct vibefs_cache *c)
-{
-	return c->c_journal != NULL;
 }
 
 int

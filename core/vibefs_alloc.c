@@ -53,7 +53,6 @@ struct pend {
 
 #define HELD_NO		0	/* in use in the bitmap */
 #define HELD_YES	1	/* free there, held in memory */
-#define HELD_PART	2	/* held, clearing the bits failed */
 
 /* Blocks allocated while nothing went to the disk. */
 struct fresh {
@@ -1184,8 +1183,15 @@ prepare(void *arg, uint64_t seq)
 		vibefs_mutex_lock(&g->r_lock);
 		held = HELD_NO;
 		if (held_set(g, b, p.p_n) == 0) {
-			held = release_locked(a, g, r, b, p.p_n) == 0 ?
-			    HELD_YES : HELD_PART;
+			/*
+			 * Bits that stay set already keep the blocks from
+			 * being allocated: held too, they would be taken off
+			 * the free count twice.
+			 */
+			if (release_locked(a, g, r, b, p.p_n) == 0)
+				held = HELD_YES;
+			else
+				held_clear(g, b, p.p_n);
 			cleared = 1;
 		}
 		vibefs_mutex_unlock(&g->r_lock);
@@ -1645,7 +1651,7 @@ vibefs_alloc_room(struct vibefs_alloc *a)
 }
 
 /*
- * With a journal an operation cannot sync (it would commit itself half
+ * An operation cannot sync (it would commit itself half
  * done), so blocks that wait for a commit are asked for before the next
  * operation starts: are some pending while little is left?
  */
@@ -1674,76 +1680,58 @@ vibefs_alloc_blocks(struct vibefs_alloc *a, vibefs_baddr_t goal,
 	uint32_t nreg = areg_count(a);
 	size_t tsize = (nreg + 7) / 8;
 	uint32_t r = NONE, start, n, w;
-	int error = ENOSPC, round, hard = 0;
-	uint64_t pending, room, resv;
+	int error = ENOSPC, hard = 0;
+	uint64_t room, resv;
 
 	if (min == 0 || min > want || want > a->a_fs->fs_full ||
 	    (kind != VIBEFS_ALLOC_META && kind != VIBEFS_ALLOC_DATA) ||
 	    (kind == VIBEFS_ALLOC_DATA && (want % a->a_dpb != 0 ||
 	    min % a->a_dpb != 0)))
 		return EINVAL;
-	for (round = 0; round < 2 && error == ENOSPC; round++) {
-		if (round == 1) {
-			/* Out of space: a sync frees what is pending. */
-			vibefs_mutex_lock(&a->a_pend_lock);
-			pending = a->a_pending;
-			vibefs_mutex_unlock(&a->a_pend_lock);
-			if (pending == 0)
-				break;
-			/* An operation cannot commit: see vibefs_alloc_wants_commit. */
-			if (vibefs_cache_has_journal(a->a_cache))
-				break;
-			(void)vibefs_cache_sync(a->a_cache);
-			if (tried != NULL)
-				memset(tried, 0, tsize);
-		}
-		w = want;
-		resv = kind == VIBEFS_ALLOC_DATA ? resv_get(a) : 0;
-		if (kind == VIBEFS_ALLOC_DATA &&
-		    (a->a_reserve_on != 0 || resv != 0)) {
-			/* File data leaves the reserve and the promises alone. */
-			room = data_room(a, resv + want);
-			room = room > resv ? room - resv : 0;
-			if (room < want)
-				w = (uint32_t)(room / a->a_dpb * a->a_dpb);
-			if (w < min) {
-				error = ENOSPC;
-				r = NONE;
-				continue;
-			}
-		}
-		r = goal != 0 && vibefs_baddr_region(goal) < nreg &&
-		    in_region(a, vibefs_baddr_region(goal)) ?
-		    vibefs_baddr_region(goal) : best_region(a, min, 0, NULL, nreg,
-		    goal != 0 ? vibefs_baddr_region(goal) : NONE);
-		while (r != NONE) {
-			g = areg_at(a, r);
-			vibefs_mutex_lock(&g->r_lock);
-			error = region_alloc(a, g, r, vibefs_baddr_region(goal)
-			    == r ? vibefs_baddr_block(goal) : 0, w, min, kind,
-			    &start, &n);
-			vibefs_mutex_unlock(&g->r_lock);
-			if (error == 0)
-				break;
-			if (error != ENOSPC) {
-				/* Unreadable, say: the next region. */
-				if (hard == 0)
-					hard = error;
-				error = ENOSPC;
-			}
-			if (tried == NULL) {
-				tried = vibefs_os_alloc(tsize);
-				if (tried == NULL)
-					return ENOMEM;
-				memset(tried, 0, tsize);
-			}
-			tried[r / 8] |= (uint8_t)(1u << (r % 8));
-			r = best_region(a, min, 0, tried, nreg,
-			    goal != 0 ? vibefs_baddr_region(goal) : NONE);
-		}
-		if (r == NONE)
-			error = ENOSPC;
+	w = want;
+	resv = kind == VIBEFS_ALLOC_DATA ? resv_get(a) : 0;
+	if (kind == VIBEFS_ALLOC_DATA &&
+	    (a->a_reserve_on != 0 || resv != 0)) {
+		/* File data leaves the reserve and the promises alone. */
+		room = data_room(a, resv + want);
+		room = room > resv ? room - resv : 0;
+		if (room < want)
+			w = (uint32_t)(room / a->a_dpb * a->a_dpb);
+		if (w < min)
+			goto out;
 	}
+	r = goal != 0 && vibefs_baddr_region(goal) < nreg &&
+	    in_region(a, vibefs_baddr_region(goal)) ?
+	    vibefs_baddr_region(goal) : best_region(a, min, 0, NULL, nreg,
+	    goal != 0 ? vibefs_baddr_region(goal) : NONE);
+	while (r != NONE) {
+		g = areg_at(a, r);
+		vibefs_mutex_lock(&g->r_lock);
+		error = region_alloc(a, g, r, vibefs_baddr_region(goal)
+		    == r ? vibefs_baddr_block(goal) : 0, w, min, kind,
+		    &start, &n);
+		vibefs_mutex_unlock(&g->r_lock);
+		if (error == 0)
+			break;
+		if (error != ENOSPC) {
+			/* Unreadable, say: the next region. */
+			if (hard == 0)
+				hard = error;
+			error = ENOSPC;
+		}
+		if (tried == NULL) {
+			tried = vibefs_os_alloc(tsize);
+			if (tried == NULL)
+				return ENOMEM;
+			memset(tried, 0, tsize);
+		}
+		tried[r / 8] |= (uint8_t)(1u << (r % 8));
+		r = best_region(a, min, 0, tried, nreg,
+		    goal != 0 ? vibefs_baddr_region(goal) : NONE);
+	}
+	if (r == NONE)
+		error = ENOSPC;
+out:
 	if (tried != NULL)
 		vibefs_os_free(tried, tsize);
 	if (error == ENOSPC && hard != 0)
@@ -2009,8 +1997,7 @@ next_gen(struct vibefs_alloc *a, uint64_t *gen)
 
 /*
  * Writes both copies of map block k. a_imap_lock held. The two go into
- * the same transaction; without a journal a stop between them leaves the
- * newer one with the higher version.
+ * the same transaction.
  */
 static int
 map_write(struct vibefs_alloc *a, uint32_t k)
@@ -2336,10 +2323,6 @@ map_grow(struct vibefs_alloc *a, uint32_t near)
 			error = node_new(a, pair[i], p.level - d, p.slot[d],
 			    i == nnew ? pair[0] : pair[i + 1]);
 		}
-		/* Without a journal, on the disk before the link to them. */
-		if (error == 0)
-			error = vibefs_cache_barrier(a->a_cache, &pair[0][0],
-			    2 * (nnew + 1));
 		if (error == 0)
 			error = index_set(a, &p, p.level - nnew,
 			    nnew != 0 ? pair[1] : pair[0], &stuck);
@@ -2465,8 +2448,6 @@ map_copy_move(struct vibefs_alloc *a, uint32_t k,
 	vibefs_rwlock_unlock(&fs->fs_imap_lock);
 	error = map_write(a, k);
 	if (error == 0)
-		error = vibefs_cache_barrier(a->a_cache, pair, 2);
-	if (error == 0)
 		error = index_set(a, p, p->level, pair, &stuck);
 	if (error != 0 && !stuck) {
 		vibefs_rwlock_wrlock(&fs->fs_imap_lock);
@@ -2500,8 +2481,6 @@ node_copy_move(struct vibefs_alloc *a, const struct vibefs_imap_path *p,
 		error = node_get(a, pair, p->level - d, sf);
 	if (error == 0)
 		error = index_block_write(a, sf, addr);
-	if (error == 0)
-		error = vibefs_cache_barrier(a->a_cache, &addr, 1);
 	if (error == 0) {
 		old = pair[i];
 		pair[i] = addr;

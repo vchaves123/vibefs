@@ -383,16 +383,21 @@ test_crash(void)
 	CHECK(labels_are(gen, VIBEFS_SB_DIRTY));
 	CHECK(root_gid_on_disk(&v) == 777);
 
-	/* Heartbeat still: waits two intervals, then refuses as dirty. */
-	w0 = writes_all();
+	/*
+	 * Heartbeat still: waits two intervals, then mounts, with no force:
+	 * the journal is what mends a stop.
+	 */
 	t0 = vibefs_os_monotime_ns();
 	m = NULL;
-	CHECK(mnt_all(0, 1, TAKE_NS, &m) == EROFS && m == NULL);
+	CHECK(mnt_all(0, 1, TAKE_NS, &m) == 0);
 	CHECK(vibefs_os_monotime_ns() - t0 >= 2 * TAKE_NS);
-	CHECK(strstr(msg, "vibefsdebug check") != NULL);
-	CHECK(writes_all() == w0);
+	CHECK(labels_are(gen + 1, VIBEFS_SB_DIRTY));
+	if (m != NULL)
+		vibefs_mount_drop(m);
 
 	/* Read-only works, and writes nothing. */
+	w0 = writes_all();
+	m = NULL;
 	CHECK(mnt_all(VIBEFS_MNT_RDONLY, 1, TAKE_NS, &m) == 0);
 	if (m != NULL)
 		CHECK(vibefs_unmount(m) == 0);
@@ -401,19 +406,20 @@ test_crash(void)
 	/* Force: mounts at once, dirty, and is clean after. */
 	m = NULL;
 	t0 = vibefs_os_monotime_ns();
-	CHECK(mnt_all(VIBEFS_MNT_FORCE, 1, TAKE_NS, &m) == 0);
+	CHECK(mnt_all(VIBEFS_MNT_FORCE, 0, TAKE_NS, &m) == 0);
 	CHECK(vibefs_os_monotime_ns() - t0 < 2 * TAKE_NS);
-	CHECK(labels_are(gen + 1, VIBEFS_SB_DIRTY));
+	CHECK(labels_are(gen + 2, VIBEFS_SB_DIRTY));
 	if (m != NULL)
 		CHECK(vibefs_unmount(m) == 0);
-	CHECK(labels_are(gen + 2, VIBEFS_SB_CLEAN));
+	CHECK(labels_are(gen + 3, VIBEFS_SB_CLEAN));
 	CHECK(fs_checks());
 }
 
 static void
 set_incompat(struct vibefs_sb *sb)
 {
-	vibefs_le64_set(&sb->sb_incompat, VIBEFS_INCOMPAT_CLUSTER);
+	vibefs_le64_set(&sb->sb_incompat,
+	    VIBEFS_INCOMPAT_LOG | VIBEFS_INCOMPAT_CLUSTER);
 }
 
 static void
@@ -431,7 +437,7 @@ set_format(struct vibefs_sb *sb)
 static void
 reset_features(struct vibefs_sb *sb)
 {
-	vibefs_le64_set(&sb->sb_incompat, 0);
+	vibefs_le64_set(&sb->sb_incompat, VIBEFS_INCOMPAT_LOG);
 	vibefs_le64_set(&sb->sb_ro_compat, 0);
 	vibefs_le32_set(&sb->sb_format, VIBEFS_FORMAT_VERSION);
 }
@@ -527,8 +533,8 @@ test_write_errors(void)
 	CHECK(labels_are(gen + 5, VIBEFS_SB_CLEAN));
 }
 
-/* Without MULTIHOST: no heartbeat, and a dirty file system is refused
- * at once. */
+/* Without MULTIHOST: no heartbeat, and a dirty file system mounts
+ * at once, its journal replayed. */
 static void
 test_no_multihost(void)
 {
@@ -546,8 +552,11 @@ test_no_multihost(void)
 	}
 	m = NULL;
 	t0 = vibefs_os_monotime_ns();
-	CHECK(mnt_all(0, 1, TAKE_NS, &m) == EROFS && m == NULL);
+	CHECK(mnt_all(0, 1, TAKE_NS, &m) == 0);
 	CHECK(vibefs_os_monotime_ns() - t0 < TAKE_NS);
+	if (m != NULL)
+		vibefs_mount_drop(m);
+	m = NULL;
 	CHECK(mnt_all(VIBEFS_MNT_FORCE, 1, TAKE_NS, &m) == 0);
 	if (m != NULL)
 		CHECK(vibefs_unmount(m) == 0);
@@ -636,9 +645,6 @@ test_disks(void)
 int
 main(void)
 {
-	/* These tests count blocks and writes of an unjournaled file system, or
-	 * need a dirty one to be refused: test_journal covers the journal. */
-	ti_journal_blocks = 0;
 	timg_make(&ti, "test-mount", 1, 64 * TI_MIB, 1);
 	test_clean_cycle();
 	test_readonly();

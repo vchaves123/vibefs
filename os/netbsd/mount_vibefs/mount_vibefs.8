@@ -33,7 +33,12 @@ Mount read-only.
 .It Cm degraded
 Mount although some disks are missing; always read-only.
 .It Cm force
-Mount although the labels say the file system is dirty or in use.
+Mount although another machine seems to have the file system mounted, or
+although critical blocks are lost.
+With
+.Cm ro ,
+also although the journal is damaged and the labels say the file system is
+dirty: nothing is written.
 .It Cm sysvgroups
 New files take the group of the caller, not of the directory.
 .It Cm noscan

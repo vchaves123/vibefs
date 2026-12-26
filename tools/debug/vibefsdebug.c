@@ -1342,8 +1342,8 @@ cmd_journal(struct vibefs_fs *fs, int replay)
 
 	error = vibefs_journal_open(fs, &j);
 	if (error == ENOENT) {
-		printf("journal: none\n");
-		return EX_OK;
+		printf("problem: no journal: made by an older version\n");
+		return EX_PROBLEMS;
 	}
 	if (error != 0) {
 		printf("problem: the journal cannot be opened: %s\n",
@@ -1400,6 +1400,12 @@ cmd_critical(struct vibefs_fs *fs, int repair)
 	rc = crit_list(fs, &nbad, &nlost);
 	if (rc != EX_OK)
 		return rc;
+	if (repair && !(vibefs_le64_get(&fs->fs_sb.sb_incompat) &
+	    VIBEFS_INCOMPAT_LOG)) {
+		fprintf(stderr, PROG ": repair: no journal: made by an older "
+		    "version\n");
+		return EX_FAIL;
+	}
 	if (repair && nbad != 0 &&
 	    vibefs_sb_writable(&fs->fs_sb, msg, sizeof(msg)) != 0) {
 		fprintf(stderr, PROG ": repair: %s\n", msg);

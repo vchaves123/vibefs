@@ -66,10 +66,9 @@
  * taken. Directory operations that take two inodes take the lower
  * inode number first.
  *
- * Without a journal (phase 1) an I/O error in the middle of an
- * operation that changes several blocks of the extent tree may leave
- * the tree inconsistent; running out of space never does, because
- * space is allocated before anything changes.
+ * An I/O error in the middle of an operation that changes several blocks
+ * of the extent tree may leave the tree inconsistent; running out of space
+ * never does, because space is allocated before anything changes.
  */
 
 #ifndef VIBEFS_INODE_H

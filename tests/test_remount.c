@@ -812,7 +812,7 @@ test_refusals(void)
 	V = NULL;
 	timg_close(&ti);
 
-	/* Not unmounted cleanly: refused, and read-write with force. */
+	/* Not unmounted cleanly: read-write replays the journal, no force. */
 	new_image("rm-ref4", 1, 0);
 	CHECK(vmount(0) == 0);
 	root = root_node();
@@ -828,11 +828,7 @@ test_refusals(void)
 	CHECK(labels_state(NULL, NULL) == VIBEFS_SB_DIRTY);
 	CHECK(vmount(VIBEFS_MNT_RDONLY) == 0);
 	w = all_writes();
-	CHECK(remount(0, 0) == EROFS);
-	CHECK(strstr(msg, "cleanly") != NULL);
-	CHECK(vibefs_vfs_rdonly(V) && all_writes() == w);
-	CHECK(labels_state(NULL, NULL) == VIBEFS_SB_DIRTY);
-	CHECK(remount(0, VIBEFS_MNT_FORCE) == 0);
+	CHECK(remount(0, 0) == 0);
 	CHECK(!vibefs_vfs_rdonly(V));
 	root = root_node();
 	{
@@ -2334,9 +2330,6 @@ test_fail_in_ro(void)
 int
 main(void)
 {
-	/* These tests count blocks and writes of an unjournaled file system, or
-	 * need a dirty one to be refused: test_journal covers the journal. */
-	ti_journal_blocks = 0;
 	test_cycle();
 	test_background();
 	test_deleted_open();

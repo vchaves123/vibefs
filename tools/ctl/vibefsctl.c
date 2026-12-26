@@ -32,8 +32,6 @@
  *   vibefsctl scan [-pv] [-S sector] [device ...]
  *   vibefsctl grow [-NUfp] [-S sector] [-s socket] [-a disk]... target ...
  *   vibefsctl recreate [-Nfp] [-n name] [-S sector] disk ...
- *   vibefsctl journal add [-s size] [-S sector] disk ...
- *   vibefsctl journal remove [-S sector] disk ...
  *   vibefsctl help
  *
  * The work is in core/vibefs_ctl.c; this file opens the devices, talks to
@@ -95,8 +93,6 @@ usage(void)
 	    "target ...\n"
 	    "       " PROG " remove [-Np] [-S sector] [-s socket] [-r disk] target ...\n"
 	    "       " PROG " recreate [-Nfp] [-n name] [-S sector] disk ...\n"
-	    "       " PROG " journal add [-s size] [-S sector] disk ...\n"
-	    "       " PROG " journal remove [-S sector] disk ...\n"
 	    "       " PROG " usage [-p] [-S sector] [-s socket] mountpoint | disk ...\n"
 	    "       " PROG " cio on|off|status path ...\n"
 	    "       " PROG " help\n");
@@ -172,11 +168,6 @@ help(void)
 	    "cache [-p] [-m MiB|N%%] [-s socket] mountpoint\n"
 	    "    The metadata cache of a mounted file system: its size, floor\n"
 	    "    and ceiling, and hits. -m changes the ceiling.\n\n"
-	    "journal add [-s size] [-S sector] disk ...\n"
-	    "journal remove [-S sector] disk ...\n"
-	    "    Gives an unmounted file system a journal, or takes it away.\n"
-	    "    Every disk of it. size: bytes, with K, M or G (default: as\n"
-	    "    newfs); one free stretch of region 0 that large is needed.\n\n"
 	    "recreate [-Nfp] [-n name] [-S sector] disk ...\n"
 	    "    Gives a copy of a file system made by the storage (same\n"
 	    "    identity as the original) an identity of its own, so that\n"
@@ -1204,74 +1195,6 @@ cmd_recreate(int argc, char **argv)
 }
 
 /* ------------------------------------------------------------------ */
-/* journal */
-
-static int
-cmd_journal(int argc, char **argv)
-{
-	struct vibefs_dev *devs[MAX_DEVS];
-	char msg[512], *end;
-	unsigned long long v = 0;
-	uint64_t size = 0;
-	uint32_t sector = 0;
-	int add, ch, error, shift;
-
-	if (argc < 2 || (strcmp(argv[1], "add") != 0 &&
-	    strcmp(argv[1], "remove") != 0))
-		usage();
-	add = strcmp(argv[1], "add") == 0;
-	argc--;
-	argv++;
-	optind = 1;
-	while ((ch = getopt(argc, argv, add ? "s:S:" : "S:")) != -1) {
-		switch (ch) {
-		case 's':
-			errno = 0;
-			v = strtoull(optarg, &end, 10);
-			shift = *end == 'K' || *end == 'k' ? 10 :
-			    *end == 'M' || *end == 'm' ? 20 :
-			    *end == 'G' || *end == 'g' ? 30 : 0;
-			if (shift != 0)
-				end++;
-			if (errno != 0 || end == optarg || *end != '\0' ||
-			    v == 0 || v > (UINT64_MAX >> shift) ||
-			    ((v << shift) % VIBEFS_META_SIZE) != 0)
-				fail("%s: not a journal size", optarg);
-			v <<= shift;
-			break;
-		case 'S':
-			if (parse_sector(optarg, &sector) != 0)
-				usage();
-			break;
-		default:
-			usage();
-		}
-	}
-	argc -= optind;
-	argv += optind;
-	if (argc == 0)
-		usage();
-	if (argc > MAX_DEVS)
-		fail("too many disks");
-	memset(devs, 0, sizeof(devs));
-	open_all(argv, (unsigned)argc, 0, sector, devs);
-	msg[0] = '\0';
-	error = add ? vibefs_journal_add(devs, (unsigned)argc,
-	    v / VIBEFS_META_SIZE, &size, msg, sizeof(msg)) :
-	    vibefs_journal_remove(devs, (unsigned)argc, msg, sizeof(msg));
-	close_all(devs, (unsigned)argc);
-	if (error != 0)
-		fail("%s (errno %d)", msg[0] != '\0' ? msg : strerror(error),
-		    error);
-	if (add)
-		printf("journal of %llu MiB added\n", (unsigned long long)
-		    (size * VIBEFS_META_SIZE >> 20));
-	else
-		printf("journal removed\n");
-	return 0;
-}
-
-/* ------------------------------------------------------------------ */
 /* usage */
 
 /*
@@ -2247,8 +2170,6 @@ main(int argc, char **argv)
 		return cmd_cache(argc, argv);
 	if (strcmp(argv[0], "usage") == 0)
 		return cmd_usage(argc, argv);
-	if (strcmp(argv[0], "journal") == 0)
-		return cmd_journal(argc, argv);
 	if (strcmp(argv[0], "recreate") == 0)
 		return cmd_recreate(argc, argv);
 	fprintf(stderr, PROG ": unknown command: %s\n", argv[0]);

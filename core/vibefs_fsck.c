@@ -37,6 +37,8 @@
 #include "vibefs_fsck.h"
 #include "vibefs_inode.h"
 #include "vibefs_journal.h"
+#include "vibefs_meta.h"
+#include "vibefs_mkfs.h"
 #include "vibefs_mount.h"
 
 struct fixlist {
@@ -199,13 +201,210 @@ discard(void *arg, const char *problem)
 	(void)problem;
 }
 
+/* The journal of fs opened and, in *pending, what waits in it. */
+static int
+journal_look(struct vibefs_fs *fs, struct vibefs_journal **jp, int *pending)
+{
+	uint64_t seq;
+	uint32_t count;
+	int error;
+
+	*pending = 0;
+	error = vibefs_journal_open(fs, jp);
+	if (error != 0)
+		return error;
+	error = vibefs_journal_pending(*jp, pending, &seq, &count);
+	if (error != 0) {
+		vibefs_journal_close(*jp);
+		*jp = NULL;
+	}
+	return error;
+}
+
+/*
+ * Where the journal is, from its inode: one extent of region 0.  The log
+ * table is not asked: it is what may be damaged.  Nothing is guessed.
+ */
+static int
+journal_extent(struct vibefs_fs *fs, vibefs_baddr_t *base, uint32_t *blocks)
+{
+	struct vibefs_inode *ino;
+	uint32_t block, size;
+	int error, chk;
+
+	ino = vibefs_os_alloc(sizeof(*ino));
+	if (ino == NULL)
+		return ENOMEM;
+	error = vibefs_fs_read_inode(fs, VIBEFS_SINO_JOURNAL, ino, &chk);
+	if (error == 0 && (chk != VIBEFS_CHK_OK ||
+	    !(vibefs_le32_get(&ino->i_iflags) & VIBEFS_IF_SYSTEM) ||
+	    ino->i_format != VIBEFS_IFMT_EXTENTS ||
+	    vibefs_le16_get(&ino->i_u.ext.ie_count) != 1))
+		error = EBADMSG;
+	if (error == 0) {
+		*base = vibefs_le64_get(&ino->i_u.ext.ie_ext[0].e_addr);
+		*blocks = vibefs_le32_get(&ino->i_u.ext.ie_ext[0].e_len);
+		block = vibefs_baddr_block(*base);
+		size = vibefs_fs_region_size(fs, 0);
+		if (vibefs_baddr_region(*base) != 0 || block == 0 ||
+		    *blocks < 8 ||
+		    *blocks > VIBEFS_LOG_MAX / VIBEFS_META_SIZE ||
+		    block >= size || *blocks > size - block)
+			error = EBADMSG;
+	}
+	vibefs_os_free(ino, sizeof(*ino));
+	return error;
+}
+
+/*
+ * The log table has one copy and, with one node, says nothing the inode of
+ * the journal does not: rewritten if it is not what that inode says.
+ */
+static int
+log_table_repair(struct vibefs_fs *fs, uint32_t blocks, void *buf,
+    struct vibefs_fsck_result *res)
+{
+	struct vibefs_sysfile_block *sf = buf;
+	struct vibefs_inode *ino;
+	vibefs_baddr_t addr = 0;
+	uint64_t version = 1;
+	int error, chk;
+
+	ino = vibefs_os_alloc(sizeof(*ino));
+	if (ino == NULL)
+		return ENOMEM;
+	error = vibefs_fs_read_inode(fs, vibefs_le64_get(&fs->fs_sb.sb_logs),
+	    ino, &chk);
+	if (error == 0 && chk != VIBEFS_CHK_OK)
+		error = EBADMSG;
+	if (error == 0)
+		error = vibefs_fs_bmap(fs, ino, 0, &addr, NULL);
+	vibefs_os_free(ino, sizeof(*ino));
+	if (error != 0)
+		return error;
+	/* A block that cannot be read is written over all the same. */
+	if (vibefs_fs_read(fs, addr, buf) == 0 &&
+	    vibefs_hdr_check(buf, fs->fs_seed, VIBEFS_MAGIC_SYSFILE, addr,
+	    &fs->fs_meta) == VIBEFS_CHK_OK) {
+		if (vibefs_le16_get(&sf->sf_hdr.h_type) == VIBEFS_T_LOGS &&
+		    vibefs_le64_get(&sf->sf_u.log[0].l_ino) ==
+		    VIBEFS_SINO_JOURNAL &&
+		    vibefs_le64_get(&sf->sf_u.log[0].l_size) == blocks)
+			return 0;
+		version = vibefs_le64_get(&sf->sf_hdr.h_version) + 1;
+	}
+	vibefs_mkfs_log_table(buf, addr, version, &fs->fs_meta, blocks);
+	vibefs_hdr_seal(buf, fs->fs_seed);
+	error = vibefs_fs_write(fs, addr, buf);
+	if (error == 0)
+		error = vibefs_fs_flush(fs);
+	if (error == 0)
+		res->fr_logtab_fixed = 1;
+	return error;
+}
+
+/*
+ * An empty journal in the place of the damaged one.  The rest is zeroed
+ * first, so that nothing left there is ever replayed, and the superblock
+ * written last: cut short, running it again finishes it.
+ */
+static int
+journal_rebuild(struct vibefs_fs *fs, vibefs_baddr_t base, uint32_t blocks,
+    void *buf)
+{
+	uint32_t i;
+	int error = 0;
+
+	memset(buf, 0, VIBEFS_META_SIZE);
+	for (i = 1; i < blocks && error == 0; i++)
+		error = vibefs_fs_write(fs, base + i, buf);
+	if (error == 0)
+		error = vibefs_fs_flush(fs);
+	if (error == 0) {
+		vibefs_journal_mkfs_sb(buf, blocks, &fs->fs_meta);
+		error = vibefs_fs_write(fs, base, buf);
+	}
+	if (error == 0)
+		error = vibefs_fs_flush(fs);
+	return error;
+}
+
+/*
+ * A journal that does not open or cannot be read: the log table first,
+ * since with it the journal may be whole, with a transaction to replay;
+ * then, if that is not it, a new journal in place.  After an unclean stop
+ * that may lose a committed transaction, half in place: only when asked.
+ */
+static int
+journal_repair(struct vibefs_fs *fs, const struct vibefs_fsck_args *a,
+    struct vibefs_fsck_result *res, int dirty, char *msg, size_t msglen)
+{
+	struct vibefs_journal *j = NULL;
+	vibefs_baddr_t base = 0;
+	uint32_t blocks = 0;
+	void *buf;
+	int error, pending;
+
+	error = journal_extent(fs, &base, &blocks);
+	if (error == ENOMEM) {
+		snprintf(msg, msglen, "out of memory");
+		return error;
+	}
+	if (error != 0) {
+		snprintf(msg, msglen, "the inode of the journal is lost (errno "
+		    "%d): copy the data out from a read-only mount", error);
+		return error;
+	}
+	buf = vibefs_os_alloc(VIBEFS_META_SIZE);
+	if (buf == NULL) {
+		snprintf(msg, msglen, "out of memory");
+		return ENOMEM;
+	}
+	error = log_table_repair(fs, blocks, buf, res);
+	if (error == ENOMEM) {
+		snprintf(msg, msglen, "out of memory");
+		goto out;
+	}
+	if (error != 0) {
+		snprintf(msg, msglen, "the log table cannot be repaired (errno "
+		    "%d): copy the data out from a read-only mount", error);
+		goto out;
+	}
+	error = journal_look(fs, &j, &pending);
+	if (error == 0) {
+		vibefs_journal_close(j);
+		goto out;
+	}
+	if (error == ENOMEM || error == ENOTSUP) {
+		snprintf(msg, msglen, "the journal: errno %d", error);
+		goto out;
+	}
+	if (dirty && !a->fa_rebuild) {
+		snprintf(msg, msglen, "the journal is damaged and the file "
+		    "system was not unmounted cleanly: rebuilding it may lose "
+		    "a committed transaction. Copy the data out from a mount "
+		    "with -o ro,force, then ask for the rebuild (-J)");
+		error = EIO;
+		goto out;
+	}
+	error = journal_rebuild(fs, base, blocks, buf);
+	if (error != 0)
+		snprintf(msg, msglen, "the journal cannot be rewritten (errno "
+		    "%d): copy the data out from a read-only mount", error);
+	else
+		res->fr_journal_rebuilt = 1;
+out:
+	vibefs_os_free(buf, VIBEFS_META_SIZE);
+	return error;
+}
+
 int
 vibefs_fsck(struct vibefs_dev *const *devs, unsigned ndevs,
     const struct vibefs_fsck_args *a, struct vibefs_fsck_result *res,
     char *msg, size_t msglen)
 {
 	struct vibefs_fs *fs = NULL;
-	struct vibefs_journal *j;
+	struct vibefs_journal *j = NULL;
 	struct vibefs_check_opts co;
 	struct fixlist fl;
 	struct vibefs_mount *m;
@@ -213,7 +412,6 @@ vibefs_fsck(struct vibefs_dev *const *devs, unsigned ndevs,
 	vibefs_check_report_t report = a->fa_report != NULL ? a->fa_report :
 	    discard;
 	unsigned n;
-	uint64_t seq;
 	uint32_t count;
 	int error, pending, dirty;
 
@@ -250,10 +448,29 @@ vibefs_fsck(struct vibefs_dev *const *devs, unsigned ndevs,
 			return error;
 		}
 	}
-	error = vibefs_journal_open(fs, &j);
-	if (error == 0) {
-		error = vibefs_journal_pending(j, &pending, &seq, &count);
-		if (error == 0 && pending) {
+	if (!(vibefs_le64_get(&fs->fs_sb.sb_incompat) & VIBEFS_INCOMPAT_LOG)) {
+		/* Checked with -n; nothing here makes a journal. */
+		if (!a->fa_nowrite) {
+			snprintf(msg, msglen, "no journal: made by an older "
+			    "version; copy the data out with that one");
+			error = ENOTSUP;
+			goto out;
+		}
+	} else {
+		error = journal_look(fs, &j, &pending);
+		if (error != 0 && error != ENOMEM && error != ENOTSUP) {
+			res->fr_journal_damaged = 1;
+			/* With -n the check below says it. */
+			if (!a->fa_nowrite) {
+				error = journal_repair(fs, a, res, dirty, msg,
+				    msglen);
+				if (error != 0)
+					goto out;
+				error = journal_look(fs, &j, &pending);
+			} else
+				error = 0;
+		}
+		if (error == 0 && j != NULL && pending) {
 			res->fr_journal_pending = 1;
 			if (!a->fa_nowrite) {
 				error = vibefs_journal_replay(j, &count);
@@ -261,14 +478,11 @@ vibefs_fsck(struct vibefs_dev *const *devs, unsigned ndevs,
 			}
 		}
 		vibefs_journal_close(j);
+		j = NULL;
 		if (error != 0) {
 			snprintf(msg, msglen, "the journal: errno %d", error);
 			goto out;
 		}
-	} else if (error != ENOENT) {
-		snprintf(msg, msglen, "the journal cannot be opened (errno "
-		    "%d)", error);
-		goto out;
 	}
 	if (res->fr_journal_pending && !a->fa_nowrite) {
 		/* What the file system says may have changed: start over. */

@@ -551,8 +551,8 @@ int	vibefs_vfs_fallocate(struct vibefs_vfs *v,
 int	vibefs_vfs_seek(struct vibefs_vfs *v, struct vibefs_vfile *f,
 	    int64_t off, int whence, int64_t *resp);
 /*
- * Everything the mount has in memory goes to the disks (phase 1 has no
- * journal and no per-file sync): the same as vibefs_vfs_sync.
+ * Everything the mount has in memory goes to the disks (there is no
+ * per-file sync): the same as vibefs_vfs_sync.
  */
 int	vibefs_vfs_fsync(struct vibefs_vfs *v, struct vibefs_vfile *f);
 int	vibefs_vfs_sync(struct vibefs_vfs *v);
@@ -564,8 +564,8 @@ int	vibefs_vfs_trim(struct vibefs_vfs *v, uint64_t *bytesp);
 
 /*
  * Space, as statvfs. Counts are in units of vs_frsize (4 KiB). The free
- * blocks include the ones freed and waiting for a sync, which the
- * allocator gives out again (with a sync of its own) when it needs them.
+ * blocks include the ones freed and waiting for a sync: an operation that
+ * finds little left asks for one before it starts.
  * There is no fixed number of inodes (they are made on demand): vs_ffree
  * is the free inodes of the groups that exist plus the groups that the
  * free blocks could still hold, and vs_files is the same (nothing is

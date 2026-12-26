@@ -69,8 +69,9 @@ usage(void)
 	    "  -S sector      logical sector of the images, 512 or 4096\n"
 	    "                 (default 512; a disk gives its own)\n"
 	    "  -c size        create the images with this size (images only)\n"
-	    "  -j journal     size of the journal, 256k to 1g, or 0 for none\n"
-	    "                 (default 0.1%% of the file system, 32m to 1g)\n"
+	    "  -j journal     size of the journal, 4m to 1g\n"
+	    "                 (default 0.1%% of the file system, 32m to 1g;\n"
+	    "                 an eighth of a small one, at least 4m)\n"
 	    "  -u uid:gid     owner of the root directory (default: caller)\n"
 	    "  -M             no multihost protection (heartbeat)\n"
 	    "  -f             overwrite disks and images that hold a partition\n"
@@ -234,7 +235,6 @@ main(int argc, char **argv)
 	vibefs_mkfs_defaults(&p);
 	p.mp_uid = (uint32_t)getuid();
 	p.mp_gid = (uint32_t)getgid();
-	p.mp_journal_blocks = VIBEFS_MKFS_JOURNAL_DEFAULT;
 	while ((ch = getopt(argc, argv, "b:c:fj:Mn:r:S:u:")) != -1) {
 		switch (ch) {
 		case 'b':
@@ -255,14 +255,13 @@ main(int argc, char **argv)
 			force = 1;
 			break;
 		case 'j':
-			if (strcmp(optarg, "0") == 0) {
-				p.mp_journal_blocks = 0;
-			} else if (parse_size(optarg, &jsize) != 0 ||
+			if (parse_size(optarg, &jsize) != 0 ||
 			    jsize % VIBEFS_META_SIZE != 0) {
-				fprintf(stderr, PROG ": -j: a size, or 0\n");
+				fprintf(stderr, PROG ": -j: a size from 4m to "
+				    "1g\n");
 				return 1;
-			} else
-				p.mp_journal_blocks = jsize / VIBEFS_META_SIZE;
+			}
+			p.mp_journal_blocks = jsize / VIBEFS_META_SIZE;
 			break;
 		case 'M':
 			p.mp_multihost = 0;
@@ -413,11 +412,8 @@ main(int argc, char **argv)
 	size_text(res.mr_free_blocks * VIBEFS_META_SIZE, s2, sizeof(s2));
 	printf("  size:        %s, %s free\n", s1, s2);
 	printf("  multihost:   %s\n", p.mp_multihost ? "on" : "off");
-	if (res.mr_journal_blocks != 0) {
-		size_text(res.mr_journal_blocks * VIBEFS_META_SIZE, s1, sizeof(s1));
-		printf("  journal:     %s\n", s1);
-	} else
-		printf("  journal:     none\n");
+	size_text(res.mr_journal_blocks * VIBEFS_META_SIZE, s1, sizeof(s1));
+	printf("  journal:     %s\n", s1);
 	printf("  root owner:  %u:%u\n", (unsigned)p.mp_uid,
 	    (unsigned)p.mp_gid);
 	error = 0;

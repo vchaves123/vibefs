@@ -33,7 +33,8 @@
  * the state of the last transaction that was whole, at every point of
  * the commit, the checkpoint and the journal superblock; a read-only mount
  * with a committed transaction that is not in place says so; a journal
- * too small for what is dirty splits its commits; and threads that work
+ * too small for what is dirty splits its commits; a missing, unknown or
+ * damaged journal is refused and repaired as it should; and threads that work
  * while others sync leave a file system that checks.
  */
 
@@ -52,7 +53,6 @@
 #include "vibefs_meta.h"
 #include "vibefs_inode.h"
 #include "vibefs_fsck.h"
-#include "vibefs_region.h"
 #include "vibefs_mount.h"
 #include "vibefs_vfs.h"
 
@@ -441,23 +441,385 @@ test_basic(void)
 	timg_close(&ti);
 }
 
-/* Without a journal: nothing changed. */
+static void
+drop_log_feature(struct vibefs_sb *sb)
+{
+	vibefs_le64_set(&sb->sb_incompat,
+	    vibefs_le64_get(&sb->sb_incompat) & ~VIBEFS_INCOMPAT_LOG);
+}
+
+static int
+fsck(int nowrite, int rebuild, struct vibefs_fsck_result *res)
+{
+	struct vibefs_fsck_args fa;
+
+	memset(&fa, 0, sizeof(fa));
+	fa.fa_nowrite = nowrite;
+	fa.fa_rebuild = rebuild;
+	return vibefs_fsck(ti.dev, (unsigned)ti.n, &fa, res, msg, sizeof(msg));
+}
+
+/*
+ * A file system without a journal, as older versions made them: nothing
+ * mounts or repairs it, and nothing is written to it.
+ */
 static void
 test_nojournal(void)
 {
+	struct vibefs_fsck_result res;
 	struct vibefs_fs *fs;
 	struct vibefs_journal *j;
+	unsigned w;
 
-	new_image("jn", 0);
+	new_image("jn", -1);
+	timg_edit_labels(&ti, drop_log_feature);
+	w = all_writes();
 	CHECK(vibefs_fs_open(ti.dev, 1, &fs, msg, sizeof(msg)) == 0);
 	CHECK(vibefs_journal_open(fs, &j) == ENOENT);
 	vibefs_fs_close(fs);
+	CHECK(vmount(0) == ENOTSUP && strstr(msg, "no journal") != NULL);
+	CHECK(vmount(VIBEFS_MNT_RDONLY) == ENOTSUP);
+	CHECK(vmount(VIBEFS_MNT_RDONLY | VIBEFS_MNT_FORCE) == ENOTSUP);
+	CHECK(fsck(0, 0, &res) == ENOTSUP && strstr(msg, "no journal") != NULL);
+	CHECK(fsck(0, 1, &res) == ENOTSUP);
+	CHECK(fs_problems() > 0);
+	CHECK(all_writes() == w);
+	timg_close(&ti);
+}
+
+/* Block 0 of the journal and the block of the log table. */
+static void
+journal_where(vibefs_baddr_t *base, vibefs_baddr_t *logtab)
+{
+	struct vibefs_inode ino;
+	struct vibefs_journal *j = NULL;
+	struct vibefs_fs *fs;
+	int chk;
+
+	CHECK(vibefs_fs_open(ti.dev, 1, &fs, msg, sizeof(msg)) == 0);
+	CHECK(vibefs_journal_open(fs, &j) == 0);
+	*base = vibefs_journal_base(j);
+	vibefs_journal_close(j);
+	CHECK(vibefs_fs_read_inode(fs, vibefs_le64_get(&fs->fs_sb.sb_logs),
+	    &ino, &chk) == 0 && chk == VIBEFS_CHK_OK);
+	CHECK(vibefs_fs_bmap(fs, &ino, 0, logtab, NULL) == 0);
+	vibefs_fs_close(fs);
+}
+
+/* One byte of a metadata block changed behind everyone's back. */
+static void
+damage(vibefs_baddr_t a)
+{
+	struct vibefs_fs *fs;
+	uint8_t blk[VIBEFS_META_SIZE];
+
+	CHECK(vibefs_fs_open(ti.dev, 1, &fs, msg, sizeof(msg)) == 0);
+	CHECK(vibefs_fs_read(fs, a, blk) == 0);
+	blk[100] ^= 0x5a;
+	CHECK(vibefs_fs_write(fs, a, blk) == 0);
+	vibefs_fs_close(fs);
+}
+
+/* A phase synced, then the machine stops: the labels stay dirty. */
+static void
+dirty_image(const char *tag)
+{
+	new_image(tag, 512);
+	CHECK(vmount(0) == 0);
+	do_phase(0);
+	CHECK(vibefs_vfs_sync(V) == 0);
+	vibefs_vfs_drop(V);
+	V = NULL;
+}
+
+/* The phase 0 of do_phase is there. */
+static void
+phase0_there(void)
+{
+	struct vibefs_ic *root = root_node(), *d, *f = NULL;
+
+	d = find(root, "d0");
+	CHECK(d != NULL);
+	if (d != NULL)
+		f = find(d, "f0");
+	CHECK(f != NULL && file_is(f, FLEN(0), 1));
+	P(f);
+	P(d);
+	P(root);
+}
+
+/* The read-only mount of a damaged journal: the data, and no write. */
+static void
+rescue(int flags)
+{
+	unsigned w = all_writes();
+
+	CHECK(vmount(VIBEFS_MNT_RDONLY | flags) == 0);
+	if (V == NULL)
+		return;
+	phase0_there();
+	CHECK(vibefs_vfs_remount(V, 0, 0, msg, sizeof(msg)) == EROFS);
+	CHECK(vibefs_vfs_remount(V, 0, VIBEFS_MNT_FORCE, msg,
+	    sizeof(msg)) == EROFS);
+	CHECK(vibefs_vfs_sync(V) == 0);
+	CHECK(vibefs_vfs_unmount(V, 0) == 0);
+	V = NULL;
+	CHECK(all_writes() == w);
+}
+
+/* After the repair: whole, the data there, and writable. */
+static void
+repaired(void)
+{
+	CHECK(fs_problems() == 0);
+	CHECK(vmount(0) == 0);
+	if (V == NULL)
+		return;
+	phase0_there();
+	do_phase(1);
+	CHECK(vibefs_vfs_unmount(V, 0) == 0);
+	V = NULL;
+	CHECK(fs_problems() == 0);
+}
+
+/* Nothing applied, and nothing of an old transaction left to apply. */
+static void
+check_empty_journal(vibefs_baddr_t base)
+{
+	struct vibefs_journal *j = NULL;
+	struct vibefs_fs *fs;
+	uint8_t blk[VIBEFS_META_SIZE];
+	uint64_t i, size = 0;
+	int pending = 1;
+
+	CHECK(vibefs_fs_open(ti.dev, 1, &fs, msg, sizeof(msg)) == 0);
+	CHECK(vibefs_journal_open(fs, &j) == 0);
+	CHECK(vibefs_journal_last(j) == 0);
+	CHECK(vibefs_journal_pending(j, &pending, NULL, NULL) == 0 && !pending);
+	size = vibefs_journal_size(j);
+	vibefs_journal_close(j);
+	for (i = 1; i < size; i++) {
+		CHECK(vibefs_fs_read(fs, base + i, blk) == 0);
+		CHECK(blk[0] == 0 && memcmp(blk, blk + 1,
+		    sizeof(blk) - 1) == 0);
+	}
+	vibefs_fs_close(fs);
+}
+
+/*
+ * A damaged journal superblock: no read-write mount; a read-only one if
+ * the labels are clean, or with force; fsck puts an empty journal in its
+ * place, after a stop without unmount only when asked.
+ */
+static void
+test_damaged(void)
+{
+	struct vibefs_fsck_result res;
+	vibefs_baddr_t base, logtab;
+	unsigned w;
+
+	new_image("jd", 512);
 	CHECK(vmount(0) == 0);
 	do_phase(0);
 	CHECK(vibefs_vfs_unmount(V, 0) == 0);
 	V = NULL;
-	CHECK(fs_problems() == 0);
+	journal_where(&base, &logtab);
+	damage(base);
+	w = all_writes();
+	CHECK(vmount(0) == EBADMSG && strstr(msg, "fsck_vibefs") != NULL);
+	CHECK(all_writes() == w);
+	rescue(0);
+	CHECK(fsck(1, 0, &res) == EBADMSG && res.fr_left > 0);
+	CHECK(all_writes() == w);
+	CHECK(fsck(0, 0, &res) == 0);
+	CHECK(res.fr_journal_damaged && res.fr_journal_rebuilt &&
+	    !res.fr_logtab_fixed);
+	check_empty_journal(base);
+	repaired();
 	timg_close(&ti);
+
+	dirty_image("je");
+	journal_where(&base, &logtab);
+	damage(base);
+	w = all_writes();
+	CHECK(vmount(0) == EBADMSG);
+	CHECK(vmount(VIBEFS_MNT_FORCE) == EBADMSG);
+	CHECK(vmount(VIBEFS_MNT_RDONLY) == EBADMSG &&
+	    strstr(msg, "ro,force") != NULL);
+	rescue(VIBEFS_MNT_FORCE);
+	CHECK(fsck(0, 0, &res) == EIO && strstr(msg, "-J") != NULL);
+	CHECK(res.fr_journal_damaged && !res.fr_journal_rebuilt);
+	CHECK(all_writes() == w);
+	CHECK(fsck(0, 1, &res) == 0);
+	CHECK(res.fr_journal_rebuilt);
+	repaired();
+	timg_close(&ti);
+}
+
+/*
+ * fsck of a damaged journal, each allocation failing in turn: out of memory
+ * is never told as a journal that is lost.
+ */
+static void
+test_damaged_nomem(void)
+{
+	struct vibefs_fsck_result res;
+	vibefs_baddr_t base, logtab;
+	int error;
+	long k;
+
+	new_image("jm", 512);
+	journal_where(&base, &logtab);
+	damage(base);
+	/* Some failures are absorbed: the repair goes on, damaged again. */
+	for (k = 0; k < 64; k++) {
+		vibefs_user_alloc_fail_after = k;
+		error = fsck(0, 0, &res);
+		vibefs_user_alloc_fail_after = -1;
+		if (error != 0 && strstr(msg, "is lost") != NULL) {
+			fprintf(stderr, "allocation %ld: %s\n", k, msg);
+			CHECK(0);
+		}
+		if (error != 0 && strstr(msg, "copy the data out") != NULL) {
+			fprintf(stderr, "allocation %ld: %s\n", k, msg);
+			CHECK(error != ENOMEM);
+		}
+		if (res.fr_journal_rebuilt)
+			damage(base);
+	}
+	CHECK(fsck(0, 0, &res) == 0 && res.fr_journal_rebuilt);
+	timg_close(&ti);
+}
+
+/*
+ * The log table damaged with a transaction waiting: it is rewritten from
+ * the inode of the journal and the transaction replayed, without asking.
+ * A damaged superblock with the same: the new journal replays nothing of
+ * what the old one held.
+ */
+static void
+test_damaged_pending(void)
+{
+	struct vibefs_fsck_result res;
+	struct vibefs_journal *j;
+	struct vibefs_fs *fs;
+	vibefs_baddr_t base, logtab;
+	int table, pending;
+	long k;
+
+	for (table = 0; table < 2; table++) {
+		/* The first cut of a sync that leaves it committed. */
+		pending = 0;
+		for (k = 0; k < 400 && !pending; k++) {
+			dirty_image("jq");
+			CHECK(vmount(0) == 0);
+			do_phase(1);
+			ti_budget = k;
+			(void)vibefs_vfs_sync(V);
+			ti_budget = -1;
+			vibefs_vfs_drop(V);
+			V = NULL;
+			CHECK(vibefs_fs_open(ti.dev, 1, &fs, msg,
+			    sizeof(msg)) == 0);
+			CHECK(vibefs_journal_open(fs, &j) == 0);
+			CHECK(vibefs_journal_pending(j, &pending, NULL,
+			    NULL) == 0);
+			vibefs_journal_close(j);
+			vibefs_fs_close(fs);
+			if (!pending)
+				timg_close(&ti);
+		}
+		CHECK(pending);
+		if (!pending)
+			return;
+		journal_where(&base, &logtab);
+		damage(table ? logtab : base);
+		if (table) {
+			CHECK(fsck(0, 0, &res) == 0);
+			CHECK(res.fr_logtab_fixed && res.fr_journal_pending &&
+			    res.fr_journal_blocks > 0 &&
+			    !res.fr_journal_rebuilt);
+		} else {
+			CHECK(fsck(0, 1, &res) == 0);
+			CHECK(res.fr_journal_rebuilt &&
+			    res.fr_journal_blocks == 0);
+		}
+		CHECK(fs_problems() == 0);
+		/*
+		 * The cut left nothing in place: the phase is there if its
+		 * transaction was replayed, and gone with the old journal.
+		 */
+		CHECK(vmount(0) == 0);
+		if (V != NULL) {
+			int c;
+
+			verify_phases(1, &c);
+			CHECK(c == table);
+			CHECK(vibefs_vfs_unmount(V, 0) == 0);
+			V = NULL;
+		}
+		timg_close(&ti);
+	}
+}
+
+/* A journal of a version this one does not know is left alone. */
+static void
+test_version(void)
+{
+	struct vibefs_fsck_result res;
+	struct vibefs_journal *j;
+	struct vibefs_jhdr *h;
+	struct vibefs_fs *fs;
+	vibefs_baddr_t base, logtab;
+	uint8_t blk[VIBEFS_META_SIZE];
+	unsigned w;
+
+	new_image("jv", 512);
+	journal_where(&base, &logtab);
+	CHECK(vibefs_fs_open(ti.dev, 1, &fs, msg, sizeof(msg)) == 0);
+	CHECK(vibefs_fs_read(fs, base, blk) == 0);
+	h = (struct vibefs_jhdr *)(void *)blk;
+	vibefs_le32_set(&h->jh_version, VIBEFS_JVERSION + 1);
+	vibefs_le32_set(&h->jh_crc, vibefs_meta_crc(fs->fs_seed, blk,
+	    VIBEFS_META_SIZE, VIBEFS_CRC_OFF));
+	CHECK(vibefs_fs_write(fs, base, blk) == 0);
+	CHECK(vibefs_journal_open(fs, &j) == ENOTSUP);
+	vibefs_fs_close(fs);
+	w = all_writes();
+	CHECK(vmount(0) == ENOTSUP && strstr(msg, "version") != NULL);
+	CHECK(vmount(VIBEFS_MNT_RDONLY) == ENOTSUP);
+	CHECK(fsck(0, 0, &res) == ENOTSUP);
+	CHECK(fsck(0, 1, &res) == ENOTSUP && !res.fr_journal_rebuilt);
+	CHECK(all_writes() == w);
+	timg_close(&ti);
+}
+
+/* The rebuild stopped at every write: run again, it finishes. */
+static void
+test_rebuild_cut(void)
+{
+	struct vibefs_fsck_result res;
+	vibefs_baddr_t base, logtab;
+	long k;
+	int e = EIO;
+
+	for (k = 0; k < 200 && e != 0; k++) {
+		new_image("jx", 64);
+		CHECK(vmount(0) == 0);
+		do_phase(0);
+		CHECK(vibefs_vfs_unmount(V, 0) == 0);
+		V = NULL;
+		journal_where(&base, &logtab);
+		damage(base);
+		ti_budget = k;
+		e = fsck(0, 0, &res);
+		ti_budget = -1;
+		CHECK(fsck(0, 0, &res) == 0);
+		repaired();
+		timg_close(&ti);
+	}
+	CHECK(e == 0 && k > 64);
+	fprintf(stderr, "rebuild: %ld cut points\n", k);
 }
 
 /*
@@ -608,183 +970,6 @@ test_threads(void)
 	timg_close(&ti);
 }
 
-/* Is there a journal, and how many blocks of region 0 are free? */
-static int
-has_log(uint32_t *freep)
-{
-	uint32_t size;
-	uint8_t state;
-	struct vibefs_journal *j = NULL;
-	struct vibefs_fs *fs;
-	int has;
-
-	CHECK(vibefs_fs_open(ti.dev, 1, &fs, msg, sizeof(msg)) == 0);
-	has = vibefs_journal_open(fs, &j) == 0;
-	if (has)
-		vibefs_journal_close(j);
-	if (freep != NULL) {
-		struct vibefs_region_img ri;
-		int chk;
-
-		CHECK(vibefs_fs_region_info(fs, 0, &state, &size) == 0);
-		CHECK(vibefs_region_img_read(&ri, fs->fs_disks[0].fd_dev,
-		    fs->fs_disks[0].fd_part_off + fs->fs_r0_pos *
-		    VIBEFS_META_SIZE, 0, fs->fs_full, &fs->fs_meta,
-		    &chk) == 0);
-		*freep = vibefs_le32_get(&ri.ri_hdr->rh_free_blocks);
-		vibefs_region_img_free(&ri);
-	}
-	vibefs_fs_close(fs);
-	return has;
-}
-
-/* A file of its own for each round, then nothing left of it. */
-static void
-use_it(unsigned round)
-{
-	struct vibefs_ic *root, *n;
-
-	CHECK(vmount(0) == 0);
-	root = root_node();
-	n = mkfile(root, "x", 100000, round + 1);
-	CHECK(vibefs_vfs_sync(V) == 0);
-	CHECK(file_is(n, 100000, round + 1));
-	P(n);
-	CHECK(vibefs_vfs_unlink(V, &ROOT, root, "x", 1) == 0);
-	P(root);
-	CHECK(vibefs_vfs_unmount(V, 0) == 0);
-	V = NULL;
-}
-
-/*
- * A journal added to a file system made without one, and taken away: the
- * checker is content after each step, and the free blocks come back.
- */
-static void
-test_add_remove(void)
-{
-	uint64_t size = 0;
-	uint32_t free0, free1;
-	unsigned round;
-
-	new_image("ja", 0);
-	CHECK(!has_log(&free0));
-	CHECK(vibefs_journal_remove(ti.dev, 1, msg, sizeof(msg)) == ENOENT);
-	for (round = 0; round < 2; round++) {
-		size = 0;
-		CHECK(vibefs_journal_add(ti.dev, 1, round == 0 ? 0 : 256,
-		    &size, msg, sizeof(msg)) == 0);
-		CHECK(round == 0 ? size >= VIBEFS_LOG_MIN / VIBEFS_META_SIZE :
-		    size == 256);
-		CHECK(has_log(&free1));
-		CHECK(free0 - free1 == size);
-		CHECK(vibefs_journal_add(ti.dev, 1, 0, &size, msg,
-		    sizeof(msg)) == EEXIST);
-		CHECK(fs_problems() == 0);
-		use_it(round);
-		CHECK(fs_problems() == 0);
-		CHECK(vibefs_journal_remove(ti.dev, 1, msg, sizeof(msg)) == 0);
-		CHECK(!has_log(&free1));
-		CHECK(free1 == free0);
-		CHECK(fs_problems() == 0);
-		use_it(round);
-	}
-	CHECK(vibefs_journal_add(ti.dev, 1, 1u << 17, &size, msg,
-	    sizeof(msg)) == ENOSPC);
-	CHECK(!has_log(NULL));
-	CHECK(fs_problems() == 0);
-	timg_close(&ti);
-}
-
-static int
-exists(const char *name)
-{
-	struct vibefs_ic *root, *n;
-	int r;
-
-	root = root_node();
-	n = find(root, name);
-	r = n != NULL;
-	P(n);
-	P(root);
-	return r;
-}
-
-/* One mount: at most a file made and one taken away. */
-static void
-one_mount(const char *make, const char *take)
-{
-	struct vibefs_ic *root;
-
-	CHECK(vmount(0) == 0);
-	root = root_node();
-	if (take != NULL)
-		CHECK(vibefs_vfs_unlink(V, &ROOT, root, take,
-		    strlen(take)) == 0);
-	if (make != NULL)
-		P(mkfile(root, make, 100, 7));
-	P(root);
-	CHECK(vibefs_vfs_unmount(V, 0) == 0);
-	V = NULL;
-}
-
-/*
- * A journal made where an older one was: what the older one holds is not
- * replayed. Two disks, so that region 0 is not the one with most room.
- */
-static void
-test_add_again(void)
-{
-	uint64_t size;
-
-	ti_journal_blocks = 0;
-	timg_make(&ti, "jg", 2, 300 * MIB, 0);
-	ti_journal_blocks = -1;
-	CHECK(vibefs_journal_add(ti.dev, 2, 256, &size, msg,
-	    sizeof(msg)) == 0);
-	one_mount("old", NULL);
-	CHECK(vibefs_journal_remove(ti.dev, 2, msg, sizeof(msg)) == 0);
-	one_mount("new", "old");
-	CHECK(vibefs_journal_add(ti.dev, 2, 256, &size, msg,
-	    sizeof(msg)) == 0);
-	CHECK(vmount(0) == 0);
-	CHECK(exists("new") && !exists("old"));
-	CHECK(vibefs_vfs_unmount(V, 0) == 0);
-	V = NULL;
-	CHECK(fs_problems() == 0);
-	timg_close(&ti);
-}
-
-/*
- * A stop between the labels and the release of the blocks: the checker
- * takes it, and remove finishes.
- */
-static void
-test_remove_cut(void)
-{
-	struct vibefs_mount_args a;
-	struct vibefs_mount *m = NULL;
-	uint64_t size;
-	uint32_t free0, free1;
-
-	new_image("jc", 0);
-	CHECK(!has_log(&free0));
-	CHECK(vibefs_journal_add(ti.dev, 1, 256, &size, msg,
-	    sizeof(msg)) == 0);
-	vibefs_mount_defaults(&a);
-	a.ma_flags = VIBEFS_MNT_NOJOURNAL;
-	CHECK(vibefs_mount(ti.dev, 1, &a, &m, msg, sizeof(msg)) == 0);
-	CHECK(vibefs_mount_set_log(m, 0) == 0);
-	CHECK(vibefs_unmount(m) == 0);
-	CHECK(fs_problems() == 0);
-	CHECK(vibefs_journal_remove(ti.dev, 1, msg, sizeof(msg)) == 0);
-	CHECK(!has_log(&free1));
-	CHECK(free1 == free0);
-	CHECK(fs_problems() == 0);
-	CHECK(vibefs_journal_remove(ti.dev, 1, msg, sizeof(msg)) == ENOENT);
-	timg_close(&ti);
-}
-
 /*
  * A directory whose parent is not the one that names it is not reached by
  * that name, until vibefsck sets the parent right.
@@ -799,7 +984,7 @@ test_parent_fix(void)
 	struct vibefs_mount *m = NULL;
 	struct vibefs_ic *root = NULL, *x = NULL, *y = NULL, *s = NULL;
 
-	new_image("jp", 0);
+	new_image("jp", 1024);
 	vibefs_mount_defaults(&a);
 	CHECK(vibefs_mount(ti.dev, 1, &a, &m, msg, sizeof(msg)) == 0);
 	CHECK(vibefs_dir_root(m->mnt_ictx, 0, &root) == 0);
@@ -920,9 +1105,11 @@ main(void)
 	test_basic();
 	test_nojournal();
 	test_stuck_checkpoint();
-	test_add_remove();
-	test_add_again();
-	test_remove_cut();
+	test_damaged();
+	test_damaged_nomem();
+	test_damaged_pending();
+	test_version();
+	test_rebuild_cut();
 	test_parent_fix();
 	test_crash();
 	test_small();

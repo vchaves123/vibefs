@@ -538,8 +538,8 @@ vibefs_copyin_paths(const struct vibefs_args *args, char **pathsp)
  *     lets go of the allocator (vibefs_vfs_remount). The VFS sets
  *     MNT_RDONLY when this returns 0;
  *   - to read-write: the devices are opened for writing and the core does
- *     the checks and steps of a read-write mount (not clean: EROFS unless
- *     forced; a file system that failed or was mounted degraded: EROFS).
+ *     the checks and steps of a read-write mount (a damaged journal, a
+ *     file system that failed or was mounted degraded: EROFS).
  * The vnodes stay, and so do the files the core holds for them.
  */
 static int

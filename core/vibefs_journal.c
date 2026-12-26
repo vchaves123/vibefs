@@ -149,9 +149,16 @@ vibefs_journal_open(struct vibefs_fs *fs, struct vibefs_journal **jp)
 	if (error != 0)
 		goto out;
 	h = blk;
-	if (!jcheck(fs, blk, VIBEFS_MAGIC_JSB) ||
-	    vibefs_le32_get(&h->jh_version) != VIBEFS_JVERSION ||
-	    vibefs_le64_get(&h->jh_size) != size) {
+	if (!jcheck(fs, blk, VIBEFS_MAGIC_JSB)) {
+		error = EBADMSG;
+		goto out;
+	}
+	/* A whole superblock of another version: not damage. */
+	if (vibefs_le32_get(&h->jh_version) != VIBEFS_JVERSION) {
+		error = ENOTSUP;
+		goto out;
+	}
+	if (vibefs_le64_get(&h->jh_size) != size) {
 		error = EBADMSG;
 		goto out;
 	}
@@ -173,6 +180,9 @@ vibefs_journal_open(struct vibefs_fs *fs, struct vibefs_journal **jp)
 	*jp = j;
 	error = 0;
 out:
+	/* ENOENT means only "no LOG feature", which was ruled out above. */
+	if (error == ENOENT)
+		error = EBADMSG;
 	if (blk != NULL)
 		vibefs_os_free(blk, VIBEFS_META_SIZE);
 	if (ino != NULL)

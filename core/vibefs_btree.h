@@ -133,9 +133,9 @@ int	vibefs_bt_lookup_iroot_cap(const struct vibefs_bt_ctx *c,
  * header fields and contents, not the checksum.
  *
  * The caller holds the lock of the owner (inode or region) for the
- * whole operation. Without a journal (phase 1), an I/O error in the
- * middle of an operation may leave the tree inconsistent; running out
- * of space does not, because blocks are allocated before any change.
+ * whole operation. An I/O error in the middle of an operation may leave
+ * the tree inconsistent; running out of space does not, because blocks
+ * are allocated before any change.
  */
 struct vibefs_bt_store {
 	int	(*bs_read)(void *arg, vibefs_baddr_t addr, void *buf);

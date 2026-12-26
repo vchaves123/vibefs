@@ -383,14 +383,11 @@ test_journal_pending(void)
 int
 main(void)
 {
-	const char *e = getenv("VIBEFS_TEST_JOURNAL");
-
-	(void)e;
-	test_clean(0);
+	test_clean(128);	/* a journal as older ones had */
 	test_clean(1024);
-	test_namespace(0);
+	test_namespace(128);	/* a journal as older ones had */
 	test_namespace(1024);
-	test_bitmap(0);
+	test_bitmap(128);	/* a journal as older ones had */
 	test_bitmap(1024);
 	test_journal_pending();
 	return TEST_DONE("test_fsck");

@@ -302,7 +302,7 @@ serve_kill() {
 	return 0
 }
 
-$NEWFS -n mnt -c 64m -j 0 "$T.m1" "$T.m2" >/dev/null 2>&1 || fail "newfs"
+$NEWFS -n mnt -c 64m "$T.m1" "$T.m2" >/dev/null 2>&1 || fail "newfs"
 sizefile "$T.nd" 100
 head -c 1048576 /dev/urandom >"$T.mj"
 sizefile "$T.mj" 100
@@ -392,7 +392,9 @@ has 'not unmounted cleanly'
 rc 0 $CTL recreate -f -n dcopy "$T.m1.cp" "$T.m2.cp" "$T.nd.cp" "$T.mj.cp"
 has 'recreated'
 # And the grow of dirty disks, offline, with -U only.
-rc 1 $CTL grow "$T.m1" "$T.m2" "$T.nd" "$T.mj"
+# And of dirty disks: offline it replays the journal; -U also takes it.
+rc 0 $CTL grow "$T.m1" "$T.m2" "$T.nd" "$T.mj"
+has 'nothing to grow'
 rc 0 $CTL grow -U "$T.m1" "$T.m2" "$T.nd" "$T.mj"
 has 'nothing to grow'
 clean_check "$T.m1" "$T.m2" "$T.nd" "$T.mj"

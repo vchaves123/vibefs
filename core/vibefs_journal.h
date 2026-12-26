@@ -86,12 +86,14 @@ struct vibefs_jhdr {
 _Static_assert(sizeof(struct vibefs_jhdr) == VIBEFS_JHDR_SIZE,
     "journal header size");
 
-/* The log of a file system that has one, in memory. */
+/* The log of a file system, in memory. */
 struct vibefs_journal;
 
 /*
  * Finds the journal of fs (the log table, entry 0) and reads its
- * superblock. ENOENT: the file system has no journal; EBADMSG: the table
+ * superblock. ENOENT: the LOG feature is not set (made by an older version,
+ * without a journal); ENOTSUP: the superblock is whole and of an unknown
+ * version; EBADMSG: the table
  * or the superblock is damaged.
  */
 int	vibefs_journal_open(struct vibefs_fs *fs, struct vibefs_journal **jp);

@@ -2113,27 +2113,23 @@ test_failed_io(void)
 	CHECK(vibefs_vfs_unmount(V, 0) == EIO);
 	V = NULL;
 	wdev_set_fail(ti.w[0], 0);
-	/* Dirty labels: a read-write mount needs -f; read-only works. */
+	/* Dirty labels: replayed at the next mount. */
 	{
 		int e = vmount(0, 0);
 
 		/*
-		 * R30 with the journal: the disk is back and the next mount
-		 * for writing needs no force, the replay mends the dirty
-		 * labels and what was confirmed stays. Without a journal the
-		 * labels are dirty and a mount for writing is refused.
+		 * R30: the disk is back and the next mount for writing needs
+		 * no force, the replay mends the dirty labels and what was
+		 * confirmed stays.
 		 */
-		if (getenv("VIBEFS_TEST_JOURNAL") != NULL) {
-			CHECK(e == 0);
-			if (e == 0) {
-				root = root_node();
-				f = Look(&ROOT, root, "f");
-				CHECK(reads_as(f, "confirmed"));
-				P(f);
-				P(root);
-			}
-		} else
-			CHECK(e == EROFS);
+		CHECK(e == 0);
+		if (e == 0) {
+			root = root_node();
+			f = Look(&ROOT, root, "f");
+			CHECK(reads_as(f, "confirmed"));
+			P(f);
+			P(root);
+		}
 		if (e == 0) {
 			CHECK(vibefs_vfs_unmount(V, 0) == 0);
 			V = NULL;

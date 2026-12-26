@@ -82,9 +82,9 @@ sums() {
 cleanup
 
 # One disk of 64 MiB; two disks; one with 4096-byte sectors.
-rc 0 $NEWFS -n one -r 256m -c 64m -j 0 "$T.a"
-rc 0 $NEWFS -n two -r 256m -c 300m -j 0 "$T.b" "$T.c"
-rc 0 $NEWFS -n four -S 4096 -r 256m -c 300m -j 0 "$T.d"
+rc 0 $NEWFS -n one -r 256m -c 64m "$T.a"
+rc 0 $NEWFS -n two -r 256m -c 300m "$T.b" "$T.c"
+rc 0 $NEWFS -n four -S 4096 -r 256m -c 300m "$T.d"
 sums >"$T.sum1"
 
 # Usage.
@@ -123,7 +123,7 @@ rc 0 $DBG "$T.a" regions
 has 'region: n=0 state=active disk=0 pos=256'
 rc 0 $DBG "$T.a" region 0
 has 'header.free_inodes: 51'
-has 'used: first=0 count=99'
+has 'used: first=0 count=2049'
 rc 2 $DBG "$T.a" region 5
 rc 0 $DBG "$T.a" chunks 0
 has 'chunk: number=0 block=4 first=0 free=51 '
@@ -263,6 +263,16 @@ has 'problem: region map: block 0: bad checksum'
 rc 2 $DBG "$T.a" summary
 rc 2 $DBG "$T.a" critical
 rc 2 $DBG "$T.a" critical -r
+# No journal: "critical -r" writes nothing, though a copy is bad.
+rc 0 $NEWFS -n old -r 256m -c 64m "$T.e"
+poke "$T.e" $RMAP
+rc 0 $B/ctl_helper label nolog "$T.e"
+cksum "$T.e" >"$T.sum1"
+rc 2 $DBG "$T.e" critical -r
+has 'repair: no journal'
+n=$((n + 1))
+cksum "$T.e" | cmp -s "$T.sum1" - || fail "an image changed"
+
 poke "$T.a" $LP
 rc 2 $DBG "$T.a" check
 has 'no valid Vibe FS label'

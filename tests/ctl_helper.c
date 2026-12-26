@@ -34,10 +34,11 @@
  *       Mounts the disks (read-only with -r), serves the control socket
  *       there, prints "ready" and goes on until SIGTERM (a clean unmount)
  *       or SIGKILL (the labels stay dirty).
- *   ctl_helper label freeze|skew|pending|damage disk ...
+ *   ctl_helper label freeze|skew|pending|damage|nolog disk ...
  *       Changes the labels of the disks, to make the situations that the
  *       scan names: a snapshot copy, freeze marks that differ, a recreate
- *       under way, a label that is damaged.
+ *       under way, a label that is damaged; or, with nolog, a file system
+ *       without a journal.
  */
 
 #include <errno.h>
@@ -180,6 +181,9 @@ label_edit(const char *path, const char *what)
 			    vibefs_le32_get(&sb->sb_dev_index) == 1 ? 5 : 77);
 		else if (strcmp(what, "pending") == 0)
 			vibefs_uuid_generate(&sb->sb_pending_fs_uuid);
+		else if (strcmp(what, "nolog") == 0)
+			vibefs_le64_set(&sb->sb_incompat, vibefs_le64_get(
+			    &sb->sb_incompat) & ~VIBEFS_INCOMPAT_LOG);
 		else
 			return 2;
 		if (vibefs_label_write(dev, fd.fd_part_off, pos, sb, mem,
@@ -215,6 +219,7 @@ main(int argc, char **argv)
 	if (argc >= 2 && strcmp(argv[1], "label") == 0)
 		return cmd_label(argc - 1, argv + 1);
 	fprintf(stderr, "usage: ctl_helper serve [-r] -s socket disk ...\n"
-	    "       ctl_helper label freeze|skew|pending|damage disk ...\n");
+	    "       ctl_helper label freeze|skew|pending|damage|nolog "
+	    "disk ...\n");
 	return 2;
 }

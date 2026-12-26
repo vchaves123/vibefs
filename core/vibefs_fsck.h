@@ -31,9 +31,12 @@
  * with the file system not mounted anywhere.
  *
  * In this order: the journal (a transaction committed and not in place is
- * applied); the check, which also rewrites the bitmaps and counters of the
- * regions that are wrong when nothing else is (blocks marked used for
- * nothing are given back, blocks used and marked free are marked); a
+ * applied; a journal that does not open or read is repaired: first the log
+ * table, from the inode of the journal, then, if need be, an empty journal
+ * in its place, which after an unclean stop takes fa_rebuild); the check,
+ * which also rewrites the bitmaps and counters of the regions that are
+ * wrong when nothing else is (blocks marked used for nothing are given
+ * back, blocks used and marked free are marked); a
  * mount with force and an unmount (second copy of the critical metadata,
  * orphan list, free summary, labels clean) in which the namespace is
  * mended: link counts are made what the directories say, and what is in use
@@ -54,6 +57,8 @@ struct vibefs_dev;
 
 struct vibefs_fsck_args {
 	int		fa_nowrite;
+	/* Rebuild a damaged journal although the labels say unclean. */
+	int		fa_rebuild;
 	vibefs_check_report_t fa_report;	/* problems, one by one */
 	void		*fa_arg;
 };
@@ -63,6 +68,9 @@ struct vibefs_fsck_result {
 	unsigned	fr_left;		/* after the repairs */
 	int		fr_journal_pending;	/* a transaction was waiting */
 	unsigned	fr_journal_blocks;	/* blocks it put in place */
+	int		fr_journal_damaged;	/* it did not open or read */
+	int		fr_logtab_fixed;	/* the log table rewritten */
+	int		fr_journal_rebuilt;	/* an empty one in its place */
 	unsigned	fr_regions_fixed;	/* bitmaps and counters rewritten */
 	unsigned	fr_nlinks_fixed;
 	unsigned	fr_lost_found;		/* inodes reconnected */

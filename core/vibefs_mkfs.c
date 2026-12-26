@@ -51,7 +51,7 @@ struct r0_layout {
 	uint32_t	nodes;		/* one block */
 	uint32_t	hb, nhb;
 	uint32_t	end;		/* first block after all of them */
-	uint32_t	jrnl, njrnl;	/* the journal, after end; 0 blocks = none */
+	uint32_t	jrnl, njrnl;	/* the journal, after end */
 	uint32_t	jend;		/* first block after the journal */
 	unsigned	nused;		/* system inodes in use, from 2 on */
 };
@@ -64,17 +64,23 @@ vibefs_mkfs_defaults(struct vibefs_mkfs_params *p)
 	p->mp_region_shift = VIBEFS_REGION_SHIFT_DEF;
 	p->mp_multihost = 1;
 	p->mp_hb_slots = VIBEFS_HB_SLOTS_DEF;
+	p->mp_journal_blocks = VIBEFS_MKFS_JOURNAL_DEFAULT;
 }
 
 uint64_t
 vibefs_mkfs_journal_default(uint64_t total_blocks)
 {
-	uint64_t n = total_blocks / 1000;
+	uint64_t n = total_blocks / 1000, small = total_blocks / 8;
 
 	if (n < VIBEFS_LOG_MIN / VIBEFS_META_SIZE)
 		n = VIBEFS_LOG_MIN / VIBEFS_META_SIZE;
 	if (n > VIBEFS_LOG_MAX / VIBEFS_META_SIZE)
 		n = VIBEFS_LOG_MAX / VIBEFS_META_SIZE;
+	/* A small file system does not give it more than an eighth. */
+	if (n > small)
+		n = small;
+	if (n < VIBEFS_MKFS_JOURNAL_MIN)
+		n = VIBEFS_MKFS_JOURNAL_MIN;
 	return n;
 }
 
@@ -124,12 +130,12 @@ check_params(const struct vibefs_mkfs_params *p, char *msg, size_t msglen)
 		    "blocks", VIBEFS_REGION_MIN_DATA_BLOCKS);
 		return EINVAL;
 	}
-	if (p->mp_journal_blocks != 0 &&
-	    p->mp_journal_blocks != VIBEFS_MKFS_JOURNAL_DEFAULT &&
-	    (p->mp_journal_blocks < 64 ||
+	if (p->mp_journal_blocks != VIBEFS_MKFS_JOURNAL_DEFAULT &&
+	    (p->mp_journal_blocks < (p->mp_journal_small ? 8 :
+	    VIBEFS_MKFS_JOURNAL_MIN) ||
 	    p->mp_journal_blocks > VIBEFS_LOG_MAX / VIBEFS_META_SIZE)) {
-		snprintf(msg, msglen, "the journal must be 0 (none) or from "
-		    "256 KiB to 1 GiB");
+		snprintf(msg, msglen, "the journal must be from 4 MiB to "
+		    "1 GiB");
 		return EINVAL;
 	}
 	if (p->mp_hb_slots < 1 || p->mp_hb_slots > VIBEFS_MKFS_HB_SLOTS_MAX) {
@@ -242,7 +248,6 @@ r0_plan(struct r0_layout *l, uint32_t start, uint32_t nregions,
 	l->jrnl = b;
 	l->njrnl = njrnl;
 	l->jend = b + njrnl;
-	/* The inode of the journal is kept even without one. */
 	l->nused = VIBEFS_SINO_JOURNAL + 1 - VIBEFS_INO_RESERVED;
 }
 
@@ -260,6 +265,24 @@ sysfile_init(struct vibefs_sysfile_block *sf, uint32_t block, uint32_t i,
 	vibefs_le32_set(&hs->hs_first, i * perblock);
 	vibefs_le16_set(&hs->hs_entsize, entsize);
 	vibefs_le16_set(&hs->hs_perblock, perblock);
+}
+
+/* The header is not sealed: the caller does it. */
+void
+vibefs_mkfs_log_table(void *buf, vibefs_baddr_t addr, uint64_t version,
+    const vibefs_uuid_t *meta_uuid, uint64_t blocks)
+{
+	struct vibefs_sysfile_block *sf = buf;
+	struct vibefs_hdr_sysfile *hs;
+
+	memset(sf, 0, VIBEFS_META_SIZE);
+	vibefs_hdr_init(&sf->sf_hdr, VIBEFS_MAGIC_SYSFILE, addr, version,
+	    meta_uuid, VIBEFS_SINO_LOGS, VIBEFS_T_LOGS, 0);
+	hs = (struct vibefs_hdr_sysfile *)sf->sf_hdr.h_specific;
+	vibefs_le16_set(&hs->hs_entsize, sizeof(struct vibefs_log_entry));
+	vibefs_le16_set(&hs->hs_perblock, VIBEFS_LOGS_PER_BLOCK);
+	vibefs_le64_set(&sf->sf_u.log[0].l_ino, VIBEFS_SINO_JOURNAL);
+	vibefs_le64_set(&sf->sf_u.log[0].l_size, blocks);
 }
 
 static void
@@ -380,12 +403,8 @@ r0_build(uint8_t *meta, const struct r0_layout *l,
 	sys_inode_vector(&inos[VIBEFS_SINO_LOGS], l->logs, 1, now);
 	sys_inode_vector(&inos[VIBEFS_SINO_NODES], l->nodes, 1, now);
 	sys_inode_vector(&inos[VIBEFS_SINO_HB], l->hb, l->nhb, now);
-	if (l->njrnl == 0)
-		sys_inode(&inos[VIBEFS_SINO_JOURNAL], VIBEFS_IFMT_EXTENTS,
-		    now);
-	else
-		sys_inode_vector(&inos[VIBEFS_SINO_JOURNAL], l->jrnl, l->njrnl,
-		    now);
+	sys_inode_vector(&inos[VIBEFS_SINO_JOURNAL], l->jrnl, l->njrnl,
+	    now);
 	sys_inode_vector(&inos[VIBEFS_SINO_IMAP], l->idx, l->nidx, now);
 
 	/* Root directory of subvolume 0: empty, inline, its own parent. */
@@ -467,18 +486,9 @@ r0_build(uint8_t *meta, const struct r0_layout *l,
 		vibefs_le32_set(&de->d_sector, md[d].md_gpt.gl_sector);
 	}
 
-	/* Log table: entry 0 for node slot 0, no log yet (all zero). */
-	sysfile_init((struct vibefs_sysfile_block *)BLK(l->logs), l->logs, 0,
-	    meta_uuid, VIBEFS_SINO_LOGS, VIBEFS_T_LOGS,
-	    sizeof(struct vibefs_log_entry), VIBEFS_LOGS_PER_BLOCK);
-	if (l->njrnl != 0) {
-		struct vibefs_log_entry *le;
-
-		sf = (struct vibefs_sysfile_block *)BLK(l->logs);
-		le = &sf->sf_u.log[0];
-		vibefs_le64_set(&le->l_ino, VIBEFS_SINO_JOURNAL);
-		vibefs_le64_set(&le->l_size, l->njrnl);
-	}
+	/* Log table: entry 0 for node slot 0; it is sealed with the rest. */
+	vibefs_mkfs_log_table(BLK(l->logs), vibefs_baddr(0, l->logs), 1,
+	    meta_uuid, l->njrnl);
 	/* Node table: no nodes yet. */
 	sysfile_init((struct vibefs_sysfile_block *)BLK(l->nodes), l->nodes, 0,
 	    meta_uuid, VIBEFS_SINO_NODES, VIBEFS_T_NODES,
@@ -568,7 +578,7 @@ sb_build(struct vibefs_sb *sb, const struct vibefs_mkfs_params *p,
 	    p->mp_multihost ? VIBEFS_COMPAT_MULTIHOST : 0);
 	vibefs_le64_set(&sb->sb_ro_compat, 0);
 	vibefs_le64_set(&sb->sb_incompat,
-	    l->njrnl != 0 ? VIBEFS_INCOMPAT_LOG : 0);
+	    VIBEFS_INCOMPAT_LOG);
 
 	vibefs_le64_set(&sb->sb_region_map, VIBEFS_SINO_RMAP);
 	vibefs_le64_set(&sb->sb_free_summary, VIBEFS_SINO_FSUM);
@@ -694,42 +704,25 @@ vibefs_mkfs(const struct vibefs_mkfs_params *p,
 		jblocks = vibefs_mkfs_journal_default(total);
 		total = 0;
 		/*
-		 * The journal is one extent of region 0: on a large file
-		 * system it takes at most half of it, not all or nothing.
+		 * The journal is one extent of region 0: it takes at most
+		 * half of it, but never less than the smallest journal.
 		 */
-		if (jblocks > region_size(&md[0], 0, full) / 2) {
-			uint64_t half = region_size(&md[0], 0, full) / 2;
-			uint64_t least = VIBEFS_LOG_MIN / VIBEFS_META_SIZE;
-
-			if (half > least)
-				jblocks = half;
-			else if (jblocks > least)
-				jblocks = least;
-		}
+		if (jblocks > region_size(&md[0], 0, full) / 2)
+			jblocks = region_size(&md[0], 0, full) / 2;
+		if (jblocks < VIBEFS_MKFS_JOURNAL_MIN)
+			jblocks = VIBEFS_MKFS_JOURNAL_MIN;
 	}
 	dpb = 1ull << (p->mp_data_shift - VIBEFS_META_SHIFT);
 
 	/* Region 0 must hold the system files and a data block. */
 	r0_plan(&l, 1 + vibefs_bitmap_blocks(full), (uint32_t)nregions, ndevs,
 	    p->mp_hb_slots, (uint32_t)jblocks);
-	/* The default journal gives way when region 0 is too small for it. */
-	if (jblocks != 0 && p->mp_journal_blocks == VIBEFS_MKFS_JOURNAL_DEFAULT &&
-	    DIV_UP((uint64_t)l.jend, dpb) * dpb + dpb >
-	    region_size(&md[0], 0, full)) {
-		jblocks = 0;
-		r0_plan(&l, 1 + vibefs_bitmap_blocks(full), (uint32_t)nregions,
-		    ndevs, p->mp_hb_slots, 0);
-	}
 	if (DIV_UP((uint64_t)l.jend, dpb) * dpb + dpb >
 	    region_size(&md[0], 0, full)) {
 		error = ENOSPC;
-		if (jblocks != 0)
-			snprintf(msg, msglen, "%s: the journal does not fit "
-			    "the first region; use a smaller journal or a "
-			    "larger region", devs[0]->dv_name);
-		else
-			snprintf(msg, msglen, "%s: first region too small "
-			    "for the system files", devs[0]->dv_name);
+		snprintf(msg, msglen, "%s: the journal does not fit the first "
+		    "region; use a smaller journal, a larger disk or a larger "
+		    "region", devs[0]->dv_name);
 		goto out;
 	}
 
@@ -859,21 +852,19 @@ vibefs_mkfs(const struct vibefs_mkfs_params *p,
 		io_fail(error, "write", devs[0], msg, msglen);
 		goto out;
 	}
-	if (l.njrnl != 0) {
-		jsb = vibefs_os_alloc(VIBEFS_META_SIZE);
-		if (jsb == NULL) {
-			error = ENOMEM;
-			snprintf(msg, msglen, "out of memory");
-			goto out;
-		}
-		vibefs_journal_mkfs_sb(jsb, l.njrnl, &meta_uuid);
-		error = vibefs_dev_write(devs[0], md[0].md_part_off +
-		    (md[0].md_first_pos + l.jrnl) * VIBEFS_META_SIZE, jsb,
-		    VIBEFS_META_SIZE);
-		if (error != 0) {
-			io_fail(error, "write", devs[0], msg, msglen);
-			goto out;
-		}
+	jsb = vibefs_os_alloc(VIBEFS_META_SIZE);
+	if (jsb == NULL) {
+		error = ENOMEM;
+		snprintf(msg, msglen, "out of memory");
+		goto out;
+	}
+	vibefs_journal_mkfs_sb(jsb, l.njrnl, &meta_uuid);
+	error = vibefs_dev_write(devs[0], md[0].md_part_off +
+	    (md[0].md_first_pos + l.jrnl) * VIBEFS_META_SIZE, jsb,
+	    VIBEFS_META_SIZE);
+	if (error != 0) {
+		io_fail(error, "write", devs[0], msg, msglen);
+		goto out;
 	}
 	error = write_crit(&l, meta, devs[crit_dev], md[crit_dev].md_part_off +
 	    crit_pos * VIBEFS_META_SIZE);

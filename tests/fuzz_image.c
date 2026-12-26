@@ -43,7 +43,7 @@
 #define MIB		(1ull << 20)
 #define IMG_SIZE	(64 * MIB)
 #define NBLK		(IMG_SIZE / VIBEFS_META_SIZE)
-#define NBASE		3	/* journal; none; stopped with a pending log */
+#define NBASE		2	/* clean; stopped with a pending log */
 #define HANG_SECONDS	60
 
 static const struct vibefs_cred ROOT = { 0, 0, NULL, 0, 1 };
@@ -417,13 +417,13 @@ make_base(int which, const char *path)
 	pid_t pid;
 	int fd, st;
 
-	ti_journal_blocks = which == 1 ? 0 : 512;
+	ti_journal_blocks = 512;
 	timg_make(&ti, "fz", 1, IMG_SIZE, 0);
 	bs->seed = ti.seed;
 	pid = fork();
 	if (pid == 0) {
 		d = dev_open(ti.path[0]);
-		populate(d, which == 2);
+		populate(d, which == 1);
 		vibefs_dev_close(d);
 		_exit(0);
 	}

@@ -136,7 +136,7 @@ has 'root owner:  1:2'
 has 'on 2 disk'
 has 'data block:  64.0 KiB'
 
-# Large file systems keep a journal: half of region 0, not none.
+# A large file system: the journal is kept within half of region 0.
 yes $NEWFS -n big -c 1100g "$T.h"
 has 'journal: *512.0 MiB'
 rm -f "$T.h"
@@ -144,6 +144,21 @@ rm -f "$T.h"
 no $NEWFS -n x -r 256m -j 256m -c 1g "$T.h"
 has 'journal does not fit'
 absent "$T.h"
+
+# Every file system has a journal: none, or one too small, is refused.
+no $NEWFS -n x -r 256m -j 0 -c 64m "$T.h"
+has 'a size from 4m to 1g'
+absent "$T.h"
+no $NEWFS -n x -r 256m -j 1m -c 64m "$T.h"
+has 'journal must be'
+absent "$T.h"
+# A small one: an eighth, but never under 4 MiB.
+yes $NEWFS -n small -r 256m -c 64m "$T.h"
+has 'journal: *7.6 MiB'
+rm -f "$T.h"
+yes $NEWFS -n small -r 256m -c 20m "$T.h"
+has 'journal: *4.0 MiB'
+rm -f "$T.h"
 
 # A failed -c removes the images it created.
 no $NEWFS -n x -r 256m -c 3m "$T.e" "$T.f"

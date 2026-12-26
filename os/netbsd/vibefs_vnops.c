@@ -2342,7 +2342,7 @@ vibefs_fsync(void *v)
 	if (error != 0)
 		return error;
 	/*
-	 * The core has no journal and no per-file sync: a sync of a file
+	 * The core has no per-file sync: a sync of a file
 	 * is a sync of the mount. A lazy request (the syncer, the
 	 * reclaim) leaves that to the writer thread of the core.
 	 */

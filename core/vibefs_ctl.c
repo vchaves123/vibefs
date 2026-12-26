@@ -34,6 +34,7 @@
 #include "vibefs_fsread.h"
 #include "vibefs_gpt.h"
 #include "vibefs_inode_priv.h"
+#include "vibefs_journal.h"
 #include "vibefs_label.h"
 #include "vibefs_meta.h"
 #include "vibefs_mkfs.h"
@@ -397,6 +398,65 @@ rd_by_index(const struct rdisk *rd, unsigned n, uint32_t idx)
 	return NULL;
 }
 
+static int
+recreate_journal(struct vibefs_fs *fs, struct vibefs_journal **jp, char *msg,
+    size_t msglen)
+{
+	int error;
+
+	error = vibefs_journal_open(fs, jp);
+	if (error != 0)
+		setmsg(msg, msglen, "the journal cannot be opened (errno %d): "
+		    "run fsck_vibefs", error);
+	return error;
+}
+
+/*
+ * Before the first write: a journal that step 2 could not replay would
+ * leave every label pending, and nothing would mount the disks. Nothing is
+ * written here.
+ */
+static int
+recreate_check(struct vibefs_dev *const *devs, unsigned ndevs, char *msg,
+    size_t msglen)
+{
+	struct vibefs_journal *j;
+	struct vibefs_fs *fs;
+	int error, pending;
+
+	error = vibefs_fs_open(devs, ndevs, &fs, msg, msglen);
+	if (error != 0)
+		return error;
+	error = recreate_journal(fs, &j, msg, msglen);
+	if (error == 0) {
+		error = vibefs_journal_pending(j, &pending, NULL, NULL);
+		if (error != 0)
+			setmsg(msg, msglen, "the journal cannot be read (errno "
+			    "%d): run fsck_vibefs", error);
+		vibefs_journal_close(j);
+	}
+	vibefs_fs_close(fs);
+	return error;
+}
+
+static int
+recreate_replay(struct vibefs_fs *fs, char *msg, size_t msglen)
+{
+	struct vibefs_journal *j;
+	uint32_t count;
+	int error;
+
+	error = recreate_journal(fs, &j, msg, msglen);
+	if (error != 0)
+		return error;
+	error = vibefs_journal_replay(j, &count);
+	vibefs_journal_close(j);
+	if (error != 0)
+		setmsg(msg, msglen, "the journal cannot be replayed (errno %d)",
+		    error);
+	return error;
+}
+
 /* The device table gets the new dev_uuids, both copies, in order. */
 static int
 recreate_devs(struct vibefs_dev *const *devs, unsigned ndevs,
@@ -419,6 +479,16 @@ recreate_devs(struct vibefs_dev *const *devs, unsigned ndevs,
 		return ENOMEM;
 	}
 	sf = (struct vibefs_sysfile_block *)(void *)buf;
+	/*
+	 * A transaction waiting in the journal goes in place first: replayed
+	 * later, it could put back an older copy of the table.
+	 */
+	error = recreate_replay(fs, msg, msglen);
+	if (error != 0) {
+		vibefs_os_free(buf, VIBEFS_META_SIZE);
+		vibefs_fs_close(fs);
+		return error;
+	}
 	n = vibefs_crit_count(fs);
 	for (j = 0; j < n && error == 0; j++) {
 		if (vibefs_crit_get(fs, j, &cb) != 0 ||
@@ -734,6 +804,11 @@ vibefs_recreate(struct vibefs_dev *const *devs, unsigned ndevs,
 	error = vibefs_sb_writable(&ref, msg, msglen);
 	if (error != 0)
 		goto out;
+	if (!(vibefs_le64_get(&ref.sb_incompat) & VIBEFS_INCOMPAT_LOG)) {
+		setmsg(msg, msglen, "no journal: made by an older version");
+		error = ENOTSUP;
+		goto out;
+	}
 	if (st.mixed) {
 		name_copy(name, ref.sb_name);
 		old_fs = ref.sb_origin_fs_uuid;
@@ -814,6 +889,15 @@ vibefs_recreate(struct vibefs_dev *const *devs, unsigned ndevs,
 			error = EINVAL;
 			goto out;
 		}
+	}
+	/*
+	 * Mixed: the journal was replayed before the first final label, and
+	 * the disks do not open as one file system until the last one.
+	 */
+	if (!st.mixed) {
+		error = recreate_check(devs, ndevs, msg, msglen);
+		if (error != 0)
+			goto out;
 	}
 	if (res != NULL) {
 		res->rr_fs_uuid = st.target;
@@ -2410,8 +2494,7 @@ vibefs_mount_grow(struct vibefs_mount *m, const struct vibefs_grow_args *a,
 
 	/*
 	 * A region that got bigger: its new size must be on the disk (in the
-	 * map) before its header says it. Without a journal the cache writes
-	 * by address, and the header of region 0 would go first.
+	 * map) before its header says it.
 	 */
 	for (d = 0; d < p.p_nd_old; d++)
 		if (p.p_disk[d].gd_ext)
@@ -3456,8 +3539,6 @@ rmv_find_pins(struct rmv *v, uint8_t *pin)
 	p.pin = pin;
 	p.nr = v->nr;
 	for (i = 0; i < sizeof(sys) / sizeof(sys[0]) && error == 0; i++) {
-		if (sys[i] == VIBEFS_SINO_JOURNAL && v->m->mnt_journal == NULL)
-			continue;
 		error = vibefs_sys_data_in(v->m->mnt_ictx, sys[i], rmv_pin,
 		    &p);
 	}
@@ -3789,7 +3870,7 @@ vibefs_mount_remove(struct vibefs_mount *m, const struct vibefs_remove_args *a,
 					need[k] = need[k - 1];
 				need[j++] = t;
 			}
-		can_reloc = m->mnt_journal != NULL &&
+		can_reloc =
 		    vibefs_journal_size(m->mnt_journal) >= RELOC_JOURNAL_MIN;
 		for (i = 0; i < nneed; i++) {
 			uint32_t size = vibefs_le32_get(
@@ -3839,9 +3920,9 @@ vibefs_mount_remove(struct vibefs_mount *m, const struct vibefs_remove_args *a,
 				    "hold data and only %u empty regions of the "
 				    "other disks can take their place%s", nneed,
 				    d, ndon, can_reloc ? ", and none of the "
-				    "others can be emptied" : "; without a "
-				    "journal the data cannot be moved file by "
-				    "file");
+				    "others can be emptied" : "; the "
+				    "journal is too small to move the data "
+				    "file by file");
 				error = ENOSPC;
 				goto out;
 			}
@@ -4493,312 +4574,5 @@ vibefs_remove_offline(struct vibefs_dev *const *devs, unsigned ndevs,
 		setmsg(msg, msglen, "unmounting failed (errno %d)", uerror);
 		error = uerror;
 	}
-	return error;
-}
-
-/* ------------------------------------------------------------------ */
-/* journal */
-
-/* Smallest journal that can be asked for, as newfs has it. */
-#define JRNL_MIN_BLOCKS		64
-
-/* Mounts for a change of the journal: cleanly unmounted only. */
-static int
-jrnl_mount(struct vibefs_dev *const *devs, unsigned ndevs, int has,
-    int flags, struct vibefs_mount **mp, uint64_t *total, char *msg,
-    size_t msglen)
-{
-	struct vibefs_mount_args ma;
-	struct vibefs_fs *fs = NULL;
-	uint32_t d;
-	int error, log;
-
-	*mp = NULL;
-	error = vibefs_fs_open(devs, ndevs, &fs, msg, msglen);
-	if (error != 0)
-		return error;
-	log = (vibefs_le64_get(&fs->fs_sb.sb_incompat) &
-	    VIBEFS_INCOMPAT_LOG) != 0;
-	if (vibefs_le32_get(&fs->fs_sb.sb_state) != VIBEFS_SB_CLEAN) {
-		snprintf(msg, msglen, "mounted or not unmounted cleanly: "
-		    "unmount it, or run vibefsck");
-		error = EBUSY;
-	} else if (has >= 0 && log != has) {
-		snprintf(msg, msglen, has ? "there is no journal" :
-		    "there is a journal already");
-		error = has ? ENOENT : EEXIST;
-	}
-	*total = 0;
-	for (d = 0; d < fs->fs_ndisks; d++)
-		*total += fs->fs_disks[d].fd_part_blocks;
-	vibefs_fs_close(fs);
-	if (error != 0)
-		return error;
-	vibefs_mount_defaults(&ma);
-	ma.ma_flags = flags;
-	return vibefs_mount(devs, ndevs, &ma, mp, msg, msglen);
-}
-
-/* The inode of the journal; EINVAL if it is not kept for one. */
-static int
-jrnl_inode(struct vibefs_mount *m, struct vibefs_inode *ino, char *msg,
-    size_t msglen)
-{
-	int error;
-
-	error = vibefs_cache_read_inode(m->mnt_cache, VIBEFS_SINO_JOURNAL, ino);
-	if (error == 0 && (!(vibefs_le32_get(&ino->i_iflags) &
-	    VIBEFS_IF_SYSTEM) || ino->i_format != VIBEFS_IFMT_EXTENTS ||
-	    vibefs_le16_get(&ino->i_u.ext.ie_count) > 1))
-		error = EINVAL;
-	if (error != 0)
-		snprintf(msg, msglen, "the inode of the journal cannot be "
-		    "used (errno %d)", error);
-	return error;
-}
-
-/* Entry 0 of the log table says where the log is, or that there is none. */
-static int
-jrnl_table(struct vibefs_mount *m, vibefs_ino_t lino, uint64_t size)
-{
-	struct vibefs_fs *fs = m->mnt_fs;
-	struct vibefs_sysfile_block *sf;
-	struct vibefs_inode *ino;
-	vibefs_baddr_t addr;
-	int error, chk;
-
-	sf = vibefs_os_alloc(sizeof(*sf));
-	ino = vibefs_os_alloc(sizeof(*ino));
-	if (sf == NULL || ino == NULL) {
-		error = ENOMEM;
-		goto out;
-	}
-	error = vibefs_fs_read_inode(fs, VIBEFS_SINO_LOGS, ino, &chk);
-	if (error == 0 && chk != VIBEFS_CHK_OK)
-		error = EBADMSG;
-	if (error == 0)
-		error = vibefs_fs_bmap(fs, ino, 0, &addr, NULL);
-	if (error == 0)
-		error = vibefs_cache_read(m->mnt_cache, addr,
-		    VIBEFS_MAGIC_SYSFILE, sf);
-	if (error == 0 && vibefs_le16_get(&sf->sf_hdr.h_type) != VIBEFS_T_LOGS)
-		error = EBADMSG;
-	if (error != 0)
-		goto out;
-	vibefs_le64_set(&sf->sf_u.log[0].l_ino, lino);
-	vibefs_le64_set(&sf->sf_u.log[0].l_size, size);
-	error = vibefs_cache_write(m->mnt_cache, addr, sf);
-out:
-	if (sf != NULL)
-		vibefs_os_free(sf, sizeof(*sf));
-	if (ino != NULL)
-		vibefs_os_free(ino, sizeof(*ino));
-	return error;
-}
-
-/*
- * Frees what the inode of the journal holds and empties the table. The
- * labels already say there is no journal.
- */
-static int
-jrnl_release(struct vibefs_mount *m, struct vibefs_inode *ino)
-{
-	vibefs_baddr_t addr = 0;
-	uint32_t len = 0;
-	int error;
-
-	if (vibefs_le16_get(&ino->i_u.ext.ie_count) != 0) {
-		addr = vibefs_le64_get(&ino->i_u.ext.ie_ext[0].e_addr);
-		len = vibefs_le32_get(&ino->i_u.ext.ie_ext[0].e_len);
-		if (vibefs_baddr_region(addr) != 0 || len == 0 ||
-		    len > VIBEFS_LOG_MAX / VIBEFS_META_SIZE)
-			return EBADMSG;
-	}
-	memset(&ino->i_u, 0, sizeof(ino->i_u));
-	vibefs_le64_set(&ino->i_size, 0);
-	vibefs_le64_set(&ino->i_blocks, 0);
-	error = vibefs_cache_write_inode(m->mnt_cache, VIBEFS_SINO_JOURNAL,
-	    ino);
-	if (error == 0)
-		error = jrnl_table(m, 0, 0);
-	if (error == 0 && len != 0)
-		vibefs_alloc_free(m->mnt_alloc, addr, len, VIBEFS_ALLOC_META);
-	return error;
-}
-
-int
-vibefs_journal_add(struct vibefs_dev *const *devs, unsigned ndevs,
-    uint64_t blocks, uint64_t *sizep, char *msg, size_t msglen)
-{
-	struct vibefs_mount *m = NULL;
-	struct vibefs_inode *ino = NULL;
-	struct vibefs_extent *e;
-	vibefs_baddr_t addr = 0;
-	uint64_t i, n, total = 0;
-	uint32_t got = 0;
-	void *jsb = NULL;
-	int error, e2, given = blocks != 0;
-
-	*sizep = 0;
-	if (given && (blocks < JRNL_MIN_BLOCKS ||
-	    blocks > VIBEFS_LOG_MAX / VIBEFS_META_SIZE)) {
-		snprintf(msg, msglen, "the journal must be from %u to %llu "
-		    "blocks", JRNL_MIN_BLOCKS, (unsigned long long)
-		    (VIBEFS_LOG_MAX / VIBEFS_META_SIZE));
-		return EINVAL;
-	}
-	error = jrnl_mount(devs, ndevs, 0, 0, &m, &total, msg, msglen);
-	if (error != 0)
-		return error;
-	ino = vibefs_os_alloc(sizeof(*ino));
-	jsb = vibefs_os_alloc(VIBEFS_META_SIZE);
-	if (ino == NULL || jsb == NULL) {
-		error = ENOMEM;
-		snprintf(msg, msglen, "out of memory");
-		goto out;
-	}
-	error = jrnl_inode(m, ino, msg, msglen);
-	if (error != 0)
-		goto out;
-	/* What a try that was cut short left. */
-	error = jrnl_release(m, ino);
-	if (error == 0)
-		error = vibefs_mount_sync(m);
-	if (error != 0) {
-		snprintf(msg, msglen, "the old journal blocks (errno %d)",
-		    error);
-		goto out;
-	}
-	n = given ? blocks : vibefs_mkfs_journal_default(total);
-	if (given && n >= vibefs_fs_region_size(m->mnt_fs, 0)) {
-		error = ENOSPC;
-		snprintf(msg, msglen, "region 0 is smaller than that");
-		goto out;
-	}
-	if (!given && n > vibefs_fs_region_size(m->mnt_fs, 0) / 2)
-		n = vibefs_fs_region_size(m->mnt_fs, 0) / 2;
-	for (;;) {
-		error = vibefs_alloc_blocks(m->mnt_alloc, vibefs_baddr(0, 1),
-		    (uint32_t)n, (uint32_t)n, VIBEFS_ALLOC_META, &addr, &got);
-		if (error == 0 && vibefs_baddr_region(addr) != 0) {
-			vibefs_alloc_free(m->mnt_alloc, addr, got,
-			    VIBEFS_ALLOC_META);
-			error = ENOSPC;
-		}
-		if (error != ENOSPC || given ||
-		    n / 2 < VIBEFS_LOG_MIN / VIBEFS_META_SIZE)
-			break;
-		n /= 2;
-	}
-	if (error != 0) {
-		snprintf(msg, msglen, "no %llu free blocks in a row in region "
-		    "0 (errno %d)", (unsigned long long)n, error);
-		goto out;
-	}
-	/* The journal itself, the inode, the table; the labels last. */
-	memset(jsb, 0, VIBEFS_META_SIZE);
-	error = 0;
-	for (i = 1; error == 0 && i < n; i++)
-		error = vibefs_fs_write(m->mnt_fs, addr + i, jsb);
-	if (error == 0)
-		error = vibefs_fs_flush(m->mnt_fs);
-	if (error == 0) {
-		vibefs_journal_mkfs_sb(jsb, n, &m->mnt_fs->fs_meta);
-		error = vibefs_fs_write(m->mnt_fs, addr, jsb);
-	}
-	if (error != 0) {
-		/* Nothing refers to the blocks yet. */
-		vibefs_alloc_free(m->mnt_alloc, addr, (uint32_t)n,
-		    VIBEFS_ALLOC_META);
-		snprintf(msg, msglen, "writing the journal (errno %d)",
-		    error);
-		goto out;
-	}
-	e = &ino->i_u.ext.ie_ext[0];
-	vibefs_le64_set(&ino->i_size, n * VIBEFS_META_SIZE);
-	vibefs_le64_set(&ino->i_blocks, n);
-	vibefs_le16_set(&ino->i_u.ext.ie_count, 1);
-	vibefs_le64_set(&e->e_addr, addr);
-	vibefs_le32_set(&e->e_len, (uint32_t)n);
-	error = vibefs_cache_write_inode(m->mnt_cache, VIBEFS_SINO_JOURNAL,
-	    ino);
-	if (error == 0)
-		error = jrnl_table(m, VIBEFS_SINO_JOURNAL, n);
-	if (error == 0)
-		error = vibefs_mount_sync(m);
-	if (error == 0)
-		error = vibefs_mount_set_log(m, 1);
-	if (error != 0)
-		snprintf(msg, msglen, "writing the journal (errno %d)", error);
-	else
-		*sizep = n;
-out:
-	e2 = vibefs_unmount(m);
-	if (error == 0 && e2 != 0) {
-		error = e2;
-		snprintf(msg, msglen, "unmount (errno %d)", e2);
-	}
-	if (ino != NULL)
-		vibefs_os_free(ino, sizeof(*ino));
-	if (jsb != NULL)
-		vibefs_os_free(jsb, VIBEFS_META_SIZE);
-	return error;
-}
-
-int
-vibefs_journal_remove(struct vibefs_dev *const *devs, unsigned ndevs,
-    char *msg, size_t msglen)
-{
-	struct vibefs_mount *m = NULL;
-	struct vibefs_inode *ino = NULL;
-	uint64_t total;
-	int error, e2, has;
-
-	/*
-	 * A mount and unmount first: what the mount finishes (orphans) still
-	 * goes through the journal.
-	 */
-	error = jrnl_mount(devs, ndevs, -1, 0, &m, &total, msg, msglen);
-	if (error == 0) {
-		has = m->mnt_journal != NULL;
-		error = vibefs_unmount(m);
-		if (error != 0)
-			snprintf(msg, msglen, "unmount (errno %d)", error);
-	}
-	if (error != 0)
-		return error;
-	error = jrnl_mount(devs, ndevs, -1, VIBEFS_MNT_NOJOURNAL, &m, &total,
-	    msg, msglen);
-	if (error != 0)
-		return error;
-	ino = vibefs_os_alloc(sizeof(*ino));
-	if (ino == NULL) {
-		error = ENOMEM;
-		snprintf(msg, msglen, "out of memory");
-		goto out;
-	}
-	error = jrnl_inode(m, ino, msg, msglen);
-	if (error != 0)
-		goto out;
-	/* Without a journal, only what a removal cut short left. */
-	if (!has && vibefs_le16_get(&ino->i_u.ext.ie_count) == 0) {
-		error = ENOENT;
-		snprintf(msg, msglen, "there is no journal");
-		goto out;
-	}
-	/* The labels first: from here nobody reads the log. */
-	error = has ? vibefs_mount_set_log(m, 0) : 0;
-	if (error == 0)
-		error = jrnl_release(m, ino);
-	if (error != 0)
-		snprintf(msg, msglen, "removing the journal (errno %d)", error);
-out:
-	e2 = vibefs_unmount(m);
-	if (error == 0 && e2 != 0) {
-		error = e2;
-		snprintf(msg, msglen, "unmount (errno %d)", e2);
-	}
-	if (ino != NULL)
-		vibefs_os_free(ino, sizeof(*ino));
 	return error;
 }

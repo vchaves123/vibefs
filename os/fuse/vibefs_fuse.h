@@ -78,7 +78,7 @@
  *     a setattr of the size (atomic_o_trunc is not asked for), by the
  *     file handle of the open when there is one.
  *   - flush (every close) does nothing; fsync and fsyncdir write what
- *     the mount has in memory (phase 1 has no journal).
+ *     the mount has in memory (there is no per-file sync).
  *   - rename takes RENAME_NOREPLACE; RENAME_EXCHANGE and the other flags
  *     are EINVAL. fallocate takes mode 0 and FALLOC_FL_KEEP_SIZE, the
  *     rest is EOPNOTSUPP. lseek is the kernel's, except SEEK_DATA and

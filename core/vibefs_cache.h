@@ -45,13 +45,11 @@
  * other field. A write never lowers the version the cached copy has:
  * a copy read before the writer raised it keeps the raised one.
  *
- * Dirty blocks go to the disk, in address order, on vibefs_cache_sync,
- * from the background writer every interval, and one by one, oldest
- * first, when the cache is full of them. Without a journal no block waits
- * for anything before it may go. With one (cp_journal) nothing is written
- * to its place except by a transaction: a sync is one transaction, the
- * images are logged and committed, then written in place; a full cache of
- * dirty blocks grows instead (see docs/arquitetura.md, A.17).
+ * Dirty blocks go to the disk only through the journal (cp_journal), on
+ * vibefs_cache_sync and from the background writer every interval: a sync
+ * is one transaction, the images are logged and committed, then written in
+ * place; a full cache of dirty blocks grows instead (see
+ * docs/arquitetura.md, A.17).  A cache without a journal is read-only.
  */
 
 #ifndef VIBEFS_CACHE_H
@@ -80,7 +78,7 @@ struct vibefs_cache_params {
 	uint64_t	cp_interval_ns;	/* writer; 0 = VIBEFS_CACHE_INTERVAL_DEF */
 	int		cp_rdonly;	/* writes fail with EROFS */
 	/*
-	 * The journal (NULL: none). With one, metadata goes to the disk only
+	 * The journal (NULL: a read-only cache). Metadata goes to the disk only
 	 * through transactions; cp_quiesce stops the operations that change
 	 * metadata and waits until none is half done, cp_resume lets them go
 	 * (both may be NULL when nothing changes the cache concurrently).
@@ -127,7 +125,7 @@ void	vibefs_cache_stop(struct vibefs_cache *c);
  * read-only (rdonly != 0) the writer must be stopped and no block dirty:
  * EBUSY otherwise. To read-write it only lifts the refusal; the writer
  * starts with vibefs_cache_start. The caller keeps every other user of
- * the cache away while it switches.
+ * the cache away while it switches. EROFS: read-write without a journal.
  */
 int	vibefs_cache_set_rdonly(struct vibefs_cache *c, int rdonly);
 
@@ -141,8 +139,8 @@ int	vibefs_cache_write(struct vibefs_cache *c, vibefs_baddr_t addr,
 	    const void *buf);
 
 /*
- * With a journal: has the cache so much dirty that a commit should come
- * before another operation starts? 0 without a journal.
+ * Has the cache so much dirty that a commit should come before another
+ * operation starts? 0 for one without a journal.
  */
 int	vibefs_cache_wants_commit(struct vibefs_cache *c);
 /*
@@ -153,8 +151,6 @@ int	vibefs_cache_wants_commit(struct vibefs_cache *c);
  */
 void	vibefs_cache_strict(struct vibefs_cache *c, int on);
 void	vibefs_cache_abort(struct vibefs_cache *c);
-/* Does the cache write through a journal? */
-int	vibefs_cache_has_journal(const struct vibefs_cache *c);
 
 /* One inode. EBADMSG: it does not pass its checks on the disk. */
 int	vibefs_cache_read_inode(struct vibefs_cache *c, vibefs_ino_t ino,
@@ -193,14 +189,6 @@ int	vibefs_cache_sync(struct vibefs_cache *c);
  * holds, and holds only briefly (a copy of a region, the switch of the
  * topology: what the writer would put in the old place meanwhile).
  */
-/*
- * Without a journal: the dirty blocks among the n of addrs are on the
- * disk, and flushed, when this returns. For what has to be there before
- * something points to it. With a journal the transaction does that and
- * nothing is done.
- */
-int	vibefs_cache_barrier(struct vibefs_cache *c,
-	    const vibefs_baddr_t *addrs, unsigned n);
 void	vibefs_cache_hold(struct vibefs_cache *c);
 void	vibefs_cache_release(struct vibefs_cache *c);
 void	vibefs_cache_set_synced(struct vibefs_cache *c,

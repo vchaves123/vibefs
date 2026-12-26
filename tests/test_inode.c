@@ -2163,10 +2163,13 @@ test_enospc(void)
 	/* With room it works. */
 	CHECK(vibefs_ic_truncate(h, hsize - 64 * KIB) == 0);
 	hsize -= 64 * KIB;
+	/* Freed blocks come back with a commit; the VFS asks for one. */
+	CHECK(vibefs_mount_sync(m) == 0);
 	do_write(f, &mo, 13 * 8192, BS, 77);
 	CHECK(matches(f, &mo) && fmt_of(f) == VIBEFS_IFMT_EXTTREE);
 	/* Space freed by truncation is there for the next write. */
 	CHECK(vibefs_ic_truncate(h, 0) == 0);
+	CHECK(vibefs_mount_sync(m) == 0);
 	do_write(g, &mog, 0, 3 * MIB, 5);
 	CHECK(matches(g, &mog));
 	CHECK(vibefs_ic_put(f) == 0 && vibefs_ic_put(g) == 0 &&
@@ -2294,6 +2297,8 @@ test_eio(void)
 		vibefs_baddr_t ib = t_ino_addr(fs, ino);
 		uint64_t lo = phys(fs, ib);
 
+		/* A journaled cache is too large to have let it go. */
+		vibefs_cache_forget(m->mnt_cache, ib);
 		wdev_set_read_fail(ti.w[0], 1, lo, lo + BS);
 	}
 	memset(&a, 0, sizeof(a));
@@ -3849,9 +3854,6 @@ test_hold(void)
 int
 main(void)
 {
-	/* These tests count blocks and writes of an unjournaled file system, or
-	 * need a dirty one to be refused: test_journal covers the journal. */
-	ti_journal_blocks = 0;
 	test_basic();
 	test_get_errors();
 	test_get_impossible();

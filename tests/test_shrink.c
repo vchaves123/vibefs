@@ -589,7 +589,7 @@ test_only_disk(void)
 	struct vibefs_remove_args ra;
 	struct vibefs_remove_result rr;
 
-	ti_journal_blocks = 0;
+	ti_journal_blocks = -1;
 	timg_make(&ti, "shrink-one", 1, 300 * MIB, 0);
 	CHECK(vmount(ti.dev, 1) == 0);
 	memset(&ra, 0, sizeof(ra));
@@ -616,7 +616,7 @@ test_small(void)
 	struct vibefs_mount *m;
 	struct vibefs_ic *root = NULL;
 
-	ti_journal_blocks = 0;
+	ti_journal_blocks = -1;
 	timg_make(&ti, "shrink-small", 2, 100 * MIB, 0);
 	CHECK(vmount(ti.dev, 2) == 0);
 	m = vibefs_vfs_mount_of(V);
@@ -634,6 +634,8 @@ test_small(void)
 	CHECK(problems(left, 1) == 0);
 	timg_close(&ti);
 
+	/* A journal too small to move data file by file, as older ones are. */
+	ti_journal_blocks = 128;
 	timg_make(&ti, "shrink-full", 2, 100 * MIB, 0);
 	CHECK(vmount(ti.dev, 2) == 0);
 	m = vibefs_vfs_mount_of(V);
@@ -653,7 +655,7 @@ test_small(void)
 	timg_close(&ti);
 
 	/*
-	 * The same with a journal: what finds no empty region moves file by
+	 * With a journal large enough: what finds no empty region moves file by
 	 * file, inodes and trees too.
 	 */
 	ti_journal_blocks = 1024;
@@ -689,7 +691,7 @@ test_small(void)
 		V = NULL;
 	}
 	timg_close(&ti);
-	ti_journal_blocks = 0;
+	ti_journal_blocks = -1;
 }
 
 /*
@@ -758,7 +760,7 @@ spread(const char *tag, unsigned dshift, uint64_t jblocks, int small)
 		V = NULL;
 	}
 	timg_close(&ti);
-	ti_journal_blocks = 0;
+	ti_journal_blocks = -1;
 }
 
 /*
@@ -820,7 +822,7 @@ test_evacuate(void)
 		V = NULL;
 	}
 	timg_close(&ti);
-	ti_journal_blocks = 0;
+	ti_journal_blocks = -1;
 }
 
 /* A batch ends in an error of its own: the removal stops, all is well. */
@@ -898,7 +900,7 @@ test_reloc_batch_error(void)
 	CHECK(problems(ti.dev, 2) == 0);
 	remove_again();
 	timg_close(&ti);
-	ti_journal_blocks = 0;
+	ti_journal_blocks = -1;
 }
 
 static void
@@ -943,7 +945,7 @@ test_reloc_flush_error(void)
 	}
 	remove_again();
 	timg_close(&ti);
-	ti_journal_blocks = 0;
+	ti_journal_blocks = -1;
 }
 
 /* Blocks a stop left marked and unowned: the repair gives them back. */
@@ -1053,7 +1055,7 @@ crash_at(long k, unsigned *total)
 		CHECK(error == 0);
 	}
 	timg_close(&ti);
-	ti_journal_blocks = 0;
+	ti_journal_blocks = -1;
 	return error;
 }
 
@@ -1181,7 +1183,7 @@ write_error_at(long k, uint32_t victim, int stop, unsigned *total)
 	}
 	free(u);
 	timg_close(&ti);
-	ti_journal_blocks = 0;
+	ti_journal_blocks = -1;
 }
 
 /*
@@ -1201,7 +1203,7 @@ test_grow_after_remove(uint32_t victim)
 	int o;
 
 	fprintf(stderr, "grow after removing disk %u\n", victim);
-	ti_journal_blocks = 0;
+	ti_journal_blocks = -1;
 	timg_make(&ti, "regrow", 2, 1200 * MIB, 0);
 	CHECK(vmount(ti.dev, 2) == 0);
 	write_set();
@@ -1329,7 +1331,7 @@ test_finish_wipe(int join)
 		    msg, sizeof(msg));
 		(void)error;
 		ti_budget = 0;
-		vibefs_mount_drop(vibefs_vfs_mount_of(V));
+		vibefs_vfs_drop(V);
 		V = NULL;
 		ti_budget = -1;
 
@@ -1610,7 +1612,7 @@ load_run(uint32_t victim)
 	V = NULL;
 	if (victim == UINT32_MAX) {
 		timg_close(&ti);
-		ti_journal_blocks = 0;
+		ti_journal_blocks = -1;
 		return;
 	}
 	left[0] = ti.dev[victim == 0 ? 1 : 0];
@@ -1623,7 +1625,7 @@ load_run(uint32_t victim)
 		V = NULL;
 	}
 	timg_close(&ti);
-	ti_journal_blocks = 0;
+	ti_journal_blocks = -1;
 }
 
 static void
@@ -1653,18 +1655,18 @@ int
 main(void)
 {
 	test_only_disk();
-	run("shrink-d0", 2, 0, 0, 1200);
-	run("shrink-d1", 2, 1, 0, 1200);
+	run("shrink-d0", 2, 0, 1024, 1200);
+	run("shrink-d1", 2, 1, 1024, 1200);
 	run("shrink-d0j", 2, 0, 2048, 1200);
 	run("shrink-d1j", 2, 1, 2048, 1200);
-	run("shrink-3d1", 3, 1, 0, 1200);
+	run("shrink-3d1", 3, 1, 1024, 1200);
 	/*
 	 * The writer awake the whole time (a millisecond), with the disk that
 	 * holds region 0 and the journal leaving: its commits and the copy of
 	 * the region must not meet.
 	 */
 	wb_ms = 1;
-	run("shrink-d0w", 2, 0, 0, 1200);
+	run("shrink-d0w", 2, 0, 1024, 1200);
 	run("shrink-d0jw", 2, 0, 2048, 1200);
 	run("shrink-d0jw2", 2, 0, 2048, 1200);
 	run("shrink-d0jw3", 2, 0, 128, 1200);

@@ -56,15 +56,23 @@ struct vibefs_mkfs_params {
 	uint32_t	mp_gid;
 	int		mp_multihost;		/* COMPAT_MULTIHOST */
 	uint32_t	mp_hb_slots;		/* heartbeat slots */
-		uint64_t	mp_journal_blocks;	/* 4 KiB blocks of the journal */
+	uint64_t	mp_journal_blocks;	/* 4 KiB blocks of the journal */
+	/*
+	 * For the tests: take a journal under VIBEFS_MKFS_JOURNAL_MIN, as
+	 * older file systems have, so that commits are split.
+	 */
+	int		mp_journal_small;
 };
 
 /*
- * mp_journal_blocks: 0 makes a file system without journal (what
- * vibefs_mkfs_defaults gives, so that the tests that count blocks keep
- * their numbers); this value, the size vibefs_mkfs_journal_default gives.
+ * Every file system has a journal.  mp_journal_blocks: this value (what
+ * vibefs_mkfs_defaults gives) for the size vibefs_mkfs_journal_default
+ * gives, else from VIBEFS_MKFS_JOURNAL_MIN blocks to 1 GiB.
  */
 #define VIBEFS_MKFS_JOURNAL_DEFAULT	UINT64_MAX
+
+/* The smallest journal newfs makes: 4 MiB. */
+#define VIBEFS_MKFS_JOURNAL_MIN		1024u
 
 /* Up to this many heartbeat slots at newfs. */
 #define VIBEFS_MKFS_HB_SLOTS_MAX	4096
@@ -88,15 +96,23 @@ struct vibefs_mkfs_result {
 	uint64_t	mr_total_blocks;	/* 4 KiB blocks in all regions */
 	uint64_t	mr_free_blocks;
 	vibefs_ino_t	mr_root;		/* root of subvolume 0 */
-	uint64_t	mr_journal_blocks;	/* 0 = none */
+	uint64_t	mr_journal_blocks;
 };
 
 /*
  * The default journal for a file system of total_blocks (4 KiB blocks):
- * 0.1%, from 32 MiB to 1 GiB. vibefs_mkfs also keeps it within half of
- * region 0, where the journal lives.
+ * 0.1%, from 32 MiB to 1 GiB, but not over an eighth of the file system,
+ * and never under VIBEFS_MKFS_JOURNAL_MIN. vibefs_mkfs also keeps it
+ * within half of region 0, where the journal lives.
  */
 uint64_t vibefs_mkfs_journal_default(uint64_t total_blocks);
+
+/*
+ * Makes the block at addr of the log table of a file system with one node:
+ * entry 0 says the journal is blocks long.  For newfs and fsck.
+ */
+void	vibefs_mkfs_log_table(void *buf, vibefs_baddr_t addr, uint64_t version,
+	    const vibefs_uuid_t *meta_uuid, uint64_t blocks);
 
 void	vibefs_mkfs_defaults(struct vibefs_mkfs_params *p);
 

@@ -292,7 +292,7 @@ check_fs(struct img *im, const struct vibefs_mkfs_params *p,
 	CHECK(vibefs_le64_get(&sb0.sb_compat) ==
 	    (p->mp_multihost ? VIBEFS_COMPAT_MULTIHOST : 0));
 	CHECK(vibefs_le64_get(&sb0.sb_ro_compat) == 0);
-	CHECK(vibefs_le64_get(&sb0.sb_incompat) == 0);
+	CHECK(vibefs_le64_get(&sb0.sb_incompat) == VIBEFS_INCOMPAT_LOG);
 	CHECK(vibefs_le32_get(&sb0.sb_state) == VIBEFS_SB_CLEAN);
 	CHECK(vibefs_le32_get(&sb0.sb_ndisks) == (uint32_t)im->n);
 	CHECK(vibefs_le32_get(&sb0.sb_nregions) == res->mr_nregions);
@@ -436,7 +436,7 @@ check_fs(struct img *im, const struct vibefs_mkfs_params *p,
 		CHECK(vibefs_inode_check(&inos[s], seed, (uint64_t)s)
 		    == VIBEFS_CHK_OK);
 		CHECK(vibefs_le64_get(&inos[s].i_gen) == 1);
-		/* 12 is the journal's, kept even without one. */
+		/* 12 is the journal's. */
 		if (s < VIBEFS_INO_RESERVED || s > VIBEFS_SINO_JOURNAL)
 			CHECK(vibefs_le16_get(&inos[s].i_mode) == 0);
 		else
@@ -598,6 +598,7 @@ run(const char *tag, int n, const uint64_t *sizes, uint32_t sector,
 	CHECK(error == 0);
 	if (error == 0) {
 		CHECK(res.mr_nregions == expect_regions);
+		CHECK(res.mr_journal_blocks >= VIBEFS_MKFS_JOURNAL_MIN);
 		check_fs(&im, &p, &res, sector);
 		CHECK(vibefs_mkfs_probe(im.dev[0], &found) == 0);
 		CHECK(found == (VIBEFS_PROBE_MBR | VIBEFS_PROBE_GPT |
@@ -655,6 +656,21 @@ refusals(void)
 	CHECK(vibefs_mkfs(&p, im.dev, 1, NULL, msg, sizeof(msg)) == EINVAL);
 	p.mp_hb_slots = 64;
 	CHECK(vibefs_mkfs(&p, im.dev, 0, NULL, msg, sizeof(msg)) == EINVAL);
+	/* Every file system has a journal, of 4 MiB at least. */
+	p.mp_journal_blocks = 0;
+	CHECK(vibefs_mkfs(&p, im.dev, 1, NULL, msg, sizeof(msg)) == EINVAL);
+	CHECK(strstr(msg, "journal") != NULL);
+	p.mp_journal_blocks = VIBEFS_MKFS_JOURNAL_MIN - 1;
+	CHECK(vibefs_mkfs(&p, im.dev, 1, NULL, msg, sizeof(msg)) == EINVAL);
+	p.mp_journal_blocks = (1u << 18) + 1;
+	CHECK(vibefs_mkfs(&p, im.dev, 1, NULL, msg, sizeof(msg)) == EINVAL);
+	p.mp_journal_blocks = VIBEFS_MKFS_JOURNAL_DEFAULT;
+	/* Its default: 0.1%, 32 MiB to 1 GiB, an eighth, 4 MiB at least. */
+	CHECK(vibefs_mkfs_journal_default(16 * 256) == 1024);
+	CHECK(vibefs_mkfs_journal_default(64 * 256) == 2048);
+	CHECK(vibefs_mkfs_journal_default(1024 * 256) == 8192);
+	CHECK(vibefs_mkfs_journal_default(100ull << 18) == (100ull << 18) / 1000);
+	CHECK(vibefs_mkfs_journal_default(8ull << 28) == 1u << 18);
 	img_close(&im);
 
 	/* Too small for the GPT and a region. */

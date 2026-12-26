@@ -56,7 +56,9 @@
 static void
 usage(void)
 {
-	fprintf(stderr, "usage: " PROG " [-n] [-S sector] disk ...\n"
+	fprintf(stderr, "usage: " PROG " [-Jn] [-S sector] disk ...\n"
+	    "  -J          rebuild a damaged journal although the file system\n"
+	    "              was not unmounted cleanly: may lose a transaction\n"
 	    "  -n          only check; change nothing\n"
 	    "  -S sector   logical sector of the disks, 512 or 4096 "
 	    "(default 512)\n"
@@ -107,7 +109,7 @@ main(int argc, char **argv)
 	struct vibefs_fsck_result fr;
 	uint32_t sector = 512;
 	char msg[256];
-	int i, n, error, nowrite = 0, rc;
+	int i, n, error, nowrite = 0, rebuild = 0, rc;
 	char *end;
 	long v;
 
@@ -116,7 +118,9 @@ main(int argc, char **argv)
 			i++;
 			break;
 		}
-		if (strcmp(argv[i], "-n") == 0)
+		if (strcmp(argv[i], "-J") == 0)
+			rebuild = 1;
+		else if (strcmp(argv[i], "-n") == 0)
 			nowrite = 1;
 		else if (strcmp(argv[i], "-S") == 0 && i + 1 < argc) {
 			v = strtol(argv[++i], &end, 10);
@@ -151,10 +155,15 @@ main(int argc, char **argv)
 	}
 	memset(&fa, 0, sizeof(fa));
 	fa.fa_nowrite = nowrite;
+	fa.fa_rebuild = rebuild;
 	fa.fa_report = report;
 	error = vibefs_fsck(devs, (unsigned)n, &fa, &fr, msg, sizeof(msg));
 	if (fr.fr_dirty_labels)
 		printf("the file system was not unmounted cleanly\n");
+	if (fr.fr_logtab_fixed)
+		printf("journal: log table rewritten\n");
+	if (fr.fr_journal_rebuilt)
+		printf("journal: damaged; an empty one was made in its place\n");
 	if (fr.fr_journal_pending) {
 		if (nowrite)
 			printf("journal: a committed transaction is not in "
@@ -181,6 +190,7 @@ main(int argc, char **argv)
 		printf("problems left: %u\n", fr.fr_left);
 		rc = 1;
 	} else if (fr.fr_problems != 0 || fr.fr_journal_pending ||
+	    fr.fr_journal_rebuilt || fr.fr_logtab_fixed ||
 	    fr.fr_dirty_labels) {
 		printf(nowrite ? "problems: %u\n" : "repaired: %u problems\n",
 		    fr.fr_problems);

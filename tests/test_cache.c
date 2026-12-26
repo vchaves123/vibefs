@@ -46,12 +46,13 @@
 #include "vibefs_cache.h"
 #include "vibefs_user.h"
 #include "vibefs_fsread.h"
+#include "vibefs_journal.h"
 #include "vibefs_meta.h"
 
 #include "vibefs_test.h"
 #include "vibefs_testimg.h"
 
-#define SCRATCH		1000		/* first scratch block */
+#define SCRATCH		3000		/* first scratch block, past the journal */
 #define NSCRATCH	6000
 #define ROOT_INO	VIBEFS_SINO_ROOT
 #define RS		VIBEFS_INO_SLOT(VIBEFS_SINO_ROOT)
@@ -61,6 +62,7 @@
 
 static struct timg ti;
 static struct vibefs_fs *fs;
+static struct vibefs_journal *jn;
 
 static vibefs_baddr_t
 sa(uint32_t i)
@@ -74,6 +76,7 @@ fs_up(void)
 	char msg[256];
 
 	CHECK(vibefs_fs_open(ti.dev, 1, &fs, msg, sizeof(msg)) == 0);
+	CHECK(vibefs_journal_open(fs, &jn) == 0);
 }
 
 static struct vibefs_cache *
@@ -86,6 +89,7 @@ cache_new(uint64_t blocks, uint64_t interval, int rdonly)
 	p.cp_bytes = blocks * VIBEFS_META_SIZE;
 	p.cp_interval_ns = interval;
 	p.cp_rdonly = rdonly;
+	p.cp_journal = rdonly ? NULL : jn;
 	CHECK(vibefs_cache_create(fs, &p, &c) == 0);
 	return c;
 }
@@ -166,7 +170,7 @@ test_blocks(void)
 	/* Sync: version 1, sealed, flushed; the cached copy says the same. */
 	fl = wdev_flushes(ti.w[0]);
 	CHECK(vibefs_cache_sync(c) == 0);
-	CHECK(wdev_flushes(ti.w[0]) == fl + 1);
+	CHECK(wdev_flushes(ti.w[0]) > fl);
 	CHECK(on_disk(sa(0), 1, w));
 	CHECK(vibefs_cache_read(c, sa(0), VIBEFS_MAGIC_BTNODE, r) == 0);
 	CHECK(version_of(r) == 1);
@@ -210,7 +214,16 @@ test_blocks(void)
 	c = cache_new(64, 0, 1);
 	CHECK(vibefs_cache_write(c, sa(0), w) == EROFS);
 	CHECK(vibefs_cache_read(c, sa(0), VIBEFS_MAGIC_BTNODE, r) == 0);
+	CHECK(vibefs_cache_set_rdonly(c, 0) == EROFS);
 	vibefs_cache_destroy(c);
+	{
+		struct vibefs_cache_params p;
+
+		memset(&p, 0, sizeof(p));
+		c = NULL;
+		CHECK(vibefs_cache_create(fs, &p, &c) == EINVAL &&
+		    c == NULL);
+	}
 }
 
 static void
@@ -266,7 +279,10 @@ test_inodes(void)
 	vibefs_cache_destroy(c);
 }
 
-/* 16 blocks of room, 300 written: the oldest go to the disk early. */
+/*
+ * Dirty blocks leave only through a transaction: a cache full of them
+ * grows.  Once on the disk they make room for others.
+ */
 static void
 test_eviction(void)
 {
@@ -275,25 +291,33 @@ test_eviction(void)
 	uint8_t w[VIBEFS_META_SIZE], r[VIBEFS_META_SIZE];
 	uint32_t i, bad = 0;
 
-	for (i = 100; i < 400; i++) {
+	for (i = 100; i < 1100; i++) {
 		make_block(w, sa(i), 0, i);
 		CHECK(vibefs_cache_write(c, sa(i), w) == 0);
 	}
 	vibefs_cache_get_stats(c, &st);
-	CHECK(st.cs_blocks <= VIBEFS_CACHE_BLOCKS_MIN);
-	CHECK(st.cs_writes >= 300 - VIBEFS_CACHE_BLOCKS_MIN);
-	CHECK(st.cs_evictions > 0);
-	for (i = 100; i < 400; i++) {
+	CHECK(st.cs_blocks == 1000 && st.cs_writes == 0);
+	CHECK(st.cs_evictions == 0);
+	CHECK(vibefs_cache_sync(c) == 0);
+	for (i = 100; i < 1100; i++) {
 		make_block(w, sa(i), 0, i);
-		if (vibefs_cache_read(c, sa(i), VIBEFS_MAGIC_BTNODE, r) != 0 ||
-		    !same_payload(w, r))
+		if (!on_disk(sa(i), 1, w))
 			bad++;
 	}
 	CHECK(bad == 0);
-	CHECK(vibefs_cache_sync(c) == 0);
-	for (i = 100; i < 400; i++) {
+	/* Clean: the next ones take their buffers. */
+	for (i = 1100; i < 1800; i++) {
 		make_block(w, sa(i), 0, i);
-		if (!on_disk(sa(i), 1, w))
+		CHECK(vibefs_cache_write(c, sa(i), w) == 0);
+		if (i % 100 == 99)
+			CHECK(vibefs_cache_sync(c) == 0);
+	}
+	vibefs_cache_get_stats(c, &st);
+	CHECK(st.cs_evictions > 0);
+	for (i = 100; i < 1800; i++) {
+		make_block(w, sa(i), 0, i);
+		if (vibefs_cache_read(c, sa(i), VIBEFS_MAGIC_BTNODE, r) != 0 ||
+		    !same_payload(w, r))
 			bad++;
 	}
 	CHECK(bad == 0);
@@ -336,7 +360,7 @@ disk_reads(struct vibefs_cache *c)
 static void
 test_scan(void)
 {
-	struct vibefs_cache *c = cache_new(64, 0, 0);
+	struct vibefs_cache *c = cache_new(64, 0, 1);
 	uint32_t i, j, bad = 0;
 	uint64_t r0;
 
@@ -393,13 +417,14 @@ test_size(void)
 	memset(&p, 0, sizeof(p));
 	p.cp_bytes = 512ull * VIBEFS_META_SIZE;
 	p.cp_min_bytes = 64ull * VIBEFS_META_SIZE;
+	p.cp_rdonly = 1;
 	CHECK(vibefs_cache_create(fs, &p, &c) == 0);
 	vibefs_user_mem_short_hook = mem_short;
+	/* A read-only cache: the ceiling is what was asked for. */
 	for (i = 100; i < 400; i++) {
-		make_block(w, sa(i), 0, i);
-		CHECK(vibefs_cache_write(c, sa(i), w) == 0);
+		disk_block(i);
+		CHECK(cread(c, i) == 0);
 	}
-	CHECK(vibefs_cache_sync(c) == 0);
 	vibefs_cache_get_stats(c, &st);
 	CHECK(st.cs_min == 64 && st.cs_max == 512 && st.cs_bufs == 300);
 
@@ -708,9 +733,6 @@ test_threads(void)
 int
 main(void)
 {
-	/* These tests count blocks and writes of an unjournaled file system, or
-	 * need a dirty one to be refused: test_journal covers the journal. */
-	ti_journal_blocks = 0;
 	timg_make(&ti, "test-cache", 1, 64 * TI_MIB, 1);
 	fs_up();
 	test_scratch_free();
@@ -723,6 +745,7 @@ main(void)
 	test_writer();
 	test_tree();
 	test_threads();
+	vibefs_journal_close(jn);
 	vibefs_fs_close(fs);
 	timg_close(&ti);
 	return TEST_DONE("test_cache");

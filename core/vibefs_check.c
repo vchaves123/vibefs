@@ -439,6 +439,8 @@ check_sb(struct ck *k)
 		    (unsigned long long)(in & ~VIBEFS_INCOMPAT_KNOWN));
 	if ((in & VIBEFS_INCOMPAT_RECOVER) && !(in & VIBEFS_INCOMPAT_LOG))
 		problem(k, "superblock: RECOVER without LOG");
+	if (!(in & VIBEFS_INCOMPAT_LOG))
+		problem(k, "superblock: no journal (made by an older version)");
 	if (state != VIBEFS_SB_CLEAN && state != VIBEFS_SB_DIRTY)
 		problem(k, "superblock: state %u", state);
 	if (!name_ok(sb->sb_name, sizeof(sb->sb_name)))
@@ -1331,11 +1333,9 @@ vector_entries(struct ck *k, const struct sysfile *sf, vibefs_ino_t num,
 				problem(k, "log table: entry %u: no log, but "
 				    "size or checkpoint set", g);
 			if (vibefs_le64_get(&e->l_ino) != 0 &&
-			    vibefs_le64_get(&e->l_ino) != VIBEFS_SINO_JOURNAL &&
-			    !(vibefs_le64_get(&fs->fs_sb.sb_incompat) &
-			    VIBEFS_INCOMPAT_LOG))
-				problem(k, "log table: entry %u: log without "
-				    "the LOG feature", g);
+			    vibefs_le64_get(&e->l_ino) != VIBEFS_SINO_JOURNAL)
+				problem(k, "log table: entry %u: not the "
+				    "journal", g);
 			break;
 		}
 		case VIBEFS_T_NODES: {
@@ -1574,9 +1574,32 @@ sys_bad(void *arg, vibefs_baddr_t addr, int chk, const char *why)
 }
 
 /*
- * The journal: with the LOG feature, entry 0 of the log table names a
- * system inode that is one extent in region 0, as long as the table says,
- * with a valid journal superblock; no transaction waits to be applied.
+ * With no journal that opens, the blocks of its inode are still in use:
+ * reported or repaired as leaked, a rebuild would find them given away.
+ */
+static void
+journal_blocks(struct ck *k, const struct sysfile *sf)
+{
+	struct vibefs_inode ino;
+	struct used *u;
+	int chk;
+
+	u = used_find(k, VIBEFS_SINO_JOURNAL);
+	if (u == NULL || (u->u_flags & U_SYSTEM) != 0 ||
+	    vibefs_fs_read_inode(k->fs, VIBEFS_SINO_JOURNAL, &ino, &chk) != 0 ||
+	    chk != VIBEFS_CHK_OK ||
+	    !(vibefs_le32_get(&ino.i_iflags) & VIBEFS_IF_SYSTEM))
+		return;
+	u->u_flags |= U_SYSTEM;
+	inode_common(k, &ino, VIBEFS_SINO_JOURNAL);
+	if (ino.i_format == VIBEFS_IFMT_EXTENTS)
+		(void)extents(k, &ino, VIBEFS_SINO_JOURNAL, 1, sf->name);
+}
+
+/*
+ * The journal: entry 0 of the log table names a system inode that is one
+ * extent in region 0, as long as the table says, with a valid journal
+ * superblock; no transaction waits to be applied.
  */
 static void
 check_journal(struct ck *k, const struct sysfile *sf)
@@ -1592,28 +1615,10 @@ check_journal(struct ck *k, const struct sysfile *sf)
 	uint64_t seq;
 	int error, chk, pending;
 
-	if (!(vibefs_le64_get(&k->fs->fs_sb.sb_incompat) &
-	    VIBEFS_INCOMPAT_LOG)) {
-		/*
-		 * The inode of the journal waits for one. A change that was
-		 * cut short can leave blocks on it, which the next releases.
-		 */
-		u = used_find(k, VIBEFS_SINO_JOURNAL);
-		if (u == NULL || vibefs_fs_read_inode(k->fs,
-		    VIBEFS_SINO_JOURNAL, &ino, &chk) != 0 ||
-		    chk != VIBEFS_CHK_OK ||
-		    !(vibefs_le32_get(&ino.i_iflags) & VIBEFS_IF_SYSTEM))
-			return;
-		u->u_flags |= U_SYSTEM;
-		inode_common(k, &ino, VIBEFS_SINO_JOURNAL);
-		if (ino.i_format == VIBEFS_IFMT_EXTENTS)
-			(void)extents(k, &ino, VIBEFS_SINO_JOURNAL, 1,
-			    sf->name);
-		return;
-	}
 	error = vibefs_journal_open(k->fs, &j);
 	if (error != 0) {
 		problem(k, "%s: cannot be opened (errno %d)", sf->name, error);
+		journal_blocks(k, sf);
 		return;
 	}
 	/* The inode, from entry 0 of the log table. */

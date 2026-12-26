@@ -988,7 +988,7 @@ void
 vibefs_mount_txn_enter(struct vibefs_mount *m)
 {
 	/* Too much uncommitted, or freed blocks that are needed: commit. */
-	if (m->mnt_journal != NULL && !vibefs_mount_rdonly(m) &&
+	if (!vibefs_mount_rdonly(m) &&
 	    (vibefs_cache_wants_commit(m->mnt_cache) ||
 	    (m->mnt_alloc != NULL &&
 	    vibefs_alloc_wants_commit(m->mnt_alloc))))
@@ -1046,31 +1046,61 @@ vibefs_mount_frozen_txn_enter(struct vibefs_mount *m)
 }
 
 /*
- * Opens the journal, if the file system has one. A read-only mount does
- * not replay: with a transaction committed and not applied it says so.
+ * Opens the journal: a file system without one is not mounted.  A read-only
+ * mount does not replay: with a transaction committed and not applied it
+ * says so.
+ *
+ * With the journal damaged there is no mount that writes.  A read-only one
+ * is let in, to rescue what is there, if the labels say clean, or with
+ * force if they do not; it goes on with no journal (mnt_journal NULL), and
+ * never becomes read-write.
  */
 static int
-mount_journal_open(struct vibefs_mount *m, char *msg, size_t msglen)
+mount_journal_open(struct vibefs_mount *m, int flags, char *msg,
+    size_t msglen)
 {
 	uint64_t seq;
 	uint32_t count;
-	int error, pending;
+	int error, pending = 0;
 
 	error = vibefs_journal_open(m->mnt_fs, &m->mnt_journal);
-	if (error == ENOENT)
-		return 0;
-	if (error != 0) {
-		snprintf(msg, msglen, "the journal is damaged (errno %d): "
-		    "run vibefsdebug check", error);
+	if (error == ENOENT) {
+		snprintf(msg, msglen, "no journal: made by an older version; "
+		    "this one does not mount it");
+		return ENOTSUP;
+	}
+	if (error == ENOTSUP) {
+		snprintf(msg, msglen, "journal version not supported");
 		return error;
 	}
-	if (!m->mnt_rdonly)
-		return 0;
-	error = vibefs_journal_pending(m->mnt_journal, &pending, &seq, &count);
-	if (error != 0) {
-		snprintf(msg, msglen, "the journal cannot be read (errno %d)",
-		    error);
+	if (error == 0 && m->mnt_rdonly) {
+		error = vibefs_journal_pending(m->mnt_journal, &pending, &seq,
+		    &count);
+		if (error != 0) {
+			vibefs_journal_close(m->mnt_journal);
+			m->mnt_journal = NULL;
+		}
+	}
+	if (error == ENOMEM) {
+		snprintf(msg, msglen, "out of memory");
 		return error;
+	}
+	if (error != 0) {
+		if (!m->mnt_rdonly) {
+			snprintf(msg, msglen, "the journal is damaged (errno "
+			    "%d): run fsck_vibefs", error);
+			return error;
+		}
+		if (vibefs_le32_get(&m->mnt_fs->fs_sb.sb_state) !=
+		    VIBEFS_SB_CLEAN && !(flags & VIBEFS_MNT_FORCE)) {
+			snprintf(msg, msglen, "the journal is damaged (errno "
+			    "%d) and the file system was not unmounted "
+			    "cleanly: -o ro,force mounts it as it is", error);
+			return error;
+		}
+		vibefs_os_log(VIBEFS_LOG_WARN, "mount: the journal is damaged "
+		    "(errno %d): read-only, to copy the data out", error);
+		return 0;
 	}
 	if (pending && (vibefs_le64_get(&m->mnt_fs->fs_sb.sb_ro_compat) &
 	    ~VIBEFS_RO_COMPAT_SUPPORTED) != 0) {
@@ -1083,7 +1113,7 @@ mount_journal_open(struct vibefs_mount *m, char *msg, size_t msglen)
 	if (pending) {
 		snprintf(msg, msglen, "the journal has a committed "
 		    "transaction of %u blocks that is not yet in place: mount "
-		    "read-write once, or run vibefsdebug replay", count);
+		    "read-write once, or run vibefsdebug journal -r", count);
 		return EBUSY;
 	}
 	return 0;
@@ -1128,13 +1158,7 @@ mount_rw_enter(struct vibefs_mount *m, int flags, int *uncleanp, int *labeledp,
 			if (error != 0)
 				return error;
 		}
-		if (m->mnt_journal == NULL &&
-		    vibefs_le32_get(&sb->sb_state) != VIBEFS_SB_CLEAN) {
-			snprintf(msg, msglen, "not unmounted cleanly: mount "
-			    "read-only and run vibefsdebug check, or force");
-			return EROFS;
-		}
-		/* With a journal: the replay below puts it right. */
+		/* The replay below puts right what an unclean stop left. */
 	}
 	*uncleanp = vibefs_le32_get(&sb->sb_state) != VIBEFS_SB_CLEAN;
 	/* A write that fails may have gone half way: counts as written. */
@@ -1179,28 +1203,21 @@ mount_rw_enter(struct vibefs_mount *m, int flags, int *uncleanp, int *labeledp,
 		    "run vibefsdebug critical, or force", rp.rp_lost);
 		return EIO;
 	}
-	if (m->mnt_journal != NULL) {
-		error = vibefs_journal_replay(m->mnt_journal, &replayed);
-		if (error != 0) {
-			snprintf(msg, msglen, "the journal cannot be replayed "
-			    "(errno %d)", error);
-			return error;
-		}
-		if (replayed != 0)
-			vibefs_os_log(VIBEFS_LOG_WARN, "mount: journal "
-			    "replayed: %u blocks", replayed);
-		m->mnt_replayed = replayed;
-		if (replayed != 0) {
-			/* The replay may have put newer map blocks in place. */
-			error = vibefs_fs_imap_load(m->mnt_fs, msg, msglen);
-			if (error != 0)
-				return error;
-		}
+	error = vibefs_journal_replay(m->mnt_journal, &replayed);
+	if (error != 0) {
+		snprintf(msg, msglen, "the journal cannot be replayed "
+		    "(errno %d)", error);
+		return error;
 	}
-	/* The journal is about to be taken away (vibefs_journal_remove). */
-	if ((flags & VIBEFS_MNT_NOJOURNAL) && m->mnt_journal != NULL) {
-		vibefs_journal_close(m->mnt_journal);
-		m->mnt_journal = NULL;
+	if (replayed != 0)
+		vibefs_os_log(VIBEFS_LOG_WARN, "mount: journal "
+		    "replayed: %u blocks", replayed);
+	m->mnt_replayed = replayed;
+	if (replayed != 0) {
+		/* The replay may have put newer map blocks in place. */
+		error = vibefs_fs_imap_load(m->mnt_fs, msg, msglen);
+		if (error != 0)
+			return error;
 	}
 	if (m->mnt_fs->fs_imap_lost != 0) {
 		snprintf(msg, msglen, "%u block(s) of the inode map cannot be "
@@ -1368,7 +1385,7 @@ vibefs_mount(struct vibefs_dev *const *devs, unsigned ndevs,
 		memset(&s->sb_freeze_host, 0, sizeof(s->sb_freeze_host));
 		memset(s->sb_freeze_text, 0, sizeof(s->sb_freeze_text));
 	}
-	error = mount_journal_open(m, msg, msglen);
+	error = mount_journal_open(m, flags, msg, msglen);
 	if (error != 0)
 		goto fail;
 
@@ -1712,6 +1729,11 @@ mount_to_rdwr(struct vibefs_mount *m, int flags, char *msg, size_t msglen)
 		    "mount only", (unsigned long long)bits);
 		return EROFS;
 	}
+	if (m->mnt_journal == NULL) {
+		snprintf(msg, msglen, "the journal is damaged: unmount and "
+		    "run fsck_vibefs");
+		return EROFS;
+	}
 	error = marks_check(m->mnt_fs, 0, 0, msg, msglen);
 	if (error != 0)
 		return error;
@@ -1813,26 +1835,4 @@ vibefs_mount_drop(struct vibefs_mount *m)
 		vibefs_cache_stop(m->mnt_cache);
 	hb_stop(m);
 	mount_free(m);
-}
-
-int
-vibefs_mount_set_log(struct vibefs_mount *m, int on)
-{
-	struct vibefs_fs *fs = m->mnt_fs;
-	uint64_t in;
-	uint32_t d;
-	int error;
-
-	if (vibefs_mount_rdonly(m))
-		return EROFS;
-	vibefs_mount_label_lock(m);
-	in = vibefs_le64_get(&fs->fs_sb.sb_incompat) & ~VIBEFS_INCOMPAT_LOG;
-	if (on)
-		in |= VIBEFS_INCOMPAT_LOG;
-	vibefs_le64_set(&fs->fs_sb.sb_incompat, in);
-	for (d = 0; d < fs->fs_ndisks; d++)
-		vibefs_le64_set(&fs->fs_disks[d].fd_sb.sb_incompat, in);
-	error = vibefs_mount_labels_write(m, VIBEFS_SB_DIRTY);
-	vibefs_mount_label_unlock(m);
-	return error;
 }

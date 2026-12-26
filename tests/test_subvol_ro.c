@@ -31,7 +31,7 @@
  * format was not): the SUBVOL feature is set and the table holds a second,
  * populated subvolume, built here with the layers below. It is mounted
  * read-only only, shows the first tree only, nothing that writes touches
- * it (fsck, grow, remove, journal, recreate), and the check finds nothing
+ * it (fsck, grow, remove, recreate), and the check finds nothing
  * wrong with it.
  */
 
@@ -256,7 +256,6 @@ refused(void)
 	struct vibefs_grow_result gr;
 	struct vibefs_recreate_args ra;
 	struct vibefs_recreate_result rcr;
-	uint64_t size;
 	unsigned w = writes();
 
 	memset(&fa, 0, sizeof(fa));
@@ -272,10 +271,6 @@ refused(void)
 	    sizeof(msg)) == EROFS);
 	CHECK(vibefs_remove_offline(ti.dev, (unsigned)ti.n, ti.dev[1], 0, &rr,
 	    msg, sizeof(msg)) == EROFS);
-	CHECK(vibefs_journal_add(ti.dev, (unsigned)ti.n, 1024, &size, msg,
-	    sizeof(msg)) != 0);
-	CHECK(vibefs_journal_remove(ti.dev, (unsigned)ti.n, msg,
-	    sizeof(msg)) != 0);
 	memset(&ra, 0, sizeof(ra));
 	ra.ra_flags = VIBEFS_RECREATE_FORCE;
 	CHECK(vibefs_recreate(ti.dev, (unsigned)ti.n, &ra, &rcr, msg,
@@ -375,7 +370,7 @@ test_half_removed(void)
 {
 	struct vibefs_mount *m;
 
-	build(0);
+	build(1024);
 	CHECK(vmount(0) == 0);
 	m = vibefs_vfs_mount_of(V);
 	/* A record whose root is an inode that is not in use. */
@@ -390,7 +385,7 @@ test_half_removed(void)
 int
 main(void)
 {
-	test_read_only(0);
+	test_read_only(128);	/* a journal as older ones had */
 	test_read_only(1024);
 	test_journal_waiting();
 	test_half_removed();

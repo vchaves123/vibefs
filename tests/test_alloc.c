@@ -453,7 +453,7 @@ test_deferred(void)
 	CHECK(vibefs_alloc_blocks(a, x, 4, 4, META, &y, &got) == 0 &&
 	    y == vibefs_baddr(1, 1004));
 
-	/* One sync frees them; the disk says so after the next one. */
+	/* The transaction that frees them clears the bits: one sync. */
 	CHECK(vibefs_mount_sync(m) == 0);
 	CHECK(stats(m).as_pending == 0);
 	/* Bitmap blocks cannot be freed: refused, not deferred. */
@@ -461,7 +461,7 @@ test_deferred(void)
 	vibefs_alloc_free(a, vibefs_baddr(1,
 	    vibefs_bitmap_blocks(m->mnt_fs->fs_full)), 1, META);
 	CHECK(stats(m).as_pending == 0);
-	CHECK(disk_bit(1, 1000) == 1 && disk_bit(1, 1004) == 1);
+	CHECK(disk_bit(1, 1000) == 0 && disk_bit(1, 1004) == 1);
 	CHECK(vibefs_mount_sync(m) == 0);
 	CHECK(disk_bit(1, 1000) == 0 && disk_bit(1, 1003) == 0 &&
 	    disk_bit(1, 1004) == 1);
@@ -790,10 +790,17 @@ test_enospc(void)
 	CHECK(vibefs_alloc_blocks(a, vibefs_baddr(1, 77), 1, 1, META, &x,
 	    &got) == ENOSPC);
 
-	/* Pending: the search syncs and finds it. */
+	/*
+	 * Pending: the search cannot sync (it may be inside an operation),
+	 * it asks for a commit; after it they are found.
+	 */
 	CHECK(vibefs_mount_sync(m) == 0);
 	vibefs_alloc_free(a, runs[0], lens[0], META);
 	CHECK(stats(m).as_pending == lens[0]);
+	CHECK(vibefs_alloc_blocks(a, 0, lens[0], lens[0], META, &x, &got) ==
+	    ENOSPC);
+	CHECK(vibefs_alloc_wants_commit(a));
+	CHECK(vibefs_mount_sync(m) == 0);
 	CHECK(vibefs_alloc_blocks(a, 0, lens[0], lens[0], META, &x, &got) ==
 	    0 && x == runs[0] && got == lens[0]);
 	CHECK(stats(m).as_pending == 0);
@@ -968,10 +975,7 @@ test_inodes(void)
 	vibefs_mount_drop(m);
 
 	/* After a crash the batch is not reused. */
-	CHECK(mnt(0, 0, 0, &m) != 0 && m == NULL);
-	if (m != NULL)
-		vibefs_mount_drop(m);
-	CHECK(mnt(VIBEFS_MNT_FORCE, 0, 0, &m) == 0);
+	CHECK(mnt(0, 0, 0, &m) == 0);
 	if (m == NULL) {
 		timg_close(&ti);
 		return;
@@ -1811,18 +1815,16 @@ mnt_small(struct vibefs_mount **mp)
 
 /*
  * A region that cannot be loaded for a passing reason (an I/O error
- * making room in a full cache) is not marked damaged: once the disk
- * works again, the region is used.
+ * reading it) is not marked damaged: once the disk works again, the
+ * region is used.
  */
 static void
 test_load_eio(void)
 {
 	struct vibefs_mount *m;
 	struct vibefs_alloc *a;
-	struct vibefs_hdr *h;
-	vibefs_baddr_t fill, x = 0;
-	uint8_t *buf;
-	uint32_t got, i;
+	vibefs_baddr_t x = 0;
+	uint32_t got;
 
 	timg_make(&ti, "alloc-loadeio", 1, 600 * TI_MIB, 0);
 	CHECK(mnt_small(&m) == 0);
@@ -1835,62 +1837,42 @@ test_load_eio(void)
 	CHECK(m->mnt_fs->fs_nregions >= 2 &&
 	    vibefs_fs_region_size(m->mnt_fs, 1) == m->mnt_fs->fs_full);
 
-	/* Every buffer of the cache dirty, none of region 1 among them. */
-	CHECK(vibefs_alloc_blocks(a, vibefs_baddr(0, 1000),
-	    VIBEFS_CACHE_BLOCKS_MIN, VIBEFS_CACHE_BLOCKS_MIN, META, &fill,
-	    &got) == 0 && vibefs_baddr_region(fill) == 0 &&
-	    got == VIBEFS_CACHE_BLOCKS_MIN);
-	buf = calloc(1, VIBEFS_META_SIZE);
-	CHECK(buf != NULL);
-	if (buf != NULL) {
-		h = (struct vibefs_hdr *)(void *)buf;
-		vibefs_le32_set(&h->h_magic, VIBEFS_MAGIC_BITMAP);
-		for (i = 0; i < VIBEFS_CACHE_BLOCKS_MIN; i++)
-			CHECK(vibefs_cache_write(m->mnt_cache, fill + i,
-			    buf) == 0);
-		free(buf);
-	}
-
-	/* Loading region 1 needs a write to make room: it fails. */
-	wdev_set_fail(ti.w[0], 1);
+	/* Region 1 is not loaded yet and the disk cannot be read. */
+	wdev_set_read_fail(ti.w[0], 1, 0, UINT64_MAX);
 	CHECK(vibefs_alloc_blocks(a, vibefs_baddr(1, 1000), 4, 4, META, &x,
 	    &got) == EIO);
-	wdev_set_fail(ti.w[0], 0);
+	wdev_set_read_fail(ti.w[0], 0, 0, UINT64_MAX);
 
 	/* Not damaged: the next use loads it and allocates at the goal. */
 	CHECK(vibefs_alloc_blocks(a, vibefs_baddr(1, 1000), 4, 4, META, &x,
 	    &got) == 0 && x == vibefs_baddr(1, 1000) && got == 4);
 
 	vibefs_alloc_free(a, x, 4, META);
-	vibefs_alloc_free(a, fill, VIBEFS_CACHE_BLOCKS_MIN, META);
 	CHECK(vibefs_unmount(m) == 0);
 	CHECK(fs_problems(0) == 0);
 	timg_close(&ti);
 }
 
 /*
- * A region header the cache cannot take (full of dirty blocks, the
- * disk failing) is written again by the next sync, even if nothing
- * uses the region before it.
+ * A region header the cache cannot take (not cached, and the disk fails
+ * reading it) is written again by the next sync, even if nothing uses
+ * the region before it.
  */
 static void
 test_hdr_retry(void)
 {
 	struct vibefs_mount *m;
 	struct vibefs_alloc *a;
-	struct vibefs_cache_stats cs;
-	vibefs_baddr_t f, y;
-	uint32_t got, i, nfill = VIBEFS_CACHE_BLOCKS_MIN - 1;
+	vibefs_baddr_t f = 0, y = 0;
+	uint32_t got;
+	uint64_t off;
 	int64_t before;
-	uint8_t *buf = calloc(1, VIBEFS_META_SIZE);
 
-	CHECK(buf != NULL);
 	timg_make(&ti, "alloc-hdr", 1, 600 * TI_MIB, 0);
-	CHECK(mnt_small(&m) == 0);
-	if (m == NULL || buf == NULL) {
-		if (m != NULL)
-			vibefs_mount_drop(m);
-		free(buf);
+	off = blk_off(vibefs_baddr(1, 0));
+	CHECK(off != 0);
+	CHECK(mnt(0, 0, 0, &m) == 0);
+	if (m == NULL) {
 		timg_close(&ti);
 		return;
 	}
@@ -1898,33 +1880,19 @@ test_hdr_retry(void)
 	CHECK(m->mnt_fs->fs_nregions >= 2 &&
 	    vibefs_fs_region_size(m->mnt_fs, 1) == m->mnt_fs->fs_full);
 
-	/* Region 1 loaded, with room for the fillers; then all clean. */
-	CHECK(vibefs_alloc_blocks(a, vibefs_baddr(1, 2000), nfill, nfill,
-	    META, &f, &got) == 0 && f == vibefs_baddr(1, 2000) &&
-	    got == nfill);
+	/* Region 1 loaded; then all clean. */
+	CHECK(vibefs_alloc_blocks(a, vibefs_baddr(1, 2000), 4, 4, META, &f,
+	    &got) == 0 && f == vibefs_baddr(1, 2000) && got == 4);
 	CHECK(vibefs_mount_sync(m) == 0);
 	before = disk_free(1);
 	CHECK(before > 0);
 
-	/*
-	 * Dirty fillers leave room for one clean block; reading bitmap
-	 * block 0 of region 1 then makes it that one, so the region header
-	 * is out.
-	 */
-	memset(buf, 0, VIBEFS_META_SIZE);
-	for (i = 0; i < nfill; i++)
-		CHECK(vibefs_cache_write(m->mnt_cache, f + i, buf) == 0);
-	CHECK(vibefs_cache_read(m->mnt_cache, vibefs_baddr(1, 1),
-	    VIBEFS_MAGIC_BITMAP, buf) == 0);
-	vibefs_cache_get_stats(m->mnt_cache, &cs);
-	CHECK(cs.cs_blocks == VIBEFS_CACHE_BLOCKS_MIN &&
-	    cs.cs_dirty == nfill);
-
-	/* The bitmap is a hit; the header needs room, and that write fails. */
-	wdev_set_fail(ti.w[0], 1);
+	/* The header is out of the cache and cannot be read. */
+	vibefs_cache_forget(m->mnt_cache, vibefs_baddr(1, 0));
+	wdev_set_read_fail(ti.w[0], 1, off, off + VIBEFS_META_SIZE);
 	CHECK(vibefs_alloc_blocks(a, vibefs_baddr(1, 3000), 1, 1, META, &y,
 	    &got) == 0 && y == vibefs_baddr(1, 3000) && got == 1);
-	wdev_set_fail(ti.w[0], 0);
+	wdev_set_read_fail(ti.w[0], 0, 0, UINT64_MAX);
 	CHECK(disk_free(1) == before);
 
 	/* Nothing uses region 1 again: the sync itself writes the header. */
@@ -1933,10 +1901,9 @@ test_hdr_retry(void)
 	CHECK(disk_free(1) == before - 1);
 
 	vibefs_alloc_free(a, y, 1, META);
-	vibefs_alloc_free(a, f, nfill, META);
+	vibefs_alloc_free(a, f, 4, META);
 	CHECK(vibefs_unmount(m) == 0);
 	CHECK(fs_problems(0) == 0);
-	free(buf);
 	timg_close(&ti);
 }
 
@@ -2587,14 +2554,14 @@ test_bits_undo(void)
 	CHECK(vibefs_alloc_blocks(a, vibefs_baddr(1, b - 6), 12, 12, META,
 	    &x, &got) == 0 && x == vibefs_baddr(1, b - 6) && got == 12);
 	CHECK(vibefs_mount_sync(m) == 0);
-	vibefs_alloc_free(a, x, 12, META);
-	CHECK(stats(m).as_pending == 12);
 
+	vibefs_alloc_free(a, x, 12, META);
 	/* Bitmap block 1 no longer checks and is not cached. */
 	damage_block(bm1, 300);
 	vibefs_cache_forget(m->mnt_cache, bm1);
 	CHECK(vibefs_mount_sync(m) == 0);
 	CHECK(stats(m).as_pending == 12);
+	/* Not to be allocated, and counted once. */
 	CHECK(stats(m).as_free_blocks == s0.as_free_blocks - 12);
 
 	/* Repaired (the same flip again): the retry frees all 12. */
@@ -2841,9 +2808,6 @@ test_sumfields(void)
 int
 main(void)
 {
-	/* These tests count blocks and writes of an unjournaled file system, or
-	 * need a dirty one to be refused: test_journal covers the journal. */
-	ti_journal_blocks = 0;
 	test_deferred();
 	test_sync_partial();
 	test_load_eio();

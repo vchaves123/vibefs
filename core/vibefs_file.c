@@ -1801,9 +1801,6 @@ fo_zero_tail(struct fop *fo, uint64_t newsize)
  * place in the map in the same commit as the size; the old block is freed
  * after that.  With no room for the copy the block is zeroed where it is,
  * as fo_zero_tail: a truncate must work on a full disk.
- *
- * Only with a journal.  Without one nothing puts the copy on the disk before
- * the map that points to it, and a cut could lose bytes the file keeps.
  */
 static int
 fo_cut_tail(struct fop *fo, uint64_t newsize)
@@ -1818,8 +1815,6 @@ fo_cut_tail(struct fop *fo, uint64_t newsize)
 
 	if (newsize % ((uint64_t)dpb << BSHIFT) == 0)
 		return 0;
-	if (!vibefs_cache_has_journal(ix->ix_cache))
-		return fo_zero_tail(fo, newsize);
 	ufb = fb - fb % dpb;
 	error = em_find(fo, fb, &e);
 	if (error == ENOENT)

@@ -38,8 +38,10 @@
  * then marks the labels clean. Labels are written primary on every disk,
  * caches emptied, then backup, so one of the two is always whole.
  *
- * Refused: another format version or any incompat feature other than the journal (LOG); read-write with an ro_compat feature; read-write
- * after an unclean stop, unless forced or the journal replays it; read-write while the heartbeat
+ * Refused: another format version or any incompat feature other than the
+ * journal (LOG); a file system without a journal; read-write with a damaged
+ * journal (read-only then is let in when the labels say clean, or with force);
+ * read-write with an ro_compat feature; read-write while the heartbeat
  * of another mount still moves (MULTIHOST, dirty labels), unless
  * forced; a missing disk, unless degraded, which is read-only; a set whose
  * labels say that a recreate (vibefsctl) was interrupted; disks with
@@ -56,7 +58,8 @@
  * same checks, marks them dirty and starts the allocator, the writer and
  * the heartbeat. The nodes in memory survive both. A file system that
  * failed at run time (vibefs_mount_set_failed) or was mounted degraded
- * never becomes read-write again without a new mount.
+ * never becomes read-write again without a new mount, and neither does one
+ * mounted with a damaged journal.
  */
 
 #ifndef VIBEFS_MOUNT_H
@@ -93,7 +96,6 @@ int	vibefs_sb_writable(const struct vibefs_sb *sb, char *msg,
 #define VIBEFS_MNT_DEGRADED	0x4	/* missing disks; read-only */
 #define VIBEFS_MNT_THAW		0x10	/* take off a freeze mark left behind */
 #define VIBEFS_MNT_RECOUNT	0x8	/* rebuild the free summary (fsck_vibefs) */
-#define VIBEFS_MNT_NOJOURNAL	0x20	/* replay the journal, then do without */
 
 /* Defaults of the floor and the ceiling of the metadata cache. */
 #define VIBEFS_CACHE_MIN_DEF	(64ull << 20)
@@ -170,7 +172,8 @@ struct vibefs_mount {
 	void		*mnt_wait_arg;
 
 	/*
-	 * The journal, if the file system has one, and the gate that holds the
+	 * The journal (NULL only in a read-only mount of a file system whose
+	 * journal is damaged), and the gate that holds the
 	 * operations still while a transaction is taken (mnt_txn_lock is a
 	 * leaf). An operation that changes metadata is between txn_enter and
 	 * txn_leave.
@@ -243,11 +246,6 @@ int	vibefs_mount_rdonly(struct vibefs_mount *m);
  * must be held around the changes to those and the call; it is held
  * for the whole of a vibefs_mount_labels_write.
  */
-/*
- * Says in the labels of every disk that the file system has a journal, or
- * that it has none. Read-write mounts.
- */
-int	vibefs_mount_set_log(struct vibefs_mount *m, int on);
 int	vibefs_fs_in_use(struct vibefs_fs *fs, int *busy, char *msg,
 	    size_t msglen);
 void	vibefs_mount_label_lock(struct vibefs_mount *m);
