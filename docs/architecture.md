@@ -496,7 +496,7 @@ Independent of the operating system, on top of the inode layer. The operations a
 
 ## Subvolumes
 
-**The implementation was removed on 25/12/2026.** The last version with it is in git, under the tag `com-subvolumes`. The on-disk format remains **reserved**: nothing changed in what is written. The design below is the record for resuming it; what applies today is at the end of the section.
+**The implementation was removed on 25/12/2026.** The last version with it is in git, under the tag `with-subvolumes`. The on-disk format remains **reserved**: nothing changed in what is written. The design below is the record for resuming it; what applies today is at the end of the section.
 
 Without copy-on-write or snapshots, a subvolume is an independent directory tree within the same file system. It shares the free space with the others and can be mounted on its own, like a GPFS fileset.
 
@@ -513,7 +513,7 @@ Without copy-on-write or snapshots, a subvolume is an independent directory tree
 
 - **What stayed.** The on-disk fields (`sb_subvols`, `subvol_id` of each inode, table record); the table with only the root, created by `newfs`; the check by `vibefs_check`, and therefore by `fsck`, starting from **all** the roots of the table (the files of another subvolume are never treated as lost or as leftover blocks); the moving of the table on disk removal; `EXDEV` between different `subvol_id` values; `vibefsdebug subvols`.
 - **What was removed.** `core/vibefs_subvol.[ch]`, `vibefsctl subvol`, the `SVCREATE`, `SVDELETE` and `SVLIST` requests (socket and `sysctl`; `sysctl` numbers 3 to 5 are not reused), the `subvol=` mount option (refused as unknown; `struct vibefs_args` moved to version 4) and the resumption of removal at mount.
-- **A disk that once had a subvolume** (`SUBVOL` bit set, which is never cleared): it mounts only read-only and shows the first subvolume. Whatever writes refuses without writing anything: mount and `remount` for writing, `grow`, `remove`, `recreate`, the repair by `fsck_vibefs` (before applying the journal) and `vibefsdebug journal replay` and `critical -r`. `fsck_vibefs -n` checks normally. With a pending transaction in the journal, not even a read-only mount is accepted: only the version that wrote it (`com-subvolumes`) applies it.
+- **A disk that once had a subvolume** (`SUBVOL` bit set, which is never cleared): it mounts only read-only and shows the first subvolume. Whatever writes refuses without writing anything: mount and `remount` for writing, `grow`, `remove`, `recreate`, the repair by `fsck_vibefs` (before applying the journal) and `vibefsdebug journal replay` and `critical -r`. `fsck_vibefs -n` checks normally. With a pending transaction in the journal, not even a read-only mount is accepted: only the version that wrote it (`with-subvolumes`) applies it.
 - A `DELETING` record whose root is no longer in use (removal interrupted at the end) is not reported as a problem.
 - **Test:** `test_subvol_ro`.
 
@@ -1327,7 +1327,7 @@ In progress. The agreed order: journal, `fsck_vibefs`, shrink and remove a disk 
 - Physical redo journal (R09, R30): see "How it is implemented (phase 2)" and A.17; `newfs_vibefs -j`, `vibefsdebug journal [-r]`. Tested with write cuts at each point of the commit, of the checkpoint and of the journal superblock, with a damaged log image; the whole suite runs on images with a journal. Mandatory journal: refusal of a system without a journal and of an unknown version, rescue mount, repair of the log table and reconstruction of the journal by `fsck_vibefs`, including cut at each write (`test_journal`).
 - `fsck_vibefs` (R10), as described in the tools table; `test_fsck` covers link count, file without a name, bitmap with a leak and free block marked, pending transaction, `-n`.
 - Removing a disk while mounted (part of R01): `vibefs_mount_remove`, `vibefsctl remove` (mounted, through the daemon's channel, and unmounted), freeze/thaw of the operations to copy a region. See "Shrinking or removing a disk". `test_shrink` covers removing disk 0 and disk 1, with large and small journal, 2 and 3 disks, one region per disk, refusal for lack of room (nothing changes), `-N` plan; the disk that leaves is left without a label and without GPT and the system stays mounted and afterwards remounts with only the ones that remain.
-- Subvolumes (R24): done and removed on 25/12/2026 (tag `com-subvolumes`). See "Subvolumes".
+- Subvolumes (R24): done and removed on 25/12/2026 (tag `with-subvolumes`). See "Subvolumes".
 - Fix in the FUSE driver: `readdirplus` no longer does lookups inside the directory traversal (it entered the gate again and deadlocked against the journal commit).
 
 ### Out of scope
@@ -1715,7 +1715,7 @@ Header-specific: number of items (u16, offset 52) and, in leaves, start of the r
 
 ### A.14 Subvolumes
 
-Reserved format: the implementation was removed on 25/12/2026 (tag `com-subvolumes`); today only the record of subvolume 0 is created.
+Reserved format: the implementation was removed on 25/12/2026 (tag `with-subvolumes`); today only the record of subvolume 0 is created.
 
 Variable-size entry: fixed part of 96 bytes, followed by the name, the mount point and the options, without NUL.
 
