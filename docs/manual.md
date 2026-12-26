@@ -4,433 +4,1007 @@
 > also have somewhere else. Defects in the NetBSD kernel module can stop the
 > whole machine. Keep backups, and try new procedures on image files first.
 
+> **Warning: never make a disk, partition or logical volume smaller under a
+> Vibe FS.** `lvreduce`, `gpt resize` to a smaller size, or a smaller LUN
+> **destroy data**. In-place shrinking is on the roadmap for a future version. Today, to give space back, move the
+> file system off the whole device:
+> [How to make a file system smaller](#how-to-make-a-file-system-smaller).
+
+This manual is a set of recipes for the system operator of a NetBSD machine,
+followed by reference material. Run everything as root.
+
 ## Contents
 
-1. [What Vibe FS is](#1-what-vibe-fs-is)
-2. [Features and limitations](#2-features-and-limitations)
-3. [Concepts](#3-concepts)
-4. [Platforms and requirements](#4-platforms-and-requirements)
-5. [Building and installing](#5-building-and-installing)
-6. [Formatting](#6-formatting)
-7. [Mounting and unmounting](#7-mounting-and-unmounting)
-8. [Managing disks](#8-managing-disks)
-9. [Watching usage](#9-watching-usage)
-10. [Snapshots taken by the storage](#10-snapshots-taken-by-the-storage)
-11. [vibefsctl reference](#11-vibefsctl-reference)
-12. [TRIM](#12-trim)
-13. [Checking and repairing](#13-checking-and-repairing)
-14. [vibefsdebug](#14-vibefsdebug)
-15. [Recovery](#15-recovery)
-16. [Messages](#16-messages)
-17. [Limits](#17-limits)
+Recipes
 
-## 1. What Vibe FS is
+- [Before you start](#before-you-start)
+- [How to build and install on NetBSD](#how-to-build-and-install-on-netbsd)
+- [How to format a whole disk](#how-to-format-a-whole-disk)
+- [How to format a GPT partition (wedge)](#how-to-format-a-gpt-partition-wedge)
+- [How to format an LVM logical volume](#how-to-format-an-lvm-logical-volume)
+- [How to mount and unmount](#how-to-mount-and-unmount)
+- [How to mount at boot](#how-to-mount-at-boot)
+- [How to use several disks in one file system](#how-to-use-several-disks-in-one-file-system)
+- [How to check space](#how-to-check-space)
+- [How to grow an LVM volume](#how-to-grow-an-lvm-volume)
+- [How to grow a partition or a whole disk](#how-to-grow-a-partition-or-a-whole-disk)
+- [How to add a disk](#how-to-add-a-disk)
+- [How to remove a disk](#how-to-remove-a-disk)
+- [How to make a file system smaller](#how-to-make-a-file-system-smaller)
+- [How to check and repair](#how-to-check-and-repair)
+- [How to recover](#how-to-recover)
+- [How to take a snapshot](#how-to-take-a-snapshot)
+- [How to use TRIM](#how-to-use-trim)
+- [How to tune: Concurrent I/O and cache](#how-to-tune-concurrent-io-and-cache)
+- [How to practice on image files](#how-to-practice-on-image-files)
+- [Troubleshooting](#troubleshooting)
 
-Vibe FS is a POSIX file system, under a BSD license, for NetBSD (kernel module,
-or a user-space server called rump) and Linux (through FUSE). One file system
-can span several disks, can grow while mounted, and can have a disk removed
-while mounted. A journal protects its structure against crashes and power
-failures.
+Reference
 
-It is used by **one machine at a time**. It is not a cluster file system.
+- [Linux (FUSE)](#linux-fuse)
+- [Features and limitations](#features-and-limitations)
+- [Concepts and protections](#concepts-and-protections)
+- [Command options](#command-options)
+- [vibefsdebug](#vibefsdebug)
+- [Limits](#limits)
 
-## 2. Features and limitations
+---
 
-### What it does
+## Before you start
 
-- Files, directories, hard links, symbolic links, device nodes, FIFOs and
-  sockets, with POSIX permissions and atomic rename.
-- 64-bit sizes and times with nanoseconds.
-- Sparse files, preallocation and hole punching.
-- Small files and directories stored inside the inode.
-- Several disks, of different sizes, in one file system.
-- Adding disks, using enlarged disks and removing disks, mounted or unmounted.
-- Metadata journal. File data is written before the metadata that refers to it.
-- Checksums on all metadata.
-- Freeze and thaw for snapshots taken by the storage.
-- TRIM.
-- Concurrent I/O (CIO), per file, or for a whole mount with the NetBSD kernel
-  module.
+**What it is.** A POSIX file system, under a BSD license, for NetBSD (kernel
+module, or a user-space server called rump) and Linux (FUSE). One file system
+can span several disks, grow while mounted and have a whole disk removed while
+mounted. A journal protects its structure against crashes. It is used by **one
+machine at a time**; it is not a cluster file system.
 
-### What it does not do
+**What was tried.** The NetBSD recipes were run on NetBSD 11.1 amd64 with the
+kernel module, on `vnd(4)` disks backed by image files, including GPT wedges
+and LVM volume groups built on them. **Not tried: real disks and LUNs, booting
+(mounting at boot), and, for this manual, anything on Linux.**
 
-- No snapshots of its own, subvolumes, clones, compression or encryption.
-- No RAID, mirroring or striping. **Losing one disk loses the data on it.**
-  Protect the disks with hardware RAID or protected storage. Only a small set
-  of metadata that describes the file system is kept in two copies.
-- No checksums on file data.
-- No extended attributes, ACLs or quotas.
-- No shared access from several machines.
-- No shrinking of a single disk or partition. You can only remove a whole disk.
-- No defragmentation.
-- `RENAME_EXCHANGE` is not supported.
-- A bad sector is not remapped or avoided by the file system.
+**Names in the examples.** Replace them with yours.
 
-### What has not been tested
+| Name | Meaning |
+|---|---|
+| `ld1`, `ld2` | Disks. List yours with `sysctl hw.disknames` and check each with `dmesg`, `gpt show` or `dkctl ld1 listwedges` |
+| `dk3` | A wedge (GPT partition). `dkN` numbers can change after a reboot |
+| `vg0`, `data` | LVM volume group and logical volume |
+| `/mnt/data` | Mount point (`mkdir -p /mnt/data`) |
 
-- The third-party test suites `pjdfstest`, `xfstests` and `fsstress`.
-- NFS export with a real NFS client.
-- Big-endian machines.
-- Directories with millions of entries.
-- The automatic search for member disks on real (not virtual) disks.
-- Mounting at boot.
+**Raw and block devices.** Give `newfs_vibefs`, `fsck_vibefs` and `vibefsctl`
+(unmounted) the raw device (`/dev/rld1d`, `/dev/rdk3`, `/dev/vg0/rdata`). Give
+`mount_vibefs` and the mounted forms of `vibefsctl` the block device
+(`/dev/ld1d`, `/dev/dk3`, `/dev/vg0/data`).
 
-## 3. Concepts
+## How to build and install on NetBSD
 
-**Region.** Each disk is divided into regions of equal size (1 GiB by default;
-the last region of a disk can be smaller). Space is allocated inside regions,
-and a whole region can be moved from one disk to another.
+You need the system sources in `/usr/src` (with `sys` and the rump makefiles)
+and the base compiler. Do not build in a directory that other users can write
+to: root loads the module from it.
 
-**Journal.** Every file system has one. Changes to metadata are written to the
-journal first, so that after a crash the next read-write mount brings the file
-system back to a consistent state. A file system without a journal is not
-mounted. The journal does not protect recently written file data: as with other
-file systems, data that was not flushed with `fsync` or `sync` can be lost in a
-crash. Changes are committed about every 5 seconds.
-
-**Multiple disks.** Every disk carries a label that lists all the disks of its
-file system. Disks are recognized by that label, not by device name, so they
-can be renamed or moved to another machine. All disks are needed to mount
-read-write.
-
-**Critical copy.** The tables that describe the whole file system are kept
-twice: on two different disks when there are two or more, and far apart on one
-disk otherwise. A damaged copy is rewritten from the good one by the next
-read-write mount. This is not mirroring of your files.
-
-**Multihost protection.** While mounted read-write, the file system records a
-heartbeat. If it was not unmounted cleanly (or is still mounted), a new
-read-write mount waits about 10 seconds and refuses if the heartbeat is still
-changing. `fsck_vibefs` when it repairs, the `vibefsctl` commands that write to
-unmounted disks and `vibefsdebug critical -r` and `journal -r` make the same
-check; `newfs_vibefs` does not. A file system formatted with `-M` has no such
-protection. It is a safety net, not a lock: **never mount the same disks on two
-machines.**
-
-**Disks in use.** On one machine, every command that writes to unmounted disks
-(`newfs_vibefs`, `fsck_vibefs`, `vibefsctl`, `vibefsdebug -r`) refuses, with
-`-f` or without, a disk or image that is mounted or that another of these
-commands is writing: `in use (mounted, or open by another program)`. This holds
-for every disk of a mounted file system, not only the one `mount` shows, under
-the kernel module, `rump_vibefs` and FUSE, and for read-only mounts. What it
-rests on:
-
-- **NetBSD disks:** the block device of a disk can be open only once, and a
-  mount keeps it open. The commands claim it even when you name the raw device,
-  and look at the partitions that overlap the one you name. A disk that another
-  program holds (another file system, swap) is refused too. Claiming the
-  block device takes read access to its node: a user who can write the raw
-  device but not read the block device is refused with `Permission denied`,
-  because the command cannot tell whether the disk is in use. Run it as root,
-  or give the user read access to the block node too.
-- **Linux disks:** the disks are opened exclusively (`O_EXCL`).
-- **Image files:** an `flock(2)` lock, and a check of the `vnd` or loop devices
-  on top of the file (which only root can do). The NetBSD module locks the
-  file also when it is mounted through `vnd` (the bytes of the partition or
-  wedge that is mounted), and refuses a read-write mount of the file itself
-  while the block device of a `vnd` on it is open. So the file, a `vnd` on it
-  and `rump_vibefs` exclude each other in either order, except as listed below.
-- **One image on several `vnd` units (NetBSD):** a writer on a `vnd` disk,
-  partition or wedge (a command, `rump_vibefs`, a read-write mount) is refused
-  while another configured unit has the same image file, in use or not. The
-  message names that unit; unconfigure it (`vnconfig -u vndN`). This is checked
-  when the writer starts: do not attach the image again while it runs.
-
-**Not covered:**
-
-- A mount on **another machine** of a shared disk: only the heartbeat speaks for
-  it, and `newfs_vibefs` does not look at it.
-- Other programs (`dd`, partition tools, older builds of these commands).
-- An image on a file system that does not support locks.
-- On NetBSD, a user program that writes to a `vnd` device **after** the file
-  under it was mounted directly: `rump_vibefs` given `/dev/vnd*`, or
-  `newfs_vibefs`, `fsck_vibefs` and `vibefsctl` given the `vnd` device. The
-  system does not say which file a mount holds, so **do not mount or repair a
-  `vnd` device whose file is mounted.** (The module's own mount of the `vnd`
-  device is refused.)
-- On NetBSD, a read-only mount of the file itself while `rump_vibefs` writes
-  through a `vnd` device: it is not refused and may read inconsistent data.
-- On NetBSD, a module mount of a `cgd`, `ccd`, RAIDframe or LVM device built on
-  a `vnd`: the file under the `vnd` is not locked.
-- On Linux, writing to a loop device while the file under it is mounted
-  directly by `mount_vibefs`.
-
-**Reserve.** A small part of the space (1/256, between 1 MiB and 1 GiB, at most
-1/8 of the file system) is kept back, so that you can still delete files when
-the file system is full.
-
-## 4. Platforms and requirements
-
-| Platform | What runs | Requirements |
-|---|---|---|
-| NetBSD 11 (developed on 11.1, amd64) | Kernel module `vibefs.kmod` with `mount_vibefs`, or `rump_vibefs` in user space | System sources in `/usr/src` (including `sys` and the rump makefiles), the base compiler |
-| Linux | `mount_vibefs`, a FUSE daemon | libfuse 3 with headers, `pkg-config`, `/dev/fuse`, `fusermount3` |
-
-The tools need a C11 compiler (gcc or clang) and GNU make or BSD make.
-
-The on-disk format is the same on all platforms.
-
-## 5. Building and installing
-
-### Tools (NetBSD and Linux)
-
-In the top directory of the source:
+In the top directory of the Vibe FS source:
 
 ```sh
+# tools
 make build/newfs_vibefs build/fsck_vibefs build/vibefsctl build/vibefsdebug
-```
-
-(A plain `make` also builds these, together with many test programs that you do
-not need, and takes much longer.) There is no `make install` for these four;
-copy them where you want them, for example:
-
-```sh
 mkdir -p /usr/local/sbin
 cp build/newfs_vibefs build/fsck_vibefs build/vibefsctl build/vibefsdebug /usr/local/sbin/
-```
 
-### NetBSD: kernel module, mount program and rump server
-
-As root:
-
-```sh
+# kernel module and mount program
 cd os/netbsd
 O=/var/obj/vibefs
 mkdir -p $O/kmod $O/mount $O/lib $O/rump
-
-# kernel module
 (cd vibefs_kmod && MAKEOBJDIR=$O/kmod make USETOOLS=no MKMAN=no)
-
-# mount_vibefs
 (cd mount_vibefs && MAKEOBJDIR=$O/mount make USETOOLS=no MKMAN=no)
-cp $O/mount/mount_vibefs /usr/local/sbin/
+cp $O/mount/mount_vibefs /sbin/
 
-# optional: user-space server (rump)
+# optional: the user-space server (rump)
 (cd librumpfs_vibefs && MAKEOBJDIR=$O/lib make USETOOLS=no MKPROFILE=no MKDEBUGLIB=no)
 (cd rump_vibefs && MAKEOBJDIR=$O/rump make USETOOLS=no MKMAN=no LIBVIBEFSDIR=$O/lib)
 cp $O/rump/rump_vibefs /usr/local/sbin/
 ```
 
-Set `NETBSDSRCDIR` if the system sources are not in `/usr/src`. Do not build in
-a directory that other users can write to: root loads the module from it.
+Put `mount_vibefs` in `/sbin`: `mount -t vibefs` and `fstab` do not find it in
+`/usr/local/sbin`. Set `NETBSDSRCDIR` if the sources are not in `/usr/src`.
+(A plain `make` also builds many test programs that you do not need.)
 
-Load the module by its full path (as root):
+Load the module by its full path, and check:
 
 ```sh
 modload /var/obj/vibefs/kmod/vibefs.kmod
 modstat | grep vibefs
 ```
 
-`rump_vibefs` needs the shared library:
+```
+vibefs                     vfs      filesys  -        0  320519 -
+```
+
+**Undo:** unmount everything, `modunload vibefs`, and delete the files you
+copied.
+
+## How to format a whole disk
+
+> **`newfs_vibefs` destroys everything on the disk.** Check the name twice.
 
 ```sh
-export LD_LIBRARY_PATH=/var/obj/vibefs/lib
-```
-
-`make install` in each of these directories installs into the system
-(`mount_vibefs` goes to `/sbin`, `rump_vibefs` to `/usr/sbin`). Installation
-this way, and loading the module at boot, have not been tested.
-
-The examples below assume that the programs are in your `PATH`.
-
-### Linux: FUSE driver
-
-```sh
-make fuse
-mkdir -p /usr/local/sbin
-cp build/mount_vibefs /usr/local/sbin/
-```
-
-## 6. Formatting
-
-> **`newfs_vibefs` destroys everything on every disk you name.** Check the
-> device names twice.
-
-```
-newfs_vibefs -n name [-b data_block] [-r region] [-S sector] [-c size]
-             [-j journal] [-u uid:gid] [-M] [-f] image_or_disk ...
-```
-
-| Option | Meaning |
-|---|---|
-| `-n name` | File system name (required): 1 to 29 characters from `A-Z a-z 0-9 . _ -` |
-| `-b size` | Data block size, a power of two from 4k (default) to 16m |
-| `-r size` | Region size, a power of two from 256m to 64g (default 1g) |
-| `-S sector` | Sector size of image files, 512 (default) or 4096. A disk reports its own |
-| `-c size` | Create new image files of this size. Not valid for disks. An existing file is never overwritten with `-c` |
-| `-j size` | Journal size, 4m to 1g. Default: 0.1% of the file system, between 32m and 1g; an eighth of a small file system, at least 4m |
-| `-u uid:gid` | Owner of the root directory (default: the user running the command) |
-| `-M` | Turn off multihost protection: a later mount does not check whether another machine still has the file system mounted |
-| `-f` | Overwrite disks and images that already hold a partition table or a file system |
-
-Sizes accept `k`, `m`, `g` and `t` (powers of 1024).
-
-For image files formatted with `-S 4096`, you must say so every time: `-S 4096`
-for `fsck_vibefs`, `vibefsctl` and `vibefsdebug`, and `-o sector=4096` when
-mounting. Without it they report that there is no file system.
-
-Name several disks to create one file system across all of them.
-
-**Choose the region size and block size now; they cannot be changed.** The
-region size also limits how far the file system can grow (see
-[Limits](#17-limits)). With a large data block, every file that does not fit in
-its inode uses at least one whole block.
-
-### What can hold a file system
-
-| You give | What happens |
-|---|---|
-| A whole disk or LUN (on NetBSD amd64, for example `/dev/rld1d`; on Linux, `/dev/sdb`) | A GPT with one Vibe FS partition, named `vibefs:name`, is written |
-| A partition, wedge or logical volume (`/dev/rdk3`, `/dev/sdb1`, `/dev/mapper/vg-lv`) | Used directly, without a partition table. Other tools may show it as empty |
-| An image file | Treated as a whole disk |
-
-Disks of one file system can be of different kinds.
-
-A disk that holds a Vibe FS, a partition table or a recognized file system is
-refused unless you give `-f`. An unrecognized format is not protected. A disk
-in use is refused even with `-f` (see *Disks in use* in
-[section 3](#3-concepts)).
-
-> **`newfs_vibefs` does not look at the heartbeat.** It cannot tell that
-> another machine has a shared disk mounted. Verify with `vibefsctl scan`.
-
-### Examples
-
-```sh
-# NetBSD: whole disk
 newfs_vibefs -n data /dev/rld1d
-
-# NetBSD: a wedge
-newfs_vibefs -n data /dev/rdk3
-
-# Linux: two disks, one file system
-newfs_vibefs -n data /dev/sdb /dev/sdc
-
-# A logical volume
-newfs_vibefs -n data /dev/mapper/vg0-data
-
-# Two new 2 GiB image files with 256 MiB regions
-newfs_vibefs -n test -r 256m -c 2g disk0.img disk1.img
 ```
-
-The command prints a summary:
 
 ```
 newfs_vibefs: file system "data" created
-  fs_uuid:     e7b20d41-3952-4460-8435-4f55f6fff512
+  fs_uuid:     b18d2159-ded8-4bce-b121-4c3215b606fd
   data block:  4.0 KiB
-  region:      1.0 GiB, 4 region(s) on 1 disk(s)
-  size:        4.0 GiB, 4.0 GiB free
+  region:      1.0 GiB, 3 region(s) on 1 disk(s)
+  size:        3.0 GiB, 3.0 GiB free
   multihost:   on
   journal:     32.0 MiB
   root owner:  0:0
 ```
 
-On NetBSD, give the tools the raw device (`/dev/r...`) and give `mount_vibefs`
-the block device.
+While the disk is mounted, `newfs_vibefs` refuses it with
+`in use (mounted, or open by another program)`.
 
-## 7. Mounting and unmounting
+`-n` is the file system name. Choose the block size (`-b`) and region size
+(`-r`) now; they cannot be changed (see [Limits](#limits)).
 
-### NetBSD, kernel module
+Mount and check:
+
+```sh
+mkdir -p /mnt/data
+mount_vibefs /dev/ld1d /mnt/data
+mount | grep vibefs
+df -h /mnt/data
+```
 
 ```
+/dev/ld1d on /mnt/data type vibefs (local)
+```
+
+Vibe FS writes a GPT with one partition named `vibefs:data`, and NetBSD can
+show it as a wedge. **Mount the whole disk (`ld1d`), not that wedge, and never
+both**: mounting both is not prevented and damages the file system.
+
+A disk that already holds something is refused:
+
+```
+newfs_vibefs: /dev/rld1d: holds a Vibe FS file system; use -f to overwrite it
+```
+
+**Undo:** there is none. Formatting cannot be reversed.
+
+## How to format a GPT partition (wedge)
+
+Create the partition table (skip `gpt create` if the disk already has one:
+check with `gpt show ld1`), then add a partition with the Vibe FS type. The disk
+must have free space: a disk formatted whole, as in the previous recipe, has
+none.
+
+```sh
+gpt create /dev/rld1d
+gpt add -a 1m -s 1536m -t 340CE0FB-831E-4607-98EB-45A4EB1CB6D5 -l data /dev/rld1d
+dkctl ld1 listwedges
+```
+
+```
+/dev/rld1: 1 wedge:
+dk3: data, 3145728 blocks at 2048, type: 
+```
+
+(`-s` is the size of the partition; leave it out to use all free space.
+`gpt add` prints the partition number, used by `-i` in `gpt resize` and
+`gpt remove`; the examples assume 1.) Format the wedge you just saw, then mount
+it:
+
+```sh
+newfs_vibefs -n data /dev/rdk3
+mount_vibefs /dev/dk3 /mnt/data
+```
+
+If `newfs_vibefs` says the new partition `holds a Vibe FS file system`, an
+earlier one was at the same place. Add `-f` only if you are sure it can be lost.
+
+Because `dk` numbers can change, you can mount by the partition label:
+
+```sh
+mount -t vibefs NAME=data /mnt/data
+```
+
+While the wedge is mounted, formatting the disk around it is refused
+(`in use (mounted, or open by another program)`).
+
+**Undo:** `umount /mnt/data`, then `gpt remove -i 1 /dev/rld1d` (the data is
+lost).
+
+## How to format an LVM logical volume
+
+For LVM to work after a reboot, `/etc/rc.conf` needs `lvm=YES` (the default is
+`NO`).
+
+> **LVM commands know nothing about Vibe FS.** `lvm pvcreate` takes a disk that
+> holds a Vibe FS file system without asking, and destroys it. Check the disk
+> first with `vibefsctl scan /dev/rld1d` and `gpt show ld1`.
+
+```sh
+lvm pvcreate /dev/rld1d
+lvm vgcreate vg0 /dev/rld1d
+lvm lvcreate -L 2G -n data vg0
+lvm lvs
+```
+
+```
+  Logical volume "data" created
+  LV    VG      Attr   LSize Origin Snap%  Move Log Copy%  Convert
+  data  vg0     -wi-a- 2.00g
+```
+
+(On `vnd` test disks LVM also prints `Found duplicate PV` warnings.) The
+devices are `/dev/vg0/data` (block) and `/dev/vg0/rdata` (raw):
+
+```sh
+newfs_vibefs -n data /dev/vg0/rdata
+mount_vibefs /dev/vg0/data /mnt/data
+df -h /mnt/data
+```
+
+```
+Filesystem                 Size   Used  Avail %Cap Mounted on
+/dev/mapper/vg0-data       2.0G    33M   2.0G   2% /mnt/data
+```
+
+`mount` shows the `/dev/mapper/...` name. A
+logical volume gets no partition table, so other tools may show it as empty:
+`vibefsctl scan /dev/vg0/rdata` tells you what is on it.
+
+**Undo (destroys the data):** `umount /mnt/data`, `lvm lvremove vg0/data`
+(answer `y` if it asks), `lvm vgremove vg0`, `lvm pvremove /dev/rld1d`.
+
+## How to mount and unmount
+
+```sh
 mount_vibefs [-o options] device [device ...] mountpoint
 ```
 
-```sh
-modload /var/obj/vibefs/kmod/vibefs.kmod
-mount_vibefs /dev/ld1d /data           # whole disk
-mount_vibefs /dev/dk3 /data            # wedge
-mount_vibefs /dev/ld1d /dev/ld2d /data # several disks
-mount_vibefs /data/disk0.img /mnt      # image file
-umount /data
-```
-
-When you give **one disk device**, `mount_vibefs` reads the disks of the machine
-and adds the other members of the same file system by itself. With `-o noscan`,
-or when you give image files or more than one device, only the devices you name
-are used. When you mount a storage copy of a file system while the original is
-visible, use `-o noscan` and name all the disks of the copy.
-
-For a whole disk that Vibe FS partitioned, mount the **whole disk** (`ld1d`, or
-`vnd0d` for an image on `vnd`), not the wedge that NetBSD shows for it. The
-driver does not stop you from mounting both at once; doing so would damage the
-file system.
-
-| Option | Effect |
-|---|---|
-| `ro` | Read-only. Nothing is written to the disks |
-| `degraded` | Mount although disks are missing. Always read-only |
-| `force` | Mount although another machine seems to have the file system mounted, or although critical blocks are lost. With `ro`, also when the journal is damaged and the file system was not unmounted cleanly |
-| `noscan` | Do not look for other member disks |
-| `dev=PATH` | One more member disk (may be repeated) |
-| `noatime`, `relatime` | Access time policy. The default updates it on every access |
-| `discard` | TRIM blocks as they are freed |
-| `sysvgroups` | New files take the group of the creating process instead of the directory's group |
-| `cio` | Concurrent I/O for every file |
-| `cache=MiB` | Metadata cache of fixed size |
-| `cachemin=`, `cachemax=` | Floor and ceiling of the metadata cache, in MiB or as `N%` of RAM. Defaults: 64 MiB and 10% |
-| `sector=N` | Sector size of image files (default 512) |
-
-The other standard `mount(8)` options are accepted.
-
-`mount_vibefs` reports only a system error (for example `Device busy`). **The
-reason is in the kernel messages:** run `dmesg | grep vibefs`. Long reasons are
-cut off after about 120 characters.
-
-**Changing the mode of a mount:**
+These are alternatives, not a sequence:
 
 ```sh
-mount_vibefs -o update,ro /dev/ld1d /data
-mount_vibefs -o update,rw /dev/ld1d /data
+mount_vibefs /dev/ld1d /mnt/data                  # whole disk
+mount_vibefs /dev/dk3 /mnt/data                   # wedge
+mount_vibefs /dev/vg0/data /mnt/data              # logical volume
+mount -t vibefs /dev/vg0/data /mnt/data           # the same, through mount(8)
+mount_vibefs -o ro /dev/vg0/data /mnt/data        # read-only
+umount /mnt/data
 ```
 
-The change to read-only is refused with `Device busy` while a file is open for
-writing, or a deleted file is still open. A degraded mount cannot become
-read-write.
+`mount_vibefs` reports only a system error (for example `Device busy` or
+`Bad or Corrupt message`). **The reason is in the kernel messages:**
 
-**Unmounting:** `umount /data`. If it says `Device busy`, close the files
-first, or thaw a frozen file system. `umount -f` forces it (and ends a freeze),
-and programs with open files get errors.
+```sh
+dmesg | grep vibefs
+```
 
-**State of the module:** `sysctl vfs.vibefs` shows mounts, vnodes and memory in
-use. Unload with `modunload vibefs` after everything is unmounted.
+**Change a mount between read-only and read-write:**
+
+```sh
+mount_vibefs -o update,ro /dev/ld1d /mnt/data
+mount_vibefs -o update,rw /dev/ld1d /mnt/data
+```
+
+Going read-only is refused with `Device busy` while a file is open for writing,
+or a deleted file is still open.
+
+If `umount` says `Device busy`, close the files or thaw a frozen file system.
+`umount -f` forces it, and programs with open files get errors. To unload the
+module, unmount everything and run `modunload vibefs` (`Device busy` means
+something is still mounted).
+
+After a crash, just mount read-write. The mount waits about 10 seconds
+(multihost protection), replays the journal and continues. No `force` is
+needed.
 
 **While a file system is mounted, do not run `dd` or other programs against its
 devices.** The module does not go through the block device cache, so they can
-see old data, and writing would damage the file system. The Vibe FS commands
-refuse to write (see [section 3](#3-concepts)); `dd` is not stopped on the raw
-device.
+see old data, and writing damages the file system.
 
-### NetBSD, rump (user space)
+**Without the module (rump).** It runs in user space, but **cannot be
+administered while mounted** (no `vibefsctl grow`, `remove`, `usage`, `freeze`,
+`trim` or `cio` on its mount point). Name every disk:
 
 ```sh
+# the two images must already hold one file system (newfs_vibefs -c creates them)
 export LD_LIBRARY_PATH=/var/obj/vibefs/lib
-rump_vibefs disk0.img disk1.img /mnt
-umount /mnt
+rump_vibefs /var/tmp/disk0.img /var/tmp/disk1.img /mnt/data
+umount /mnt/data
 ```
 
-Name every disk on the command line.
+## How to mount at boot
 
-**A rump mount cannot be administered while mounted.** `vibefsctl grow`,
-`remove`, `usage`, `freeze`, `thaw`, `trim`, `cache` and `cio` do not work on
-its mount point. Unmount and use the unmounted forms, or use the kernel module.
+**Not tested** (the test machine was not rebooted). This is the usual NetBSD
+setup:
 
-### Linux (FUSE)
+1. `mount_vibefs` is in `/sbin`.
+2. `/etc/modules.conf` loads the module (read at boot when `modules=YES`, the
+   default; the module file must be on the root file system, because other file
+   systems are not mounted yet):
 
-```
-mount_vibefs [-dfhr] [-o option[,option...]] device ... mountpoint
-```
+   ```
+   /var/obj/vibefs/kmod/vibefs.kmod
+   ```
+
+3. For LVM, `/etc/rc.conf` has `lvm=YES`.
+4. `/etc/fstab` has one line. Keep the last field (fsck pass) at 0:
+
+   ```
+   /dev/vg0/data  /mnt/data  vibefs  rw  0 0
+   ```
+
+   For a wedge use `NAME=data`; for a whole disk, `/dev/ld1d`. For a file
+   system on several LVM volumes, name the others with `dev=`:
+
+   ```
+   /dev/vg0/data  /mnt/data  vibefs  rw,dev=/dev/vg0/data2  0 0
+   ```
+
+Before you reboot, check that `mount -t vibefs -o rw,dev=... DEVICE /mnt/data`
+works by hand, and keep console access: a failing `fstab` entry can stop the
+boot. **Undo:** remove the lines.
+
+## How to use several disks in one file system
+
+Disks can have different sizes and be of different kinds. **There is no RAID:
+losing one disk loses the data on it.** Use protected storage.
+
+This recipe makes a **new** file system on two new logical volumes. (To add a
+disk to a file system that already has data, see
+[How to add a disk](#how-to-add-a-disk).) Check the free space of the volume
+group in the `VFree` column of `lvm vgs`; if there is not enough, add a physical
+volume (`lvm pvcreate /dev/rld2d`, `lvm vgextend vg0 /dev/rld2d`; this destroys
+what is on `ld2`).
 
 ```sh
-mount_vibefs /dev/sdb /dev/sdc /data
-fusermount3 -u /data
+lvm lvcreate -L 1536m -n pool1 vg0
+lvm lvcreate -L 1536m -n pool2 vg0
+newfs_vibefs -n pool /dev/vg0/rpool1 /dev/vg0/rpool2
+mkdir -p /mnt/pool
+mount_vibefs /dev/vg0/pool1 /dev/vg0/pool2 /mnt/pool
+vibefsctl usage /mnt/pool
 ```
 
-Name every disk; there is no automatic search when mounting. The program
-returns once the file system is mounted and stays running as a daemon that
-logs to syslog. `SIGTERM`, `SIGINT` or `SIGHUP` to the daemon also unmounts
-cleanly.
+```
+disk 0  /dev/mapper/vg0-pool1  2 regions  1.4 GiB: 32.4 MiB used (3%), 1.4 GiB available
+disk 1  /dev/mapper/vg0-pool2  2 regions  1.4 GiB: 160.0 KiB used (1%), 1.4 GiB available
+total  2.9 GiB: 32.6 MiB used (2%), 2.9 GiB available
+```
+
+All disks are needed to mount read-write. What `mount_vibefs` can find by
+itself when you name **one** device:
+
+| Members are | Found automatically |
+|---|---|
+| Whole disks or wedges | Yes |
+| **LVM volumes** | **No: name all of them** |
+| **Image files** | **No: name all of them** |
+
+Without them you get:
+
+```
+mount_vibefs: /dev/mapper/vg0-pool1: 1 of 2 disks found (use -o degraded to mount without the others)
+mount_vibefs: /dev/mapper/vg0-pool1 on /mnt/pool: Device not configured
+```
+
+`-o noscan` turns the search off; `-o dev=PATH` names one more member:
+
+```sh
+umount /mnt/pool
+mount -t vibefs -o rw,dev=/dev/vg0/pool2 /dev/vg0/pool1 /mnt/pool
+```
+
+With `dev=`, `mount` and `df` can show the name of the `dev=` disk
+(`/dev/mapper/vg0-pool2`) as the mounted device. It is the same file system.
+
+To see the disks of a file system (on NetBSD you must name the devices to look
+at):
+
+```sh
+vibefsctl scan /dev/vg0/rpool1 /dev/vg0/rpool2
+```
+
+```
+pool  dab5b318-c01a-461c-8afa-52e144d90ff6  2 of 2 disks present
+    disk 0  2003f4d0-efb1-448f-9212-fdc90bf9933c  /dev/vg0/rpool1  1.5 GiB  dirty, generation 4  (no GPT)
+    disk 1  de4b59a6-d958-4cc1-b116-51fc79d8d5bc  /dev/vg0/rpool2  1.5 GiB  dirty, generation 4  (no GPT)
+    not unmounted cleanly (or mounted now)
+```
+
+A mounted file system shows as `dirty`, `not unmounted cleanly (or mounted
+now)`.
+
+**Undo (destroys the data):** `umount /mnt/pool`, then `lvm lvremove vg0/pool1`
+and `lvm lvremove vg0/pool2`.
+
+## How to check space
+
+`df -h /mnt/data` works as usual. For one line per disk:
+
+```sh
+vibefsctl usage /mnt/data
+```
+
+```
+disk 0  /dev/mapper/vg0-data  4 regions  3.2 GiB: 1.0 GiB used (31%), 2.2 GiB available
+disk 1  /dev/mapper/vg0-data2  2 regions  1.9 GiB: 708.5 MiB used (35%), 1.2 GiB available
+total  5.2 GiB: 1.6 GiB used (33%), 3.5 GiB available
+```
+
+Unmounted, name the disks: `vibefsctl usage /dev/rld1d /dev/rld2d`. `-p` gives
+tab-separated output for scripts. "Available" leaves out a small reserve that
+keeps deletion possible on a full file system. A disk shown as `(missing)` with
+0 regions was removed earlier; this is normal. Such entries stay: after disks
+were removed and added, the number of disks that `grow` reports counts them
+too.
+
+## How to grow an LVM volume
+
+The file system stays mounted. **Order: first the volume, then the file
+system.** First check that the volume group has the space (`lvm vgs`, column
+`VFree`).
+
+```sh
+lvm lvextend -L +1G vg0/data
+vibefsctl grow -N /mnt/data      # plan, changes nothing
+vibefsctl grow /mnt/data         # do it
+```
+
+```
+  Extending logical volume data to 3.00 GiB
+  Logical volume data successfully resized
+grown: 0 disks added, 1 disk enlarged, 1 region (1.0 GiB) added; the file system has 3 regions on 1 disks
+```
+
+Check with
+`df -h /mnt/data` and `vibefsctl usage /mnt/data`. If the volume group has no
+free space, first add a physical volume: `lvm pvcreate /dev/rld2d` (this
+destroys what is on `ld2`) and `lvm vgextend vg0 /dev/rld2d`.
+
+**Undo:** you cannot reduce the volume. **Do not run `lvreduce`.** See
+[How to make a file system smaller](#how-to-make-a-file-system-smaller).
+
+## How to grow a partition or a whole disk
+
+**Wedge.** If there is free space right after the partition, enlarge it (this
+worked with the file system mounted):
+
+```sh
+gpt resize -i 1 -s 2560m /dev/rld1d     # -s is the new, LARGER size
+vibefsctl grow /mnt/data
+df -h /mnt/data
+```
+
+```
+/dev/rld1d: Partition 1 resized: 2048 5242880
+grown: 0 disks added, 1 disk enlarged, 1 region (1.0 GiB) added; the file system has 3 regions on 1 disks
+```
+
+> **Never give `gpt resize` a smaller size.** The table changes, but the running
+> system can keep the old wedge size, and the data beyond the new end is lost.
+
+**Whole disk or LUN.** After the storage enlarges it and NetBSD reports the new
+size, grow mounted (`vibefsctl grow /mnt/data`) or unmounted (name every disk):
+
+```sh
+vibefsctl grow /dev/rld1d
+```
+
+`nothing to grow: no new disk, and no disk got bigger` means the system does not
+see a larger size yet. With `vnd` disks the unit had to be unconfigured and
+configured again. Whether a real disk or LUN needs a reboot was not tested.
+
+## How to add a disk
+
+The file system stays mounted. The new disk can be a whole disk, a wedge or a
+logical volume. **Its contents are destroyed.**
+
+With LVM:
+
+```sh
+lvm lvcreate -L 2G -n data2 vg0
+vibefsctl grow -N -a /dev/vg0/data2 /mnt/data     # plan
+vibefsctl grow -a /dev/vg0/data2 /mnt/data        # do it
+```
+
+```
+grown: 1 disk added, 0 disks enlarged, 2 regions (1.9 GiB) added; the file system has 5 regions on 2 disks
+the second copy of the critical metadata moved to a new place (far from region 0)
+```
+
+With a disk or a wedge, use `-a /dev/ld2d` or `-a /dev/dk4`. The space is
+available at once; existing data is not moved, and new data favors the emptier
+disks.
+
+**"is not blank".** A logical volume or disk that was used before can still hold
+old bytes. (A disk taken out with `vibefsctl remove` was erased and is
+accepted.)
+
+```
+vibefsctl: /dev/mapper/vg0-data2 is not blank (it holds data): refusing to overwrite it; use force if its contents are to be lost (errno 17)
+```
+
+Check that it really is the device you meant (`lvm lvs -o +devices`,
+`vibefsctl scan /dev/vg0/rdata2`), then add `-f`:
+
+```sh
+vibefsctl grow -f -a /dev/vg0/data2 /mnt/data
+```
+
+Unmounted, name every disk of the file system and the new one with `-a`:
+
+```sh
+vibefsctl grow -a /dev/rld2d /dev/rld1d
+```
+
+If a grow is interrupted, run the same command again. If the unmounted form
+then refuses because the file system was not unmounted cleanly, add `-U`, only
+when no other machine can have it mounted.
+
+After adding an LVM volume, update your mount command and `fstab` with the new
+`dev=`.
+
+**Undo:** [remove the disk](#how-to-remove-a-disk).
+
+## How to remove a disk
+
+The data of that disk is moved to the others, then **the disk is erased**
+(labels and partition table). Make a backup first.
+
+```sh
+vibefsctl usage /mnt/data
+vibefsctl remove -N /mnt/data /dev/vg0/data2     # plan
+vibefsctl remove /mnt/data /dev/vg0/data2        # do it
+```
+
+```
+plan (nothing written): 1 region with data would move to the place of empty ones; 1 would be given up
+removed: 1 region moved (1.0 GiB copied), 2 given up; the second copy of the critical metadata moved; the disk was erased
+```
+
+You can also name the disk by its number from `usage`: `'#1'` (quoted). Check:
+
+```sh
+vibefsctl usage /mnt/data        # the removed disk is listed as (missing), 0 regions
+```
+
+Then release the volume:
+
+Do this only after `remove` printed `removed: ...` and `usage` shows the disk as
+`(missing)`:
+
+```sh
+lvm lvremove vg0/data2
+lvm vgreduce vg0 /dev/rld2d      # only if the whole physical volume is to leave
+lvm pvremove /dev/rld2d
+```
+
+Unmounted, `-r` names the disk to remove, followed by all the disks, that one
+included:
+
+```sh
+vibefsctl remove -r /dev/rld2d /dev/rld1d /dev/rld2d
+```
+
+Things to know:
+
+- The other disks must have room for the data. To remove the disk that holds
+  the file system's own structures (normally the first one), another disk needs
+  an **empty region at least as large** as the one to move (1 GiB by default).
+- The mount stays up, but **operations pause**, and there is no progress
+  report. It can take many minutes. `umount`, mode changes and `freeze` wait for
+  it.
+- You cannot remove the only disk.
+- The size check is an estimate: on a very full file system the removal can
+  stop with a "no room" error. The file system stays consistent; free space and
+  repeat.
+- If it is interrupted, mount and repeat. If the machine stopped after the disk
+  left but before it was erased, `vibefsctl scan` says so; finish unmounted with
+  `vibefsctl remove -r OLDDISK DISKS... OLDDISK`.
+- `mount` and `df` can keep showing the name of a removed disk until you
+  remount. Update `fstab`.
+
+**Undo:** before `lvremove`, add the disk again with `vibefsctl grow -a`. It was
+erased, so `-f` is normally not needed; the data is not moved back.
+
+## How to make a file system smaller
+
+**In-place shrinking is planned for a future version (roadmap).** Until then, reducing
+a logical volume or a partition destroys data. **To shrink on LVM, never use
+`lvreduce`.** If the file system already spans several volumes and can do without
+one of them, just [remove that disk](#how-to-remove-a-disk).
+
+The supported way is to **add a smaller volume and remove the large one**, all
+while mounted. You need room in the volume group for both (`lvm vgs`, column
+`VFree`). The data moves by whole regions (1 GiB by default), and the last region
+of an LVM volume is usually a little short of a whole one. So make the new volume
+at least 2 GiB, and at least 1 GiB larger than the used space rounded up to whole
+GiB. `remove -N` tells you whether it fits.
+
+```sh
+vibefsctl usage /mnt/data                             # how much is used?
+lvm lvcreate -L 2G -n data_small vg0
+vibefsctl grow -a /dev/vg0/data_small /mnt/data       # "not blank": see "How to add a disk"
+vibefsctl remove -N /mnt/data /dev/vg0/data           # plan
+vibefsctl remove /mnt/data /dev/vg0/data              # move the data off the large one
+vibefsctl usage /mnt/data
+```
+
+```
+removed: 1 region moved (1.0 GiB copied), 3 given up; the disk was erased
+disk 0  (missing)  0 regions  0 B: 0 B used (0%), 0 B available
+disk 1  /dev/mapper/vg0-data_small  2 regions  1.9 GiB: 232.5 MiB used (12%), 1.7 GiB available
+total  1.9 GiB: 232.5 MiB used (12%), 1.7 GiB available
+```
+
+Only now release the old volume, after `usage` shows it as `(missing)` and your
+files read well. You may give the new one the old name, with the file system
+unmounted (`lvremove` may ask for confirmation):
+
+```sh
+umount /mnt/data
+lvm lvremove vg0/data
+lvm lvrename vg0 data_small data
+mount_vibefs /dev/vg0/data /mnt/data
+df -h /mnt/data
+```
+
+If `remove` fails, do not run `lvremove`: the data is still on the old volume.
+**Undo:** before `lvremove`, the reverse steps (add the old volume back, remove
+the small one).
+
+If you do not rename the volume, mount `/dev/vg0/data_small` from now on. In both
+cases check `fstab`, including any `dev=`.
+
+The same works with disks and wedges. If you have no spare space for both, make
+a backup, format a new file system of the wanted size and restore.
+
+## How to check and repair
+
+The file system must be **unmounted** and **all** its disks named. You do not
+need this after an ordinary crash: mounting replays the journal.
+
+```sh
+umount /mnt/data
+fsck_vibefs -n /dev/vg0/rdata       # check only
+fsck_vibefs /dev/vg0/rdata          # repair
+fsck_vibefs -n /dev/vg0/rdata       # should print "clean"
+```
+
+For a file system on several disks, name them all in each command
+(`fsck_vibefs -n /dev/vg0/rdata /dev/vg0/rdata2`). With one missing it prints
+`missing disk(s)` and exits with status 2.
+
+| Exit status | Meaning |
+|---|---|
+| 0 | Nothing wrong |
+| 1 | Problems remain (with `-n`: problems were found) |
+| 2 | Wrong usage, or the file system could not be opened or written |
+| 3 | Problems were found and repaired |
+
+With `-n`, a file system that only needs its journal replayed exits with 1 and
+prints `the file system was not unmounted cleanly`. **`fsck_vibefs -n` can print
+`clean` for a volume that was made smaller**, although it cannot be mounted: do
+not rely on it for that.
+
+It repairs a pending journal transaction, a damaged journal, free-space maps
+and counters, the second copy of the critical metadata and link counts. Files
+with no name go to `/lost+found`. It reports, but does not repair, damaged
+directory or extent tree blocks, files that claim the same blocks, entries that
+point to nothing and unreachable directories: if anything remains, mount
+read-only and copy your data out.
+
+## How to recover
+
+**First:** stop writing, and if the data matters, copy the devices (storage
+snapshot, or `dd` of **unmounted** devices) before any repair.
+
+### After a crash or power failure
+
+Mount read-write as usual. It waits about 10 seconds and replays the journal. A
+read-only mount writes nothing, so it refuses if a committed change is still
+only in the journal. Data not flushed with `fsync` or `sync` can be lost.
+
+### Damaged journal
+
+`mount_vibefs` fails with `Bad or Corrupt message`, and `dmesg` shows:
+
+```
+vibefs: mount: the journal is damaged (errno 88): run fsck_vibefs
+```
+
+**If it had been unmounted cleanly:**
+
+```sh
+fsck_vibefs /dev/rld1d          # journal: damaged; an empty one was made in its place
+mount_vibefs /dev/ld1d /mnt/data
+```
+
+**If it had not** (crash), copy the data out first, then rebuild with `-J`:
+
+```sh
+mount_vibefs -o ro,force /dev/ld1d /mnt/data     # copy your files elsewhere
+umount /mnt/data
+fsck_vibefs -J /dev/rld1d                        # may lose the last changes
+mount_vibefs /dev/ld1d /mnt/data
+```
+
+Without `-J`, `fsck_vibefs` refuses (exit status 2) and tells you why. With
+`ro,force` the metadata may be half updated: verify what you copy.
+
+### A disk is missing or gone
+
+The read-write mount fails:
+
+```
+mount_vibefs: /dev/mapper/vg0-data: 1 of 2 disks found (use -o degraded to mount without the others)
+mount_vibefs: /dev/mapper/vg0-data on /mnt/data: Device not configured
+```
+
+`dmesg` names the missing disk, and `vibefsctl scan` marks it `MISSING`. First
+try to bring it back (cabling, the LUN, or for an inactive volume
+`lvm lvchange -ay vg0/data2`), then mount naming all disks. If it cannot come
+back, rescue what is on the other disks:
+
+```sh
+mount_vibefs -o ro,degraded /dev/vg0/data /mnt/data
+```
+
+Copy your files. What was on the missing disk gives I/O errors, and if it held
+the root directory's region, little or nothing may be reachable. A degraded
+mount cannot become read-write, and a missing disk cannot be removed from the
+file system: make a new file system and restore.
+
+### A disk fails while mounted
+
+(Not tested.) After a persistent I/O error the file system becomes read-only
+and logs `a disk failed`. Fix the hardware, unmount, run `fsck_vibefs -n` with
+all disks and mount again.
+
+### A logical volume was reduced by mistake
+
+Mounting fails with `Bad or Corrupt message`, and `dmesg` or `vibefsctl grow`
+say something like:
+
+```
+superblock: the second copy of the critical metadata does not fit in disk 0
+```
+
+(`vibefsctl` can also say `... is smaller than the file system uses: shrinking
+is not supported`.)
+
+**Do not create or extend any other volume, and do not repair.** Extend the
+volume back to its previous size at once, then check:
+
+```sh
+lvm lvextend -L 2G vg0/data       # the size it had before
+fsck_vibefs -n /dev/vg0/rdata
+mount_vibefs /dev/vg0/data /mnt/data
+```
+
+This worked in a test where the volume was unmounted and nothing else had used
+the freed space. It is not a guarantee: if the space was reused, or the volume
+was reduced while mounted (not tested), restore from backup. Verify your files.
+
+`lvextend` does not promise to give back the **same** physical space, above all
+in a volume group with several physical volumes. LVM keeps the earlier layouts:
+`lvm vgcfgrestore -l vg0` lists them, with the command each one was saved before.
+Restoring the one saved before the `lvreduce`
+(`lvm vgcfgrestore -f /etc/lvm/archive/FILE.vg vg0`, with the volumes of the
+group unmounted) puts the exact layout back. It also undoes every later change to
+the group. The listing was tried; the restore itself was not.
+
+### Read-only rescue mount
+
+Try in this order, and copy your data out:
+
+```sh
+mount_vibefs -o ro DISKS... /mnt/data
+mount_vibefs -o ro,force DISKS... /mnt/data      # damaged journal, not cleanly unmounted
+mount_vibefs -o ro,degraded DISKS... /mnt/data   # disks missing
+```
+
+### Damaged critical metadata
+
+(Not tried.) A single bad copy is repaired by the next read-write mount, or by
+`vibefsdebug DISKS... critical -r`. If both copies of a block are bad, mount
+read-only and copy the data.
+
+## How to take a snapshot
+
+**NetBSD's LVM cannot take snapshots** (`lvm lvcreate -s` fails with
+`Required device-mapper target(s) not detected in your kernel`), and `fss`
+snapshots do not use this freeze. Use this with a snapshot taken by your
+storage or hypervisor, or a copy of image files.
+
+```sh
+vibefsctl freeze -l "nightly backup" -t 600 /mnt/data
+# take the snapshot of ALL disks of the file system now
+vibefsctl thaw /mnt/data
+```
+
+```
+frozen: take the snapshot, then run vibefsctl thaw
+thawed
+```
+
+While frozen, reading works and changes wait. It thaws by itself after 60
+seconds, or the `-t` value (600 at most). **Check that `thaw` succeeds**:
+`not frozen` means the time ran out and the snapshot is not good; take it again.
+
+**Use the copy.** Attach the copied disks. Read-only, it mounts as it is (name
+all its disks and use `noscan`, because the original is visible too):
+
+```sh
+mount_vibefs -o ro,noscan /dev/ld5d /mnt/copy
+umount /mnt/copy
+```
+
+To write to it, give it its own identity first. **Run `recreate` only on the
+copy, never on the original**; check the names with `vibefsctl scan`:
+
+```sh
+vibefsctl recreate -n data_copy /dev/rld5d
+mount_vibefs /dev/ld5d /mnt/copy
+```
+
+```
+recreated: 1 disks, ce310957-4402-4513-9eca-d5e41e26c443 -> eb77f2e4-b9ed-4a5f-bcbe-d77e9419f3b8
+```
+
+Mounting a frozen copy read-write without `recreate` fails with `Read-only file
+system`, and `dmesg` says `snapshot copy (frozen mark)`.
+
+A snapshot taken without freeze is like a disk after a power failure and has
+the identity of the original: use `recreate -f` on it, and until then mount it
+only by naming all its devices with `-o noscan`.
+
+If the original machine crashed while frozen, it refuses read-write mounts.
+With all its disks unmounted, run `vibefsctl thaw --force /dev/rld1d` (it prints
+`freeze mark removed`). Never use `thaw --force` on a copy.
+
+## How to use TRIM
+
+For SSDs and thin-provisioned LUNs, either mount with `-o discard`, or run from
+time to time:
+
+```sh
+vibefsctl trim /mnt/data
+```
+
+The device must support it. `vnd` disks and LVM volumes built on them answer
+`vibefsctl: Operation not supported (errno 45)` (unmounted:
+`vibefsctl: TRIM: Operation not supported (errno 45)`). TRIM on real disks was not
+tested.
+
+## How to tune: Concurrent I/O and cache
+
+Concurrent I/O lets several writers overwrite one file side by side, bypassing
+the cache (useful for databases). New files in a directory with the flag get it.
+
+```sh
+mkdir /mnt/data/db
+vibefsctl cio on /mnt/data/db
+vibefsctl cio status /mnt/data/db
+vibefsctl cio off /mnt/data/db       # undo
+```
+
+```
+/mnt/data/db: cio on
+```
+
+Metadata cache of a mount (`-m` changes its ceiling, in MiB or as `N%` of RAM):
+
+```sh
+vibefsctl cache /mnt/data
+vibefsctl cache -m 512 /mnt/data
+```
+
+It prints allocated, cached and dirty memory, floor, ceiling, hits, misses and
+evictions. Each mount has its own cache. `sysctl vfs.vibefs` shows mounts,
+vnodes and memory of the module.
+
+## How to practice on image files
+
+Try any procedure here first. No disk is touched.
+
+```sh
+newfs_vibefs -n test -c 2g /var/tmp/test.img      # -c creates the image
+vnconfig vnd0 /var/tmp/test.img
+mount_vibefs /dev/vnd0d /mnt/data
+umount /mnt/data
+vnconfig -u vnd0
+rm /var/tmp/test.img
+```
+
+The module also mounts an image file directly
+(`mount_vibefs /var/tmp/test.img /mnt/data`). `-c` never overwrites an existing
+file. For several images, `newfs_vibefs -n test -r 256m -c 512m d0.img d1.img`
+and name both when mounting. You can also build a practice volume group on
+`vnd` disks.
+
+## Troubleshooting
+
+On NetBSD, mount failures print a short system error; the explanation is in
+`dmesg`, after `vibefs: mount:`.
+
+| Message | What to do |
+|---|---|
+| `exec mount_vibefs ...: No such file or directory` | Copy `mount_vibefs` to `/sbin` |
+| `Device not configured` from a tool | The device does not exist (check `dkctl`, `vnconfig -l`, `lvm lvs`) |
+| `newfs_vibefs: X: holds ...; use -f to overwrite it` | Make sure it is the right disk; `-f` destroys it |
+| `X: in use (mounted, or open by another program)` | Unmount the file system the disk belongs to, or wait for the other command |
+| `newfs_vibefs: X: cannot create: File exists` | `-c` never overwrites. Delete the image, or drop `-c` and use `-f` |
+| `not a Vibe FS disk`, `no valid Vibe FS label` | Wrong device (wrong partition or volume), or damaged labels: `fsck_vibefs -n` |
+| `1 of 2 disks found`, `missing disk(s)` | Name all disks; see [A disk is missing](#a-disk-is-missing-or-gone) |
+| `belongs to another file system than ...` | A disk of another file system is in the list |
+| `Device busy` (mount) | Already mounted, or see the next line |
+| `in use: the heartbeat of host "..."` | Another machine has it mounted. Unmount there. Use `force` only if you are certain |
+| `name the devices to look at` | `vibefsctl scan` needs device names on NetBSD |
+| `X is not blank (...)` | Check the device; `-f` destroys its contents |
+| `... is smaller than the file system uses`, `... does not fit in disk N` | The device was made smaller: [recovery](#a-logical-volume-was-reduced-by-mistake) |
+| `... is not a Vibe FS mount` | Nothing is mounted there, or it is a `rump_vibefs` mount |
+| `.../vibefs/....sock: No such file or directory`, `no control socket` | The mount point is not mounted |
+| `nothing to grow` | No new disk, and the system sees no larger device |
+| `it is the only disk of the file system` | It cannot be removed |
+| `not a disk of this file system` | Check the name or number with `vibefsctl usage` |
+| `the other disks have no room for the data of disk N` | Free space or add a disk, then repeat |
+| `N regions of disk D hold data and only M empty regions ...` | Add a disk with at least one whole empty region |
+| `a removal stopped half way: mount the file system again` | Do so, then repeat the removal |
+| `region N still holds data` | Unmount, run `fsck_vibefs`, repeat the removal |
+| `frozen already`, `not frozen`, `at most 600 seconds` | State of the freeze |
+| `the file system is mounted read-only`, `is frozen` | Change the mode, or thaw |
+| `the file system was not unmounted cleanly (or is mounted): refusing` | For `recreate`: unmount; use `-f` only on a snapshot copy |
+| `snapshot copy (frozen mark): mount read-only, or run vibefsctl recreate` | [How to take a snapshot](#how-to-take-a-snapshot) |
+| `freeze mark differs from the other disks` | Disks of different snapshots. On an original that crashed while frozen: `thaw --force` |
+| `a recreate did not finish` | Run `vibefsctl recreate` again |
+| `the journal is damaged ...` | [Damaged journal](#damaged-journal) |
+| `the journal has a committed transaction ... not yet in place` | Mount read-write once, or `vibefsdebug DISKS... journal -r` |
+| `no journal: ...` | This version does not mount a file system without a journal |
+| `ro_compat features ...` | Mount read-only |
+| `critical block(s) of region 0 are bad in both copies`, `inode map cannot be used` | Mount read-only, copy the data |
+| `Operation not supported` from `trim` | The device has no TRIM |
+
+Kernel messages while running:
+
+| Message | Meaning |
+|---|---|
+| `mount: journal replayed: N blocks` | Normal after a crash |
+| `a disk failed (errno N): ... read-only until it is mounted again` | Check the hardware |
+| `frozen for too long: thawed now` | Redo the snapshot |
+| `discard failed (errno N): no more TRIM until the next mount` | The device does not accept TRIM |
+| `region N: ... not used again until remounted` | Unmount and run `fsck_vibefs` |
+| `unmount failed ...; the file system stays dirty` | Check the hardware, then `fsck_vibefs -n` |
+
+---
+
+# Reference
+
+## Linux (FUSE)
+
+*Not re-tested for this manual.* Requirements: libfuse 3 with headers,
+`pkg-config`, `/dev/fuse`, `fusermount3`.
+
+```sh
+make build/newfs_vibefs build/fsck_vibefs build/vibefsctl build/vibefsdebug
+make fuse
+mkdir -p /usr/local/sbin
+cp build/newfs_vibefs build/fsck_vibefs build/vibefsctl build/vibefsdebug build/mount_vibefs /usr/local/sbin/
+
+newfs_vibefs -n data /dev/sdb /dev/sdc       # destroys both disks
+mount_vibefs /dev/sdb /dev/sdc /mnt/data     # name every disk
+fusermount3 -u /mnt/data
+```
+
+`mount_vibefs [-dfhr] [-o option[,option...]] device ... mountpoint` returns
+once mounted and stays as a daemon that logs to syslog; `SIGTERM`, `SIGINT` or
+`SIGHUP` unmount cleanly. There is no automatic search for disks and no `fstab`
+support (use a startup script or service).
 
 | Option | Effect |
 |---|---|
@@ -443,502 +1017,197 @@ cleanly.
 | `attr_timeout=S`, `entry_timeout=S` | Kernel caching of attributes and names, in seconds (1) |
 | `threads=N` | Number of request threads |
 | `ctl=PATH`, `noctl` | Path of the control socket used by `vibefsctl`, or no socket |
-| `export` | Accept file handles the kernel has forgotten (for NFS export) |
+| `export` | Accept file handles the kernel has forgotten (NFS export) |
 | `nosuid`, `nodev`, `noexec`, `suid`, `dev`, `exec` | Passed to the kernel |
 | `-f`, `-d` | Stay in the foreground; `-d` also prints debug messages |
 
 `vibefsctl` talks to a FUSE mount through a socket that only the user who
-mounted (and root) can use. If another user mounted it, give the socket with
-`-s`. With `noctl`, mounted administration is not possible.
+mounted (and root) can use; give it with `-s` if needed. `mount -o remount,ro`
+does **not** change the mode of the daemon: unmount and mount again.
 
-`mount -o remount,ro` does **not** change the mode of a Vibe FS FUSE mount: the
-kernel refuses writes, but the daemon stays read-write and the disks stay
-marked as in use. Unmount and mount again instead.
+## Features and limitations
 
-### Mounting at boot
+**It has:** files, directories, hard and symbolic links, device nodes, FIFOs and
+sockets with POSIX permissions and atomic rename; 64-bit sizes and nanosecond
+times; sparse files, preallocation and hole punching; small files and
+directories stored in the inode; several disks in one file system; adding,
+enlarging and removing disks; a metadata journal (file data is written before
+the metadata that refers to it); checksums on all metadata; freeze and thaw;
+TRIM; Concurrent I/O.
 
-- **NetBSD:** the usual `fstab` form would be
-  `/dev/ld1d /data vibefs rw 0 0`, with `mount_vibefs` installed in `/sbin` and
-  the module loaded first. Keep the last field (fsck pass) at 0. This has not
-  been tested.
-- **Linux:** `fstab` mounting is not provided. Run `mount_vibefs` from a
-  startup script or service.
+**It does not have:**
 
-### After a crash or power failure
+- Its own snapshots, subvolumes, clones, compression or encryption.
+- RAID, mirroring or striping. **Losing one disk loses the data on it.**
+- Checksums on file data.
+- Extended attributes, ACLs or quotas.
+- Shared access from several machines.
+- In-place shrinking of a disk, partition or volume (planned: it is on the roadmap).
+- Defragmentation, `RENAME_EXCHANGE`, or remapping of bad sectors.
 
-Just mount read-write. If the file system was not unmounted cleanly, the mount
-waits about 10 seconds (multihost protection), replays the journal and
-continues. No `force` is needed. A read-only mount writes nothing, so it
-refuses if a committed change is still only in the journal.
+**Not tested:** the `pjdfstest`, `xfstests` and `fsstress` suites; NFS export
+with a real client; big-endian machines; directories with millions of entries;
+real disks; mounting at boot.
 
-## 8. Managing disks
+## Concepts and protections
 
-Run these commands as root. Use `-N` first: it shows the plan and changes
-neither your data nor the layout of the file system. (In the unmounted forms,
-`grow -N` and `remove -N` still write to the disk labels, so the file system
-must not be mounted.)
+**Region.** Each disk is divided into regions of equal size (1 GiB by default;
+the last one of a disk can be smaller). A whole region can be moved from one
+disk to another.
 
-### Adding a disk
+**Journal.** Every file system has one. Changes to metadata are committed about
+every 5 seconds. It does not protect file data that was not flushed.
 
-```sh
-vibefsctl grow -N -a /dev/ld2d /data     # plan
-vibefsctl grow -a /dev/ld2d /data        # do it
-```
+**Multiple disks.** Every disk carries a label that lists all members. Disks are
+recognized by that label, not by name, so they can be renamed or moved.
 
-```
-grown: 1 disk added, 0 disks enlarged, 4 regions (1020.9 MiB) added; the file system has 8 regions on 2 disks
-the second copy of the critical metadata moved to a new place (far from region 0)
-```
+**Critical copy.** The tables that describe the whole file system are kept
+twice. This is not mirroring of your files.
 
-The file system stays in use and the space is available at once. Existing data
-is not moved to the new disk; new data favors the emptier disks.
+**Multihost protection.** While mounted read-write, the file system records a
+heartbeat. If it was not unmounted cleanly, a new read-write mount waits about
+10 seconds and refuses if the heartbeat still changes. Repairing commands do the
+same check; `newfs_vibefs` does not. A file system made with `-M` has no such
+protection. It is a safety net, not a lock: **never mount the same disks on two
+machines.**
 
-The new disk must be blank. `-f` takes a disk that holds something else and
-**destroys its contents**. A disk that is in use is refused even with `-f`.
+**Disks in use.** On one machine, every command that writes to unmounted disks
+(`newfs_vibefs`, `fsck_vibefs`, `vibefsctl`, `vibefsdebug -r`) refuses, with
+`-f` or without, a disk or image that is mounted or being written by another of
+these commands. This holds for every disk of a mounted file system, under the
+module, `rump_vibefs` and FUSE, and for read-only mounts. It rests on:
 
-Unmounted, name every disk of the file system, plus the new ones with `-a`:
+- **NetBSD disks:** the block device can be open only once, and a mount keeps it
+  open. The commands claim it even when you name the raw device, and look at
+  overlapping partitions. A disk held by another program is refused too. This
+  needs read access to the block node, otherwise you get `Permission denied`.
+- **Linux disks:** they are opened exclusively (`O_EXCL`).
+- **Image files:** an `flock(2)` lock, and a check of the `vnd` or loop devices
+  on top of the file (root only). The NetBSD module also locks the file when it
+  is mounted through `vnd`.
+- **One image on several `vnd` units (NetBSD):** a writer is refused while
+  another configured unit has the same image; unconfigure it
+  (`vnconfig -u vndN`). Do not attach the image again while the writer runs.
 
-```sh
-vibefsctl grow -a /dev/rld2d /dev/rld1d
-```
+**Not covered:**
 
-### Using a disk that became larger
+- A mount on **another machine** of a shared disk: only the heartbeat speaks for
+  it, and `newfs_vibefs` does not look at it.
+- Other programs (`dd`, partition tools, LVM commands, older builds).
+- An image on a file system without locks.
+- On NetBSD, a user program writing to a `vnd` device **after** the file under
+  it was mounted directly (`rump_vibefs`, `newfs_vibefs`, `fsck_vibefs` or
+  `vibefsctl` given `/dev/vnd*`): **do not mount or repair a `vnd` device whose
+  file is mounted.**
+- On NetBSD, a read-only mount of a file while `rump_vibefs` writes through a
+  `vnd` device.
+- On NetBSD, a module mount of a `cgd`, `ccd`, RAIDframe or LVM device built on
+  a `vnd`: the file under the `vnd` is not locked.
+- On Linux, writing to a loop device while the file under it is mounted
+  directly.
 
-After the storage enlarges a LUN, or you extend a logical volume or an image
-file, and the operating system reports the new size:
+## Command options
 
-```sh
-vibefsctl grow /data
-```
-
-Without a larger disk or a new one, it prints `nothing to grow`. Whether a
-running system notices the new size of a device without reconfiguring it
-depends on the operating system and the device.
-
-### If a grow is interrupted
-
-Run the same command again. If the unmounted form then refuses because the file
-system was not unmounted cleanly, you can add `-U`. It passes over the dirty
-labels; disks in use on this machine and a heartbeat that moves are still
-refused. With `-M` there is no heartbeat: use `-U` only when you are certain
-that no other machine has the file system mounted, since growing a mounted file
-system from outside destroys it.
-
-If you see `warning: space was left out: the region map is full`, the file
-system has reached its maximum size (see [Limits](#17-limits)).
-
-### Removing a disk
-
-> **The removed disk is erased** (its labels and partition table), after its
-> data has been moved to the remaining disks. Make a backup first.
-
-```sh
-vibefsctl remove -N /data /dev/ld1d     # plan
-vibefsctl remove /data /dev/ld1d        # do it
-```
-
-Unmounted, `-r` names the disk to remove, followed by all the disks, including
-that one:
-
-```sh
-vibefsctl remove -r /dev/rld1d /dev/rld1d /dev/rld2d
-```
-
-The disk can also be given as `'#N'`, its number as shown by `vibefsctl usage`
-or `scan` (quote it in the shell), in the mounted form.
+### newfs_vibefs
 
 ```
-removed: 1 region moved (1.0 GiB copied), 4 given up; the disk was erased
+newfs_vibefs -n name [-b data_block] [-r region] [-S sector] [-c size]
+             [-j journal] [-u uid:gid] [-M] [-f] image_or_disk ...
 ```
 
-What happens meanwhile:
-
-- Regions that hold data move to empty regions of the other disks. If there are
-  not enough, the files are moved piece by piece.
-- The file system stays mounted, but **operations pause repeatedly**, sometimes
-  for several seconds, while data is moved. Plan for a quiet period.
-- `umount`, a mode change or a freeze requested during the removal waits for it
-  to end.
-- There is no progress report.
-
-Requirements and risks:
-
-- The first region of the file system, and any other region that holds its own
-  structures (such as the journal), can only move as a whole. To remove the
-  disk that holds them (normally the first disk), another disk needs an empty
-  region at least as large. For example, with two disks of one region each, the
-  first disk cannot be removed.
-- The other disks must have room for the data. The check made before starting
-  is an estimate: on a nearly full or very fragmented file system the removal
-  can stop part way with a "no room" error. The file system remains consistent;
-  free some space and repeat the command.
-- You cannot remove the only disk.
-- If the removal is interrupted, mount the file system and repeat the command.
-  It does not resume by itself.
-- If the machine stopped after the disk left the file system but before it was
-  erased, `vibefsctl scan` says so. Finish with the file system unmounted:
-  `vibefsctl remove -r OLDDISK DISKS... OLDDISK`.
-
-The removed disk keeps its number: `vibefsctl usage` lists it as `(missing)`
-with 0 regions. This is normal.
-
-The disk that left is free as soon as the command ends (it can be formatted or
-detached), and the ones that stay remain protected, although `mount` may still
-show the name of the removed disk.
-
-## 9. Watching usage
-
-`df` works as usual. For one line per disk:
-
-```sh
-vibefsctl usage /data
-```
-
-```
-disk 0  /dev/vnd2d  4 regions  1020.9 MiB: 332.4 MiB used (33%), 685.2 MiB available
-disk 1  /dev/vnd3d  4 regions  1020.9 MiB: 140.0 KiB used (1%), 1016.0 MiB available
-total  1.9 GiB: 332.5 MiB used (17%), 1.6 GiB available
-```
-
-"Available" does not include the reserve, so a full file system shows 0
-available. The used figure of an empty file system includes the journal.
-
-Unmounted, name the disks. If you name one disk of several, the others are
-searched for on the machine.
-
-To list the file systems on some devices, with their state:
-
-```sh
-vibefsctl scan /dev/rld1d /dev/rld2d     # NetBSD: name the devices
-vibefsctl scan                           # Linux: all disks
-```
-
-```
-data  e7b20d41-3952-4460-8435-4f55f6fff512  1 of 1 disks present
-    disk 0  549aa7ac-6877-4061-9565-fb36f08061ea  a.img  3.9 GiB  clean, generation 1
-```
-
-A mounted file system shows as `dirty` with `not unmounted cleanly (or mounted
-now)`.
-
-## 10. Snapshots taken by the storage
-
-Vibe FS can hold writes still while your storage, LVM or similar takes a
-snapshot.
-
-```sh
-vibefsctl freeze -l "nightly backup" -t 120 /data
-# take the snapshot of ALL disks of the file system
-vibefsctl thaw /data
-```
-
-- While frozen, reading works and anything that changes the file system waits.
-  Lookups in a directory where a change is waiting can wait too.
-- It thaws by itself after 60 seconds, or the `-t` value (600 at most). A
-  snapshot taken after that is not marked as frozen, so **check that `thaw`
-  succeeds**; `not frozen` means the time ran out.
-- `grow`, `remove`, mode changes and `trim` are refused while frozen. A normal
-  `umount` says busy.
-- NetBSD's `fss` snapshots do not use this freeze.
-
-### Using a snapshot copy
-
-A frozen copy can be mounted read-only as it is. (If the snapshots of the disks
-were not all taken during the same freeze, the set is refused, even read-only:
-take them again.) To mount it read-write, or to use it beside the original,
-give it its own identity. Name all disks of the copy and only those, unmounted:
-
-```sh
-vibefsctl recreate -n data_copy /dev/rsdx /dev/rsdy
-```
-
-> **Run `recreate` only on the copy**, never on the original. It changes the
-> identity and name of the disks you name. Check them with `vibefsctl scan`.
-> Disks in use on this machine are refused. When the labels are not clean, or
-> carry a freeze mark, `recreate` also waits about 10 seconds and refuses if the
-> heartbeat moves, `-f` or not. It cannot detect a mount on another machine of a
-> file system formatted with `-M`.
-
-A snapshot taken without freeze is like a disk after a power failure and has
-the same identity as the original. Use `recreate -f` on it, and until then
-mount it only by naming all its devices, with `-o noscan` on NetBSD.
-
-If the original machine crashed while frozen, the original keeps the freeze
-mark and refuses read-write mounts. With all its disks unmounted:
-
-```sh
-vibefsctl thaw --force /dev/rld1d
-```
-
-Never use `thaw --force` on a copy.
-
-## 11. vibefsctl reference
-
-```
-vibefsctl command [options] ...
-```
-
-Exit status: 0 success; 1 the operation failed or was refused; 2 wrong usage.
-`vibefsctl help` prints a summary. `-S sector` (512, 1024, 2048 or 4096) sets
-the sector size of image files. `-p` gives tab-separated output for scripts.
-`-s socket` names the control socket of a FUSE mount. The forms that take a
-mount point work with the NetBSD kernel module and with FUSE, not with
-`rump_vibefs`.
-
-| Command | Purpose |
+| Option | Meaning |
 |---|---|
-| `scan [-pv] [-S sector] [device ...]` | List file systems, present and missing disks, and problems. Writes nothing. `-v` also lists devices that are not Vibe FS. Devices are optional only on Linux |
-| `usage [-p] [-S sector] [-s socket] mountpoint \| disk ...` | Space per disk and total. Writes nothing |
-| `grow [-Nfp] [-s socket] [-a disk]... mountpoint` | Grow a mounted file system |
-| `grow [-NUfp] [-S sector] [-a disk]... disk ...` | Grow an unmounted one. `-U` finishes an interrupted grow although the labels are not clean. Even with `-N`, the disk labels are written |
-| `remove [-Np] [-s socket] mountpoint disk` | Remove a disk, mounted. **Erases that disk** |
-| `remove [-Np] [-S sector] -r disk disk ...` | Remove a disk, unmounted. **Erases that disk**. Even with `-N`, the disk labels are written |
-| `freeze [-l text] [-t seconds] [-s socket] mountpoint` | Hold changes for a snapshot |
-| `thaw [-s socket] mountpoint` | End the freeze |
-| `thaw --force [-S sector] disk ...` | Remove the freeze mark from unmounted disks |
-| `recreate [-Nfp] [-n name] [-S sector] disk ...` | Give a copy a new identity. **Changes the identity of those disks.** `-f` accepts a copy that was not unmounted cleanly. Can be repeated if interrupted |
-| `trim [-p] [-S sector] [-s socket] mountpoint \| disk ...` | TRIM all free space |
-| `cache [-p] [-m MiB\|N%] [-s socket] mountpoint` | Show the metadata cache; `-m` changes its ceiling without remounting |
-| `cio on\|off\|status path ...` | Show or set Concurrent I/O on files and directories of a mounted file system |
+| `-n name` | Required: 1 to 29 characters from `A-Z a-z 0-9 . _ -` |
+| `-b size` | Data block, a power of two from 4k (default) to 16m |
+| `-r size` | Region, a power of two from 256m to 64g (default 1g) |
+| `-S sector` | Sector size of image files, 512 (default) or 4096 |
+| `-c size` | Create new image files of this size |
+| `-j size` | Journal, 4m to 1g. Default: 0.1% of the file system, between 32m and 1g; an eighth of a small one, at least 4m |
+| `-u uid:gid` | Owner of the root directory |
+| `-M` | Turn off multihost protection |
+| `-f` | Overwrite disks and images that hold a partition table or a file system. An unrecognized format is not protected even without `-f` |
 
-Without `-s`, a FUSE mount's socket is found from the mount point.
+Sizes accept `k`, `m`, `g` and `t` (powers of 1024). For images made with
+`-S 4096`, give `-S 4096` to `fsck_vibefs`, `vibefsctl` and `vibefsdebug`, and
+`-o sector=4096` when mounting.
 
-`scan` can report these conditions:
-
-| Text (script word) | Meaning |
-|---|---|
-| `INCOMPLETE`, `MISSING` (`missing`) | Not all disks are present |
-| another set of disks has this same fs_uuid (`duplicate`) | A storage copy is visible. Mount by device list and `recreate` one set |
-| snapshot copy (`freeze-mark`) | A frozen copy, or an original that crashed while frozen |
-| made by recreate from ... (`copy`) | Information only: this file system was made from a storage copy |
-| different freeze marks (`mixed-freeze`) | Disks from different snapshots, or an incomplete copy |
-| a recreate did not finish (`recreate-pending`) | Run `recreate` again |
-| different generations (`generations-differ`) | A disk was out of the file system for a while |
-| not unmounted cleanly (`dirty`) | Mounted now, or not unmounted |
-| a label of a disk is damaged (`label-damaged`) | Run `fsck_vibefs -n` |
-
-### Concurrent I/O
-
-With CIO, aligned overwrites of one file by several writers run side by side
-and bypass the cache. This helps databases. New files in a directory that has
-the flag get it.
-
-```sh
-vibefsctl cio on /data/db
-vibefsctl cio status /data/db /data/db/table
-```
-
-### Metadata cache
-
-```sh
-vibefsctl cache /data
-vibefsctl cache -m 512 /data
-```
-
-It shows allocated, cached and dirty memory, floor, ceiling, hits, misses and
-evictions. Each mount has its own cache; add up the ceilings when you mount
-several.
-
-## 12. TRIM
-
-For SSDs and thin-provisioned LUNs:
-
-- Mount with `-o discard` to TRIM as files are deleted, or
-- run `vibefsctl trim /data` from time to time (unmounted: name all the disks).
-
-The device must support it. If not, `trim` fails with `Operation not
-supported`, and a `discard` mount logs `discard failed` and stops trying until
-the next mount. On NetBSD, image files and `vnd` devices do not support it.
-
-## 13. Checking and repairing
-
-```
-fsck_vibefs [-Jn] [-S sector] disk ...
-```
-
-The file system must be **unmounted**, and **all** its disks named. A repair
-refuses disks in use on this machine and a heartbeat that moves (there is none
-with `-M`). `-n` checks neither: on a mounted file system it may report problems
-that are not there. `-S` is 512 (default) or 4096; give it for image files made
-with 4096-byte sectors.
+### mount_vibefs options (NetBSD)
 
 | Option | Effect |
 |---|---|
-| `-n` | Check only; change nothing |
-| `-J` | Rebuild a damaged journal although the file system was not unmounted cleanly. **May lose the last changes** |
+| `ro` | Read-only. Nothing is written |
+| `degraded` | Mount although disks are missing. Always read-only |
+| `force` | Mount although another machine seems to have it mounted, or critical blocks are lost. With `ro`, also with a damaged journal after a crash |
+| `noscan` | Do not look for other member disks |
+| `dev=PATH` | One more member disk (may be repeated) |
+| `noatime`, `relatime` | Access time policy. The default updates on every access |
+| `discard` | TRIM blocks as they are freed |
+| `sysvgroups` | New files take the group of the creating process |
+| `cio` | Concurrent I/O for every file |
+| `cache=MiB` | Metadata cache of fixed size |
+| `cachemin=`, `cachemax=` | Floor and ceiling of the cache, in MiB or `N%` of RAM. Defaults: 64 MiB and 10% |
+| `sector=N` | Sector size of image files |
 
-Always look first:
+The standard `mount(8)` options are accepted too.
 
-```sh
-fsck_vibefs -n /dev/rld1d
-fsck_vibefs /dev/rld1d
-fsck_vibefs -n /dev/rld1d    # should print "clean"
-```
+### vibefsctl
 
-| Exit status | Meaning |
+Exit status: 0 success; 1 failed or refused; 2 wrong usage. `vibefsctl help`
+prints a summary. `-S sector` sets the sector size of image files, `-p` gives
+tab-separated output, `-s socket` names the control socket of a FUSE mount.
+
+| Command | Purpose |
 |---|---|
-| 0 | Nothing wrong |
-| 1 | Problems remain (with `-n`: problems were found) |
-| 2 | Wrong usage, or the file system could not be opened or written |
-| 3 | Problems were found and repaired |
+| `scan [-pv] [-S sector] [device ...]` | List file systems, their disks and problems. Writes nothing. `-v` also lists other devices. Devices are optional only on Linux |
+| `usage [-p] mountpoint \| disk ...` | Space per disk and total |
+| `grow [-Nfp] [-a disk]... mountpoint` | Grow a mounted file system |
+| `grow [-NUfp] [-a disk]... disk ...` | Grow an unmounted one. Even with `-N`, disk labels are written |
+| `remove [-Np] mountpoint disk` | Remove a disk. **Erases it** |
+| `remove [-Np] -r disk disk ...` | The same, unmounted. Even with `-N`, disk labels are written |
+| `freeze [-l text] [-t seconds] mountpoint` | Hold changes for a snapshot |
+| `thaw mountpoint` | End the freeze |
+| `thaw --force disk ...` | Remove the freeze mark from unmounted disks |
+| `recreate [-Nfp] [-n name] disk ...` | Give a copy a new identity |
+| `trim [-p] mountpoint \| disk ...` | TRIM all free space |
+| `cache [-p] [-m MiB\|N%] mountpoint` | Show or limit the metadata cache |
+| `cio on\|off\|status path ...` | Show or set Concurrent I/O |
 
-With `-n`, a file system that only needs its journal replayed also exits with
-1, after printing `the file system was not unmounted cleanly`.
+`scan` conditions (with the word used by `-p`): `INCOMPLETE`/`MISSING`
+(`missing`); another set of disks has this same fs_uuid (`duplicate`); snapshot
+copy (`freeze-mark`); made by recreate from another (`copy`); different freeze
+marks (`mixed-freeze`); a recreate did not finish (`recreate-pending`);
+different generations (`generations-differ`); not unmounted cleanly (`dirty`);
+a damaged label (`label-damaged`).
 
-What it repairs: a pending journal transaction, a damaged journal, free-space
-maps and counters, the second copy of the critical metadata, and link counts.
-Files that are in use but have no name are moved to `/lost+found` as
-`#number`.
+## vibefsdebug
 
-What it reports but does not repair: damaged directory or extent tree blocks,
-files that claim the same blocks, directory entries that point to nothing, and
-directories that cannot be reached. If anything is left, mount read-only and
-copy your data out.
-
-`fsck_vibefs` is not needed after an ordinary crash: mounting replays the
-journal.
-
-## 14. vibefsdebug
-
-A diagnostic tool that shows the structures on disk. Use it with the file
-system unmounted.
+A diagnostic tool that shows the structures on disk. Use it with the file system
+unmounted.
 
 ```
 vibefsdebug [-S sector] image ... [command [args]]
 ```
 
-It only reads, except `critical -r` and `journal -r`, which **write**. They need
-the file system unmounted: they refuse disks in use on this machine and a
-heartbeat that moves, which covers no mount on another machine with `-M`.
+It only reads, except `critical -r` and `journal -r`, which **write**.
 
 | Command | Shows |
 |---|---|
 | `summary` (default) | Name, identifiers, state, disks, space |
-| `check` | A full consistency check; changes nothing |
-| `gpt` | Partition table of each disk |
-| `label [-b]` | Label of each disk (`-b`: the backup label) |
-| `regions`, `region N` | Region map; one region |
-| `devices` | The disk table |
-| `journal` | Journal size and whether a change is waiting to be applied |
-| `journal -r` | Apply that change |
-| `critical` | State of the two copies of the critical metadata |
-| `critical -r` | Rewrite the bad copy from the good one |
+| `check` | A full consistency check |
+| `gpt`, `label [-b]` | Partition table; label (or backup label) of each disk |
+| `regions`, `region N`, `devices` | Region map; one region; disk table |
+| `journal`, `journal -r` | Journal state; apply a waiting change |
+| `critical`, `critical -r` | The two copies of the critical metadata; rewrite the bad one |
 | `heartbeat` | Which machine last recorded a heartbeat |
-| `inode INO`, `dir INO`, `block ADDR [-x]`, `chunks N`, `subvols` | Low-level details |
+| `inode INO`, `dir INO`, `block ADDR [-x]`, `chunks N` | Low-level details |
 
-`gpt` and `label` work on any single disk. The other commands need all disks, in
-any order. Exit status: 0 success; 1 `check` found problems; 2 wrong usage, I/O
-error or no readable label.
+`gpt` and `label` work on any single disk; the others need all disks.
 
 ```sh
 vibefsdebug /dev/rld1d /dev/rld2d check
 ```
 
-## 15. Recovery
-
-**First:** stop writing, and if the disks matter, copy them (storage snapshot or
-`dd` of unmounted devices) before you try any repair.
-
-### A disk fails while mounted
-
-After a persistent I/O error, or when a disk disappears, the file system becomes
-read-only and logs `a disk failed`. Writes return `Read-only file system`. Fix
-the hardware, unmount, run `fsck_vibefs -n` with all disks, and mount again.
-
-### A disk is missing
-
-The normal mount fails (`Device not configured` on NetBSD; the message `missing
-disk(s)` names the identifier). Find the disk with `vibefsctl scan`. To rescue
-what you can without it:
-
-```sh
-mount_vibefs -o ro,degraded /dev/ld1d /mnt
-```
-
-Files or parts of files on the missing disk give I/O errors. If the missing disk
-held the root directory's region, little or nothing may be reachable.
-
-### Read-only rescue mount
-
-Try these in order, and copy your data out:
-
-```sh
-mount_vibefs -o ro DISKS... /mnt
-mount_vibefs -o ro,force DISKS... /mnt     # damaged journal, not cleanly unmounted
-mount_vibefs -o ro,degraded DISKS... /mnt  # disks missing
-```
-
-A read-only mount writes nothing. With `ro,force` on a damaged journal, the
-metadata may be half updated: verify what you copy.
-
-If a read-only mount refuses because a committed change is not yet in place,
-mount read-write once, or run `vibefsdebug DISKS... journal -r`.
-
-### Damaged journal
-
-Read-write mounting is refused. Copy the data with a read-only mount first if
-you can, then run `fsck_vibefs`. If it asks for `-J`, understand that the last
-changes may be lost.
-
-### Damaged critical metadata
-
-A single bad copy is repaired by the next read-write mount, or by `vibefsdebug
-DISKS... critical -r`. If both copies of a block are bad, mount read-only and
-copy the data.
-
-## 16. Messages
-
-On NetBSD, mount failures print a short system error; the explanation is in
-`dmesg`, after `vibefs: mount:`.
-
-| Message | What to do |
-|---|---|
-| `newfs_vibefs: X: holds ...; use -f to overwrite it` | Make sure it is the right disk; `-f` destroys it |
-| `X: in use (mounted, or open by another program)` | Unmount the file system the disk belongs to (`vibefsctl scan` shows which), or wait for the other command |
-| `newfs_vibefs: X: cannot create: File exists` | `-c` never overwrites. Delete the image, or drop `-c` and use `-f` |
-| `no valid Vibe FS label` (mount shows `No such file or directory`) | Wrong device (for example the wrong partition), or damaged labels: `fsck_vibefs -n` |
-| `missing disk(s): ...` / `missing disk N holds region 0` | Name or attach all disks; see [Recovery](#15-recovery) |
-| `belongs to another file system than ...` | A disk of another file system is in the list |
-| `Device busy` (mount) | Already mounted, or see the next line |
-| `in use: the heartbeat of host "..."` | Another machine has it mounted. Unmount there. Use `force` only if you are certain it does not |
-| `snapshot copy (frozen mark): mount read-only, or run vibefsctl recreate ...` | See [section 10](#10-snapshots-taken-by-the-storage) |
-| `freeze mark differs from the other disks` | Disks of different snapshots; the mount is refused, even read-only. Check the set. On an original that crashed while frozen: `thaw --force` |
-| `a recreate did not finish: run vibefsctl recreate again` | Do so |
-| `the journal is damaged ... run fsck_vibefs` | See [Recovery](#15-recovery) |
-| `the journal has a committed transaction ... not yet in place` | Mount read-write once, or `vibefsdebug ... journal -r` |
-| `no journal: ...` | The file system has no journal; this version does not mount it |
-| `ro_compat features ...` | This version cannot write to this file system; mount read-only |
-| `N critical block(s) of region 0 are bad in both copies` | Mount read-only, copy the data |
-| `... inode map cannot be used: mount read-only and run vibefsck` | Mount read-only, copy the data; `vibefsck` means `fsck_vibefs` |
-| `cachemin is above cachemax, or a percentage is over 100` | Correct the mount options |
-| `vibefsctl: it is the only disk of the file system` | It cannot be removed |
-| `vibefsctl: not a disk of this file system` | Check the disk name or number with `usage` |
-| `the other disks have no room for the data of disk N` | Free space or add a disk, then repeat |
-| `N regions of disk D hold data and only M empty regions ... can take their place` | Add a disk with room for at least one whole region, then repeat (see [section 8](#8-managing-disks)) |
-| `X is not blank (...): refusing to overwrite it` | Check the disk; `-f` destroys its contents |
-| `the file system is mounted read-only` / `is frozen` | Change the mode, or thaw |
-| `a removal stopped half way: mount the file system again` | Do so, then repeat the removal |
-| `region N still holds data` | Unmount, run `fsck_vibefs`, repeat the removal |
-| `frozen already` / `not frozen` / `at most 600 seconds` | State of the freeze; see [section 10](#10-snapshots-taken-by-the-storage) |
-| `the file system was not unmounted cleanly (or is mounted): refusing` | For `recreate`: unmount, or use `-f` only on a snapshot copy |
-| `N of M disks found; name the disks` | Name all disks |
-| `name the devices to look at` | `scan` needs device names on NetBSD |
-| `no control socket`, or `...vibefs/....sock: No such file or directory` | Not mounted, a `rump_vibefs` mount, mounted with `noctl`, or mounted by another user (use `-s`) |
-| `... is not a Vibe FS mount` | Nothing is mounted there, or it is a `rump_vibefs` mount |
-| `TRIM: Operation not supported` (mounted: `Operation not supported`) | The device has no TRIM |
-
-Kernel or syslog messages while running:
-
-| Message | Meaning |
-|---|---|
-| `mount: journal replayed: N blocks` | Normal after a crash |
-| `a disk failed (errno N): the file system is read-only until it is mounted again` | Check the hardware |
-| `frozen for too long: thawed now` | The freeze time ran out; redo the snapshot |
-| `discard failed (errno N): no more TRIM until the next mount` | The device does not accept TRIM |
-| `region N: ... not used again until remounted` | An error in that region. Unmount and run `fsck_vibefs` |
-| `unmount failed ...; the file system stays dirty` | Check the hardware, then `fsck_vibefs -n` |
-
-## 17. Limits
+## Limits
 
 | Item | Limit |
 |---|---|
@@ -953,18 +1222,15 @@ Kernel or syslog messages while running:
 | Journal | 4 MiB to 1 GiB, set at format time only |
 | Freeze | 600 seconds |
 
-**Maximum size after growing.** Room for the region table is fixed when the file
-system is created, in steps of 126 regions. A file system created with 126
-regions or fewer can grow to 126 regions in total: with 1 GiB regions, about
-126 GiB; with 64 GiB regions, about 8 TiB. One created with 400 regions can
-grow to 504. Regions of removed disks still count. If you expect to grow, use a
-larger `-r` when you create the file system.
+**Maximum size after growing.** Room for the region table is fixed at format
+time, in steps of 126 regions. A file system created with 126 regions or fewer
+can grow to 126 in total: with 1 GiB regions, about 126 GiB; with 64 GiB
+regions, about 8 TiB. **If you expect to grow, choose a larger `-r` when you
+format.** Regions of removed disks still count. When the limit is reached,
+`grow` warns `space was left out: the region map is full`.
 
-**Other limits.**
-
-- Block size, region size and journal size cannot be changed after formatting.
-- On a full file system, creating files fails with `No space left on device`;
-  deleting still works.
-- The times of device and FIFO nodes do not change with use.
-- On NetBSD, permissions are checked by the file system itself; security models
-  that act on individual files (for example securelevel rules) are not applied.
+**Other limits.** Block, region and journal sizes cannot be changed. On a full
+file system, creating files fails with `No space left on device`; deleting still
+works. The times of device and FIFO nodes do not change with use. On NetBSD,
+security models that act on individual files (for example securelevel rules) are
+not applied.
