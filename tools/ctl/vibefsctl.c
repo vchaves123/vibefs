@@ -95,6 +95,11 @@ usage(void)
 	    "       " PROG " recreate [-Nfp] [-n name] [-S sector] disk ...\n"
 	    "       " PROG " usage [-p] [-S sector] [-s socket] mountpoint | disk ...\n"
 	    "       " PROG " cio on|off|status path ...\n"
+	    "       " PROG " freeze [-l text] [-t seconds] [-s socket] mountpoint\n"
+	    "       " PROG " thaw [-s socket] mountpoint\n"
+	    "       " PROG " thaw --force [-S sector] disk ...\n"
+	    "       " PROG " trim [-p] [-S sector] [-s socket] mountpoint | disk ...\n"
+	    "       " PROG " cache [-p] [-m MiB|N%%] [-s socket] mountpoint\n"
 	    "       " PROG " help\n");
 	exit(2);
 }
@@ -133,9 +138,12 @@ help(void)
 	    "      unmounted: remove -r disk DISK...   (every disk of it)\n"
 	    "    disk is a path of one of its devices, or #N for the disk of that\n"
 	    "    number. The regions of the disk that hold data go whole to the\n"
-	    "    place of empty regions of the other disks (those need as many\n"
-	    "    empty regions as that); the rest are given up. When it is out,\n"
-	    "    its labels and GPT are erased. -N shows the plan only.\n\n"
+	    "    place of empty regions of the other disks. When there are not\n"
+	    "    enough empty ones, the files of the regions that are left are\n"
+	    "    moved one by one into the free space of the disks that stay (a\n"
+	    "    removal that does not fit is refused before writing). When the\n"
+	    "    disk is out, its labels and GPT are erased. -N shows the plan\n"
+	    "    only.\n\n"
 	    "usage [-p] [-S sector] [-s socket] mountpoint | disk ...\n"
 	    "    The space used and available on each disk of the file system.\n"
 	    "    Mounted (give the mount point): asked of the kernel (or of the\n"
@@ -249,7 +257,8 @@ open_all(char *const *paths, unsigned n, int flags, uint32_t sector,
 				    paths[i]);
 		error = vibefs_user_dev_open(paths[i], flags, sector, &devs[i]);
 		if (error != 0)
-			fail("%s: %s", paths[i], strerror(error));
+			fail("%s: %s", paths[i],
+			    vibefs_user_open_error(error));
 	}
 }
 
@@ -267,6 +276,44 @@ static void
 uuid_text(const vibefs_uuid_t *u, char out[VIBEFS_UUID_TEXT_LEN + 1])
 {
 	vibefs_uuid_format(u, out);
+}
+
+/*
+ * Options may follow the targets, as glibc's getopt takes them: moves the
+ * options of argv[1] on (with their arguments, as optstring says) before
+ * the rest, keeping the order of each. Nothing moves past "--".
+ */
+static void
+options_first(int argc, char **argv, const char *optstring)
+{
+	int i, j, k, n, next = 1;
+
+	for (i = 1; i < argc; i += n) {
+		const char *a = argv[i];
+		const char *o;
+
+		n = 1;
+		if (strcmp(a, "--") == 0)
+			return;
+		if (a[0] != '-' || a[1] == '\0')
+			continue;
+		/* -xyz ARG: the first letter that takes one has the rest. */
+		for (j = 1; a[j] != '\0'; j++) {
+			o = strchr(optstring, a[j]);
+			if (o != NULL && o[1] == ':') {
+				if (a[j + 1] == '\0' && i + 1 < argc)
+					n = 2;
+				break;
+			}
+		}
+		for (k = 0; k < n; k++, next++) {
+			char *w = argv[i + k];
+
+			for (j = i + k; j > next; j--)
+				argv[j] = argv[j - 1];
+			argv[next] = w;
+		}
+	}
 }
 
 /* ------------------------------------------------------------------ */
@@ -584,6 +631,7 @@ cmd_scan(int argc, char **argv)
 	int ch, error, enumerated = 0;
 
 	optind = 1;
+	options_first(argc, argv, "pS:v");
 	while ((ch = getopt(argc, argv, "pS:v")) != -1) {
 		switch (ch) {
 		case 'p':
@@ -801,6 +849,20 @@ grow_kernel(const char *dir, char **add, unsigned nadd, int flags, int dry)
 			fail("%s: the path is too long", add[i]);
 		strlcpy(k->kc_path[i], real, sizeof(k->kc_path[i]));
 	}
+	/*
+	 * The module refuses a disk that is mounted; one that overlaps a
+	 * mounted one, or is under it as the file of a vnd(4) disk, is seen
+	 * from here.
+	 */
+	for (i = 0; i < nadd; i++) {
+		struct vibefs_dev *probe = NULL;
+
+		error = vibefs_user_dev_open(add[i], 0, 0, &probe);
+		if (error == EBUSY)
+			fail("%s: %s", add[i], vibefs_user_open_error(error));
+		if (error == 0)
+			vibefs_dev_close(probe);
+	}
 	if ((flags & VIBEFS_GROW_UNCLEAN) != 0)
 		fail("-U is for an unmounted file system");
 	k->kc_verb = VIBEFS_KCTL_GROW;
@@ -839,6 +901,7 @@ cmd_grow(int argc, char **argv)
 	int ch, error, flags = 0, dry = 0;
 
 	optind = 1;
+	options_first(argc, argv, "NUa:fpS:s:");
 	while ((ch = getopt(argc, argv, "NUa:fpS:s:")) != -1) {
 		switch (ch) {
 		case 'N':
@@ -933,9 +996,7 @@ cmd_grow(int argc, char **argv)
 		fail("too many disks");
 	ndevs = (unsigned)argc;
 	nnew = nadd;
-	open_all(argv, ndevs, 0, sector, devs);
 	/* The same disk as a member and as a new one would be wiped. */
-	open_all(add, nnew, 0, sector, nd);
 	for (i = 0; i < nnew; i++) {
 		unsigned j;
 		struct stat a, b;
@@ -948,6 +1009,8 @@ cmd_grow(int argc, char **argv)
 				fail("%s is named as a disk of the file system "
 				    "and as one to add", add[i]);
 	}
+	open_all(argv, ndevs, 0, sector, devs);
+	open_all(add, nnew, 0, sector, nd);
 	memset(&ga, 0, sizeof(ga));
 	ga.ga_new = nd;
 	ga.ga_nnew = nnew;
@@ -1041,6 +1104,7 @@ cmd_remove(int argc, char **argv)
 	int ch, error, dry = 0;
 
 	optind = 1;
+	options_first(argc, argv, "Npr:S:s:");
 	while ((ch = getopt(argc, argv, "Npr:S:s:")) != -1) {
 		switch (ch) {
 		case 'N':
@@ -1140,6 +1204,7 @@ cmd_recreate(int argc, char **argv)
 	const char *name = NULL;
 
 	optind = 1;
+	options_first(argc, argv, "Nfn:pS:");
 	while ((ch = getopt(argc, argv, "Nfn:pS:")) != -1) {
 		switch (ch) {
 		case 'N':
@@ -1540,6 +1605,7 @@ cmd_usage(int argc, char **argv)
 	int c, error, chk, try;
 
 	optind = 1;
+	options_first(argc, argv, "ps:S:");
 	while ((c = getopt(argc, argv, "ps:S:")) != -1) {
 		switch (c) {
 		case 'p':
@@ -1867,6 +1933,7 @@ cmd_freeze(int argc, char **argv, int thaw)
 	}
 	argc = n;
 	optind = 1;
+	options_first(argc, argv, "l:s:S:t:");
 	while ((ch = getopt(argc, argv, "l:s:S:t:")) != -1) {
 		switch (ch) {
 		case 'l':
@@ -1994,6 +2061,7 @@ cmd_trim(int argc, char **argv)
 	int ch, error, e;
 
 	optind = 1;
+	options_first(argc, argv, "ps:S:");
 	while ((ch = getopt(argc, argv, "ps:S:")) != -1) {
 		switch (ch) {
 		case 'p':
@@ -2078,6 +2146,7 @@ cmd_cache(int argc, char **argv)
 	int ch, error, i;
 
 	optind = 1;
+	options_first(argc, argv, "pm:s:");
 	while ((ch = getopt(argc, argv, "pm:s:")) != -1) {
 		switch (ch) {
 		case 'p':

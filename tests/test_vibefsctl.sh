@@ -99,9 +99,14 @@ cleanup
 # Usage and help.
 rc 2 $CTL
 has usage
+has ' freeze '
+has ' thaw '
+has ' trim '
+has ' cache '
 rc 2 $CTL bogus
 rc 0 $CTL help
 has 'recreate'
+has 'moved one by one'
 rc 2 $CTL scan -S 1000 "$T.a"
 rc 2 $CTL grow
 rc 2 $CTL recreate
@@ -316,6 +321,34 @@ rc 1 $CTL grow -U "$T.d"
 has 'unmounted file system'
 rc 1 $CTL grow -s "$T.sock" "$T.d"
 has 'no target'
+# No disk of a mounted file system, the first or another, can be taken by
+# a command that writes, forced or not.
+m0=$(sums "$T.m2")
+for x in m1 m2; do
+	rc 1 $NEWFS -n oops -f "$T.$x"
+	has 'in use'
+	rc 2 $B/fsck_vibefs "$T.$x"
+	has 'in use'
+done
+rc 1 $CTL recreate -f "$T.m1" "$T.m2"
+has 'in use'
+rc 1 $CTL grow -U "$T.m1" "$T.m2"
+has 'in use'
+rc 1 $CTL remove -r "$T.m2" "$T.m1" "$T.m2"
+has 'in use'
+rc 1 $CTL trim "$T.m1" "$T.m2"
+has 'in use'
+rc 2 $DBG "$T.m1" "$T.m2" critical -r
+has 'in use'
+rc 2 $DBG "$T.m1" "$T.m2" journal -r
+has 'in use'
+$NEWFS -n other -c 64m "$T.o" >/dev/null 2>&1 || fail "newfs"
+rc 1 $CTL grow -f "$T.o" -a "$T.m2"
+has 'in use'
+[ "$m0" = "$(sums "$T.m2")" ] || fail "a refused command wrote a mounted disk"
+# Options may follow the target.
+rc 0 $CTL grow "$T.o" -N -p
+has '^plan'
 # A plan: the daemon looks, nothing is written.
 nd0=$(sums "$T.nd")
 rc 0 $CTL grow -N -s "$T.sock" -a "$T.nd"
@@ -352,6 +385,13 @@ has 'plan'
 rc 0 $CTL remove -p -s "$T.sock" "$T.r2"
 has "^removed	regions_moved="
 rc 1 $CTL remove -s "$T.sock" "$T.r2"
+# The disk that left is free while the daemon goes on; the others are not.
+rc 0 $CTL scan -p "$T.r2"
+hasnt "^fs"
+rc 0 $NEWFS -n gone -f "$T.r2"
+rc 1 $NEWFS -n oops -f "$T.r3"
+has 'in use'
+dd if=/dev/zero of="$T.r2" bs=1048576 count=64 conv=notrunc 2>/dev/null
 serve_stop
 clean_check "$T.r1" "$T.r3"
 rc 0 $CTL scan -p "$T.r1" "$T.r3"

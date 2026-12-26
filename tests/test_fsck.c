@@ -380,9 +380,44 @@ test_journal_pending(void)
 	timg_close(&ti);
 }
 
+/*
+ * A damaged primary label is repaired by the mount cycle: it is not one of
+ * the problems that hold back the repair of the link counts, and it is not
+ * reported as left.
+ */
+static void
+test_label(void)
+{
+	struct vibefs_fsck_result r;
+	struct vibefs_fs_disk fd;
+	struct vibefs_ic *root = NULL, *f;
+	uint8_t junk[VIBEFS_META_SIZE];
+	uint32_t nm;
+
+	new_image("fsck-l", 1024);
+	CHECK(vmount(0) == 0);
+	CHECK(vibefs_vfs_root(V, &root) == 0);
+	f = mkfile(root, "f", 30000, 5);
+	set_nlink(f, 3);
+	CHECK(vibefs_vfs_put(V, f) == 0);
+	CHECK(vibefs_vfs_put(V, root) == 0);
+	CHECK(vibefs_vfs_unmount(V, 0) == 0);
+	CHECK(vibefs_fs_probe_dev(ti.dev[0], &fd, NULL, &nm) == 0);
+	memset(junk, 0, sizeof(junk));
+	CHECK(vibefs_dev_write(ti.dev[0], fd.fd_part_off +
+	    VIBEFS_LABEL_PRIMARY * VIBEFS_META_SIZE, junk,
+	    sizeof(junk)) == 0);
+	CHECK(fsck(0, &r) == 0);
+	CHECK(r.fr_problems == 2 && r.fr_structural == 0 &&
+	    r.fr_nlinks_fixed == 1 && r.fr_left == 0);
+	CHECK(problems() == 0);
+	timg_close(&ti);
+}
+
 int
 main(void)
 {
+	test_label();
 	test_clean(128);	/* a journal as older ones had */
 	test_clean(1024);
 	test_namespace(128);	/* a journal as older ones had */

@@ -48,6 +48,7 @@
 #include <sys/buf.h>
 #include <sys/conf.h>
 #include <sys/cprng.h>
+#include <sys/device.h>
 #include <sys/disk.h>
 #include <sys/disklabel.h>
 #include <sys/dkio.h>
@@ -64,6 +65,10 @@
 #include <sys/atomic.h>
 
 #include <miscfs/specfs/specdev.h>
+#ifndef VIBEFS_RUMP
+#include <net/zlib.h>		/* the softc of vnd(4) has a z_stream */
+#include <dev/vndvar.h>
+#endif
 #include <sys/cpu.h>
 #include <uvm/uvm_extern.h>
 
@@ -388,6 +393,14 @@ struct nb_dev {
 	int		nd_marked;	/* spec_node_setmountedfs was done */
 	unsigned	nd_nosync;	/* the missing cache flush was logged */
 	unsigned	nd_buffered;	/* written by vn_rdwr since a flush */
+	/*
+	 * The image file that is locked, and the bytes of it (0, 0 is all of
+	 * it): nd_vp, or the file under a vnd(4) disk (referenced); NULL for
+	 * another disk.
+	 */
+	struct vnode	*nd_lkvp;
+	off_t		nd_lkoff;
+	off_t		nd_lklen;
 };
 
 #define NBDEV(d)	((struct nb_dev *)(d))
@@ -755,6 +768,140 @@ is_volume(dev_t dev)
 	return bd != NULL && (bd->d_flag & D_TYPEMASK) == D_DISK && DISKPART(dev) != RAW_PART;
 }
 
+/*
+ * An image file that is mounted takes an flock(2) lock, the one the tools
+ * of user space take (vibefs_user_hold): exclusive to write, shared to
+ * read. So does the file under a vnd(4) disk that is mounted, on the bytes
+ * of the partition or wedge (two of them can each have a file system). A
+ * direct mount of the file, rump_vibefs and a mount through another vnd
+ * then exclude each other. EBUSY if somebody else has it.
+ */
+static int
+nbdev_flock(struct nb_dev *nd, short type)
+{
+	struct flock fl;
+	int error;
+
+	if (nd->nd_lkvp == NULL)
+		return 0;
+	memset(&fl, 0, sizeof(fl));
+	fl.l_whence = SEEK_SET;
+	fl.l_type = type;
+	fl.l_start = nd->nd_lkoff;
+	fl.l_len = nd->nd_lklen;
+	error = VOP_ADVLOCK(nd->nd_lkvp, nd,
+	    type == F_UNLCK ? F_UNLCK : F_SETLK, &fl, F_FLOCK);
+	/* A file system without locks: nothing to ask. */
+	if (error == EOPNOTSUPP)
+		return 0;
+	return error == EAGAIN ? EBUSY : error;
+}
+
+#ifndef VIBEFS_RUMP		/* a rump kernel has no vnd(4) */
+/*
+ * Is the file the one of a vnd(4) disk whose block device is open? A
+ * mount, a wedge in use or a program such as rump_vibefs holds it, and
+ * not all of those lock the file.
+ */
+static int
+nbdev_vnd_holds(struct vnode *vp)
+{
+	cfdriver_t cd = config_cfdriver_lookup("vnd");
+	struct vnd_softc *sc;
+	device_t dv;
+	int u, held = 0;
+
+	if (cd == NULL)
+		return 0;
+	for (u = 0; u < cd->cd_ndevs && !held; u++) {
+		dv = device_lookup_acquire(cd, u);
+		if (dv == NULL)
+			continue;
+		sc = device_private(dv);
+		held = (sc->sc_flags & VNF_INITED) != 0 && sc->sc_vp == vp &&
+		    sc->sc_dkdev.dk_bopenmask != 0;
+		device_release(dv);
+	}
+	return held;
+}
+
+/*
+ * If the disk is a vnd(4) disk, a partition of one or a wedge on one, the
+ * file under it and the bytes of it that the disk is go to nd_lk*.
+ */
+static void
+nbdev_vnd_backing(struct nb_dev *nd)
+{
+	dev_t dev = nd->nd_vp->v_rdev;
+	const char *name = devsw_blk2name(major(dev));
+	struct dkwedge_info dkw;
+	struct partinfo pi;
+	struct vnd_softc *sc;
+	cfdriver_t cd;
+	device_t dv;
+	const char *p;
+	off_t off = 0, len = 0;
+	int unit = 0;
+
+	if (name != NULL && strcmp(name, "dk") == 0) {
+		if (VOP_IOCTL(nd->nd_vp, DIOCGWEDGEINFO, &dkw, FREAD,
+		    curlwp->l_cred) != 0 ||
+		    strncmp(dkw.dkw_parent, "vnd", 3) != 0)
+			return;
+		for (p = dkw.dkw_parent + 3; *p >= '0' && *p <= '9' &&
+		    unit < 65536; p++)
+			unit = unit * 10 + (*p - '0');
+		off = (off_t)dkw.dkw_offset * nd->nd_dev.dv_sector;
+		len = (off_t)(dkw.dkw_size * nd->nd_dev.dv_sector);
+	} else if (name != NULL && strcmp(name, "vnd") == 0) {
+		unit = DISKUNIT(dev);
+		if (VOP_IOCTL(nd->nd_vp, DIOCGPARTINFO, &pi, FREAD,
+		    curlwp->l_cred) == 0) {
+			off = (off_t)(pi.pi_offset * pi.pi_secsize);
+			len = (off_t)(pi.pi_size * pi.pi_secsize);
+		}
+	} else
+		return;
+
+	cd = config_cfdriver_lookup("vnd");
+	if (cd == NULL)
+		return;
+	dv = device_lookup_acquire(cd, unit);
+	if (dv == NULL)
+		return;
+	sc = device_private(dv);
+	if ((sc->sc_flags & VNF_INITED) != 0 && sc->sc_vp != NULL) {
+		vref(sc->sc_vp);
+		nd->nd_lkvp = sc->sc_vp;
+		nd->nd_lkoff = off;
+		nd->nd_lklen = len;
+	}
+	device_release(dv);
+}
+#endif
+
+/* Takes the lock of a mount, or of one that becomes read-write. */
+static int
+nbdev_claim(struct nb_dev *nd, int rdonly)
+{
+#ifndef VIBEFS_RUMP
+	if (!rdonly && nd->nd_vp->v_type == VREG &&
+	    nbdev_vnd_holds(nd->nd_vp))
+		return EBUSY;
+#endif
+	return nbdev_flock(nd, rdonly ? F_RDLCK : F_WRLCK);
+}
+
+/* Unlocks, and gives back the file under a vnd(4) disk. */
+static void
+nbdev_unclaim(struct nb_dev *nd)
+{
+	(void)nbdev_flock(nd, F_UNLCK);
+	if (nd->nd_lkvp != NULL && nd->nd_lkvp != nd->nd_vp)
+		vrele(nd->nd_lkvp);
+	nd->nd_lkvp = NULL;
+}
+
 int
 vibefs_nbdev_open(struct mount *mp, const char *path, int rdonly,
     uint32_t sector_hint, struct vibefs_dev **devp)
@@ -824,6 +971,25 @@ vibefs_nbdev_open(struct mount *mp, const char *path, int rdonly,
 	nd->nd_dev.dv_ops = &nbdev_ops;
 	nd->nd_dev.dv_size = size;
 	nd->nd_dev.dv_sector = sector;
+	if (vp->v_type == VREG)
+		nd->nd_lkvp = vp;
+#ifndef VIBEFS_RUMP
+	else
+		nbdev_vnd_backing(nd);
+#endif
+	error = nbdev_claim(nd, rdonly);
+	if (error != 0) {
+		/* The lock was not taken: only the reference goes. */
+		if (nd->nd_lkvp != NULL && nd->nd_lkvp != vp)
+			vrele(nd->nd_lkvp);
+		if (nd->nd_marked) {
+			mutex_enter(&nbdev_lock);
+			spec_node_setmountedfs(vp, NULL);
+			mutex_exit(&nbdev_lock);
+		}
+		kmem_free(nd, sizeof(*nd));
+		goto fail;
+	}
 	nd->nd_dev.dv_part = vp->v_type == VBLK && is_volume(vp->v_rdev);
 	nd->nd_dev.dv_priv = nd;
 	strlcpy(nd->nd_dev.dv_name, path, sizeof(nd->nd_dev.dv_name));
@@ -847,8 +1013,10 @@ vibefs_nbdev_writable(struct mount *mp, struct vibefs_dev *dev)
 	struct vnode *vp = nd->nd_vp;
 	int error;
 
-	if (nd->nd_mode & FWRITE)
-		return 0;
+	/* The shared lock becomes exclusive. */
+	error = nbdev_claim(nd, 0);
+	if (error != 0 || (nd->nd_mode & FWRITE) != 0)
+		return error;
 	vn_lock(vp, LK_EXCLUSIVE | LK_RETRY);
 	error = kauth_authorize_system(curlwp->l_cred, KAUTH_SYSTEM_MOUNT,
 	    KAUTH_REQ_SYSTEM_MOUNT_DEVICE, mp, vp,
@@ -861,7 +1029,16 @@ vibefs_nbdev_writable(struct mount *mp, struct vibefs_dev *dev)
 		nd->nd_mode = FREAD | FWRITE;
 	}
 	VOP_UNLOCK(vp);
+	if (error != 0)
+		vibefs_nbdev_readonly(dev);
 	return error;
+}
+
+/* The lock becomes shared again: a mount that is, or stays, read-only. */
+void
+vibefs_nbdev_readonly(struct vibefs_dev *dev)
+{
+	(void)nbdev_flock(NBDEV(dev), F_RDLCK);
 }
 
 /* Frees dev; it was made by vibefs_nbdev_open. */
@@ -876,6 +1053,7 @@ vibefs_nbdev_close(struct vibefs_dev *dev)
 		spec_node_setmountedfs(vp, NULL);
 		mutex_exit(&nbdev_lock);
 	}
+	nbdev_unclaim(nd);
 	vn_lock(vp, LK_EXCLUSIVE | LK_RETRY);
 	/* Nothing is dirty (writes are synchronous); this drops the cache. */
 	(void)vinvalbuf(vp, V_SAVE, NOCRED, curlwp, 0, 0);

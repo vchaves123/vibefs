@@ -417,16 +417,26 @@ recreate_journal(struct vibefs_fs *fs, struct vibefs_journal **jp, char *msg,
  * written here.
  */
 static int
-recreate_check(struct vibefs_dev *const *devs, unsigned ndevs, char *msg,
-    size_t msglen)
+recreate_check(struct vibefs_dev *const *devs, unsigned ndevs, int alive,
+    char *msg, size_t msglen)
 {
 	struct vibefs_journal *j;
 	struct vibefs_fs *fs;
-	int error, pending;
+	int error, pending, busy = 0;
 
 	error = vibefs_fs_open(devs, ndevs, &fs, msg, msglen);
 	if (error != 0)
 		return error;
+	/* A mount that is alive (of another machine: this one claims). */
+	if (alive) {
+		error = vibefs_fs_in_use(fs, &busy, msg, msglen);
+		if (error == 0 && busy)
+			error = EBUSY;
+		if (error != 0) {
+			vibefs_fs_close(fs);
+			return error;
+		}
+	}
 	error = recreate_journal(fs, &j, msg, msglen);
 	if (error == 0) {
 		error = vibefs_journal_pending(j, &pending, NULL, NULL);
@@ -895,7 +905,16 @@ vibefs_recreate(struct vibefs_dev *const *devs, unsigned ndevs,
 	 * the disks do not open as one file system until the last one.
 	 */
 	if (!st.mixed) {
-		error = recreate_check(devs, ndevs, msg, msglen);
+		/*
+		 * A read-write mount leaves the labels dirty, or, frozen,
+		 * with a freeze mark: only then is the heartbeat looked at.
+		 */
+		int alive = st.dirty;
+
+		for (i = 0; i < ndevs; i++)
+			alive |= vibefs_le64_get(&rd[i].rd_fd.fd_sb.
+			    sb_freeze_id) != 0;
+		error = recreate_check(devs, ndevs, alive, msg, msglen);
 		if (error != 0)
 			goto out;
 	}
@@ -2621,8 +2640,9 @@ vibefs_grow_offline(struct vibefs_dev *const *devs, unsigned ndevs,
 	int error, uerror;
 
 	vibefs_mount_defaults(&ma);
+	/* -U passes over dirty labels, not over a mount that is alive. */
 	if ((a->ga_flags & VIBEFS_GROW_UNCLEAN) != 0)
-		ma.ma_flags |= VIBEFS_MNT_FORCE;
+		ma.ma_flags |= VIBEFS_MNT_FORCE | VIBEFS_MNT_ALIVE;
 	error = vibefs_mount(devs, ndevs, &ma, &m, msg, msglen);
 	if (error == ENXIO && a->ga_nnew != 0) {
 		/* The labels already list the new disks: they are needed. */

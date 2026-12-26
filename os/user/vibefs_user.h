@@ -67,20 +67,46 @@ extern long vibefs_user_thread_fail_after;
 
 /* vibefs_user_dev_open flags */
 #define VIBEFS_USER_RDONLY	0x1
+/* With VIBEFS_USER_RDONLY: the device of a read-only mount, held. */
+#define VIBEFS_USER_HOLD	0x2
+/* Claim nothing: for test harnesses that share an image with what they test. */
+#define VIBEFS_USER_NOCLAIM	0x4
 
 /*
  * Open a disk, a partition or an image file.
  *
  * For a disk, size and logical sector come from the system (Linux:
  * BLKGETSIZE64 and BLKSSZGET; NetBSD: DIOCGMEDIASIZE and
- * DIOCGSECTORSIZE); on Linux a disk opened for writing is opened with
- * O_EXCL, so it fails if the disk is mounted. For an image file the size
- * is the file size, and the sector is `sector`, or 512 if 0.
+ * DIOCGSECTORSIZE). For an image file the size is the file size, and the
+ * sector is `sector`, or 512 if 0.
+ *
+ * A device opened for writing, or with VIBEFS_USER_HOLD, is claimed
+ * (vibefs_user_hold): EBUSY if it is mounted or another program holds it.
+ * Read-only opens without it claim nothing (but on NetBSD the block device
+ * of a disk can be open once only).
  *
  * Returns 0 and the device in *devp, or an errno value.
  */
 int	vibefs_user_dev_open(const char *path, int flags, uint32_t sector,
 	    struct vibefs_dev **devp);
+
+/*
+ * Claims the disk or image open on fd (vibefs_user_hold.c), for writing
+ * or, with rdonly, for a read-only mount. Returns 0, EBUSY if it is in
+ * use, or another errno value. The claim lasts while fd stays open and,
+ * if *guardp is not -1, while that descriptor does.
+ */
+int	vibefs_user_hold(int fd, int rdonly, int *guardp);
+
+/* strerror, with a word that says more for EBUSY. */
+const char *vibefs_user_open_error(int error);
+
+/*
+ * Gives up a device that left its file system: nothing is read or written
+ * any more and the claim on it ends; vibefs_dev_close still frees it. A
+ * device that is not from vibefs_user_dev_open is left alone.
+ */
+void	vibefs_user_dev_release(struct vibefs_dev *dev);
 
 /*
  * Create a new sparse image file of the given size. Fails with EEXIST if

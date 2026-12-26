@@ -197,6 +197,11 @@ void	vibefs_nbdev_close(struct vibefs_dev *dev);
  */
 int	vibefs_nbdev_writable(struct mount *, struct vibefs_dev *dev);
 /*
+ * For a mount that becomes, or stays, read-only: the lock on an image file
+ * becomes shared, so that other read-only mounts can have it too.
+ */
+void	vibefs_nbdev_readonly(struct vibefs_dev *dev);
+/*
  * vibefs_nbdev_open marks a block device as taken by mp, atomically with
  * the test that it is free; vibefs_nbdev_close clears the mark. init and
  * fini make and destroy the lock of that pair (module load and unload).

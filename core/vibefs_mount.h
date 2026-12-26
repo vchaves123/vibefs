@@ -96,6 +96,8 @@ int	vibefs_sb_writable(const struct vibefs_sb *sb, char *msg,
 #define VIBEFS_MNT_DEGRADED	0x4	/* missing disks; read-only */
 #define VIBEFS_MNT_THAW		0x10	/* take off a freeze mark left behind */
 #define VIBEFS_MNT_RECOUNT	0x8	/* rebuild the free summary (fsck_vibefs) */
+/* With FORCE: refused all the same if a heartbeat moves (grow -U). */
+#define VIBEFS_MNT_ALIVE	0x20
 
 /* Defaults of the floor and the ceiling of the metadata cache. */
 #define VIBEFS_CACHE_MIN_DEF	(64ull << 20)

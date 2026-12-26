@@ -68,7 +68,7 @@ skipped). `make test-rump` runs the script and then the ATF suite.
   mode, see "Changing the mode of a mount" in the specification);
   `VFSTEST_XFAIL` (empty by default) lists expected failure patterns; any
   other failure gives status 1.
-- `tests/netbsd/test_kmod_vibefs.sh BUILD KMOD MOUNT_VIBEFS` (or `make
+- `tests/netbsd/test_kmod_vibefs.sh BUILD KMOD MOUNT_VIBEFS [RUMP_VIBEFS]` (or `make
   test-kmod`): the real kernel module, as root; a defect in the module can
   crash the machine. Four cycles of `modload` and `modunload` with the
   `sysctl vfs.vibefs` checked, `modunload` refused while mounted, image through

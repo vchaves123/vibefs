@@ -39,6 +39,7 @@
  */
 
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 
@@ -183,6 +184,10 @@ full(const char *dir)
 	if (pid < 0)
 		err(1, "fork");
 	if (pid == 0) {
+		const struct rlimit no_core = { 0, 0 };
+
+		/* The signal is what is wanted, not a core file. */
+		(void)setrlimit(RLIMIT_CORE, &no_core);
 		map = mapit(fd, HOLE);
 		for (i = 0; i < HOLE; i += PG)
 			map[i] = 1;

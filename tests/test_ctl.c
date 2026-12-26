@@ -1467,10 +1467,10 @@ t_ctlsock(void)
 	CHECK(wcount > 0);
 	CHECK(vibefs_ctlsock_info(sock, &ci, msg, sizeof(msg)) == 0 &&
 	    ci.ci_ndisks == 3 && ci.ci_nregions == res.gr_nregions);
-	/* The same disk again: it is a member now. */
+	/* The same disk again: it is a member now, and the daemon holds it. */
 	paths[0] = d.path;
 	CHECK(vibefs_ctlsock_grow(sock, paths, 1, 0, &res, msg,
-	    sizeof(msg)) == EEXIST);
+	    sizeof(msg)) == EBUSY);
 	/* Nothing named, nothing grew: nothing to do. */
 	CHECK(vibefs_ctlsock_grow(sock, paths, 0, 0, &res, msg,
 	    sizeof(msg)) == 0);
@@ -2361,6 +2361,57 @@ t_recreate(void)
 	disk_close(&c2[1]);
 	disk_close(&c[0]);
 	disk_close(&c[1]);
+out:
+	timg_close(&ti);
+}
+
+/*
+ * A file system that is mounted and beating (as seen from another machine,
+ * which no lock of this one keeps out): recreate, even with -f, and the
+ * grow with -U are refused, frozen or not, and write no identity.
+ */
+static void
+t_alive(void)
+{
+	struct timg ti;
+	struct vibefs_mount *m = NULL;
+	struct vibefs_recreate_args ra;
+	struct vibefs_recreate_result rr;
+	struct vibefs_grow_args ga;
+	struct vibefs_grow_result gr;
+	struct vibefs_fs_disk fd;
+	vibefs_uuid_t before;
+	uint32_t nm;
+	int frozen;
+
+	timg_make(&ti, "ctlal", 2, 300 * MIB, 1);
+	CHECK(vibefs_fs_probe_dev(ti.dev[0], &fd, NULL, &nm) == 0);
+	before = fd.fd_sb.sb_fs_uuid;
+	CHECK(mount_flags(ti.dev, 2, 0, &m) == 0);
+	if (m == NULL)
+		goto out;
+	memset(&ra, 0, sizeof(ra));
+	ra.ra_flags = VIBEFS_RECREATE_FORCE;
+	memset(&ga, 0, sizeof(ga));
+	ga.ga_flags = VIBEFS_GROW_UNCLEAN;
+	for (frozen = 0; frozen < 2; frozen++) {
+		if (frozen)
+			CHECK(vibefs_mount_ext_freeze(m, "alive", 120, msg,
+			    sizeof(msg)) == 0);
+		msg[0] = '\0';
+		CHECK(vibefs_recreate(ti.dev, 2, &ra, &rr, msg,
+		    sizeof(msg)) == EBUSY);
+		CHECK(strstr(msg, "heartbeat") != NULL);
+		msg[0] = '\0';
+		/* Frozen, the mount refuses the freeze mark first. */
+		CHECK(vibefs_grow_offline(ti.dev, 2, &ga, &gr, msg,
+		    sizeof(msg)) == (frozen ? EROFS : EBUSY));
+		CHECK(vibefs_fs_probe_dev(ti.dev[0], &fd, NULL, &nm) == 0);
+		CHECK(vibefs_uuid_equal(&before, &fd.fd_sb.sb_fs_uuid));
+	}
+	CHECK(vibefs_mount_ext_thaw(m) == 0);
+	CHECK(vibefs_unmount(m) == 0);
+	CHECK(problems(ti.dev, 2) == 0);
 out:
 	timg_close(&ti);
 }
@@ -3614,6 +3665,7 @@ main(void)
 	t_grow_nomem();
 	t_recreate();
 	t_freeze();
+	t_alive();
 	t_recreate_crash(0);
 	t_recreate_crash(1);
 	t_recreate_crash(2);

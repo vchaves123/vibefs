@@ -47,6 +47,8 @@
 #include <unistd.h>
 
 #include "vibefs_ctlsock.h"
+#include "vibefs_fsread.h"
+#include "vibefs_mount.h"
 #include "vibefs_os.h"
 #include "vibefs_uuid.h"
 #include "vibefs_user.h"
@@ -453,7 +455,7 @@ srv_grow(struct vibefs_ctlsrv *s, int fd, char **f, int nf)
 		    &nd[nopen]);
 		if (error != 0)
 			setmsg(msg, sizeof(msg), "%s: %s", f[2 + i],
-			    strerror(error));
+			    vibefs_user_open_error(error));
 		else
 			nopen++;
 	}
@@ -615,6 +617,7 @@ srv_remove(struct vibefs_ctlsrv *s, int fd, char **f, int nf)
 {
 	struct vibefs_remove_args ra;
 	struct vibefs_remove_result rr;
+	struct vibefs_dev *victim;
 	uint8_t buf[512];
 	char msg[512];
 	unsigned long long flags;
@@ -634,7 +637,16 @@ srv_remove(struct vibefs_ctlsrv *s, int fd, char **f, int nf)
 		return;
 	}
 	memset(&rr, 0, sizeof(rr));
+	victim = ra.ra_disk < s->cs_mount->mnt_fs->fs_ndisks ?
+	    s->cs_mount->mnt_fs->fs_disks[ra.ra_disk].fd_dev : NULL;
 	error = vibefs_mount_remove(s->cs_mount, &ra, &rr, msg, sizeof(msg));
+	/*
+	 * A disk that left the file system is not held any longer (it can
+	 * be formatted or taken away).
+	 */
+	if (error == 0 && rr.rr_done && victim != NULL &&
+	    !vibefs_mount_has_dev(s->cs_mount, victim))
+		vibefs_user_dev_release(victim);
 	if (error != 0) {
 		(void)send_err(fd, error, msg);
 		return;

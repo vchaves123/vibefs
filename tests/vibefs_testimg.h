@@ -334,7 +334,7 @@ wdev_open(const char *path, uint32_t sector)
 	struct vibefs_dev *inner;
 	struct wdev *w;
 
-	if (vibefs_user_dev_open(path, 0, sector, &inner) != 0)
+	if (vibefs_user_dev_open(path, VIBEFS_USER_NOCLAIM, sector, &inner) != 0)
 		return NULL;
 	w = calloc(1, sizeof(*w));
 	if (w == NULL) {

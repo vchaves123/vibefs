@@ -601,6 +601,17 @@ rm -f "$IMG"
 ok "$B/newfs_vibefs" -n rumpmulti -M -c 96m "$IMG" "$IMG2"
 vmount "$IMG" "$IMG2" >"$T.out" 2>&1 || fail "rump_vibefs with two disks"
 n=$((n + 1))
+# Neither disk of the mount can be formatted or repaired, not even the one
+# that the mount table does not show.
+for d in "$IMG" "$IMG2"; do
+	n=$((n + 1))
+	"$B/newfs_vibefs" -n oops -M -f "$d" >"$T.out" 2>&1 &&
+	    fail "newfs formatted a disk of a mounted file system"
+	grep -q "in use" "$T.out" || fail "newfs: $(cat "$T.out")"
+	n=$((n + 1))
+	"$B/fsck_vibefs" "$d" >"$T.out" 2>&1
+	grep -q "in use" "$T.out" || fail "fsck: $(cat "$T.out")"
+done
 ok dd if=/dev/urandom of="$T.src" bs=1048576 count=20
 ok cp "$T.src" "$MNT/big"
 ok cmp "$T.src" "$MNT/big"

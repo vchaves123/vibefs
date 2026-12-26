@@ -41,11 +41,15 @@
 
 #include <sys/types.h>
 #include <sys/mount.h>
+#include <sys/stat.h>
 
 #include <err.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <puffs.h>
 #include <signal.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 
 #include <rump/p2k.h>
@@ -53,6 +57,37 @@
 #include <rump/ukfs.h>
 
 #include "mount_vibefs.h"
+#include "vibefs_user.h"
+
+/*
+ * Claims, on the host, the devices that rump does not: an image file (rump
+ * opens it with no lock) and a raw disk (only its block device says it is
+ * in use). A block device rump opens itself, and that holds it. The
+ * descriptors stay open, in the daemon too, until the process ends.
+ *
+ * The first image file of a read-write mount is different: libukfs takes a
+ * record lock on it, which ours would refuse. That lock holds it; here it
+ * is only checked and given back.
+ */
+static void
+claim(const char *path, int rdonly, int first)
+{
+	struct stat st;
+	int fd, guard, error;
+
+	if (stat(path, &st) != 0 || S_ISBLK(st.st_mode))
+		return;		/* the mount says what is wrong */
+	fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return;
+	error = vibefs_user_hold(fd, rdonly, &guard);
+	if (error != 0)
+		errx(1, "%s: %s", path, error == EBUSY ?
+		    "in use (mounted, or open by another program)" :
+		    strerror(error));
+	if (first && !rdonly && S_ISREG(st.st_mode))
+		(void)close(fd);
+}
 
 int
 main(int argc, char *argv[])
@@ -72,6 +107,9 @@ main(int argc, char *argv[])
 	UKFS_DEVICE_ARGVPROBE(&part);
 	mount_vibefs_parseargs(argc, argv, &args, &mntflags, canon_dev,
 	    canon_dir);
+
+	for (i = 0; i < args.va_ndevs; i++)
+		claim(args.va_devs[i], (mntflags & MNT_RDONLY) != 0, i == 0);
 
 	/*
 	 * The first device is registered by the mount itself; the rump

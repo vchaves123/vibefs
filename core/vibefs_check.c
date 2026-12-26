@@ -353,6 +353,7 @@ check_labels(struct ck *k, uint32_t d, struct vibefs_sb *sb,
 	struct vibefs_sb *s = &sb[0];
 	uint64_t pos[2];
 	uint32_t nm[2];
+	unsigned n0 = k->n;
 	int l, chk, ok[2];
 
 	pos[0] = VIBEFS_LABEL_PRIMARY;
@@ -375,6 +376,9 @@ check_labels(struct ck *k, uint32_t d, struct vibefs_sb *sb,
 	    memcmp(mem, mem + VIBEFS_MEMBERS_MAX,
 	    nm[0] * sizeof(*mem)) != 0))
 		problem(k, "disk %u: primary and backup labels differ", d);
+	/* With one good label, the mount cycle of a repair rewrites both. */
+	if (ok[0] || ok[1])
+		k->nfixable += k->n - n0;
 	if (!ok[0]) {
 		if (!ok[1])
 			return;

@@ -11,7 +11,7 @@ MAN=		mount_vibefs.8
 BINDIR?=	/sbin
 
 SRCS=		mount_vibefs.c vibefs_ctl.c vibefs_os_user.c \
-		vibefs_user_dev.c ${VIBEFS_CORE_SRCS}
+		vibefs_user_dev.c vibefs_user_hold.c ${VIBEFS_CORE_SRCS}
 
 .PATH:		${VIBEFS}/os/netbsd/mount_vibefs ${VIBEFS}/os/user ${VIBEFS}/core
 

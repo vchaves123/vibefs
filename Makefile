@@ -52,7 +52,8 @@
 #                         which needs no rump
 #   make test-kmod        NetBSD only, as root: loads the kernel module (KMOD=path of
 #                         vibefs.kmod, MOUNT_VIBEFS_NB=path of the native mount_vibefs)
-#                         and runs tests/netbsd/test_kmod_vibefs.sh on it, then the
+#                         and runs tests/netbsd/test_kmod_vibefs.sh on it (also
+#                         against rump_vibefs, if RUMP_VIBEFS is there), then the
 #                         check of the stack of the module (check_kmod_stack.sh);
 #                         a bug in the module can stop the machine
 #
@@ -106,7 +107,7 @@ CORE_SRCS=	core/vibefs_crc.c core/vibefs_imap.c core/vibefs_siphash.c core/vibef
 OSUSER_HDRS=	os/user/vibefs_os_types.h os/user/vibefs_user.h \
 		os/user/vibefs_ctlsock.h
 OSUSER_SRCS=	os/user/vibefs_os_user.c os/user/vibefs_user_dev.c \
-		os/user/vibefs_ctlsock.c
+		os/user/vibefs_user_hold.c os/user/vibefs_ctlsock.c
 
 # Everything a user-space program links with.
 LIB_HDRS=	$(CORE_HDRS) $(OSUSER_HDRS)
@@ -419,7 +420,9 @@ test-rump: $(TOOL_PROGS)
 # The kernel module (needs the BSD build of os/netbsd/vibefs_kmod, see
 # os/netbsd/README.md, and root: it loads the module).
 test-kmod: $(TOOL_PROGS)
-	@sh tests/netbsd/test_kmod_vibefs.sh $(BUILD) $(KMOD) $(MOUNT_VIBEFS_NB) || \
+	@r=; [ ! -x $(RUMP_VIBEFS) ] || r=$(RUMP_VIBEFS); \
+	LD_LIBRARY_PATH=$(LIBVIBEFSDIR) sh tests/netbsd/test_kmod_vibefs.sh \
+	    $(BUILD) $(KMOD) $(MOUNT_VIBEFS_NB) $$r || \
 	    { echo "FAIL: test_kmod_vibefs.sh"; exit 1; }
 	@sh tests/netbsd/check_kmod_stack.sh || \
 	    { echo "FAIL: check_kmod_stack.sh"; exit 1; }

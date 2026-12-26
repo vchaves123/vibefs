@@ -101,12 +101,54 @@ read-write mount. This is not mirroring of your files.
 **Multihost protection.** While mounted read-write, the file system records a
 heartbeat. If it was not unmounted cleanly (or is still mounted), a new
 read-write mount waits about 10 seconds and refuses if the heartbeat is still
-changing. `fsck_vibefs` when it repairs, and the `vibefsctl` commands that
-write to unmounted disks, make the same check (for the exceptions see
-[section 8](#8-managing-disks) and [section 10](#10-snapshots-taken-by-the-storage));
-`newfs_vibefs` and `vibefsdebug` do not. A file system formatted with `-M` has
-no such protection. It is a safety net, not a lock: **never mount the same
-disks on two machines.**
+changing. `fsck_vibefs` when it repairs, the `vibefsctl` commands that write to
+unmounted disks and `vibefsdebug critical -r` and `journal -r` make the same
+check; `newfs_vibefs` does not. A file system formatted with `-M` has no such
+protection. It is a safety net, not a lock: **never mount the same disks on two
+machines.**
+
+**Disks in use.** On one machine, every command that writes to unmounted disks
+(`newfs_vibefs`, `fsck_vibefs`, `vibefsctl`, `vibefsdebug -r`) refuses, with
+`-f` or without, a disk or image that is mounted or that another of these
+commands is writing: `in use (mounted, or open by another program)`. This holds
+for every disk of a mounted file system, not only the one `mount` shows, under
+the kernel module, `rump_vibefs` and FUSE, and for read-only mounts. What it
+rests on:
+
+- **NetBSD disks:** the block device of a disk can be open only once, and a
+  mount keeps it open. The commands claim it even when you name the raw device,
+  and look at the partitions that overlap the one you name. A disk that another
+  program holds (another file system, swap) is refused too. Claiming the
+  block device takes read access to its node: a user who can write the raw
+  device but not read the block device is refused with `Permission denied`,
+  because the command cannot tell whether the disk is in use. Run it as root,
+  or give the user read access to the block node too.
+- **Linux disks:** the disks are opened exclusively (`O_EXCL`).
+- **Image files:** an `flock(2)` lock, and a check of the `vnd` or loop devices
+  on top of the file (which only root can do). The NetBSD module locks the
+  file also when it is mounted through `vnd` (the bytes of the partition or
+  wedge that is mounted), and refuses a read-write mount of the file itself
+  while the block device of a `vnd` on it is open. So the file, a `vnd` on it
+  and `rump_vibefs` exclude each other in either order, except as listed below.
+
+**Not covered:**
+
+- A mount on **another machine** of a shared disk: only the heartbeat speaks for
+  it, and `newfs_vibefs` does not look at it.
+- Other programs (`dd`, partition tools, older builds of these commands).
+- An image on a file system that does not support locks.
+- On NetBSD, a user program that writes to a `vnd` device **after** the file
+  under it was mounted directly: `rump_vibefs` given `/dev/vnd*`, or
+  `newfs_vibefs`, `fsck_vibefs` and `vibefsctl` given the `vnd` device. The
+  system does not say which file a mount holds, so **do not mount or repair a
+  `vnd` device whose file is mounted.** (The module's own mount of the `vnd`
+  device is refused.)
+- On NetBSD, a read-only mount of the file itself while `rump_vibefs` writes
+  through a `vnd` device: it is not refused and may read inconsistent data.
+- On NetBSD, a module mount of a `cgd`, `ccd`, RAIDframe or LVM device built on
+  a `vnd`: the file under the `vnd` is not locked.
+- On Linux, writing to a loop device while the file under it is mounted
+  directly by `mount_vibefs`.
 
 **Reserve.** A small part of the space (1/256, between 1 MiB and 1 GiB, at most
 1/8 of the file system) is kept back, so that you can still delete files when
@@ -240,18 +282,12 @@ its inode uses at least one whole block.
 Disks of one file system can be of different kinds.
 
 A disk that holds a Vibe FS, a partition table or a recognized file system is
-refused unless you give `-f`. An unrecognized format is not protected.
+refused unless you give `-f`. An unrecognized format is not protected. A disk
+in use is refused even with `-f` (see *Disks in use* in
+[section 3](#3-concepts)).
 
-> **Warnings about the "is mounted" check of `newfs_vibefs`.**
-> - On NetBSD it only recognizes the *first* disk of a mounted file system (the
->   one shown by `mount`). `newfs_vibefs -f` on any other member disk of a
->   mounted file system **is not refused and destroys the file system**.
-> - It does not protect image files that are mounted.
-> - On Linux it does not protect disks that are mounted read-only by the FUSE
->   driver.
-> - `newfs_vibefs` does not look at the heartbeat.
->
-> Unmount before you format, and verify with `vibefsctl scan`.
+> **`newfs_vibefs` does not look at the heartbeat.** It cannot tell that
+> another machine has a shared disk mounted. Verify with `vibefsctl scan`.
 
 ### Examples
 
@@ -355,9 +391,11 @@ and programs with open files get errors.
 **State of the module:** `sysctl vfs.vibefs` shows mounts, vnodes and memory in
 use. Unload with `modunload vibefs` after everything is unmounted.
 
-**While a file system is mounted, do not run `dd`, `fsck` or other programs
-against its devices.** The module does not go through the block device cache,
-so they can see old data, and writing would damage the file system.
+**While a file system is mounted, do not run `dd` or other programs against its
+devices.** The module does not go through the block device cache, so they can
+see old data, and writing would damage the file system. The Vibe FS commands
+refuse to write (see [section 3](#3-concepts)); `dd` is not stopped on the raw
+device.
 
 ### NetBSD, rump (user space)
 
@@ -430,10 +468,6 @@ refuses if a committed change is still only in the journal.
 
 ## 8. Managing disks
 
-Put options **before** the mount point or disk names. On NetBSD, an option
-written after them is not recognized (for example, `vibefsctl grow /data -a
-/dev/ld2d` fails with `Invalid argument`).
-
 Run these commands as root. Use `-N` first: it shows the plan and changes
 neither your data nor the layout of the file system. (In the unmounted forms,
 `grow -N` and `remove -N` still write to the disk labels, so the file system
@@ -455,8 +489,7 @@ The file system stays in use and the space is available at once. Existing data
 is not moved to the new disk; new data favors the emptier disks.
 
 The new disk must be blank. `-f` takes a disk that holds something else and
-**destroys its contents**. In the unmounted form on NetBSD, `-f` does not check
-whether that disk is mounted or in use: check it yourself.
+**destroys its contents**. A disk that is in use is refused even with `-f`.
 
 Unmounted, name every disk of the file system, plus the new ones with `-a`:
 
@@ -480,10 +513,11 @@ depends on the operating system and the device.
 ### If a grow is interrupted
 
 Run the same command again. If the unmounted form then refuses because the file
-system was not unmounted cleanly, you can add `-U`. **`-U` skips the check that
-the file system is not mounted somewhere.** Use it only when you are certain
-that no machine has it mounted: growing a mounted file system from outside
-destroys it.
+system was not unmounted cleanly, you can add `-U`. It passes over the dirty
+labels; disks in use on this machine and a heartbeat that moves are still
+refused. With `-M` there is no heartbeat: use `-U` only when you are certain
+that no other machine has the file system mounted, since growing a mounted file
+system from outside destroys it.
 
 If you see `warning: space was left out: the region map is full`, the file
 system has reached its maximum size (see [Limits](#17-limits)).
@@ -543,10 +577,9 @@ Requirements and risks:
 The removed disk keeps its number: `vibefsctl usage` lists it as `(missing)`
 with 0 regions. This is normal.
 
-**After removing the disk that the file system was mounted from**, `mount`
-still shows its name, so the "is mounted" check of `newfs_vibefs` no longer
-protects the file system. Unmount and mount it again from a remaining disk
-before doing anything else.
+The disk that left is free as soon as the command ends (it can be formatted or
+detached), and the ones that stay remain protected, although `mount` may still
+show the name of the removed disk.
 
 ## 9. Watching usage
 
@@ -616,8 +649,10 @@ vibefsctl recreate -n data_copy /dev/rsdx /dev/rsdy
 
 > **Run `recreate` only on the copy**, never on the original. It changes the
 > identity and name of the disks you name. Check them with `vibefsctl scan`.
-> `recreate` does not reliably detect a mounted file system: with `-f`, or while
-> the original is frozen, it changes the identity of disks that are in use.
+> Disks in use on this machine are refused. When the labels are not clean, or
+> carry a freeze mark, `recreate` also waits about 10 seconds and refuses if the
+> heartbeat moves, `-f` or not. It cannot detect a mount on another machine of a
+> file system formatted with `-M`.
 
 A snapshot taken without freeze is like a disk after a power failure and has
 the same identity as the original. Use `recreate -f` on it, and until then
@@ -641,16 +676,16 @@ vibefsctl command [options] ...
 Exit status: 0 success; 1 the operation failed or was refused; 2 wrong usage.
 `vibefsctl help` prints a summary. `-S sector` (512, 1024, 2048 or 4096) sets
 the sector size of image files. `-p` gives tab-separated output for scripts.
-`-s socket` names the control socket of a FUSE mount. Put options first. The
-forms that take a mount point work with the NetBSD kernel module and with FUSE,
-not with `rump_vibefs`.
+`-s socket` names the control socket of a FUSE mount. The forms that take a
+mount point work with the NetBSD kernel module and with FUSE, not with
+`rump_vibefs`.
 
 | Command | Purpose |
 |---|---|
 | `scan [-pv] [-S sector] [device ...]` | List file systems, present and missing disks, and problems. Writes nothing. `-v` also lists devices that are not Vibe FS. Devices are optional only on Linux |
 | `usage [-p] [-S sector] [-s socket] mountpoint \| disk ...` | Space per disk and total. Writes nothing |
 | `grow [-Nfp] [-s socket] [-a disk]... mountpoint` | Grow a mounted file system |
-| `grow [-NUfp] [-S sector] [-a disk]... disk ...` | Grow an unmounted one. `-U` finishes an interrupted grow and **skips the mounted check**. Even with `-N`, the disk labels are written |
+| `grow [-NUfp] [-S sector] [-a disk]... disk ...` | Grow an unmounted one. `-U` finishes an interrupted grow although the labels are not clean. Even with `-N`, the disk labels are written |
 | `remove [-Np] [-s socket] mountpoint disk` | Remove a disk, mounted. **Erases that disk** |
 | `remove [-Np] [-S sector] -r disk disk ...` | Remove a disk, unmounted. **Erases that disk**. Even with `-N`, the disk labels are written |
 | `freeze [-l text] [-t seconds] [-s socket] mountpoint` | Hold changes for a snapshot |
@@ -716,10 +751,11 @@ the next mount. On NetBSD, image files and `vnd` devices do not support it.
 fsck_vibefs [-Jn] [-S sector] disk ...
 ```
 
-The file system must be **unmounted**, and **all** its disks named. Make sure
-of this yourself: `-n` does not check it, and a repair relies on the disk name
-shown by `mount` and on the heartbeat (none with `-M`). `-S` is 512 (default)
-or 4096; give it for image files made with 4096-byte sectors.
+The file system must be **unmounted**, and **all** its disks named. A repair
+refuses disks in use on this machine and a heartbeat that moves (there is none
+with `-M`). `-n` checks neither: on a mounted file system it may report problems
+that are not there. `-S` is 512 (default) or 4096; give it for image files made
+with 4096-byte sectors.
 
 | Option | Effect |
 |---|---|
@@ -754,9 +790,6 @@ files that claim the same blocks, directory entries that point to nothing, and
 directories that cannot be reached. If anything is left, mount read-only and
 copy your data out.
 
-A repair can print both `not repaired: N problems` and `repaired: N problems`.
-Run `fsck_vibefs -n` again and trust its result.
-
 `fsck_vibefs` is not needed after an ordinary crash: mounting replays the
 journal.
 
@@ -770,8 +803,8 @@ vibefsdebug [-S sector] image ... [command [args]]
 ```
 
 It only reads, except `critical -r` and `journal -r`, which **write**. They need
-the file system unmounted, and **they do not check it**: running them on a
-mounted file system can destroy it.
+the file system unmounted: they refuse disks in use on this machine and a
+heartbeat that moves, which covers no mount on another machine with `-M`.
 
 | Command | Shows |
 |---|---|
@@ -856,7 +889,7 @@ On NetBSD, mount failures print a short system error; the explanation is in
 | Message | What to do |
 |---|---|
 | `newfs_vibefs: X: holds ...; use -f to overwrite it` | Make sure it is the right disk; `-f` destroys it |
-| `newfs_vibefs: X: is mounted` / `fsck_vibefs: X: is mounted` | Unmount first |
+| `X: in use (mounted, or open by another program)` | Unmount the file system the disk belongs to (`vibefsctl scan` shows which), or wait for the other command |
 | `newfs_vibefs: X: cannot create: File exists` | `-c` never overwrites. Delete the image, or drop `-c` and use `-f` |
 | `no valid Vibe FS label` (mount shows `No such file or directory`) | Wrong device (for example the wrong partition), or damaged labels: `fsck_vibefs -n` |
 | `missing disk(s): ...` / `missing disk N holds region 0` | Name or attach all disks; see [Recovery](#15-recovery) |
@@ -873,7 +906,6 @@ On NetBSD, mount failures print a short system error; the explanation is in
 | `N critical block(s) of region 0 are bad in both copies` | Mount read-only, copy the data |
 | `... inode map cannot be used: mount read-only and run vibefsck` | Mount read-only, copy the data; `vibefsck` means `fsck_vibefs` |
 | `cachemin is above cachemax, or a percentage is over 100` | Correct the mount options |
-| `vibefsctl: PATH: Invalid argument` | Options must come before the mount point or disks |
 | `vibefsctl: it is the only disk of the file system` | It cannot be removed |
 | `vibefsctl: not a disk of this file system` | Check the disk name or number with `usage` |
 | `the other disks have no room for the data of disk N` | Free space or add a disk, then repeat |

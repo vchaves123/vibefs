@@ -36,10 +36,13 @@
 # moved), with a check of the image and a compare of the data after each
 # unmount.
 #
-# usage: sh tests/netbsd/test_kmod_vibefs.sh BUILD_DIR KMOD MOUNT_VIBEFS
+# usage: sh tests/netbsd/test_kmod_vibefs.sh BUILD_DIR KMOD MOUNT_VIBEFS [RUMP_VIBEFS]
 #   BUILD_DIR     where newfs_vibefs and vibefsdebug are (the portable build)
 #   KMOD          the module (os/netbsd/vibefs_kmod, vibefs.kmod)
 #   MOUNT_VIBEFS  the mount_vibefs program (os/netbsd/mount_vibefs)
+#   RUMP_VIBEFS   the rump_vibefs program, for the checks of the module
+#                 against it (LD_LIBRARY_PATH must find librumpfs_vibefs);
+#                 without it they do not run
 #
 # It must be root on a NetBSD that takes modules (modload) and has vnd(4).
 # Without them it says so and exits 1: a gate that could not run is not a
@@ -55,6 +58,7 @@ export PATH
 B=${1:?usage: test_kmod_vibefs.sh BUILD_DIR KMOD MOUNT_VIBEFS}
 KMOD=${2:?usage: test_kmod_vibefs.sh BUILD_DIR KMOD MOUNT_VIBEFS}
 MV=${3:?usage: test_kmod_vibefs.sh BUILD_DIR KMOD MOUNT_VIBEFS}
+RUMPV=${4:-}
 T=${TMPDIR:-/tmp}/vibefs-test-kmod-$$
 IMG=$T.img
 MNT=$T.mnt
@@ -62,6 +66,9 @@ D=$(dirname "$0")
 VNDS=$T.vnds
 n=0
 loaded=0
+hold=		# a program that this script started to hold a disk or a lock
+vg=		# the LVM volume group this script made
+pvdev=
 
 if [ "$(uname -s)" != NetBSD ] || [ "$(id -u)" != 0 ] ||
     ! command -v modload >/dev/null 2>&1 ||
@@ -97,10 +104,21 @@ vnd_detach_all() {
 	rm -f "$VNDS"
 }
 
+lvm_remove() {
+	[ -n "$vg" ] && lvm lvremove -f "$vg" >/dev/null 2>&1 &&
+	    lvm vgremove "$vg" >/dev/null 2>&1 && vg=
+	[ -z "$vg" ] && [ -n "$pvdev" ] &&
+	    lvm pvremove "$pvdev" >/dev/null 2>&1 && pvdev=
+}
+
 cleanup() {
 	[ -n "$SPM" ] && { umount -f "$SPM" >/dev/null 2>&1; rmdir "$SPM" 2>/dev/null; }
+	[ -n "$hold" ] && kill "$hold" >/dev/null 2>&1
+	umount "$T.mnt2" >/dev/null 2>&1
+	umount -f "$T.mnt2" >/dev/null 2>&1
 	umount "$MNT" >/dev/null 2>&1
 	umount -f "$MNT" >/dev/null 2>&1
+	lvm_remove
 	vnd_detach_all
 	[ $loaded = 1 ] && modunload vibefs >/dev/null 2>&1
 	rm -rf "$IMG" "$IMG".* "$MNT" "$T".*
@@ -373,6 +391,140 @@ ok umount "$MNT"
 vnd_detach_all
 modwait kmem || fail "the core kept $(cnt kmem) bytes after a read-only mount"
 
+# One image, one writer, by whatever way it is reached: the file itself, a
+# vnd(4) disk on it (its raw partition or a wedge), rump_vibefs.
+busy() {
+	bad "$@"
+	grep -q "Device busy\|in use\|cannot lock" "$T.out" ||
+	    fail "not refused as busy: $*"
+}
+ok "$B/newfs_vibefs" -n once -M -c 96m "$T.one"
+dev=$(vnd_attach "$T.one") || fail "vnd"
+dev2=$(vnd_attach "$T.one") || fail "vnd"
+# Through vnd first.
+ok "$MV" "$dev" "$MNT"
+busy "$MV" "$T.one" "$T.mnt2"
+busy "$MV" -o ro "$T.one" "$T.mnt2"
+busy "$MV" "$dev2" "$T.mnt2"
+ok umount "$MNT"
+# The file first.
+ok "$MV" "$T.one" "$MNT"
+busy "$MV" "$dev" "$T.mnt2"
+busy "$MV" -o ro "$dev" "$T.mnt2"
+ok umount "$MNT"
+# Readers share, and a mount that became read-only is a reader.
+ok "$MV" -o ro "$dev" "$MNT"
+ok "$MV" -o ro "$T.one" "$T.mnt2"
+ok umount "$T.mnt2"
+ok umount "$MNT"
+for first in "$dev" "$T.one"; do
+	ok "$MV" "$first" "$MNT"
+	ok "$MV" -o update,ro "$first" "$MNT"
+	ok "$MV" -o ro "$T.one" "$T.mnt2"
+	busy "$MV" -o update,rw "$first" "$MNT"
+	ok umount "$T.mnt2"
+	ok "$MV" -o update,rw "$first" "$MNT"
+	busy "$MV" -o ro "$T.one" "$T.mnt2"
+	ok umount "$MNT"
+done
+# The block device of the vnd held by a program that locks nothing: the file
+# is not taken for writing under it.
+sleep 60 <"$dev" &
+hold=$!
+sleep 1
+busy "$MV" "$T.one" "$MNT"
+ok "$MV" -o ro "$T.one" "$MNT"
+busy "$MV" -o update,rw "$T.one" "$MNT"
+ok umount "$MNT"
+kill $hold
+wait $hold 2>/dev/null
+hold=
+ok "$MV" "$T.one" "$MNT"
+ok umount "$MNT"
+# A wedge of the GPT of the image, on the vnd.
+ok dkctl "$(basename "${dev%d}")" makewedges
+wedge=$(dkctl "$(basename "${dev%d}")" listwedges | sed -n 's/^\(dk[0-9]*\):.*/\1/p' | head -1)
+[ -n "$wedge" ] || fail "no wedge on the vnd"
+ok "$MV" "/dev/$wedge" "$MNT"
+busy "$MV" "$T.one" "$T.mnt2"
+ok umount "$MNT"
+ok "$MV" "$T.one" "$MNT"
+busy "$MV" "/dev/$wedge" "$T.mnt2"
+ok umount "$MNT"
+ok dkctl "$(basename "${dev%d}")" delwedge "$wedge"
+if [ -n "$RUMPV" ]; then
+	ok "$RUMPV" "$T.one" "$MNT"
+	busy "$MV" "$dev" "$T.mnt2"
+	busy "$MV" "$T.one" "$T.mnt2"
+	ok umount "$MNT"
+	sleep 1
+	ok "$MV" "$dev" "$MNT"
+	busy "$RUMPV" "$T.one" "$T.mnt2"
+	ok umount "$MNT"
+	ok "$RUMPV" "$dev" "$MNT"
+	busy "$MV" "$T.one" "$T.mnt2"
+	ok umount "$MNT"
+	sleep 1
+else
+	echo "  no rump_vibefs given: the checks against it did not run"
+fi
+vnd_detach_all
+modwait kmem || fail "the core kept $(cnt kmem) bytes after the double mounts"
+
+# An update to read-write that fails on the second disk leaves the first one
+# shared: nothing keeps an exclusive lock on a read-only mount.
+ok "$B/newfs_vibefs" -n two -M -c 96m "$T.d1" "$T.d2"
+ok "$MV" "$T.d1" "$T.d2" "$MNT"
+ok "$MV" -o update,ro "$T.d1" "$T.d2" "$MNT"
+ok flock -s -n "$T.d1" true
+ok flock -s -n "$T.d2" true
+ok "$MV" -o ro "$T.d1" "$T.d2" "$T.mnt2"
+ok umount "$T.mnt2"
+( flock -s -n 9 && exec sleep 60 ) 9<"$T.d2" &
+hold=$!
+sleep 1
+busy "$MV" -o update,rw "$T.d1" "$T.d2" "$MNT"
+ok flock -s -n "$T.d1" true
+kill $hold
+wait $hold 2>/dev/null
+hold=
+ok "$MV" -o update,rw "$T.d1" "$T.d2" "$MNT"
+bad flock -s -n "$T.d1" true
+bad flock -s -n "$T.d2" true
+ok umount "$MNT"
+ok flock -n "$T.d1" true
+ok flock -n "$T.d2" true
+modwait kmem || fail "the core kept $(cnt kmem) bytes after the failed update"
+rm -f "$T.one" "$T.d1" "$T.d2"
+
+# An LVM volume made now: its nodes are not in the data base of devname(3),
+# and the tools must find its block device all the same.
+ok dd if=/dev/zero of="$T.pv" bs=1m count=0 seek=300
+dev=$(vnd_attach "$T.pv") || fail "vnd"
+rdev=/dev/r${dev#/dev/}
+if lvm pvcreate "$rdev" >"$T.out" 2>&1; then
+	pvdev=$rdev
+	ok lvm vgcreate "vibefstest$$" "$rdev"
+	vg=vibefstest$$
+	ok lvm lvcreate -L 128m -n l1 "$vg"
+	for d in "/dev/mapper/r$vg-l1" "/dev/$vg/rl1" "/dev/$vg/l1"; do
+		ok "$B/newfs_vibefs" -n lv -M -f "$d"
+		ok "$B/fsck_vibefs" "$d"
+		ok "$B/vibefsctl" usage "$d"
+	done
+	ok "$MV" "/dev/$vg/l1" "$MNT"
+	busy "$B/newfs_vibefs" -n oops -M -f "/dev/mapper/r$vg-l1"
+	busy "$B/fsck_vibefs" "/dev/$vg/rl1"
+	ok umount "$MNT"
+	lvm_remove
+	[ -z "$vg$pvdev" ] || fail "the LVM volume was not removed"
+else
+	echo "  LVM does not work here: the checks on a volume did not run"
+fi
+vnd_detach_all
+rm -f "$T.pv"
+modwait kmem || fail "the core kept $(cnt kmem) bytes after the LVM volume"
+
 # Mounts and unmounts in a loop, with a little work in each: nothing
 # accumulates (the counters are zero between mounts).
 i=0
@@ -456,6 +608,22 @@ out "1" sh -c "'$B/vibefsctl' usage -p '$MNT' | grep -c '^disk'"
 ok "$B/vibefsctl" grow -a "$devb" "$MNT"
 bad "$B/vibefsctl" grow -a "$devb" "$MNT"
 out "2" sh -c "'$B/vibefsctl' usage -p '$MNT' | grep -c '^disk'"
+# No disk of the mounted file system can be formatted or repaired: the one
+# mount(8) does not show, by its raw or block name or as the file of its
+# vnd(4) disk, as much as the one it shows.
+rdeva=/dev/r${deva#/dev/}
+rdevb=/dev/r${devb#/dev/}
+inuse() {
+	bad "$@"
+	grep -q "in use" "$T.out" || fail "not refused as in use: $*"
+}
+for d in "$rdeva" "$deva" "$IMG" "$rdevb" "$devb" "$T.b"; do
+	inuse "$B/newfs_vibefs" -n oops -M -f "$d"
+done
+inuse "$B/fsck_vibefs" "$rdevb"
+inuse "$B/fsck_vibefs" "$T.b"
+# Another partition that shares the blocks of a mounted one.
+inuse "$B/newfs_vibefs" -n oops -M -f "${rdevb%d}a"
 avail1=$(df -k "$MNT" | awk 'NR == 2 { print $4 }')
 [ "$avail1" -gt "$avail0" ] || fail "grow did not give space: $avail0 -> $avail1"
 # Remove the first disk: its regions with data go to empty ones of the second
@@ -465,6 +633,13 @@ bad "$B/vibefsctl" remove "$MNT" /dev/nonexistent
 ok "$B/vibefsctl" remove -N "$MNT" "$deva"
 ok "$B/vibefsctl" remove "$MNT" "$deva"
 bad "$B/vibefsctl" remove "$MNT" "$devb"
+# The disk that left was erased: there is nothing of ours on it, and it is
+# free. The one that stays is not, although the table still names the other.
+bad "$B/vibefsdebug" "$IMG" check
+ok "$B/newfs_vibefs" -n gone -M -r 256m -f "$rdeva"
+ok dd if=/dev/zero of="$rdeva" bs=1m count=8
+inuse "$B/newfs_vibefs" -n oops -M -f "$rdevb"
+inuse "$B/newfs_vibefs" -n oops -M -f "$T.b"
 ok cmp "$MNT/blob" "$T.blob"
 ok dd if=/dev/urandom of="$MNT/blob2" bs=1m count=30
 ok cp "$MNT/blob2" "$T.blob2"
@@ -474,8 +649,6 @@ ok umount "$MNT"
 vnd_detach_all
 modwait kmem || fail "the core kept $(cnt kmem) bytes after the removal"
 ok "$B/vibefsdebug" "$T.b" check
-# The disk that left was erased: there is nothing of ours on it.
-bad "$B/vibefsdebug" "$IMG" check
 devb=$(vnd_attach "$T.b") || fail "vnd"
 ok "$MV" "$devb" "$MNT"
 ok cmp "$MNT/blob" "$T.blob"

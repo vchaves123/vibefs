@@ -10,12 +10,12 @@ MAN=		rump_vibefs.8
 BINDIR?=	/usr/sbin
 
 NETBSDSRCDIR?=	/usr/src
-SRCS=		mount_vibefs.c rump_vibefs.c
+SRCS=		mount_vibefs.c rump_vibefs.c vibefs_user_hold.c
 
-.PATH:		${VIBEFS}/os/netbsd/mount_vibefs
+.PATH:		${VIBEFS}/os/netbsd/mount_vibefs ${VIBEFS}/os/user
 
 CPPFLAGS+=	-I${VIBEFS}/os/netbsd/mount_vibefs -I${VIBEFS}/os/netbsd/uapi \
-		-DMOUNT_NOMAIN -D_KERNTYPES
+		-I${VIBEFS}/os/user -I${VIBEFS}/core -DMOUNT_NOMAIN -D_KERNTYPES
 .ifdef LIBVIBEFSDIR
 LDADD+=		-L${LIBVIBEFSDIR}
 .endif

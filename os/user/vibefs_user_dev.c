@@ -72,6 +72,7 @@ struct user_dev {
 	struct vibefs_dev ud_dev;	/* first: the core sees this */
 	int		ud_fd;
 	int		ud_disk;	/* 0 = image file */
+	int		ud_guard;	/* vibefs_user_hold, or -1 */
 };
 
 static int
@@ -144,7 +145,10 @@ user_close(struct vibefs_dev *dev)
 {
 	struct user_dev *ud = dev->dv_priv;
 
-	(void)close(ud->ud_fd);
+	if (ud->ud_fd >= 0)
+		(void)close(ud->ud_fd);
+	if (ud->ud_guard >= 0)
+		(void)close(ud->ud_guard);
 	free(ud);
 }
 
@@ -263,6 +267,21 @@ static const struct vibefs_dev_ops user_dev_ops = {
 	.d_refresh = user_refresh,
 };
 
+void
+vibefs_user_dev_release(struct vibefs_dev *dev)
+{
+	struct user_dev *ud;
+
+	if (dev->dv_ops != &user_dev_ops)
+		return;
+	ud = dev->dv_priv;
+	if (ud->ud_fd >= 0)
+		(void)close(ud->ud_fd);
+	if (ud->ud_guard >= 0)
+		(void)close(ud->ud_guard);
+	ud->ud_fd = ud->ud_guard = -1;
+}
+
 /*
  * A partition or a volume, not a whole disk. A multipath device is a disk.
  */
@@ -320,7 +339,7 @@ vibefs_user_dev_open(const char *path, int flags, uint32_t sector,
 	struct stat st;
 	uint64_t size = 0;
 	uint32_t ssz = 0;
-	int fd, oflags, disk, error;
+	int fd, oflags, disk, error, held, guard = -1;
 
 	*devp = NULL;
 	if (sector != 0 && !sector_ok(sector))
@@ -332,14 +351,24 @@ vibefs_user_dev_open(const char *path, int flags, uint32_t sector,
 	disk = !S_ISREG(st.st_mode);
 
 	oflags = O_CLOEXEC | ((flags & VIBEFS_USER_RDONLY) ? O_RDONLY : O_RDWR);
+	held = !(flags & VIBEFS_USER_NOCLAIM) &&
+	    (!(flags & VIBEFS_USER_RDONLY) || (flags & VIBEFS_USER_HOLD));
 #if defined(__linux__)
 	/* Refuse a disk that is mounted or otherwise in use. */
-	if (disk && !(flags & VIBEFS_USER_RDONLY))
+	if (disk && held)
 		oflags |= O_EXCL;
 #endif
 	fd = open(path, oflags);
 	if (fd < 0)
 		return errno;
+	if (held) {
+		error = vibefs_user_hold(fd, (flags & VIBEFS_USER_RDONLY) != 0,
+		    &guard);
+		if (error != 0) {
+			(void)close(fd);
+			return error;
+		}
+	}
 
 	if (disk) {
 		error = disk_geometry(fd, &size, &ssz);
@@ -357,15 +386,20 @@ vibefs_user_dev_open(const char *path, int flags, uint32_t sector,
 	}
 	if (error != 0) {
 		(void)close(fd);
+		if (guard >= 0)
+			(void)close(guard);
 		return error;
 	}
 
 	ud = calloc(1, sizeof(*ud));
 	if (ud == NULL) {
 		(void)close(fd);
+		if (guard >= 0)
+			(void)close(guard);
 		return ENOMEM;
 	}
 	ud->ud_fd = fd;
+	ud->ud_guard = guard;
 	ud->ud_disk = disk;
 	ud->ud_dev.dv_ops = &user_dev_ops;
 	ud->ud_dev.dv_size = size;

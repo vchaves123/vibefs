@@ -1328,6 +1328,25 @@ crit_list(struct vibefs_fs *fs, unsigned *nbad, unsigned *nlost)
 }
 
 /*
+ * Before a write: the devices are claimed already (mounts of this machine),
+ * the heartbeat says whether another one has the file system.
+ */
+static int
+busy_elsewhere(struct vibefs_fs *fs, const char *what)
+{
+	char msg[256];
+	int busy, error;
+
+	msg[0] = '\0';
+	error = vibefs_fs_in_use(fs, &busy, msg, sizeof(msg));
+	if (error == 0 && !busy)
+		return 0;
+	fprintf(stderr, PROG ": %s: %s\n", what,
+	    msg[0] != '\0' ? msg : strerror(error));
+	return 1;
+}
+
+/*
  * With repair, the copy that lost is rewritten first, and the list is
  * shown again. Exit status: EX_PROBLEMS if a block is still not ok.
  */
@@ -1376,6 +1395,10 @@ cmd_journal(struct vibefs_fs *fs, int replay)
 		vibefs_journal_close(j);
 		return EX_FAIL;
 	}
+	if (busy_elsewhere(fs, "replay")) {
+		vibefs_journal_close(j);
+		return EX_FAIL;
+	}
 	error = vibefs_journal_replay(j, &count);
 	vibefs_journal_close(j);
 	if (error != 0) {
@@ -1412,6 +1435,8 @@ cmd_critical(struct vibefs_fs *fs, int repair)
 		return EX_FAIL;
 	}
 	if (repair && nbad != 0) {
+		if (busy_elsewhere(fs, "repair"))
+			return EX_FAIL;
 		error = vibefs_crit_repair(fs, &rp);
 		if (error != 0) {
 			fprintf(stderr, PROG ": repair: %s\n", strerror(error));
@@ -1536,7 +1561,7 @@ main(int argc, char **argv)
 		    VIBEFS_USER_RDONLY, sector, &devs[nopen]);
 		if (error != 0) {
 			fprintf(stderr, PROG ": %s: %s\n", argv[i + nopen],
-			    strerror(error));
+			    vibefs_user_open_error(error));
 			goto out;
 		}
 	}

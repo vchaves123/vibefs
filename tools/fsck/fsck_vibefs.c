@@ -39,10 +39,6 @@
  * file system could not be opened or written.
  */
 
-#ifdef __NetBSD__
-#include <sys/types.h>
-#include <sys/statvfs.h>
-#endif
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -65,33 +61,6 @@ usage(void)
 	    "The file system must not be mounted. All the disks of it are "
 	    "needed.\n");
 	exit(2);
-}
-
-/* Is the device the source of a mount? (NetBSD; ld2d and rld2d are one.) */
-static int
-disk_mounted(const char *path)
-{
-#ifdef __NetBSD__
-	struct statvfs *fs;
-	const char *base, *from, *f;
-	int i, n;
-
-	base = strrchr(path, '/');
-	base = base != NULL ? base + 1 : path;
-	if (*base == 'r' && base[1] != '\0')
-		base++;
-	n = getmntinfo(&fs, MNT_NOWAIT);
-	for (i = 0; i < n; i++) {
-		from = fs[i].f_mntfromname;
-		f = strrchr(from, '/');
-		f = f != NULL ? f + 1 : from;
-		if (strcmp(f, base) == 0)
-			return 1;
-	}
-#else
-	(void)path;
-#endif
-	return 0;
 }
 
 static void
@@ -141,15 +110,11 @@ main(int argc, char **argv)
 		return 2;
 	}
 	for (int d = 0; d < n; d++) {
-		if (!nowrite && disk_mounted(argv[i + d])) {
-			fprintf(stderr, PROG ": %s: is mounted\n", argv[i + d]);
-			return 2;
-		}
 		error = vibefs_user_dev_open(argv[i + d], nowrite ?
 		    VIBEFS_USER_RDONLY : 0, sector, &devs[d]);
 		if (error != 0) {
 			fprintf(stderr, PROG ": %s: %s\n", argv[i + d],
-			    strerror(error));
+			    vibefs_user_open_error(error));
 			return 2;
 		}
 	}
@@ -175,7 +140,7 @@ main(int argc, char **argv)
 	if (fr.fr_regions_fixed != 0)
 		printf("regions: bitmap or counters rewritten in %u\n",
 		    fr.fr_regions_fixed);
-	if (fr.fr_structural != 0)
+	if (fr.fr_structural != 0 && fr.fr_left != 0)
 		printf("not repaired: %u problems that need a look first (the link\n"
 		    "counts and lost+found wait for them)\n", fr.fr_structural);
 	if (fr.fr_nlinks_fixed != 0)

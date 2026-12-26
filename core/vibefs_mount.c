@@ -1149,8 +1149,9 @@ mount_rw_enter(struct vibefs_mount *m, int flags, int *uncleanp, int *labeledp,
 		}
 	}
 	/* A frozen file system says clean while it is mounted. */
-	if ((vibefs_le32_get(&sb->sb_state) != VIBEFS_SB_CLEAN ||
-	    (flags & VIBEFS_MNT_THAW)) && !(flags & VIBEFS_MNT_FORCE)) {
+	if (((vibefs_le32_get(&sb->sb_state) != VIBEFS_SB_CLEAN ||
+	    (flags & VIBEFS_MNT_THAW)) && !(flags & VIBEFS_MNT_FORCE)) ||
+	    (flags & VIBEFS_MNT_ALIVE)) {
 		if (m->mnt_multihost) {
 			error = hb_alive(m, &alive, msg, msglen);
 			if (error == 0 && alive)

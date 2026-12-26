@@ -32,14 +32,12 @@
  * Each argument is a whole disk (a block or character device, or an image
  * file standing for one): it gets a GPT with a single Vibe FS partition.
  * A partition or an LVM volume is used as it is, without a GPT.
- * Partitions are not formatted on their own. A disk that is mounted, or
- * holds a partition table or a file system, is refused without -f.
+ * Partitions are not formatted on their own. A disk that holds a partition
+ * table or a file system is refused without -f; one that is mounted or in
+ * use (vibefs_user_hold) is refused with it too.
  */
 
 #include <sys/stat.h>
-#ifdef __NetBSD__
-#include <sys/statvfs.h>
-#endif
 
 #include <errno.h>
 #include <limits.h>
@@ -188,36 +186,6 @@ same_disk_name(const char *a, const char *b)
 #endif
 }
 
-/*
- * True if the disk is mounted. Linux refuses it at open (O_EXCL); on
- * NetBSD look through the mount table for the block or raw name.
- */
-static int
-disk_mounted(const char *path)
-{
-#ifdef __NetBSD__
-	struct statvfs *fs;
-	const char *base, *from, *f;
-	int i, n;
-
-	base = strrchr(path, '/');
-	base = base != NULL ? base + 1 : path;
-	if (*base == 'r' && base[1] != '\0')
-		base++;		/* rld2d and ld2d are the same disk */
-	n = getmntinfo(&fs, MNT_NOWAIT);
-	for (i = 0; i < n; i++) {
-		from = fs[i].f_mntfromname;
-		f = strrchr(from, '/');
-		f = f != NULL ? f + 1 : from;
-		if (strcmp(f, base) == 0)
-			return 1;
-	}
-#else
-	(void)path;
-#endif
-	return 0;
-}
-
 int
 main(int argc, char **argv)
 {
@@ -349,10 +317,6 @@ main(int argc, char **argv)
 			    "disk\n", argv[i]);
 			goto out;
 		}
-		if (!S_ISREG(st[i].st_mode) && disk_mounted(argv[i])) {
-			fprintf(stderr, PROG ": %s: is mounted\n", argv[i]);
-			goto out;
-		}
 		for (j = 0; j < i; j++) {
 			if (S_ISREG(st[i].st_mode) ?
 			    (S_ISREG(st[j].st_mode) &&
@@ -369,7 +333,7 @@ main(int argc, char **argv)
 		error = vibefs_user_dev_open(argv[i], 0, sector, &devs[i]);
 		if (error != 0) {
 			fprintf(stderr, PROG ": %s: %s\n", argv[i],
-			    strerror(error));
+			    vibefs_user_open_error(error));
 			error = 1;
 			goto out;
 		}

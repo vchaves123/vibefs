@@ -662,12 +662,12 @@ main(int argc, char **argv)
 	(void)signal(SIGXFSZ, SIG_IGN);
 
 	/* Devices first, so that a bad name is an error of the command. */
-	dev_flags = o.o_ro ? VIBEFS_USER_RDONLY : 0;
+	dev_flags = o.o_ro ? VIBEFS_USER_RDONLY | VIBEFS_USER_HOLD : 0;
 	for (i = 0; i < ndevs; i++) {
 		error = vibefs_user_dev_open(argv[i], dev_flags, o.o_sector,
 		    &devs[i]);
 		if (error != 0)
-			die("%s: %s", argv[i], strerror(error));
+			die("%s: %s", argv[i], vibefs_user_open_error(error));
 	}
 	if (!o.o_foreground)
 		detach();

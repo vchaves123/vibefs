@@ -583,6 +583,12 @@ vibefs_nb_update(struct mount *mp)
 			    sizeof(msg));
 			vibefs_mount_data_resume(m);
 		}
+		if (error == 0) {
+			mutex_enter(&nm->nm_ctllock);
+			for (i = 0; i < nm->nm_ndevs; i++)
+				vibefs_nbdev_readonly(nm->nm_devs[i]);
+			mutex_exit(&nm->nm_ctllock);
+		}
 		atomic_store_release(&nm->nm_remounting, 0);
 	} else if (mp->mnt_iflag & IMNT_WANTRDWR) {
 		if (nm->nm_degraded)
@@ -595,6 +601,13 @@ vibefs_nb_update(struct mount *mp)
 			error = vibefs_vfs_remount(nm->nm_vfs, 0,
 			    (mp->mnt_flag & MNT_FORCE) ? VIBEFS_MNT_FORCE : 0,
 			    msg, sizeof(msg));
+		/* It stays read-only: no disk keeps an exclusive lock. */
+		if (error != 0) {
+			mutex_enter(&nm->nm_ctllock);
+			for (i = 0; i < nm->nm_ndevs; i++)
+				vibefs_nbdev_readonly(nm->nm_devs[i]);
+			mutex_exit(&nm->nm_ctllock);
+		}
 	}
 	if (error != 0 && msg[0] != '\0')
 		printf("vibefs: %s: remount: %s\n", mp->mnt_stat.f_mntonname,

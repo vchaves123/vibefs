@@ -100,6 +100,7 @@ from the first; the 74 `vibefs_*` cases of the second, including the 8 `t_rwtoro
 (cd os/netbsd/mount_vibefs && MAKEOBJDIR=/tmp/o/mount make USETOOLS=no MKMAN=no)
 
 # as root; a defect in the module can stop the machine (use a VM)
+# (a fourth argument, the path of rump_vibefs, adds the checks against it)
 sh tests/netbsd/test_kmod_vibefs.sh build /tmp/o/kmod/vibefs.kmod /tmp/o/mount/mount_vibefs
 VIBEFS_NATIVE=/tmp/o/mount/mount_vibefs sh tests/netbsd/test_rump_vibefs.sh build -
 sh tests/netbsd/check_kmod_stack.sh

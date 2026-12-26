@@ -132,6 +132,44 @@ test_image(void)
 }
 
 /*
+ * A writer holds an image alone; a read-only mount (VIBEFS_USER_HOLD)
+ * shares it with others like it; plain reading is never in the way.
+ */
+static void
+test_claims(void)
+{
+	struct vibefs_dev *a, *b, *c;
+	uint8_t r[512];
+
+	make_path();
+	CHECK(vibefs_user_image_create(img_path, 1u << 20) == 0);
+	CHECK(vibefs_user_dev_open(img_path, 0, 0, &a) == 0);
+	CHECK(vibefs_user_dev_open(img_path, 0, 0, &b) == EBUSY);
+	CHECK(vibefs_user_dev_open(img_path, VIBEFS_USER_RDONLY |
+	    VIBEFS_USER_HOLD, 0, &b) == EBUSY);
+	CHECK(vibefs_user_dev_open(img_path, VIBEFS_USER_RDONLY, 0, &b) == 0);
+	vibefs_dev_close(b);
+	/* Given up (a disk that left its file system): free, and dead. */
+	vibefs_user_dev_release(a);
+	CHECK(vibefs_dev_read(a, 0, r, sizeof(r)) == EBADF);
+	CHECK(vibefs_user_dev_open(img_path, 0, 0, &b) == 0);
+	vibefs_dev_close(b);
+	vibefs_dev_close(a);
+
+	CHECK(vibefs_user_dev_open(img_path, VIBEFS_USER_RDONLY |
+	    VIBEFS_USER_HOLD, 0, &a) == 0);
+	CHECK(vibefs_user_dev_open(img_path, VIBEFS_USER_RDONLY |
+	    VIBEFS_USER_HOLD, 0, &b) == 0);
+	CHECK(vibefs_user_dev_open(img_path, 0, 0, &c) == EBUSY);
+	vibefs_dev_close(a);
+	CHECK(vibefs_user_dev_open(img_path, 0, 0, &c) == EBUSY);
+	vibefs_dev_close(b);
+	CHECK(vibefs_user_dev_open(img_path, 0, 0, &c) == 0);
+	vibefs_dev_close(c);
+	unlink(img_path);
+}
+
+/*
  * A device that wraps another and counts writes and flushes, as the
  * crash simulator of phase 2 will do. The core sees no difference.
  */
@@ -376,6 +414,7 @@ int
 main(void)
 {
 	test_image();
+	test_claims();
 	test_wrapped_device();
 	test_memory();
 	test_threads();
