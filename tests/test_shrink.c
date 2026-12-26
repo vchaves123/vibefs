@@ -32,6 +32,10 @@
  * the disks that are left; the check is clean at every step; the disk that
  * left carries no label and no GPT; the file system goes on taking writes;
  * a plan only (dry run) changes nothing; the only disk cannot be removed.
+ *
+ * "test_shrink NAME" runs one scenario and "test_shrink" runs them all. Each
+ * one makes its own images, so "make -j" runs them side by side; the names
+ * are those in main() and in the CHECKS of the Makefile.
  */
 
 #include <errno.h>
@@ -1434,24 +1438,18 @@ test_finish_wipe(int join)
 }
 
 static void
-test_write_error(void)
+test_write_error(uint32_t victim)
 {
 	const char *env = getenv("SHRINK_TEST_ERRORS");
 	int i, stop, n = env != NULL ? atoi(env) : 24;
-	unsigned total;
-	uint32_t victim;
+	unsigned total = 0;
 
-	for (victim = 0; victim < 2; victim++) {
-		total = 0;
-		write_error_at(-1, victim, 0, &total);
-		fprintf(stderr, "removal of disk %u: %u writes\n", victim,
-		    total);
-		for (stop = 0; stop < 2; stop++)
-			for (i = 0; i < n; i++)
-				write_error_at((long)((uint64_t)total *
-				    (unsigned)i / (unsigned)n) + i % 3, victim,
-				    stop, NULL);
-	}
+	write_error_at(-1, victim, 0, &total);
+	fprintf(stderr, "removal of disk %u: %u writes\n", victim, total);
+	for (stop = 0; stop < 2; stop++)
+		for (i = 0; i < n; i++)
+			write_error_at((long)((uint64_t)total * (unsigned)i /
+			    (unsigned)n) + i % 3, victim, stop, NULL);
 }
 
 /*
@@ -1651,40 +1649,95 @@ test_reloc_crash(void)
 	fprintf(stderr, "%d stops, %u needed a repair\n", n, n_repairs);
 }
 
-int
-main(void)
+/*
+ * The writer awake the whole time (a millisecond), with the disk that holds
+ * region 0 and the journal leaving: its commits and the copy of the region
+ * must not meet.
+ */
+static void
+run_awake(const char *tag, uint64_t jblocks)
 {
-	test_only_disk();
-	run("shrink-d0", 2, 0, 1024, 1200);
-	run("shrink-d1", 2, 1, 1024, 1200);
-	run("shrink-d0j", 2, 0, 2048, 1200);
-	run("shrink-d1j", 2, 1, 2048, 1200);
-	run("shrink-3d1", 3, 1, 1024, 1200);
-	/*
-	 * The writer awake the whole time (a millisecond), with the disk that
-	 * holds region 0 and the journal leaving: its commits and the copy of
-	 * the region must not meet.
-	 */
 	wb_ms = 1;
-	run("shrink-d0w", 2, 0, 1024, 1200);
-	run("shrink-d0jw", 2, 0, 2048, 1200);
-	run("shrink-d0jw2", 2, 0, 2048, 1200);
-	run("shrink-d0jw3", 2, 0, 128, 1200);
+	run(tag, 2, 0, jblocks, 1200);
 	wb_ms = 3600000;
-	test_relocate();
-	test_small();
-	spread("spread-16k", 14, 1024, 0);
-	spread("spread-j256", 12, 256, 0);
-	spread("spread-4m", 22, 1024, 1);
-	test_evacuate();
-	test_reloc_batch_error();
-	test_reloc_flush_error();
-	test_load();
-	test_grow_after_remove(0);
-	test_grow_after_remove(1);
-	test_finish_wipe(0);
-	test_finish_wipe(1);
-	test_write_error();
-	test_reloc_crash();
-	return TEST_DONE("test_shrink");
+}
+
+/* The scenario asked for, or all of them. */
+static const char *only;
+static unsigned n_run;
+
+static int
+want(const char *name)
+{
+	if (only != NULL && strcmp(only, name) != 0)
+		return 0;
+	n_run++;
+	return 1;
+}
+
+int
+main(int argc, char **argv)
+{
+	char who[64];
+
+	only = argc > 1 ? argv[1] : NULL;
+	if (want("only-disk"))
+		test_only_disk();
+	if (want("d0"))
+		run("shrink-d0", 2, 0, 1024, 1200);
+	if (want("d1"))
+		run("shrink-d1", 2, 1, 1024, 1200);
+	if (want("d0j"))
+		run("shrink-d0j", 2, 0, 2048, 1200);
+	if (want("d1j"))
+		run("shrink-d1j", 2, 1, 2048, 1200);
+	if (want("3d1"))
+		run("shrink-3d1", 3, 1, 1024, 1200);
+	if (want("d0w"))
+		run_awake("shrink-d0w", 1024);
+	if (want("d0jw"))
+		run_awake("shrink-d0jw", 2048);
+	if (want("d0jw2"))
+		run_awake("shrink-d0jw2", 2048);
+	if (want("d0jw3"))
+		run_awake("shrink-d0jw3", 128);
+	if (want("relocate"))
+		test_relocate();
+	if (want("small"))
+		test_small();
+	if (want("spread-16k"))
+		spread("spread-16k", 14, 1024, 0);
+	if (want("spread-j256"))
+		spread("spread-j256", 12, 256, 0);
+	if (want("spread-4m"))
+		spread("spread-4m", 22, 1024, 1);
+	if (want("evacuate"))
+		test_evacuate();
+	if (want("batch-error"))
+		test_reloc_batch_error();
+	if (want("flush-error"))
+		test_reloc_flush_error();
+	if (want("load"))
+		test_load();
+	if (want("grow-d0"))
+		test_grow_after_remove(0);
+	if (want("grow-d1"))
+		test_grow_after_remove(1);
+	if (want("finish-wipe"))
+		test_finish_wipe(0);
+	if (want("finish-join"))
+		test_finish_wipe(1);
+	if (want("write-error-d0"))
+		test_write_error(0);
+	if (want("write-error-d1"))
+		test_write_error(1);
+	if (want("reloc-crash"))
+		test_reloc_crash();
+	if (n_run == 0) {
+		fprintf(stderr, "test_shrink: no scenario \"%s\"\n", only);
+		return 2;
+	}
+	snprintf(who, sizeof(who), "test_shrink%s%s", only != NULL ? " " : "",
+	    only != NULL ? only : "");
+	return TEST_DONE(who);
 }

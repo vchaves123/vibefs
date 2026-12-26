@@ -4,6 +4,27 @@ Tests of the core and of the tools, against image files. All of them run with
 `make test`, on the normal build and on the build with AddressSanitizer and
 UndefinedBehaviorSanitizer.
 
+`make -j4 check` and `make -j4 test` run the tests in parallel, with BSD make
+or GNU make. The output of each test is then kept in `BUILD/NAME.log` and
+printed in one piece when the test ends; a failure prints `FAIL: name` and
+makes `make` fail. Tests already running finish, no new ones start (`-k` runs
+them all). Without `-j` they run one at a time, output as it comes, stopping
+at the first failure.
+
+The order is that of `CHECKS` in the `Makefile`, longest first; add a new test
+there (and, for a program, to `TEST_PROGS`). Tests run side by side, so each
+one must name its files and sockets with its process id or `mkdtemp`, under
+`$TMPDIR`.
+
+The machine is loaded then: a test must not suppose that a thread got somewhere
+after some milliseconds. `wdev_hold` and `wdev_wait_held` (`vibefs_testimg.h`)
+stop a thread in a write and tell when it is there.
+
+`test_shrink` (removing a disk) is the one program split: each scenario is an
+entry `test_shrink-NAME` of `CHECKS` and runs as `test_shrink NAME`; without an
+argument it runs them all. A new scenario goes in `main()` and in `CHECKS`, or
+`make` does not run it.
+
 | Test | What it checks |
 | --- | --- |
 | `test_atomic` | Atomicity on small journals, the power cut at a commit: a commit attempted in the middle of the orphan pass or of a delete made by a sync, and the repairs of `fsck`, a long orphan list or the deletes of one sync adding up to more than the journal holds. `test_atomic split` (one operation bigger than the journal) is a known open problem and is not run by `make test` |

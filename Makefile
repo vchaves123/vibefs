@@ -35,6 +35,7 @@
 #   make                  build into build/
 #   make test             run the tests in build/ and in build-san/
 #                         (AddressSanitizer + UndefinedBehaviorSanitizer)
+#   make -j4 test         the same, four tests at a time (check too)
 #   make test-all         make test with every compiler and every make
 #   make fuse             Linux only: mount_vibefs (FUSE, libfuse 3) and the
 #                         programs of the FUSE tests, in build/
@@ -116,11 +117,6 @@ LIBS=		-pthread
 
 # Test programs, one per source file in tests/. Each one is linked with
 # all of LIB_SRCS.
-TESTS=		test_platform test_format test_crc test_siphash test_os_user \
-		test_uuid test_imap test_mkfs test_check test_btree test_cache test_mount \
-		test_alloc test_inode test_dir test_vfs test_model test_crit \
-		test_ctl test_fnode test_remount test_journal test_fsck test_shrink test_subvol_ro \
-		test_delalloc test_reorder test_atomic
 TEST_PROGS=	$(BUILD)/test_platform $(BUILD)/test_format \
 		$(BUILD)/test_crc $(BUILD)/test_siphash $(BUILD)/test_os_user \
 		$(BUILD)/test_uuid $(BUILD)/test_imap $(BUILD)/test_mkfs $(BUILD)/test_check \
@@ -134,9 +130,31 @@ TEST_HDRS=	tests/vibefs_test.h tests/vibefs_testimg.h
 # Programs the shell tests use (not tests themselves).
 TEST_HELPERS=	$(BUILD)/ctl_helper
 TEST_DEPS=	$(LIB_HDRS) $(LIB_SRCS) $(TEST_HDRS)
-# Shell tests, run with the build directory as argument.
-TEST_SCRIPTS=	tests/test_newfs.sh tests/test_vibefsdebug.sh \
-		tests/test_vibefsctl.sh tests/test_matrix.sh tests/test_stackdepth.sh
+# What "make check" runs: programs of TEST_PROGS by name, shell tests by path
+# (run with the build directory as argument). test_shrink-NAME is one scenario
+# of test_shrink (the names are those of its main(): a new one goes in both
+# places). Longest first, so that "make -j" starts them first; a new test goes
+# where its run time puts it.
+CHECKS=		test_ctl test_shrink-finish-wipe test_shrink-finish-join \
+		test_reorder test_atomic test_shrink-write-error-d0 \
+		test_shrink-write-error-d1 test_crit \
+		tests/test_vibefsctl.sh test_dir test_shrink-load \
+		tests/test_matrix.sh tests/test_vibefsdebug.sh \
+		test_check test_journal test_inode test_remount \
+		test_shrink-reloc-crash test_alloc test_vfs test_btree \
+		test_model test_shrink-d1 test_shrink-3d1 \
+		test_shrink-d1j test_shrink-grow-d1 tests/test_newfs.sh \
+		test_shrink-evacuate test_shrink-grow-d0 \
+		test_shrink-d0jw3 test_shrink-d0jw2 test_shrink-d0jw \
+		test_shrink-d0j test_shrink-d0w test_shrink-d0 \
+		test_delalloc test_shrink-flush-error \
+		test_shrink-spread-16k test_shrink-small \
+		test_shrink-relocate test_shrink-spread-4m \
+		test_shrink-spread-j256 test_shrink-batch-error \
+		test_mount test_fsck tests/test_stackdepth.sh test_cache \
+		test_subvol_ro test_fnode test_mkfs test_os_user \
+		test_shrink-only-disk test_platform test_format test_crc \
+		test_siphash test_uuid test_imap
 
 # The table of nodes of the FUSE driver. It needs no FUSE, so it is tested
 # with everything else, on every system.
@@ -404,14 +422,26 @@ test-fuse:
 	$(MAKE) BUILD=build-san SAN="$(SANFLAGS)" SANMARK="sh tests/sanmark.sh" \
 	    fuse-check
 
-# Build and run the tests of one build directory.
-check: $(TOOL_PROGS) $(TEST_PROGS) $(TEST_HELPERS)
-	@for t in $(TESTS); do \
-		./$(BUILD)/$$t || { echo "FAIL: $(BUILD)/$$t"; exit 1; }; \
-	done
-	@for t in $(TEST_SCRIPTS); do \
-		sh $$t $(BUILD) || { echo "FAIL: $$t $(BUILD)"; exit 1; }; \
-	done
+# Build and run the tests of one build directory, one target per test, so
+# that -j runs them in parallel. Under -j the output of each test is kept in
+# $(BUILD)/NAME.log and printed when it ends, to keep it in one piece.
+check: $(CHECKS:=.run)
+
+$(CHECKS:=.run): $(TOOL_PROGS) $(TEST_PROGS) $(TEST_HELPERS)
+	@t=$@; t=$${t%.run}; log=$(BUILD)/$${t##*/}.log; \
+	case $$t in \
+	*.sh) what="$$t $(BUILD)"; set -- sh $$t $(BUILD) ;; \
+	test_shrink-*) what="$(BUILD)/test_shrink $${t#test_shrink-}"; \
+		set -- ./$(BUILD)/test_shrink $${t#test_shrink-} ;; \
+	*) what=$(BUILD)/$$t; set -- ./$(BUILD)/$$t ;; \
+	esac; \
+	case " $$MAKEFLAGS" in \
+	*" -j"*|*" -J"*|*jobserver*) \
+		rc=0; "$$@" >$$log 2>&1 || rc=1; \
+		[ $$rc = 0 ] || echo "FAIL: $$what" >>$$log; \
+		cat $$log; exit $$rc ;; \
+	*) "$$@" || { echo "FAIL: $$what"; exit 1; } ;; \
+	esac
 
 # The rump driver (needs the BSD build of os/netbsd, see os/netbsd/README.md).
 test-rump: $(TOOL_PROGS)
@@ -453,4 +483,4 @@ test-all:
 clean:
 	rm -rf build build-san
 
-.PHONY: all check test test-all clean fuse fuse-check test-fuse test-rump test-kmod
+.PHONY: $(CHECKS:=.run) all check test test-all clean fuse fuse-check test-fuse test-rump test-kmod
