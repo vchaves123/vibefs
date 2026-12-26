@@ -1141,7 +1141,7 @@ gate_writer(void *arg)
 	g->ga_err = vibefs_vfs_open(V, &ROOT, g->ga_f, VIBEFS_OPEN_WRITE, &f);
 	if (g->ga_err != 0)
 		return;
-	__atomic_store_n(&g->ga_started, 1, __ATOMIC_SEQ_CST);
+	ti_hold_id = 1;
 	g->ga_err = vibefs_vfs_write(V, &ROOT, f, 0, g->ga_buf, g->ga_len, 0,
 	    &g->ga_done);
 	CHECK(vibefs_vfs_close(V, f) == 0);
@@ -1165,12 +1165,32 @@ gate_late(void *arg)
 	CHECK(vibefs_vfs_close(V, f) == 0);
 }
 
+/* A switch in a thread of its own, whose writes can be held (ra_hold). */
+struct rm_arg {
+	int		ra_rdonly;
+	unsigned	ra_hold;
+	int		ra_err;
+	volatile int	ra_done;
+};
+
+static void
+rm_main(void *arg)
+{
+	struct rm_arg *r = arg;
+	char lmsg[256];
+
+	ti_hold_id = r->ra_hold;
+	r->ra_err = vibefs_vfs_remount(V, r->ra_rdonly, 0, lmsg, sizeof(lmsg));
+	__atomic_store_n(&r->ra_done, 1, __ATOMIC_SEQ_CST);
+}
+
 static void
 test_gate(void)
 {
 	struct vibefs_ic *root, *f;
 	struct gate_arg g;
-	vibefs_thread_t th;
+	struct rm_arg r;
+	vibefs_thread_t th, tr;
 	size_t len = 256 * 1024;
 	uint8_t *buf = malloc(len);
 
@@ -1190,14 +1210,18 @@ test_gate(void)
 	g.ga_f = f;
 	g.ga_buf = buf;
 	g.ga_len = len;
-	wdev_set_delay(ti.w[0], 150);
+	wdev_hold(ti.w[0], 1);
 	CHECK(vibefs_thread_create(&th, gate_writer, &g, "gate") == 0);
-	while (!__atomic_load_n(&g.ga_started, __ATOMIC_SEQ_CST))
-		ti_sleep_ms(1);
+	CHECK(wdev_wait_held(ti.w[0], 1));
+	memset(&r, 0, sizeof(r));
+	r.ra_rdonly = 1;
+	CHECK(vibefs_thread_create(&tr, rm_main, &r, "switch") == 0);
 	ti_sleep_ms(40);
-	CHECK(remount(1, 0) == 0);
-	wdev_set_delay(ti.w[0], 0);
+	CHECK(!__atomic_load_n(&r.ra_done, __ATOMIC_SEQ_CST));
+	wdev_hold(ti.w[0], 0);
 	vibefs_thread_join(&th);
+	vibefs_thread_join(&tr);
+	CHECK(r.ra_err == 0);
 	/* It finished in the mode it began in, and the switch carried it. */
 	CHECK(g.ga_err == 0 && g.ga_done == len);
 	check_labels_clean();
@@ -1575,22 +1599,6 @@ gop_main(void *arg)
 		CHECK(vibefs_vfs_put(V, n) == 0);
 }
 
-struct rm_arg {
-	int		ra_rdonly;
-	int		ra_err;
-	volatile int	ra_done;
-};
-
-static void
-rm_main(void *arg)
-{
-	struct rm_arg *r = arg;
-	char lmsg[256];
-
-	r->ra_err = vibefs_vfs_remount(V, r->ra_rdonly, 0, lmsg, sizeof(lmsg));
-	__atomic_store_n(&r->ra_done, 1, __ATOMIC_SEQ_CST);
-}
-
 static void
 test_gate_ops(void)
 {
@@ -1629,9 +1637,11 @@ test_gate_ops(void)
 		CHECK(chmod_to(f, op & 1 ? 0644 : 0640) == 0);
 		memset(&r, 0, sizeof(r));
 		r.ra_rdonly = 1;
-		wdev_set_delay(ti.w[0], 40);
+		r.ra_hold = 1;
+		wdev_hold(ti.w[0], 1);
 		CHECK(vibefs_thread_create(&tr, rm_main, &r, "switch") == 0);
-		ti_sleep_ms(8);
+		/* In the middle of the switch: the gate is shut. */
+		CHECK(wdev_wait_held(ti.w[0], 1));
 		CHECK(vibefs_thread_create(&tg, gop_main, &g, "op") == 0);
 		ti_sleep_ms(25);
 		if (__atomic_load_n(&g.go_done, __ATOMIC_SEQ_CST) ||
@@ -1641,9 +1651,9 @@ test_gate_ops(void)
 			    g.go_done, r.ra_done);
 		CHECK(!__atomic_load_n(&r.ra_done, __ATOMIC_SEQ_CST));
 		CHECK(!__atomic_load_n(&g.go_done, __ATOMIC_SEQ_CST));
+		wdev_hold(ti.w[0], 0);
 		vibefs_thread_join(&tr);
 		vibefs_thread_join(&tg);
-		wdev_set_delay(ti.w[0], 0);
 		CHECK(r.ra_err == 0);
 		/* After the switch: read-only, so the changes are refused. */
 		expect = (op == GO_WRITE || op == GO_FALLOC || op == GO_CREATE ||
@@ -1722,6 +1732,7 @@ sync_main(void *arg)
 {
 	struct gop *g = arg;
 
+	ti_hold_id = 1;
 	g->go_err = vibefs_vfs_sync(V);
 	__atomic_store_n(&g->go_done, 1, __ATOMIC_SEQ_CST);
 }
@@ -1768,27 +1779,28 @@ test_gate_busy(void)
 	/* A slow sync is an operation inside the gate too. */
 	CHECK(chmod_to(f, 0640) == 0);
 	memset(&g, 0, sizeof(g));
-	wdev_set_delay(ti.w[0], 60);
+	wdev_hold(ti.w[0], 1);
 	CHECK(vibefs_thread_create(&t1, sync_main, &g, "sync") == 0);
-	ti_sleep_ms(20);
+	CHECK(wdev_wait_held(ti.w[0], 1));
 	CHECK(!__atomic_load_n(&g.go_done, __ATOMIC_SEQ_CST));
 	CHECK(vibefs_vfs_unmount(V, 1) == EBUSY);
+	wdev_hold(ti.w[0], 0);
 	vibefs_thread_join(&t1);
-	wdev_set_delay(ti.w[0], 0);
 	CHECK(g.go_err == 0);
 
 	/* A slow switch in progress: no unmount, forced or not. */
 	CHECK(chmod_to(f, 0600) == 0);
 	memset(&ra, 0, sizeof(ra));
 	ra.ra_rdonly = 1;
-	wdev_set_delay(ti.w[0], 40);
+	ra.ra_hold = 1;
+	wdev_hold(ti.w[0], 1);
 	CHECK(vibefs_thread_create(&t2, rm_main, &ra, "switch") == 0);
-	ti_sleep_ms(20);
+	CHECK(wdev_wait_held(ti.w[0], 1));
 	CHECK(!__atomic_load_n(&ra.ra_done, __ATOMIC_SEQ_CST));
 	CHECK(vibefs_vfs_unmount(V, 1) == EBUSY);
 	CHECK(vibefs_vfs_unmount(V, 0) == EBUSY);
+	wdev_hold(ti.w[0], 0);
 	vibefs_thread_join(&t2);
-	wdev_set_delay(ti.w[0], 0);
 	CHECK(ra.ra_err == 0);
 	CHECK(remount(0, 0) == 0);
 
@@ -1802,24 +1814,27 @@ test_gate_busy(void)
 	memset(&rb, 0, sizeof(rb));
 	ra.ra_rdonly = 1;
 	rb.ra_rdonly = 0;
-	wdev_set_delay(ti.w[0], 60);
+	ra.ra_hold = 1;
+	rb.ra_hold = 2;
+	wdev_hold(ti.w[0], 1 | 2);
 	CHECK(vibefs_thread_create(&t1, rm_main, &ra, "switch") == 0);
-	ti_sleep_ms(10);
+	CHECK(wdev_wait_held(ti.w[0], 1));
 	CHECK(vibefs_thread_create(&t2, rm_main, &rb, "switch") == 0);
-	while (!__atomic_load_n(&ra.ra_done, __ATOMIC_SEQ_CST))
-		ti_sleep_ms(1);
-	/* The first is done; the second has taken over the gate by now. */
-	ti_sleep_ms(15);
+	ti_sleep_ms(20);
+	CHECK(!__atomic_load_n(&rb.ra_done, __ATOMIC_SEQ_CST));
+	/* The first goes on to its end; the second takes over the gate. */
+	wdev_hold(ti.w[0], 2);
+	CHECK(wdev_wait_held(ti.w[0], 2));
 	memset(&g, 0, sizeof(g));
 	g.go_root = root;
 	CHECK(vibefs_thread_create(&t3, lookup_main, &g, "op") == 0);
 	ti_sleep_ms(15);
 	CHECK(!__atomic_load_n(&rb.ra_done, __ATOMIC_SEQ_CST));
 	CHECK(!__atomic_load_n(&g.go_done, __ATOMIC_SEQ_CST));
+	wdev_hold(ti.w[0], 0);
 	vibefs_thread_join(&t1);
 	vibefs_thread_join(&t2);
 	vibefs_thread_join(&t3);
-	wdev_set_delay(ti.w[0], 0);
 	CHECK(ra.ra_err == 0 && rb.ra_err == 0 && g.go_err == 0);
 	CHECK(!vibefs_vfs_rdonly(V));
 

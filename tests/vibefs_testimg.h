@@ -136,6 +136,12 @@ struct wdev_event {
 	uint64_t	we_off;		/* the write */
 };
 
+/*
+ * The hold id of this thread (a bit, 0: none). Its writes to a device wait
+ * while the device holds that id (wdev_hold).
+ */
+static _Thread_local unsigned ti_hold_id;
+
 struct wdev {
 	struct vibefs_dev w_dev;
 	struct vibefs_dev *w_inner;
@@ -162,6 +168,8 @@ struct wdev {
 	unsigned	w_delay_ms, w_slow;
 	/* The same for reads. */
 	unsigned	w_rdelay_ms, w_rslow;
+	/* The ids whose writes are held, and those with one waiting. */
+	unsigned	w_hold, w_held;
 	uint64_t	w_rtrace[WDEV_TRACE_MAX], w_wtrace[WDEV_TRACE_MAX];
 	struct wdev_event w_ev[WDEV_EVENTS_MAX];
 	unsigned	w_nev;
@@ -209,6 +217,13 @@ w_write(struct vibefs_dev *dev, uint64_t off, const void *buf, size_t len)
 	delay = w->w_delay_ms;
 	if (delay != 0)
 		w->w_slow++;
+	while ((w->w_hold & ti_hold_id) != 0) {
+		w->w_held |= ti_hold_id;
+		vibefs_mutex_unlock(&w->w_lock);
+		usleep(1000);
+		vibefs_mutex_lock(&w->w_lock);
+	}
+	w->w_held &= ~ti_hold_id;
 	vibefs_mutex_unlock(&w->w_lock);
 	if (delay != 0)
 		usleep(delay * 1000u);
@@ -412,6 +427,35 @@ wdev_set_delay(struct wdev *w, unsigned ms)
 	vibefs_mutex_lock(&w->w_lock);
 	w->w_delay_ms = ms;
 	vibefs_mutex_unlock(&w->w_lock);
+}
+
+/*
+ * Holds the writes of the threads with these ids (see ti_hold_id) until
+ * another call lets them go. Unlike a delay, it does not depend on how fast
+ * the machine is.
+ */
+static inline void
+wdev_hold(struct wdev *w, unsigned ids)
+{
+	vibefs_mutex_lock(&w->w_lock);
+	w->w_hold = ids;
+	vibefs_mutex_unlock(&w->w_lock);
+}
+
+/* Waits for a thread of this id to be held in a write (0: a minute passed). */
+static inline int
+wdev_wait_held(struct wdev *w, unsigned id)
+{
+	unsigned held = 0, i;
+
+	for (i = 0; i < 60000 && !held; i++) {
+		if (i > 0)
+			usleep(1000);
+		vibefs_mutex_lock(&w->w_lock);
+		held = w->w_held & id;
+		vibefs_mutex_unlock(&w->w_lock);
+	}
+	return held != 0;
 }
 
 /* Every read waits ms before it is done (0: no wait). */
