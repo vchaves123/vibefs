@@ -154,7 +154,15 @@ int	vibefs_ctlsock_trim(const char *sockpath, uint64_t *bytesp, char *msg,
 /* out: the answer of vibefs_mount_cache. */
 int	vibefs_ctlsock_cache(const char *sockpath, const char *spec, char *out,
 	    size_t outlen, char *msg, size_t msglen);
+/* The plan of a removal (flags: VIBEFS_REMOVE_DRYRUN). */
 int	vibefs_ctlsock_remove(const char *sockpath, const char *disk, int flags,
 	    struct vibefs_remove_result *res, char *msg, size_t msglen);
+/* vibefs_mount_remove_start, _status and _cancel of the daemon. */
+int	vibefs_ctlsock_remove_start(const char *sockpath, const char *disk,
+	    uint32_t *idp, char *msg, size_t msglen);
+int	vibefs_ctlsock_remove_status(const char *sockpath,
+	    struct vibefs_remove_status *rs, char *msg, size_t msglen);
+int	vibefs_ctlsock_remove_cancel(const char *sockpath, char *msg,
+	    size_t msglen);
 
 #endif /* !VIBEFS_CTLSOCK_H */

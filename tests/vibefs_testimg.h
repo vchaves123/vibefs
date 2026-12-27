@@ -339,8 +339,18 @@ ti_complete(void)
 	}
 }
 
+/* A disk that left the file system: counted, the file stays open. */
+static unsigned ti_released;
+
+static inline void
+w_release(struct vibefs_dev *dev)
+{
+	(void)dev;
+	ti_released++;
+}
+
 static const struct vibefs_dev_ops w_ops = { w_read, w_write, w_flush,
-    w_close, w_refresh, w_discard, w_write_async };
+    w_close, w_refresh, w_discard, w_write_async, w_release };
 
 /* Opens path behind a wrapper; NULL if it cannot. */
 static inline struct wdev *

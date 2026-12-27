@@ -555,6 +555,12 @@ vibefs_nb_update(struct mount *mp)
 	/* Before vflush, which would revoke open files and then fail. */
 	if (vibefs_mount_frozen(vibefs_vfs_mount_of(nm->nm_vfs)))
 		return EBUSY;
+	if ((mp->mnt_iflag & IMNT_WANTRDONLY) != 0 &&
+	    vibefs_mount_removing(vibefs_vfs_mount_of(nm->nm_vfs))) {
+		printf("vibefs: %s: remount: a disk is being removed: cancel "
+		    "it or wait for it\n", mp->mnt_stat.f_mntonname);
+		return EBUSY;
+	}
 	msg[0] = '\0';
 	vibefs_mount_set_discard(vibefs_vfs_mount_of(nm->nm_vfs),
 	    (mp->mnt_flag & MNT_DISCARD) != 0);
@@ -638,7 +644,10 @@ vibefs_nb_mount(struct mount *mp, const char *path, void *data, size_t *data_len
 		nm = VFSTOVIBEFS(mp);
 		memset(args, 0, sizeof(*args));
 		args->va_version = VIBEFS_ARGS_VERSION;
-		args->va_ndevs = nm->nm_ndevs;
+		/* Not the disks that left the file system. */
+		for (i = 0; i < nm->nm_ndevs; i++)
+			args->va_ndevs += !vibefs_nbdev_released(
+			    nm->nm_devs[i]);
 		*data_len = sizeof(*args);
 		return 0;
 	}
@@ -780,6 +789,19 @@ vibefs_nb_unmount(struct mount *mp, int mntflags)
 
 	if (mntflags & MNT_FORCE)
 		flags |= FORCECLOSE;
+	/*
+	 * A disk may be on its way out: only a forced unmount cancels it,
+	 * and waits (one that is finishing completes).
+	 */
+	if (vibefs_mount_removing(vibefs_vfs_mount_of(nm->nm_vfs))) {
+		if (!(mntflags & MNT_FORCE)) {
+			printf("vibefs: %s: a disk is being removed: cancel "
+			    "it, wait for it, or umount -f\n",
+			    mp->mnt_stat.f_mntonname);
+			return EBUSY;
+		}
+		vibefs_mount_remove_stop(vibefs_vfs_mount_of(nm->nm_vfs));
+	}
 	/* A snapshot may be under way: only a forced unmount ends it. */
 	if (vibefs_mount_frozen(vibefs_vfs_mount_of(nm->nm_vfs))) {
 		if (!(mntflags & MNT_FORCE))
@@ -860,6 +882,30 @@ struct vfsops vibefs_vfsops = {
 };
 
 /*
+ * Looking for a mount by its fsid waits in vfs_busy() while a file system
+ * is suspended (an unmount or a remount, even one that will be refused).
+ * The tree of sysctls, which a request that writes holds for the whole
+ * system, is let go before that: whoever suspends may be waiting for a
+ * request that wants the tree back. The count keeps the module from going
+ * away under a request that holds neither the tree nor a mount.
+ */
+static volatile unsigned vibefs_nb_sysctls;
+
+static void
+vibefs_sysctl_letgo(void)
+{
+	atomic_inc_uint(&vibefs_nb_sysctls);
+	sysctl_unlock();
+}
+
+static void
+vibefs_sysctl_retake(void)
+{
+	sysctl_relock();
+	atomic_dec_uint(&vibefs_nb_sysctls);
+}
+
+/*
  * vfs.vibefs.usage: the space of each disk of a mounted file system, for
  * vibefsctl usage. The caller writes the fsid of the mount (the f_fsidx
  * of statvfs(2)) and reads a struct vibefs_vusage, which is what df says
@@ -884,6 +930,7 @@ vibefs_sysctl_usage(SYSCTLFN_ARGS)
 		return error;
 	u = kmem_zalloc(sizeof(*u), KM_SLEEP);
 	error = ENOENT;
+	vibefs_sysctl_letgo();
 	mountlist_iterator_init(&iter);
 	while ((mp = mountlist_iterator_next(iter)) != NULL) {
 		if (mp->mnt_stat.f_fsidx.__fsid_val[0] != fsid.__fsid_val[0] ||
@@ -892,19 +939,13 @@ vibefs_sysctl_usage(SYSCTLFN_ARGS)
 		/* The mount is busy until the next one is asked for. */
 		if (mp->mnt_op != &vibefs_vfsops || VFSTOVIBEFS(mp) == NULL)
 			error = EINVAL;
-		else {
-			/*
-			 * It waits for a grow or removal under way, which
-			 * takes long: not with the sysctls held.
-			 */
-			sysctl_unlock();
+		else
 			error = vibefs_mount_usage(vibefs_vfs_mount_of(
 			    VFSTOVIBEFS(mp)->nm_vfs), u);
-			sysctl_relock();
-		}
 		break;
 	}
 	mountlist_iterator_destroy(iter);
+	vibefs_sysctl_retake();
 	if (error == 0) {
 		len = sizeof(*u);
 		if (oldp != NULL) {
@@ -1031,7 +1072,7 @@ vibefs_kctl_remove(struct vibefs_nbmount *nm, struct vibefs_kctl *k)
 	struct vibefs_ctl_info ci;
 	const char *name;
 	uint32_t d;
-	int found = 0, error;
+	int found = 0;
 
 	if ((k->kc_flags & ~(unsigned)VIBEFS_REMOVE_DRYRUN) != 0)
 		return EINVAL;
@@ -1071,39 +1112,15 @@ vibefs_kctl_remove(struct vibefs_nbmount *nm, struct vibefs_kctl *k)
 		    "file system");
 		return ENOENT;
 	}
-	error = vibefs_mount_remove(m, &ra, &k->kc_remove, k->kc_msg,
-	    sizeof(k->kc_msg));
 	/*
-	 * A disk that left the file system is not held open any longer (it
-	 * can be taken away, and a new disk can use its name).
+	 * A plan is made here. A removal runs in a thread of the mount, which
+	 * also gives the disk back once it is out.
 	 */
-	if (error == 0 && k->kc_remove.rr_done) {
-		struct vibefs_dev **nd2;
-		unsigned j = 0, i2;
-
-		nd2 = kmem_zalloc(nm->nm_ndevs * sizeof(*nd2), KM_SLEEP);
-		for (i2 = 0; i2 < nm->nm_ndevs; i2++) {
-			if (nm->nm_devs[i2] != NULL &&
-			    !vibefs_mount_has_dev(m, nm->nm_devs[i2]))
-				vibefs_dev_close(nm->nm_devs[i2]);
-			else
-				nd2[j++] = nm->nm_devs[i2];
-		}
-		if (j == nm->nm_ndevs) {
-			kmem_free(nd2, nm->nm_ndevs * sizeof(*nd2));
-		} else {
-			struct vibefs_dev **nd3 = kmem_zalloc(j * sizeof(*nd3),
-			    KM_SLEEP);
-
-			memcpy(nd3, nd2, j * sizeof(*nd3));
-			kmem_free(nd2, nm->nm_ndevs * sizeof(*nd2));
-			kmem_free(nm->nm_devs, nm->nm_ndevs *
-			    sizeof(*nm->nm_devs));
-			nm->nm_devs = nd3;
-			nm->nm_ndevs = j;
-		}
-	}
-	return error;
+	if ((ra.ra_flags & VIBEFS_REMOVE_DRYRUN) != 0)
+		return vibefs_mount_remove(m, &ra, &k->kc_remove, k->kc_msg,
+		    sizeof(k->kc_msg));
+	return vibefs_mount_remove_start(m, &ra, &k->kc_rmstat.rs_id,
+	    k->kc_msg, sizeof(k->kc_msg));
 }
 
 /* TRIM and freeze. */
@@ -1114,6 +1131,11 @@ vibefs_kctl_quiet(struct mount *mp, struct vibefs_nbmount *nm,
 	struct vibefs_mount *m = vibefs_vfs_mount_of(nm->nm_vfs);
 	int error;
 
+	if (vibefs_mount_removing(m)) {
+		snprintf(k->kc_msg, sizeof(k->kc_msg),
+		    "a disk is being removed");
+		return EBUSY;
+	}
 	if (k->kc_verb == VIBEFS_KCTL_TRIM)
 		return vibefs_vfs_errno(vibefs_vfs_trim(nm->nm_vfs,
 		    &k->kc_bytes));
@@ -1159,6 +1181,7 @@ vibefs_sysctl_ctl(SYSCTLFN_ARGS)
 		goto out;
 	}
 	error = ENOENT;
+	vibefs_sysctl_letgo();
 	mountlist_iterator_init(&iter);
 	while ((mp = mountlist_iterator_next(iter)) != NULL) {
 		if (mp->mnt_stat.f_fsidx.__fsid_val[0] != k->kc_fsid[0] ||
@@ -1182,13 +1205,20 @@ vibefs_sysctl_ctl(SYSCTLFN_ARGS)
 			    k->kc_msg, sizeof(k->kc_msg));
 			break;
 		}
-		/*
-		 * What follows may take minutes. A sysctl that writes holds
-		 * the tree of all of them, for the whole system, so it is
-		 * let go: nm_ctllock keeps these one at a time. It is taken
-		 * back while the mount is still held by the iterator.
-		 */
-		sysctl_unlock();
+		/* Neither waits, not even for nm_ctllock. */
+		if (k->kc_verb == VIBEFS_KCTL_REMSTAT) {
+			vibefs_mount_remove_status(
+			    vibefs_vfs_mount_of(nm->nm_vfs), &k->kc_rmstat);
+			k->kc_error = 0;
+			break;
+		}
+		if (k->kc_verb == VIBEFS_KCTL_REMCANCEL) {
+			k->kc_error = vibefs_mount_remove_cancel(
+			    vibefs_vfs_mount_of(nm->nm_vfs), k->kc_msg,
+			    sizeof(k->kc_msg));
+			break;
+		}
+		/* What follows may take minutes: one at a time. */
 		mutex_enter(&nm->nm_ctllock);
 		switch (k->kc_verb) {
 		case VIBEFS_KCTL_TRIM:
@@ -1206,10 +1236,10 @@ vibefs_sysctl_ctl(SYSCTLFN_ARGS)
 			break;
 		}
 		mutex_exit(&nm->nm_ctllock);
-		sysctl_relock();
 		break;
 	}
 	mountlist_iterator_destroy(iter);
+	vibefs_sysctl_retake();
 	if (error == 0) {
 			error = sysctl_copyout(l, k, oldp, sizeof(*k));
 		*oldlenp = sizeof(*k);
@@ -1276,6 +1306,9 @@ vibefs_modcmd(modcmd_t cmd, void *arg)
 		if (error != 0)
 			return error;
 		sysctl_teardown(&vibefs_sysctllog);
+		/* No new request arrives; those inside leave. */
+		while (vibefs_nb_sysctls != 0)
+			(void)kpause("vibefsfi", false, 1, NULL);
 		vibefs_nbdev_fini();
 		if (vibefs_nb_nnodes != 0 || vibefs_nb_kmem != 0)
 			printf("vibefs: unloaded with %u vnodes and %llu bytes "

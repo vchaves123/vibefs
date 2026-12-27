@@ -194,7 +194,7 @@ r_close(struct vibefs_dev *dev)
 }
 
 static const struct vibefs_dev_ops r_ops = { r_read, r_write, r_flush,
-    r_close, NULL, NULL, NULL };
+    r_close, NULL, NULL, NULL, NULL };
 
 static void
 wrap_disks(void)

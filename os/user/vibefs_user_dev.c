@@ -280,6 +280,7 @@ static const struct vibefs_dev_ops user_dev_ops = {
 	.d_discard = user_discard,
 	.d_close = user_close,
 	.d_refresh = user_refresh,
+	.d_release = vibefs_user_dev_release,
 };
 
 void

@@ -294,6 +294,12 @@ check_during(int calls)
 	CHECK(vibefs_vfs_put(V, root) == 0);
 }
 
+/* run() and crash_at() with the removal in the background. */
+static int bg;
+
+static int removal(struct vibefs_mount *m, const struct vibefs_remove_args *ra,
+    struct vibefs_remove_result *rr);
+
 static void
 run(const char *tag, int ndisks, uint32_t victim, uint64_t jblocks, uint64_t mib)
 {
@@ -320,7 +326,7 @@ run(const char *tag, int ndisks, uint32_t victim, uint64_t jblocks, uint64_t mib
 	ra.ra_flags = 0;
 	hk_calls = 0;
 	vibefs_ctl_copy_hook = copy_hook;
-	CHECK(vibefs_mount_remove(m, &ra, &rr, msg, sizeof(msg)) == 0);
+	CHECK(removal(m, &ra, &rr) == 0);
 	vibefs_ctl_copy_hook = NULL;
 	calls = hk_calls;
 	/* Each region that moved was in use while it did. */
@@ -1009,7 +1015,7 @@ crash_at(long k, unsigned *total)
 		writes -= ti.w[i]->w_writes;
 	ti_budget = k;
 	msg[0] = '\0';
-	error = vibefs_mount_remove(m, &ra, &rr, msg, sizeof(msg));
+	error = removal(m, &ra, &rr);
 	(void)vibefs_vfs_unmount(V, 1);
 	V = NULL;
 	ti_budget = -1;
@@ -1453,6 +1459,507 @@ test_write_error(uint32_t victim)
 }
 
 /*
+ * The removal in the background. It is held, or cancelled, at a known point
+ * by the hooks, which run in its thread: nothing here depends on time.
+ */
+
+/* Run by the next vibefs_ctl hook of the kind, the bg_skip-th after it. */
+/* BG_MOVE: the first data moved, by a region copy or by a batch of files. */
+enum { BG_NONE, BG_PHASE, BG_RELOC, BG_COPY, BG_MOVE };
+static int bg_at;		/* which hook */
+static uint32_t bg_phase;	/* BG_PHASE: of which phase */
+static int bg_skip;
+static void (*bg_do)(struct vibefs_mount *m);
+static int bg_held, bg_release;
+
+static void
+bg_hit(struct vibefs_mount *m)
+{
+	if (bg_skip > 0) {
+		bg_skip--;
+		return;
+	}
+	bg_at = BG_NONE;
+	bg_do(m);
+}
+
+static void
+bg_phase_hook(struct vibefs_mount *m, int phase)
+{
+	if (bg_at == BG_PHASE && (uint32_t)phase == bg_phase)
+		bg_hit(m);
+}
+
+static int
+bg_reloc_hook(struct vibefs_mount *m)
+{
+	if (bg_at == BG_RELOC || bg_at == BG_MOVE)
+		bg_hit(m);
+	return 0;
+}
+
+static void
+bg_copy_hook(struct vibefs_mount *m)
+{
+	if (bg_at == BG_COPY || bg_at == BG_MOVE)
+		bg_hit(m);
+}
+
+static void
+bg_arm(int at, uint32_t phase, int skip, void (*fn)(struct vibefs_mount *))
+{
+	bg_at = at;
+	bg_phase = phase;
+	bg_skip = skip;
+	bg_do = fn;
+	bg_held = bg_release = 0;
+	vibefs_ctl_phase_hook = bg_phase_hook;
+	vibefs_ctl_reloc_hook = bg_reloc_hook;
+	vibefs_ctl_copy_hook = bg_copy_hook;
+}
+
+static void
+bg_disarm(void)
+{
+	bg_at = BG_NONE;
+	vibefs_ctl_phase_hook = NULL;
+	vibefs_ctl_reloc_hook = NULL;
+	vibefs_ctl_copy_hook = NULL;
+}
+
+static void
+do_cancel(struct vibefs_mount *m)
+{
+	struct vibefs_remove_status rs;
+
+	CHECK(vibefs_mount_remove_cancel(m, msg, sizeof(msg)) == 0);
+	vibefs_mount_remove_status(m, &rs);
+	CHECK(rs.rs_state == VIBEFS_RM_RUNNING && rs.rs_cancelling);
+}
+
+static void
+do_late_cancel(struct vibefs_mount *m)
+{
+	CHECK(vibefs_mount_remove_cancel(m, msg, sizeof(msg)) == EBUSY);
+}
+
+/* Stays until the test lets go, or asks for a cancel. */
+static void
+do_hold(struct vibefs_mount *m)
+{
+	struct vibefs_remove_status rs;
+
+	__atomic_store_n(&bg_held, 1, __ATOMIC_SEQ_CST);
+	do {
+		usleep(1000);
+		vibefs_mount_remove_status(m, &rs);
+	} while (!__atomic_load_n(&bg_release, __ATOMIC_SEQ_CST) &&
+	    !rs.rs_cancelling);
+}
+
+static void
+bg_wait_held(void)
+{
+	while (!__atomic_load_n(&bg_held, __ATOMIC_SEQ_CST))
+		usleep(1000);
+}
+
+static uint32_t
+bg_start(struct vibefs_mount *m, uint32_t victim)
+{
+	struct vibefs_remove_args ra;
+	uint32_t id = 0;
+
+	memset(&ra, 0, sizeof(ra));
+	ra.ra_disk = victim;
+	msg[0] = '\0';
+	CHECK(vibefs_mount_remove_start(m, &ra, &id, msg, sizeof(msg)) == 0);
+	return id;
+}
+
+static void
+bg_wait(struct vibefs_mount *m, struct vibefs_remove_status *rs)
+{
+	for (;;) {
+		vibefs_mount_remove_status(m, rs);
+		if (rs->rs_state != VIBEFS_RM_RUNNING)
+			return;
+		usleep(1000);
+	}
+}
+
+/*
+ * Directories of their own, which the allocator spreads: more than one
+ * region of each disk has data.
+ */
+static void
+wide_set(void)
+{
+	struct vibefs_ic *root = NULL, *d = NULL;
+	char name[16];
+	int i;
+
+	CHECK(vibefs_vfs_root(V, &root) == 0);
+	for (i = 0; i < 24; i++) {
+		snprintf(name, sizeof(name), "w%d", i);
+		CHECK(vibefs_vfs_mkdir(V, &ROOT, root, name, strlen(name),
+		    0755, &d) == 0);
+		mkfile(d, "f", MIB, 100 + (unsigned)i);
+		CHECK(vibefs_vfs_put(V, d) == 0);
+	}
+	CHECK(vibefs_vfs_put(V, root) == 0);
+}
+
+/* What a removal that was cancelled leaves: the disk a full member. */
+static void
+check_member(struct vibefs_mount *m, uint32_t victim)
+{
+	struct vibefs_fs *fs = m->mnt_fs;
+	uint32_t r;
+
+	CHECK(vibefs_le32_get(&fs->fs_members[victim].m_state) ==
+	    VIBEFS_DEV_ACTIVE);
+	for (r = 0; r < vibefs_fs_nregions(fs); r++)
+		CHECK(fs->fs_rmap[r].rm_state != VIBEFS_REGION_MOVING);
+	/* The second copy of the critical metadata: not with region 0. */
+	CHECK(fs->fs_crit.cr_dev != fs->fs_r0_dev);
+}
+
+/*
+ * One cancel: the image of run() (regions move whole) or a small one (files
+ * move one by one), then the removal again to its end.
+ */
+static void
+cancel_at(const char *what, int files, uint32_t victim, int at,
+    uint32_t phase, int skip)
+{
+	struct vibefs_remove_status rs;
+	struct vibefs_dev *left[1];
+	struct vibefs_mount *m;
+	struct vibefs_ic *root = NULL;
+	uint32_t id;
+
+	ti_journal_blocks = 1024;
+	timg_make(&ti, "shrink-cancel", 2, (files ? 200 : 1200) * MIB, 0);
+	CHECK(vmount(ti.dev, 2) == 0);
+	m = vibefs_vfs_mount_of(V);
+	write_set();
+	if (!files) {
+		/* On the victim: the other disk takes nothing meanwhile. */
+		drain_disk(m, 1 - victim, VIBEFS_REGION_DRAINING);
+		wide_set();
+		drain_disk(m, 1 - victim, VIBEFS_REGION_ACTIVE);
+	}
+	CHECK(vibefs_vfs_sync(V) == 0);
+	CHECK(vibefs_mount_remove_cancel(m, msg, sizeof(msg)) == ESRCH);
+	ti_released = 0;
+	bg_arm(at, phase, skip, do_cancel);
+	id = bg_start(m, victim);
+	bg_wait(m, &rs);
+	CHECK(bg_at == BG_NONE);	/* the point was reached */
+	bg_disarm();
+	fprintf(stderr, "cancel %s, disk %u: state %u, %llu of %llu bytes, "
+	    "%u regions moved\n", what, victim, rs.rs_state,
+	    (unsigned long long)rs.rs_copied,
+	    (unsigned long long)rs.rs_total, rs.rs_res.rr_regions_copied);
+	CHECK(rs.rs_id == id && rs.rs_disk == victim);
+	CHECK(rs.rs_state == VIBEFS_RM_CANCELLED && rs.rs_error == ECANCELED);
+	CHECK(!rs.rs_res.rr_done && !rs.rs_cancelling);
+	CHECK(vibefs_mount_failed(m) == 0 && ti_released == 0);
+	check_member(m, victim);
+	CHECK(read_set());
+	CHECK(vibefs_vfs_root(V, &root) == 0);
+	mkfile(root, "after", 3 * MIB, 77);
+	CHECK(vibefs_vfs_put(V, root) == 0);
+	CHECK(vibefs_vfs_unmount(V, 0) == 0);
+	V = NULL;
+	CHECK(problems(ti.dev, 2) == 0);
+
+	CHECK(vmount(ti.dev, 2) == 0);
+	m = vibefs_vfs_mount_of(V);
+	check_member(m, victim);
+	CHECK(read_set());
+	id = bg_start(m, victim);
+	bg_wait(m, &rs);
+	if (rs.rs_state != VIBEFS_RM_DONE)
+		fprintf(stderr, "again: %s\n", rs.rs_msg);
+	CHECK(rs.rs_state == VIBEFS_RM_DONE && rs.rs_res.rr_done);
+	CHECK(ti_released == 1);
+	CHECK(read_set());
+	CHECK(vibefs_vfs_unmount(V, 0) == 0);
+	V = NULL;
+	left[0] = ti.dev[victim == 0 ? 1 : 0];
+	CHECK(disk_is_clean(ti.dev[victim]));
+	CHECK(problems(left, 1) == 0);
+	timg_close(&ti);
+	ti_journal_blocks = -1;
+}
+
+static void
+test_bg_cancel(uint32_t victim)
+{
+	cancel_at("in the plan", 0, victim, BG_PHASE, VIBEFS_RMP_PLAN, 0);
+	cancel_at("before the copy", 0, victim, BG_PHASE, VIBEFS_RMP_FILES, 0);
+	cancel_at("half way through a region", 0, victim, BG_COPY, 0, 0);
+	cancel_at("after one region", 0, victim, BG_COPY, 0, 1);
+	/* The small image has one region a disk: region 0 has nowhere to go. */
+	if (victim == 1)
+		cancel_at("in a batch of files", 1, victim, BG_RELOC, 0, 0);
+}
+
+/*
+ * While a removal is held in the middle: what answers, what says EBUSY, and
+ * that all of it works again when it is over. unmount: a forced one cancels.
+ */
+static void
+test_bg_busy(void)
+{
+	struct vibefs_remove_args ra;
+	struct vibefs_remove_result rr;
+	struct vibefs_remove_status rs;
+	struct vibefs_grow_args ga;
+	struct vibefs_grow_result gr;
+	struct vibefs_ctl_info ci;
+	struct vibefs_vusage *u = malloc(sizeof(*u));
+	struct vibefs_dev *left[1];
+	struct vibefs_mount *m;
+	uint64_t trimmed = 0;
+	uint32_t id, id2 = 0;
+
+	memset(&ra, 0, sizeof(ra));
+	ra.ra_disk = 1;
+	memset(&ga, 0, sizeof(ga));
+	ti_journal_blocks = 1024;
+	timg_make(&ti, "shrink-busy", 2, 200 * MIB, 0);
+	CHECK(vmount(ti.dev, 2) == 0);
+	m = vibefs_vfs_mount_of(V);
+	write_set();
+	CHECK(vibefs_vfs_sync(V) == 0);
+	vibefs_mount_remove_status(m, &rs);
+	CHECK(rs.rs_state == VIBEFS_RM_NONE);
+
+	bg_arm(BG_RELOC, 0, 0, do_hold);
+	id = bg_start(m, 1);
+	bg_wait_held();
+	vibefs_mount_remove_status(m, &rs);
+	CHECK(rs.rs_id == id && rs.rs_state == VIBEFS_RM_RUNNING);
+	CHECK(rs.rs_phase == VIBEFS_RMP_FILES && rs.rs_total > 0);
+	CHECK(strcmp(rs.rs_name, ti.dev[1]->dv_name) == 0);
+	CHECK(u != NULL && vibefs_mount_usage(m, u) == 0);
+	vibefs_mount_ctl_info(m, &ci);
+	CHECK(ci.ci_ndisks == 2);
+	CHECK(vibefs_mount_disk_name(m, 0) != NULL);
+	CHECK(vibefs_mount_remove_start(m, &ra, &id2, msg, sizeof(msg)) ==
+	    EBUSY);
+	CHECK(vibefs_mount_remove(m, &ra, &rr, msg, sizeof(msg)) == EBUSY);
+	ra.ra_flags = VIBEFS_REMOVE_DRYRUN;
+	CHECK(vibefs_mount_remove(m, &ra, &rr, msg, sizeof(msg)) == EBUSY);
+	ra.ra_flags = 0;
+	CHECK(vibefs_mount_grow(m, &ga, &gr, msg, sizeof(msg)) == EBUSY);
+	CHECK(vibefs_mount_ext_freeze(m, "x", 1, msg, sizeof(msg)) == EBUSY);
+	CHECK(vibefs_mount_trim(m, &trimmed) == EBUSY);
+	CHECK(vibefs_mount_crit_place(m) == EBUSY);
+	CHECK(vibefs_vfs_remount(V, 1, 0, msg, sizeof(msg)) != 0);
+	CHECK(vibefs_vfs_unmount(V, 0) != 0);
+	vibefs_mount_remove_status(m, &rs);
+	CHECK(rs.rs_id == id && rs.rs_state == VIBEFS_RM_RUNNING);
+	/* A forced unmount cancels and waits: a clean file system. */
+	CHECK(vibefs_vfs_unmount(V, 1) == 0);
+	V = NULL;
+	bg_disarm();
+	CHECK(problems(ti.dev, 2) == 0);
+
+	CHECK(vmount(ti.dev, 2) == 0);
+	m = vibefs_vfs_mount_of(V);
+	check_member(m, 1);
+	CHECK(read_set());
+	/* Held again, then let go: it ends, and the rest works. */
+	bg_arm(BG_PHASE, VIBEFS_RMP_FINISH, 0, do_late_cancel);
+	(void)bg_start(m, 1);
+	bg_wait(m, &rs);
+	CHECK(bg_at == BG_NONE);
+	bg_disarm();
+	CHECK(rs.rs_state == VIBEFS_RM_DONE && rs.rs_copied > 0);
+	CHECK(vibefs_mount_remove_cancel(m, msg, sizeof(msg)) == ESRCH);
+	CHECK(vibefs_mount_grow(m, &ga, &gr, msg, sizeof(msg)) == 0);
+	CHECK(vibefs_mount_ext_freeze(m, "x", 60, msg, sizeof(msg)) == 0);
+	CHECK(vibefs_mount_ext_thaw(m) == 0);
+	CHECK(vibefs_vfs_remount(V, 1, 0, msg, sizeof(msg)) == 0);
+	/* The status stays; a removal of a read-only mount fails. */
+	vibefs_mount_remove_status(m, &rs);
+	CHECK(rs.rs_state == VIBEFS_RM_DONE);
+	(void)bg_start(m, 1);
+	bg_wait(m, &rs);
+	CHECK(rs.rs_state == VIBEFS_RM_FAILED && rs.rs_error == EROFS &&
+	    rs.rs_msg[0] != '\0');
+	CHECK(vibefs_vfs_unmount(V, 0) == 0);
+	V = NULL;
+	left[0] = ti.dev[0];
+	CHECK(problems(left, 1) == 0);
+	free(u);
+	timg_close(&ti);
+	ti_journal_blocks = -1;
+}
+
+/* An error in the background is in the status; the command again finishes. */
+static void
+test_bg_error(void)
+{
+	struct vibefs_remove_status rs;
+	struct vibefs_mount *m;
+
+	ti_journal_blocks = 1024;
+	timg_make(&ti, "shrink-bgerr", 2, 200 * MIB, 0);
+	CHECK(vmount(ti.dev, 2) == 0);
+	m = vibefs_vfs_mount_of(V);
+	write_set();
+	CHECK(vibefs_vfs_sync(V) == 0);
+	vibefs_ctl_reloc_hook = batch_fails;
+	(void)bg_start(m, 1);
+	bg_wait(m, &rs);
+	CHECK(rs.rs_state == VIBEFS_RM_FAILED && rs.rs_error == ENOSPC &&
+	    rs.rs_msg[0] != '\0');
+	CHECK(read_set());
+	CHECK(vibefs_vfs_unmount(V, 0) == 0);
+	V = NULL;
+	CHECK(problems(ti.dev, 2) == 0);
+	remove_again();
+	timg_close(&ti);
+	ti_journal_blocks = -1;
+}
+
+/* Unmounts and checks: the number of problems. */
+static int
+problems_after_unmount(void)
+{
+	CHECK(vibefs_vfs_unmount(V, 0) == 0);
+	V = NULL;
+	return problems(ti.dev, 2);
+}
+
+/* The writes of all the disks so far. */
+static unsigned
+all_writes(void)
+{
+	unsigned n = 0;
+	int i;
+
+	for (i = 0; i < ti.n; i++)
+		n += wdev_writes(ti.w[i]);
+	return n;
+}
+
+static long undo_budget;
+static unsigned undo_from;
+
+static void
+do_cancel_stop(struct vibefs_mount *m)
+{
+	do_cancel(m);
+	undo_from = all_writes();
+	ti_budget = undo_budget;
+}
+
+/*
+ * The machine stops k writes after a cancel (k < 0: it does not), in the
+ * middle of the undo. The next mount has all the data and the removal ends.
+ */
+static unsigned
+cancel_crash_at(long k)
+{
+	struct vibefs_remove_status rs;
+	struct vibefs_dev *left[1];
+	struct vibefs_mount *m;
+	unsigned writes;
+
+	ti_journal_blocks = 1024;
+	timg_make(&ti, "shrink-ccrash", 2, 1200 * MIB, 0);
+	CHECK(vmount(ti.dev, 2) == 0);
+	m = vibefs_vfs_mount_of(V);
+	write_set();
+	drain_disk(m, 1, VIBEFS_REGION_DRAINING);
+	wide_set();
+	drain_disk(m, 1, VIBEFS_REGION_ACTIVE);
+	CHECK(vibefs_vfs_sync(V) == 0);
+	undo_budget = k;
+	bg_arm(BG_COPY, 0, 1, do_cancel_stop);
+	/* Disk 0: region 0 moves, and the second critical copy with it. */
+	(void)bg_start(m, 0);
+	bg_wait(m, &rs);
+	CHECK(bg_at == BG_NONE);
+	bg_disarm();
+	writes = all_writes() - undo_from;
+	(void)vibefs_vfs_unmount(V, 1);
+	V = NULL;
+	ti_budget = -1;
+	CHECK(vmount(ti.dev, 2) == 0);
+	if (V != NULL) {
+		CHECK(read_set());
+		if (problems_after_unmount() != 0)
+			repair(ti.dev, 2);
+		CHECK(vmount(ti.dev, 2) == 0);
+		(void)bg_start(vibefs_vfs_mount_of(V), 0);
+		bg_wait(vibefs_vfs_mount_of(V), &rs);
+		if (rs.rs_state != VIBEFS_RM_DONE)
+			fprintf(stderr, "stop %ld after the cancel: %s\n", k,
+			    rs.rs_msg);
+		CHECK(rs.rs_state == VIBEFS_RM_DONE);
+		CHECK(read_set());
+		CHECK(vibefs_vfs_unmount(V, 0) == 0);
+		V = NULL;
+		left[0] = ti.dev[1];
+		if (problems(left, 1) != 0)
+			repair(left, 1);
+		CHECK(problems(left, 1) == 0);
+	}
+	timg_close(&ti);
+	ti_journal_blocks = -1;
+	return writes;
+}
+
+static void
+test_bg_cancel_crash(void)
+{
+	unsigned total, i, n = 8;
+
+	total = cancel_crash_at(-1);
+	fprintf(stderr, "a cancel: %u writes\n", total);
+	CHECK(total > 0);
+	for (i = 0; i < n; i++)
+		(void)cancel_crash_at((long)(total * i / n));
+	fprintf(stderr, "%u stops after a cancel, %u needed a repair\n", n,
+	    n_repairs);
+}
+
+/*
+ * The removal the way the test asks: in the calling thread, or started and
+ * waited for.
+ */
+static int
+removal(struct vibefs_mount *m, const struct vibefs_remove_args *ra,
+    struct vibefs_remove_result *rr)
+{
+	struct vibefs_remove_status rs;
+	uint32_t id;
+	int error;
+
+	if (!bg)
+		return vibefs_mount_remove(m, ra, rr, msg, sizeof(msg));
+	memset(rr, 0, sizeof(*rr));
+	error = vibefs_mount_remove_start(m, ra, &id, msg, sizeof(msg));
+	if (error != 0)
+		return error;
+	bg_wait(m, &rs);
+	CHECK(rs.rs_id == id);
+	*rr = rs.rs_res;
+	snprintf(msg, sizeof(msg), "%.200s", rs.rs_msg);
+	if (rs.rs_state == VIBEFS_RM_DONE)
+		CHECK(rs.rs_copied == rr->rr_bytes && rs.rs_copied > 0 &&
+		    rs.rs_total > 0 && ti_released > 0);
+	return rs.rs_error;
+}
+
+/*
  * Programs writing, over and over, while disks are removed: what each
  * last wrote is what is read, and no operation waits long. The longest
  * wait of each kind is printed.
@@ -1468,6 +1975,8 @@ struct loader {
 };
 
 static volatile int load_stop;
+/* load_run(): the removal is cancelled once under way, then done again. */
+static int load_cancel;
 
 static uint64_t
 load_now(void)
@@ -1583,7 +2092,18 @@ load_run(uint32_t victim)
 		memset(&rr, 0, sizeof(rr));
 		usleep(3000 * 1000);
 	} else {
-		CHECK(vibefs_mount_remove(m, &ra, &rr, msg, sizeof(msg)) == 0);
+		if (load_cancel) {
+			struct vibefs_remove_status rs;
+
+			bg_arm(BG_MOVE, 0, 0, do_cancel);
+			(void)bg_start(m, victim);
+			bg_wait(m, &rs);
+			CHECK(bg_at == BG_NONE);
+			bg_disarm();
+			CHECK(rs.rs_state == VIBEFS_RM_CANCELLED);
+			check_member(m, victim);
+		}
+		CHECK(removal(m, &ra, &rr) == 0);
 		if (!rr.rr_done)
 			fprintf(stderr, "remove under load: %s\n", msg);
 		CHECK(rr.rr_done);
@@ -1632,6 +2152,15 @@ test_load(void)
 	load_run(UINT32_MAX);
 	load_run(1);
 	load_run(0);
+}
+
+static void
+test_load_cancel(void)
+{
+	bg = load_cancel = 1;
+	load_run(1);
+	load_run(0);
+	bg = load_cancel = 0;
 }
 
 static void
@@ -1733,6 +2262,33 @@ main(int argc, char **argv)
 		test_write_error(1);
 	if (want("reloc-crash"))
 		test_reloc_crash();
+	if (want("bg-d0")) {
+		bg = 1;
+		run("shrink-bg0", 2, 0, 1024, 1200);
+		bg = 0;
+	}
+	if (want("bg-d1")) {
+		bg = 1;
+		run("shrink-bg1", 2, 1, 1024, 1200);
+		bg = 0;
+	}
+	if (want("bg-cancel-d0"))
+		test_bg_cancel(0);
+	if (want("bg-cancel-d1"))
+		test_bg_cancel(1);
+	if (want("bg-busy"))
+		test_bg_busy();
+	if (want("bg-error"))
+		test_bg_error();
+	if (want("bg-load"))
+		test_load_cancel();
+	if (want("bg-crash")) {
+		bg = 1;
+		test_reloc_crash();
+		bg = 0;
+	}
+	if (want("bg-cancel-crash"))
+		test_bg_cancel_crash();
 	if (n_run == 0) {
 		fprintf(stderr, "test_shrink: no scenario \"%s\"\n", only);
 		return 2;

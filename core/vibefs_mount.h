@@ -74,6 +74,7 @@
 #include "vibefs_inode.h"
 #include "vibefs_journal.h"
 #include "vibefs_os.h"
+#include "vibefs_rmjob.h"
 
 /*
  * The features this version can write. An ro_compat feature that is not
@@ -141,10 +142,13 @@ struct vibefs_mount {
 	int		mnt_failed;
 
 	/*
-	 * Serializes the grow of this mount (vibefs_ctl.h). The outermost lock
-	 * of that operation: taken before mnt_label_lock and every other lock.
+	 * Serializes grow, freeze, remount and the start of a removal. The
+	 * outermost lock of those: taken before mnt_label_lock and every other
+	 * lock. A removal holds it only to set its flag (mnt_rm).
 	 */
 	vibefs_mutex_t	mnt_grow_lock;
+	/* The removal of a disk, in the background or not (vibefs_ctl.c). */
+	struct vibefs_rmjob mnt_rm;
 
 	/* Read-only for good: missing disks. Set at mount, never changes. */
 	int		mnt_degraded;

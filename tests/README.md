@@ -48,7 +48,7 @@ scenario goes in `main()` and in `CHECKS`, or `make` does not run it.
 | `test_ctl` | `vibefsctl` in the core: `scan` (duplicates, missing disk, snapshot, pending), `grow` with one and several disks, 4 and 64 KiB blocks, refusals, map ceiling, enlarged LUN, grow with a thread writing, stop at every write (`vibefs_check`, mount and repetition after each one), `recreate` (including original and copy mounted together, and stop at every write) and the control channel over a socket in process |
 | `test_newfs.sh` | `newfs_vibefs` from the command line and the GPT as seen by `sfdisk` |
 | `test_vibefsdebug.sh` | All `vibefsdebug` commands and their exit codes, including `critical` and `critical -r` |
-| `test_vibefsctl.sh` | `vibefsctl` from the command line: usage, `scan`, `recreate`, unmounted `grow`, refusals, non-blank disk, disk that grew; `vibefsdebug check` after each write |
+| `test_vibefsctl.sh` | `vibefsctl` from the command line: usage, `scan`, `recreate`, unmounted `grow`, removal in the background (start, `-q`, `-c`, `-w`, an unmount meanwhile), refusals, non-blank disk, disk that grew; `vibefsdebug check` after each write |
 | `test_matrix.sh` | Matrix of data block × region, with one and with three disks, validated by `vibefsdebug` |
 
 ## FUSE integration (Linux, outside `make test`)

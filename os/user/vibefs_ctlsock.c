@@ -617,7 +617,7 @@ srv_remove(struct vibefs_ctlsrv *s, int fd, char **f, int nf)
 {
 	struct vibefs_remove_args ra;
 	struct vibefs_remove_result rr;
-	struct vibefs_dev *victim;
+	uint32_t id;
 	uint8_t buf[512];
 	char msg[512];
 	unsigned long long flags;
@@ -636,17 +636,20 @@ srv_remove(struct vibefs_ctlsrv *s, int fd, char **f, int nf)
 		(void)send_err(fd, error, "not a disk of this file system");
 		return;
 	}
-	memset(&rr, 0, sizeof(rr));
-	victim = ra.ra_disk < s->cs_mount->mnt_fs->fs_ndisks ?
-	    s->cs_mount->mnt_fs->fs_disks[ra.ra_disk].fd_dev : NULL;
+	/* A removal runs in the background: only its number is the answer. */
+	if ((ra.ra_flags & VIBEFS_REMOVE_DRYRUN) == 0) {
+		error = vibefs_mount_remove_start(s->cs_mount, &ra, &id, msg,
+		    sizeof(msg));
+		if (error != 0) {
+			(void)send_err(fd, error, msg);
+			return;
+		}
+		if (app(buf, sizeof(buf), &len, "OK") == 0 &&
+		    appf(buf, sizeof(buf), &len, "%u", id) == 0)
+			(void)frame_write(fd, buf, len);
+		return;
+	}
 	error = vibefs_mount_remove(s->cs_mount, &ra, &rr, msg, sizeof(msg));
-	/*
-	 * A disk that left the file system is not held any longer (it can
-	 * be formatted or taken away).
-	 */
-	if (error == 0 && rr.rr_done && victim != NULL &&
-	    !vibefs_mount_has_dev(s->cs_mount, victim))
-		vibefs_user_dev_release(victim);
 	if (error != 0) {
 		(void)send_err(fd, error, msg);
 		return;
@@ -663,6 +666,58 @@ srv_remove(struct vibefs_ctlsrv *s, int fd, char **f, int nf)
 		return;
 	}
 	(void)frame_write(fd, buf, len);
+}
+
+static void
+srv_remstat(struct vibefs_ctlsrv *s, int fd)
+{
+	struct vibefs_remove_status rs;
+	const struct vibefs_remove_result *r = &rs.rs_res;
+	uint8_t buf[1024];
+	size_t len = 0;
+
+	vibefs_mount_remove_status(s->cs_mount, &rs);
+	if (app(buf, sizeof(buf), &len, "OK") != 0 ||
+	    appf(buf, sizeof(buf), &len, "%u", rs.rs_id) != 0 ||
+	    appf(buf, sizeof(buf), &len, "%u", rs.rs_state) != 0 ||
+	    appf(buf, sizeof(buf), &len, "%u", rs.rs_phase) != 0 ||
+	    appf(buf, sizeof(buf), &len, "%u", rs.rs_disk) != 0 ||
+	    appf(buf, sizeof(buf), &len, "%u", rs.rs_cancelling) != 0 ||
+	    appf(buf, sizeof(buf), &len, "%d", (int)rs.rs_error) != 0 ||
+	    appf(buf, sizeof(buf), &len, "%llu", (unsigned long long)rs.rs_total) != 0 ||
+	    appf(buf, sizeof(buf), &len, "%llu", (unsigned long long)rs.rs_copied) != 0 ||
+	    appf(buf, sizeof(buf), &len, "%llu", (unsigned long long)rs.rs_elapsed_ms) != 0 ||
+	    appf(buf, sizeof(buf), &len, "%u", r->rr_regions_moved) != 0 ||
+	    appf(buf, sizeof(buf), &len, "%u", r->rr_regions_copied) != 0 ||
+	    appf(buf, sizeof(buf), &len, "%u", r->rr_regions_retired) != 0 ||
+	    appf(buf, sizeof(buf), &len, "%u", r->rr_crit_moved) != 0 ||
+	    appf(buf, sizeof(buf), &len, "%llu", (unsigned long long)r->rr_bytes) != 0 ||
+	    appf(buf, sizeof(buf), &len, "%d", r->rr_done) != 0 ||
+	    appf(buf, sizeof(buf), &len, "%d", r->rr_wiped) != 0 ||
+	    app(buf, sizeof(buf), &len, rs.rs_name) != 0 ||
+	    app(buf, sizeof(buf), &len, rs.rs_msg) != 0) {
+		(void)send_err(fd, EMSGSIZE, "reply too long");
+		return;
+	}
+	(void)frame_write(fd, buf, len);
+}
+
+static void
+srv_remcancel(struct vibefs_ctlsrv *s, int fd)
+{
+	uint8_t buf[16];
+	char msg[256];
+	size_t len = 0;
+	int error;
+
+	msg[0] = '\0';
+	error = vibefs_mount_remove_cancel(s->cs_mount, msg, sizeof(msg));
+	if (error != 0) {
+		(void)send_err(fd, error, msg);
+		return;
+	}
+	if (app(buf, sizeof(buf), &len, "OK") == 0)
+		(void)frame_write(fd, buf, len);
 }
 
 static void
@@ -763,6 +818,10 @@ srv_conn(struct vibefs_ctlsrv *s, int fd)
 		srv_trim(s, fd, nf);
 	else if (strcmp(f[0], "REMOVE") == 0)
 		srv_remove(s, fd, f, nf);
+	else if (strcmp(f[0], "REMSTAT") == 0 && nf == 1)
+		srv_remstat(s, fd);
+	else if (strcmp(f[0], "REMCANCEL") == 0 && nf == 1)
+		srv_remcancel(s, fd);
 	else
 		(void)send_err(fd, EPROTO, "unknown request");
 }
@@ -928,6 +987,8 @@ vibefs_ctlsrv_stop(struct vibefs_ctlsrv *s)
 	(void)r;
 	vibefs_thread_join(&s->cs_thread);
 	s->cs_running = 0;
+	/* The mount is about to end: a removal under way is cancelled. */
+	vibefs_mount_remove_stop(s->cs_mount);
 	(void)unlink(s->cs_path);
 	(void)close(s->cs_lfd);
 	(void)close(s->cs_wake[0]);
@@ -1198,6 +1259,103 @@ vibefs_ctlsock_remove(const char *sockpath, const char *disk, int flags,
 bad:
 	setmsg(msg, msglen, "%s: malformed answer", sockpath);
 	return EPROTO;
+}
+
+int
+vibefs_ctlsock_remove_start(const char *sockpath, const char *disk,
+    uint32_t *idp, char *msg, size_t msglen)
+{
+	uint8_t req[FRAME_MAX], buf[1024];
+	char *f[4];
+	unsigned long long v;
+	size_t len = 0;
+	int nf, error;
+
+	if (app(req, sizeof(req), &len, "REMOVE") != 0 ||
+	    app(req, sizeof(req), &len, "0") != 0 ||
+	    app(req, sizeof(req), &len, disk) != 0) {
+		setmsg(msg, msglen, "name too long");
+		return EMSGSIZE;
+	}
+	error = client_call(sockpath, req, len, buf, sizeof(buf), f, 4, &nf, msg,
+	    msglen);
+	if (error != 0)
+		return error;
+	if (nf != 2 || parse_u(f[1], UINT32_MAX, &v) != 0) {
+		setmsg(msg, msglen, "%s: malformed answer", sockpath);
+		return EPROTO;
+	}
+	*idp = (uint32_t)v;
+	return 0;
+}
+
+int
+vibefs_ctlsock_remove_status(const char *sockpath,
+    struct vibefs_remove_status *rs, char *msg, size_t msglen)
+{
+	/* The largest of each number of the answer (19 fields). */
+	static const uint64_t max[16] = { UINT32_MAX, VIBEFS_RM_FAILED,
+	    VIBEFS_RMP_FINISH, UINT32_MAX, 1, INT_MAX, UINT64_MAX, UINT64_MAX,
+	    UINT64_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX,
+	    UINT64_MAX, 1, 1 };
+	uint8_t req[16], buf[1024];
+	char *f[20];
+	unsigned long long v[16];
+	size_t len = 0;
+	unsigned i;
+	int nf, error;
+
+	if (app(req, sizeof(req), &len, "REMSTAT") != 0)
+		return EMSGSIZE;
+	error = client_call(sockpath, req, len, buf, sizeof(buf), f, 20, &nf,
+	    msg, msglen);
+	if (error != 0)
+		return error;
+	if (nf != 19)
+		goto bad;
+	for (i = 0; i < 16; i++)
+		if (parse_u(f[1 + i], max[i], &v[i]) != 0)
+			goto bad;
+	if (strlen(f[17]) >= sizeof(rs->rs_name) ||
+	    strlen(f[18]) >= sizeof(rs->rs_msg))
+		goto bad;
+	memset(rs, 0, sizeof(*rs));
+	rs->rs_id = (uint32_t)v[0];
+	rs->rs_state = (uint32_t)v[1];
+	rs->rs_phase = (uint32_t)v[2];
+	rs->rs_disk = (uint32_t)v[3];
+	rs->rs_cancelling = (uint32_t)v[4];
+	rs->rs_error = (int32_t)v[5];
+	rs->rs_total = v[6];
+	rs->rs_copied = v[7];
+	rs->rs_elapsed_ms = v[8];
+	rs->rs_res.rr_regions_moved = (uint32_t)v[9];
+	rs->rs_res.rr_regions_copied = (uint32_t)v[10];
+	rs->rs_res.rr_regions_retired = (uint32_t)v[11];
+	rs->rs_res.rr_crit_moved = (uint32_t)v[12];
+	rs->rs_res.rr_bytes = v[13];
+	rs->rs_res.rr_done = (int)v[14];
+	rs->rs_res.rr_wiped = (int)v[15];
+	memcpy(rs->rs_name, f[17], strlen(f[17]));
+	memcpy(rs->rs_msg, f[18], strlen(f[18]));
+	return 0;
+bad:
+	setmsg(msg, msglen, "%s: malformed answer", sockpath);
+	return EPROTO;
+}
+
+int
+vibefs_ctlsock_remove_cancel(const char *sockpath, char *msg, size_t msglen)
+{
+	uint8_t req[16], buf[256];
+	char *f[4];
+	size_t len = 0;
+	int nf;
+
+	if (app(req, sizeof(req), &len, "REMCANCEL") != 0)
+		return EMSGSIZE;
+	return client_call(sockpath, req, len, buf, sizeof(buf), f, 4, &nf,
+	    msg, msglen);
 }
 
 int

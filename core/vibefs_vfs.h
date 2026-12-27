@@ -116,7 +116,8 @@
  * that only read the attributes of a node or its file handle), and the
  * switch waits for the operations inside to leave and holds new ones out.
  * The order of the locks, from the outermost, is then: the gate (vv_lock,
- * released before anything else is taken), mnt_grow_lock, the locks of
+ * released before anything else is taken), mnt_grow_lock, mnt_trim_lock,
+ * mnt_rm.rm_lock, the locks of
  * names and inodes in vibefs_dir.h and vibefs_inode.h, mnt_label_lock, the
  * sum, region, pend and cache locks of the allocator and the cache;
  * mnt_fail_lock, a leaf, is taken for a moment from anywhere. An operation

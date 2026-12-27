@@ -58,6 +58,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "vibefs_alloc.h"
@@ -91,7 +92,8 @@ usage(void)
 	    "usage: " PROG " scan [-pv] [-S sector] [device ...]\n"
 	    "       " PROG " grow [-NUfp] [-S sector] [-s socket] [-a disk]... "
 	    "target ...\n"
-	    "       " PROG " remove [-Np] [-S sector] [-s socket] [-r disk] target ...\n"
+	    "       " PROG " remove [-Npw] [-S sector] [-s socket] [-r disk] target ...\n"
+	    "       " PROG " remove -q|-c [-pw] [-s socket] mountpoint\n"
 	    "       " PROG " recreate [-Nfp] [-n name] [-S sector] disk ...\n"
 	    "       " PROG " usage [-p] [-S sector] [-s socket] mountpoint | disk ...\n"
 	    "       " PROG " cio on|off|status path ...\n"
@@ -131,7 +133,8 @@ help(void)
 	    "    used. -N shows the plan and writes nothing. -U (unmounted):\n"
 	    "    go on although the labels say the file system was not\n"
 	    "    unmounted cleanly, to finish a grow that was interrupted.\n\n"
-	    "remove [-Np] [-S sector] [-s socket] [-r disk] target ...\n"
+	    "remove [-Npw] [-S sector] [-s socket] [-r disk] target ...\n"
+	    "remove -q|-c [-pw] [-s socket] mountpoint\n"
 	    "    Takes a disk out of the file system, its data staying and the\n"
 	    "    file system in use.\n"
 	    "      mounted:   remove MOUNTPOINT disk   (or -s SOCKET disk)\n"
@@ -143,7 +146,15 @@ help(void)
 	    "    moved one by one into the free space of the disks that stay (a\n"
 	    "    removal that does not fit is refused before writing). When the\n"
 	    "    disk is out, its labels and GPT are erased. -N shows the plan\n"
-	    "    only.\n\n"
+	    "    only.\n"
+	    "    Mounted, the removal runs in the background: the command returns\n"
+	    "    once the plan is accepted, and -w waits for the end (a script\n"
+	    "    that then takes the disk away needs -w; interrupting it leaves\n"
+	    "    the removal running). -q shows the phase, the amount copied and\n"
+	    "    left and the speed (-w: after the end). -c cancels: the disk\n"
+	    "    stays a member, the regions already moved stay where they are\n"
+	    "    (-w: wait until it has stopped). -c is refused once the removal\n"
+	    "    is finishing. Unmounted, the command does the removal itself.\n\n"
 	    "usage [-p] [-S sector] [-s socket] mountpoint | disk ...\n"
 	    "    The space used and available on each disk of the file system.\n"
 	    "    Mounted (give the mount point): asked of the kernel (or of the\n"
@@ -1054,64 +1065,303 @@ remove_print(const struct vibefs_remove_result *r, int dry)
 		    r->rr_wiped ? "; the disk was erased" : "");
 }
 
-#ifdef __NetBSD__
-static int
-remove_kernel(const char *dir, const char *what, int dry)
-{
-	struct vibefs_kctl *k;
-	char msg[512], real[PATH_MAX];
-	int error;
+/* The channel to a mounted file system: the module, or a daemon. */
+struct rmchan {
+	const char	*rc_dir;	/* the mount point, for the module */
+	const char	*rc_sock;	/* else the socket of the daemon */
+};
 
-	k = calloc(1, sizeof(*k));
-	if (k == NULL)
-		fail("out of memory");
-	if (what[0] != '#') {
-		if (realpath(what, real) == NULL)
-			fail("%s: %s", what, strerror(errno));
-		what = real;
-	}
-	if (strlen(what) >= VIBEFS_KCTL_PATHLEN)
-		fail("%s: the path is too long", what);
-	strlcpy(k->kc_path[0], what, sizeof(k->kc_path[0]));
-	k->kc_verb = VIBEFS_KCTL_REMOVE;
-	k->kc_flags = dry ? VIBEFS_REMOVE_DRYRUN : 0;
-	error = kctl_call(dir, k, msg, sizeof(msg));
-	if (error != 0)
-		fail("%s (errno %d)", msg, error);
-	remove_print(&k->kc_remove, dry);
-	free(k);
-	return 0;
-}
-#else
+#ifdef __NetBSD__
+/* One removal request of the module; the answer is in *k. */
 static int
-remove_kernel(const char *dir, const char *what, int dry)
+rm_kctl(const struct rmchan *c, struct vibefs_kctl *k, uint32_t verb,
+    char *msg, size_t msglen)
 {
-	(void)dir; (void)what; (void)dry;
-	fail("no kernel channel on this system");
-	return 1;
+	k->kc_verb = verb;
+	return kctl_call(c->rc_dir, k, msg, msglen);
 }
 #endif
+
+/*
+ * The plan (dry, in *res) or the start (its number in *idp) of the removal
+ * of disk what.
+ */
+static int
+rm_request(const struct rmchan *c, const char *what, int dry,
+    struct vibefs_remove_result *res, uint32_t *idp, char *msg, size_t msglen)
+{
+#ifdef __NetBSD__
+	if (c->rc_dir != NULL) {
+		struct vibefs_kctl *k;
+		int error;
+
+		if (strlen(what) >= VIBEFS_KCTL_PATHLEN)
+			fail("%s: the path is too long", what);
+		k = calloc(1, sizeof(*k));
+		if (k == NULL)
+			fail("out of memory");
+		strlcpy(k->kc_path[0], what, sizeof(k->kc_path[0]));
+		k->kc_flags = dry ? VIBEFS_REMOVE_DRYRUN : 0;
+		error = rm_kctl(c, k, VIBEFS_KCTL_REMOVE, msg, msglen);
+		if (error == 0 && dry)
+			*res = k->kc_remove;
+		else if (error == 0)
+			*idp = k->kc_rmstat.rs_id;
+		free(k);
+		return error;
+	}
+#endif
+	if (dry)
+		return vibefs_ctlsock_remove(c->rc_sock, what,
+		    VIBEFS_REMOVE_DRYRUN, res, msg, msglen);
+	return vibefs_ctlsock_remove_start(c->rc_sock, what, idp, msg, msglen);
+}
+
+static void
+rm_status(const struct rmchan *c, struct vibefs_remove_status *rs)
+{
+	char msg[512];
+	int error;
+
+#ifdef __NetBSD__
+	if (c->rc_dir != NULL) {
+		struct vibefs_kctl *k = calloc(1, sizeof(*k));
+
+		if (k == NULL)
+			fail("out of memory");
+		error = rm_kctl(c, k, VIBEFS_KCTL_REMSTAT, msg, sizeof(msg));
+		if (error != 0)
+			fail("%s (errno %d)", msg, error);
+		*rs = k->kc_rmstat;
+		rs->rs_name[sizeof(rs->rs_name) - 1] = '\0';
+		rs->rs_msg[sizeof(rs->rs_msg) - 1] = '\0';
+		free(k);
+		return;
+	}
+#endif
+	error = vibefs_ctlsock_remove_status(c->rc_sock, rs, msg, sizeof(msg));
+	if (error != 0)
+		fail("%s (errno %d)", msg, error);
+}
+
+static void
+rm_cancel(const struct rmchan *c)
+{
+	char msg[512];
+	int error;
+
+#ifdef __NetBSD__
+	if (c->rc_dir != NULL) {
+		struct vibefs_kctl *k = calloc(1, sizeof(*k));
+
+		if (k == NULL)
+			fail("out of memory");
+		error = rm_kctl(c, k, VIBEFS_KCTL_REMCANCEL, msg, sizeof(msg));
+		if (error != 0)
+			fail("%s (errno %d)", msg, error);
+		free(k);
+		return;
+	}
+#endif
+	error = vibefs_ctlsock_remove_cancel(c->rc_sock, msg, sizeof(msg));
+	if (error != 0)
+		fail("%s (errno %d)", msg, error);
+}
+
+/* The status of a removal, on one line (script: tab separated fields). */
+static void
+status_print(const struct vibefs_remove_status *rs)
+{
+	static const char *const state[] = { "none", "running", "done",
+	    "cancelled", "failed" };
+	static const char *const phase[] = { "planning", "files", "regions",
+	    "finishing" };
+	static const char *const words[] = { "planning", "moving files",
+	    "copying regions", "finishing" };
+	uint64_t left = 0, speed = 0;
+	uint32_t st = rs->rs_state <= VIBEFS_RM_FAILED ? rs->rs_state : 0;
+	uint32_t ph = rs->rs_phase <= VIBEFS_RMP_FINISH ? rs->rs_phase : 0;
+	char done[32], rest[32], rate[32];
+
+	if (st == VIBEFS_RM_RUNNING && rs->rs_total > rs->rs_copied)
+		left = rs->rs_total - rs->rs_copied;
+	if (rs->rs_elapsed_ms != 0)
+		speed = (uint64_t)((double)rs->rs_copied * 1000.0 /
+		    (double)rs->rs_elapsed_ms);
+	if (script) {
+		printf("removal\tstate=%s\tphase=%s\tdisk=%u\tname=%s\t"
+		    "copied=%llu\ttotal=%llu\tleft=%llu\tbytes_per_sec=%llu\t"
+		    "error=%d\n",
+		    st == VIBEFS_RM_RUNNING && rs->rs_cancelling ?
+		    "cancelling" : state[st], phase[ph], rs->rs_disk,
+		    rs->rs_name, (unsigned long long)rs->rs_copied,
+		    (unsigned long long)rs->rs_total, (unsigned long long)left,
+		    (unsigned long long)speed, (int)rs->rs_error);
+		return;
+	}
+	switch (st) {
+	case VIBEFS_RM_NONE:
+		printf("no disk was removed since the file system was "
+		    "mounted\n");
+		break;
+	case VIBEFS_RM_RUNNING:
+		printf("removing disk %u (%s): ", rs->rs_disk, rs->rs_name);
+		if (rs->rs_cancelling)
+			printf("cancelling\n");
+		else if (ph == VIBEFS_RMP_PLAN)
+			printf("planning\n");
+		else {
+			human(rs->rs_copied, done, sizeof(done));
+			human(left, rest, sizeof(rest));
+			human(speed, rate, sizeof(rate));
+			printf("%s; %s copied, about %s left, %s/s\n",
+			    words[ph], done, rest, rate);
+		}
+		break;
+	case VIBEFS_RM_DONE:
+		remove_print(&rs->rs_res, 0);
+		break;
+	case VIBEFS_RM_CANCELLED:
+		printf("the removal of disk %u (%s) was cancelled: the disk "
+		    "is still in use by the file system\n", rs->rs_disk,
+		    rs->rs_name);
+		break;
+	default:
+		printf("the removal of disk %u (%s) failed: %s (errno %d)\n",
+		    rs->rs_disk, rs->rs_name, rs->rs_msg, (int)rs->rs_error);
+		break;
+	}
+}
+
+/*
+ * Polls until removal id is over, or, with plan_only, until its plan is
+ * accepted. The kernel and the daemon never wait for a client: it asks.
+ */
+static void
+rm_poll(const struct rmchan *c, uint32_t id, int plan_only,
+    struct vibefs_remove_status *rs)
+{
+	unsigned ms = 10;
+	struct timespec ts;
+
+	for (;;) {
+		rm_status(c, rs);
+		if (rs->rs_id != id)
+			fail("another removal was started meanwhile: see "
+			    "\"" PROG " remove -q\"");
+		if (rs->rs_state != VIBEFS_RM_RUNNING ||
+		    (plan_only && rs->rs_phase != VIBEFS_RMP_PLAN))
+			return;
+		ts.tv_sec = ms / 1000;
+		ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+		(void)nanosleep(&ts, NULL);
+		ms = ms * 2 > 1000 ? 1000 : ms * 2;
+	}
+}
+
+/* The end of a removal somebody waited for: 0 only if the disk is out. */
+static int
+rm_report(const struct vibefs_remove_status *rs)
+{
+	if (rs->rs_state == VIBEFS_RM_DONE) {
+		remove_print(&rs->rs_res, 0);
+		return 0;
+	}
+	if (rs->rs_state == VIBEFS_RM_FAILED)
+		fail("%s (errno %d)", rs->rs_msg, (int)rs->rs_error);
+	status_print(rs);
+	return 1;
+}
+
+/* remove [-Npw] disk, -q (status) or -c (cancel), of a mounted one. */
+static int
+remove_mounted(const struct rmchan *c, const char *mnt, const char *what,
+    int dry, int query, int cancel, int wait)
+{
+	struct vibefs_remove_status rs;
+	struct vibefs_remove_result res;
+	char msg[512], sz[32];
+	uint32_t id = 0;
+	int error;
+
+	if (query) {
+		rm_status(c, &rs);
+		if (wait && rs.rs_state == VIBEFS_RM_RUNNING) {
+			rm_poll(c, rs.rs_id, 0, &rs);
+			return rm_report(&rs);
+		}
+		status_print(&rs);
+		return wait && rs.rs_state != VIBEFS_RM_DONE;
+	}
+	if (cancel) {
+		rm_status(c, &rs);
+		id = rs.rs_id;
+		rm_cancel(c);
+		if (!wait) {
+			if (!script)
+				printf("cancelling the removal of disk %u "
+				    "(%s)\n", rs.rs_disk, rs.rs_name);
+			return 0;
+		}
+		rm_poll(c, id, 0, &rs);
+		status_print(&rs);
+		return rs.rs_state != VIBEFS_RM_CANCELLED;
+	}
+	error = rm_request(c, what, dry, &res, &id, msg, sizeof(msg));
+	if (error != 0)
+		fail("%s (errno %d)", msg, error);
+	if (dry) {
+		remove_print(&res, 1);
+		return 0;
+	}
+	/* Without -w, long enough to tell a removal that is refused. */
+	rm_poll(c, id, !wait, &rs);
+	if (rs.rs_state != VIBEFS_RM_RUNNING)
+		return rm_report(&rs);
+	if (script) {
+		status_print(&rs);
+		return 0;
+	}
+	human(rs.rs_total, sz, sizeof(sz));
+	printf("removal of disk %u (%s) started: about %s to move\n",
+	    rs.rs_disk, rs.rs_name, sz);
+	if (mnt != NULL)
+		printf("see it with \"" PROG " remove -q %s\"; stop it with "
+		    "\"" PROG " remove -c %s\"\n", mnt, mnt);
+	else
+		printf("see it with \"" PROG " remove -q -s %s\"; stop it "
+		    "with \"" PROG " remove -c -s %s\"\n", c->rc_sock,
+		    c->rc_sock);
+	return 0;
+}
 
 static int
 cmd_remove(int argc, char **argv)
 {
 	struct vibefs_dev *devs[MAX_DEVS];
 	struct vibefs_remove_result res;
+	struct rmchan chan;
 	char msg[512], sock[PATH_MAX], real[PATH_MAX];
 	const char *sockpath = NULL, *victim = NULL;
 	unsigned i, ndevs;
 	uint32_t sector = 0;
-	int ch, error, dry = 0;
+	int ch, error, dry = 0, query = 0, cancel = 0, wait = 0;
 
 	optind = 1;
-	options_first(argc, argv, "Npr:S:s:");
-	while ((ch = getopt(argc, argv, "Npr:S:s:")) != -1) {
+	options_first(argc, argv, "Ncpqr:S:s:w");
+	while ((ch = getopt(argc, argv, "Ncpqr:S:s:w")) != -1) {
 		switch (ch) {
 		case 'N':
 			dry = 1;
 			break;
+		case 'c':
+			cancel = 1;
+			break;
 		case 'p':
 			script = 1;
+			break;
+		case 'q':
+			query = 1;
 			break;
 		case 'r':
 			victim = optarg;
@@ -1123,42 +1373,50 @@ cmd_remove(int argc, char **argv)
 		case 's':
 			sockpath = optarg;
 			break;
+		case 'w':
+			wait = 1;
+			break;
 		default:
 			usage();
 		}
 	}
 	argc -= optind;
 	argv += optind;
+	if (query + cancel + dry > 1 || ((query || cancel) && victim != NULL))
+		usage();
 
 	if (victim == NULL) {
-		/* Mounted: [MOUNTPOINT] disk, the daemon does it. */
-		const char *what;
+		/* Mounted: [MOUNTPOINT] [disk]; the module or daemon does it. */
+		const char *mnt = NULL, *what = NULL;
+		int nargs = !(query || cancel) + (sockpath == NULL);
 
-		if (sockpath != NULL ? argc != 1 : argc != 2)
+		if (argc != nargs)
 			usage();
-		what = argv[argc - 1];
-		if (sockpath == NULL && chan_kernel(argv[0], sock, sizeof(sock)))
-			return remove_kernel(argv[0], what, dry);
-		if (sockpath == NULL) {
-			error = vibefs_ctlsock_path(argv[0], 0, sock, sizeof(sock));
+		memset(&chan, 0, sizeof(chan));
+		if (sockpath == NULL)
+			mnt = argv[0];
+		if (!query && !cancel) {
+			what = argv[argc - 1];
+			if (what[0] != '#') {
+				if (realpath(what, real) == NULL)
+					fail("%s: %s", what, strerror(errno));
+				what = real;
+			}
+		}
+		if (sockpath == NULL && chan_kernel(mnt, sock, sizeof(sock)))
+			chan.rc_dir = mnt;
+		else if (sockpath == NULL) {
+			error = vibefs_ctlsock_path(mnt, 0, sock, sizeof(sock));
 			if (error != 0)
 				fail("%s: no control socket (%s); was it mounted "
 				    "by this user with mount_vibefs? else name it "
-				    "with -s", argv[0], strerror(error));
-			sockpath = sock;
-		}
-		if (what[0] != '#') {
-			if (realpath(what, real) == NULL)
-				fail("%s: %s", what, strerror(errno));
-			what = real;
-		}
+				    "with -s", mnt, strerror(error));
+			chan.rc_sock = sock;
+		} else
+			chan.rc_sock = sockpath;
 		(void)signal(SIGPIPE, SIG_IGN);
-		error = vibefs_ctlsock_remove(sockpath, what, dry ?
-		    VIBEFS_REMOVE_DRYRUN : 0, &res, msg, sizeof(msg));
-		if (error != 0)
-			fail("%s (errno %d)", msg, error);
-		remove_print(&res, dry);
-		return 0;
+		return remove_mounted(&chan, mnt, what, dry, query, cancel,
+		    wait);
 	}
 
 	/* Unmounted: every disk, and the one to take out among them. */

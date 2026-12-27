@@ -289,6 +289,14 @@ ok "$MV" -o update,rw "$dev" "$MNT"
 ok sh -c "echo end >> $MNT/r"
 out 5 sh -c "wc -l < $MNT/r | tr -d ' '"
 ok sh -c "echo still > $MNT/w"
+# Sysctls that look for the mount against unmounts that are refused: they
+# once waited for each other, and every sysctl of the system with them.
+ok timeout 120 sh -c "exec 3<$MNT/w
+	(i=0; while [ \$i -lt 300 ]; do $B/vibefsctl usage $MNT; i=\$((i+1)); done) >/dev/null 2>&1 &
+	(i=0; while [ \$i -lt 300 ]; do $B/vibefsctl remove -q $MNT; i=\$((i+1)); done) >/dev/null 2>&1 &
+	i=0; while [ \$i -lt 200 ]; do umount $MNT 2>/dev/null && exit 1; i=\$((i+1)); done
+	wait"
+ok sysctl -n kern.ostype
 out still cat "$MNT/w"
 out 1 sysctl -n vfs.vibefs.mounts
 
@@ -735,7 +743,7 @@ avail1=$(df -k "$MNT" | awk 'NR == 2 { print $4 }')
 ok sync
 bad "$B/vibefsctl" remove "$MNT" /dev/nonexistent
 ok "$B/vibefsctl" remove -N "$MNT" "$deva"
-ok "$B/vibefsctl" remove "$MNT" "$deva"
+ok "$B/vibefsctl" remove -w "$MNT" "$deva"
 bad "$B/vibefsctl" remove "$MNT" "$devb"
 # The disk that left was erased: there is nothing of ours on it, and it is
 # free. The one that stays is not, although the table still names the other.
@@ -778,7 +786,7 @@ ok dd if=/dev/urandom of="$MNT/blob" bs=1m count=20
 ok cp "$MNT/blob" "$T.blob"
 ok sync
 ok "$B/vibefsctl" grow -a "$devb" "$MNT"
-ok "$B/vibefsctl" remove "$MNT" "$deva"
+ok "$B/vibefsctl" remove -w "$MNT" "$deva"
 ok "$B/vibefsctl" grow -a "$devc" "$MNT"
 ok cmp "$MNT/blob" "$T.blob"
 ok dd if=/dev/urandom of="$MNT/blob2" bs=1m count=30
@@ -790,6 +798,81 @@ vnd_detach_all
 modwait kmem || fail "the core kept $(cnt kmem) bytes after the grow that followed a removal"
 rm -f "$IMG" "$T.b" "$T.c" "$T.blob" "$T.blob2"
 echo "  the control channel of the module (grow, remove) passed"
+
+# The removal in the background: status, cancel, wait, and what is refused
+# meanwhile. A removal that ends before the next command leaves that part
+# unexercised: the test says so instead of failing.
+has() {
+	n=$((n + 1))
+	grep -q -e "$1" "$T.out" || fail "output lacks \"$1\""
+}
+running() {
+	"$B/vibefsctl" remove -q -p "$MNT" 2>/dev/null | grep 'state=running' >/dev/null
+}
+ok "$B/newfs_vibefs" -n bg -M -r 256m -c 600m "$IMG"
+ok dd if=/dev/zero of="$T.b" bs=1m count=1 seek=899
+deva=$(vnd_attach "$IMG") || fail "vnd"
+devb=$(vnd_attach "$T.b") || fail "vnd"
+rdeva=/dev/r${deva#/dev/}
+ok "$MV" "$deva" "$MNT"
+ok "$B/vibefsctl" grow -a "$devb" "$MNT"
+ok dd if=/dev/urandom of="$MNT/blob" bs=1m count=300
+ok cp "$MNT/blob" "$T.blob"
+ok sync
+ok "$B/vibefsctl" remove -q "$MNT"
+has "no disk was removed"
+bad "$B/vibefsctl" remove -c "$MNT"
+ok "$B/vibefsctl" remove "$MNT" "$deva"
+if running; then
+	ok "$B/vibefsctl" remove -q "$MNT"
+	ok "$B/vibefsctl" usage "$MNT"
+	bad "$B/vibefsctl" remove "$MNT" "$devb"
+	bad "$B/vibefsctl" grow "$MNT"
+	has "being removed"
+	bad "$B/vibefsctl" freeze "$MNT"
+	has "being removed"
+	bad "$B/vibefsctl" trim "$MNT"
+	bad "$MV" -o update,ro "$deva" "$MNT"
+	bad umount "$MNT"
+	ok dd if=/dev/urandom of="$MNT/during" bs=1m count=4
+	ok "$B/vibefsctl" remove -c -w "$MNT"
+	has "was cancelled"
+	ok "$B/vibefsctl" remove -q -p "$MNT"
+	has "state=cancelled"
+	out "2" sh -c "'$B/vibefsctl' usage -p '$MNT' | grep -c '^disk'"
+	ok cmp "$MNT/blob" "$T.blob"
+	ok "$B/vibefsctl" remove -w "$MNT" "$deva"
+else
+	echo "  (the removal ended at once: cancel and umount not exercised)"
+fi
+# Right after -w the disk is free.
+ok "$B/newfs_vibefs" -n gone -M -r 256m -f "$rdeva"
+ok dd if=/dev/zero of="$rdeva" bs=1m count=8
+ok "$B/vibefsctl" remove -q "$MNT"
+has "removed:"
+ok cmp "$MNT/blob" "$T.blob"
+# A forced unmount cancels the removal under way and leaves the system clean.
+ok "$B/vibefsctl" grow -f -a "$deva" "$MNT"
+ok sync
+ok "$B/vibefsctl" remove "$MNT" "$devb"
+ok umount -f "$MNT"
+vnd_detach_all
+modwait kmem || fail "the core kept $(cnt kmem) bytes after umount -f"
+deva=$(vnd_attach "$IMG") || fail "vnd"
+if "$B/vibefsctl" scan -p "$T.b" | grep '^fs' >/dev/null; then
+	devb=$(vnd_attach "$T.b") || fail "vnd"
+	ok "$MV" "$deva" "$devb" "$MNT"
+else
+	echo "  (the removal ended before the forced unmount)"
+	ok "$MV" "$deva" "$MNT"
+fi
+ok cmp "$MNT/blob" "$T.blob"
+ok umount "$MNT"
+vnd_detach_all
+ok "$B/fsck_vibefs" -n "$IMG" "$T.b"
+modwait kmem || fail "the core kept $(cnt kmem) bytes after the background removal"
+rm -f "$IMG" "$T.b" "$T.blob"
+echo "  the removal in the background passed"
 
 # The operations of test_rump_vibefs.sh, on the native mount.
 ok env VIBEFS_NATIVE="$MV" sh "$D/test_rump_vibefs.sh" "$B" -

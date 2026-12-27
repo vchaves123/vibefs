@@ -2189,6 +2189,11 @@ vibefs_mount_grow(struct vibefs_mount *m, const struct vibefs_grow_args *a,
 	 */
 	vibefs_mutex_lock(&m->mnt_grow_lock);
 	alloc = m->mnt_alloc;
+	if (vibefs_mount_removing(m)) {
+		setmsg(msg, msglen, "a disk is being removed");
+		error = EBUSY;
+		goto out;
+	}
 	if (vibefs_mount_rdonly(m) || alloc == NULL) {
 		setmsg(msg, msglen, "the file system is mounted read-only");
 		error = EROFS;
@@ -2728,6 +2733,14 @@ struct rmv {
 	size_t			msglen;
 	struct rmv_critbuf *cb;
 	int			frozen;		/* by this removal */
+	/* Where progress and a cancel go; NULL: a plan, or no removal. */
+	struct vibefs_rmjob	*job;
+};
+
+/* One donor/source pair of the plan. */
+struct rmv_pair {
+	uint32_t	src;	/* region to move, on the disk that goes */
+	uint32_t	dst;	/* empty region on another disk whose place it takes */
 };
 
 #define RMV_XFER	(1u << 20)
@@ -3064,6 +3077,100 @@ rmv_close_move(struct rmv *v, uint32_t t, uint32_t leaving)
 
 void (*vibefs_ctl_copy_hook)(struct vibefs_mount *m);
 int (*vibefs_ctl_reloc_hook)(struct vibefs_mount *m);
+void (*vibefs_ctl_phase_hook)(struct vibefs_mount *m, int phase);
+
+static void
+rmv_phase(struct rmv *v, uint32_t phase)
+{
+	struct vibefs_rmjob *j = v->job;
+
+	if (j == NULL)
+		return;
+	vibefs_mutex_lock(&j->rm_lock);
+	j->rm_st.rs_phase = phase;
+	if (phase != VIBEFS_RMP_PLAN && j->rm_t0 == 0)
+		j->rm_t0 = vibefs_os_monotime_ns();
+	vibefs_mutex_unlock(&j->rm_lock);
+	if (vibefs_ctl_phase_hook != NULL)
+		vibefs_ctl_phase_hook(v->m, (int)phase);
+}
+
+/* ECANCELED if a cancel was asked for. */
+static int
+rmv_cancelled(struct rmv *v)
+{
+	struct vibefs_rmjob *j = v->job;
+	int cancel;
+
+	if (j == NULL)
+		return 0;
+	vibefs_mutex_lock(&j->rm_lock);
+	cancel = j->rm_cancel;
+	vibefs_mutex_unlock(&j->rm_lock);
+	return cancel ? ECANCELED : 0;
+}
+
+/*
+ * The point of no return: either the cancel is seen here, or from now on it
+ * is refused. One lock decides, so no cancel is accepted and then ignored.
+ */
+static int
+rmv_last_cancel(struct rmv *v)
+{
+	struct vibefs_rmjob *j = v->job;
+	int cancel;
+
+	if (j == NULL)
+		return 0;
+	vibefs_mutex_lock(&j->rm_lock);
+	cancel = j->rm_cancel;
+	if (!cancel)
+		j->rm_st.rs_phase = VIBEFS_RMP_FINISH;
+	vibefs_mutex_unlock(&j->rm_lock);
+	if (cancel)
+		return ECANCELED;
+	if (vibefs_ctl_phase_hook != NULL)
+		vibefs_ctl_phase_hook(v->m, VIBEFS_RMP_FINISH);
+	return 0;
+}
+
+/* What was copied so far, for the status. */
+static void
+rmv_progress(struct rmv *v)
+{
+	struct vibefs_rmjob *j = v->job;
+
+	if (j == NULL)
+		return;
+	vibefs_mutex_lock(&j->rm_lock);
+	j->rm_st.rs_copied = v->res->rr_bytes;
+	vibefs_mutex_unlock(&j->rm_lock);
+}
+
+/*
+ * What there is to copy: the regions that move whole, and the blocks in use
+ * of those emptied file by file.
+ */
+static void
+rmv_total(struct rmv *v, const uint8_t *from, const struct rmv_pair *pairs,
+    uint32_t npairs)
+{
+	struct vibefs_rmjob *j = v->job;
+	uint64_t blocks = 0;
+	uint32_t r, i, used, nfree;
+
+	if (j == NULL)
+		return;
+	for (i = 0; i < npairs; i++)
+		blocks += vibefs_le32_get(&v->map[pairs[i].src].rm_size);
+	for (r = 0; r < v->nr; r++)
+		if (from[r] && vibefs_alloc_region_used(v->alloc, r, &used,
+		    &nfree) == 0)
+			blocks += used;
+	vibefs_mutex_lock(&j->rm_lock);
+	j->rm_st.rs_total = blocks * VIBEFS_META_SIZE;
+	vibefs_mutex_unlock(&j->rm_lock);
+}
 
 /*
  * Takes a region to another place while it is read and written: the mirror
@@ -3096,13 +3203,18 @@ rmv_mirror(struct rmv *v, const struct vibefs_rmap_entry *from,
 			vibefs_ctl_copy_hook(v->m);
 			told = 1;
 		}
+		error = rmv_cancelled(v);
+		if (error != 0)
+			break;
 		error = vibefs_mirror_copy(&fs->fs_mirror, off, v->xfer, n);
 		if (error == 0)
 			error = vibefs_mirror_error(&fs->fs_mirror);
 		if (error == 0 && vibefs_mount_failed(v->m) != 0)
 			error = EROFS;
-		if (error == 0)
+		if (error == 0) {
 			v->res->rr_bytes += n;
+			rmv_progress(v);
+		}
 		/*
 		 * Not to leave a flush of anyone else with all of the region
 		 * to write out.
@@ -3510,6 +3622,10 @@ rmv_relocate(struct rmv *v)
 	}
 	vibefs_mount_label_unlock(m);
 	while (!x->done && error == 0) {
+		/* Between two batches: nothing is held. */
+		error = rmv_cancelled(v);
+		if (error != 0)
+			break;
 		/* Most of what is dirty goes before the operations stop. */
 		error = vibefs_mount_sync(m);
 		if (error != 0)
@@ -3573,8 +3689,12 @@ rmv_relocate(struct rmv *v)
 				 */
 				vibefs_mount_set_failed(m, e);
 				error = e;
-			} else
+			} else {
 				vibefs_cache_strict(m->mnt_cache, 0);
+				v->res->rr_bytes += (x->rl.rl_moved - moved) *
+				    VIBEFS_META_SIZE;
+				rmv_progress(v);
+			}
 		}
 		hold_log("batch: data", t0, t1);
 		hold_log("batch: operations", t1, t2);
@@ -3597,7 +3717,6 @@ rmv_relocate(struct rmv *v)
 			vibefs_mount_let_in(m, RELOC_PAUSE_NS);
 	}
 	vibefs_mount_label_lock(m);
-	v->res->rr_bytes += x->rl.rl_moved * VIBEFS_META_SIZE;
 	vibefs_os_free(x->rl.rl_buf, VIBEFS_RELOC_BUF * VIBEFS_META_SIZE);
 	vibefs_os_free(x, sizeof(*x));
 	return error;
@@ -3637,12 +3756,6 @@ rmv_find_pins(struct rmv *v, uint8_t *pin)
 	}
 	return error;
 }
-
-/* One donor/source pair of the plan. */
-struct rmv_pair {
-	uint32_t	src;	/* region to move, on the disk that goes */
-	uint32_t	dst;	/* empty region on another disk whose place it takes */
-};
 
 static int
 rmv_cmp_size_desc(const struct vibefs_rmap_entry *map, uint32_t a, uint32_t b)
@@ -3691,7 +3804,9 @@ vibefs_mount_crit_place(struct vibefs_mount *m)
 	if (cb == NULL)
 		return ENOMEM;
 	vibefs_mutex_lock(&m->mnt_grow_lock);
-	if (vibefs_mount_rdonly(m) || m->mnt_alloc == NULL ||
+	if (vibefs_mount_removing(m))
+		error = EBUSY;
+	else if (vibefs_mount_rdonly(m) || m->mnt_alloc == NULL ||
 	    vibefs_mount_failed(m) != 0)
 		error = EROFS;
 	else {
@@ -3765,8 +3880,12 @@ rmv_empty(struct rmv *v, const uint8_t *from)
 	return 0;
 }
 
-int
-vibefs_mount_remove(struct vibefs_mount *m, const struct vibefs_remove_args *a,
+/*
+ * The removal itself. remove_begin has set rm_running, which keeps grow,
+ * freeze, remount, TRIM and another removal out until remove_end.
+ */
+static int
+remove_run(struct vibefs_mount *m, const struct vibefs_remove_args *a,
     struct vibefs_remove_result *res, char *msg, size_t msglen)
 {
 	struct vibefs_fs *fs = m->mnt_fs;
@@ -3796,7 +3915,8 @@ vibefs_mount_remove(struct vibefs_mount *m, const struct vibefs_remove_args *a,
 	v.res = res;
 	v.msg = msg;
 	v.msglen = msglen;
-	vibefs_mutex_lock(&m->mnt_grow_lock);
+	v.job = (a->ra_flags & VIBEFS_REMOVE_DRYRUN) != 0 ? NULL : &m->mnt_rm;
+	rmv_phase(&v, VIBEFS_RMP_PLAN);
 	alloc = m->mnt_alloc;
 	v.alloc = alloc;
 	if (vibefs_mount_rdonly(m) || alloc == NULL) {
@@ -4036,6 +4156,9 @@ vibefs_mount_remove(struct vibefs_mount *m, const struct vibefs_remove_args *a,
 		res->rr_regions_retired -= npairs;
 		goto out;
 	}
+	error = rmv_cancelled(&v);
+	if (error != 0)
+		goto out;
 	if (crit_on_victim) {
 		error = rmv_crit_place(&v);
 		if (error == 0)
@@ -4062,11 +4185,13 @@ vibefs_mount_remove(struct vibefs_mount *m, const struct vibefs_remove_args *a,
 		if (error != 0)
 			goto out;
 	}
+	rmv_total(&v, from, pairs, npairs);
 	/*
 	 * The inode map leaves the regions that are not copied whole, one
 	 * map block in each transaction.
 	 */
 	vibefs_mount_label_unlock(m);
+	rmv_phase(&v, VIBEFS_RMP_FILES);
 	for (r = 1; r < v.nr && error == 0; r++) {
 		uint32_t cursor = 0;
 
@@ -4081,6 +4206,9 @@ vibefs_mount_remove(struct vibefs_mount *m, const struct vibefs_remove_args *a,
 		if (i < npairs || vibefs_alloc_map_blocks(alloc, r) == 0)
 			continue;
 		while (error == 0) {
+			error = rmv_cancelled(&v);
+			if (error != 0)
+				break;
 			vibefs_mount_txn_enter(m);
 			error = vibefs_alloc_map_move(alloc, r, v.avoid,
 			    &cursor);
@@ -4119,6 +4247,10 @@ vibefs_mount_remove(struct vibefs_mount *m, const struct vibefs_remove_args *a,
 		uint64_t cpos = fs->fs_crit.cr_pos;
 		int crit_in = rmv_crit_home(&v, &home) == 0 && home == s;
 
+		error = rmv_cancelled(&v);
+		if (error != 0)
+			goto out;
+		rmv_phase(&v, VIBEFS_RMP_REGIONS);
 		error = rmv_sync(m);
 		/* What an operation freed there waits for a second one. */
 		if (error == 0 && !vibefs_alloc_region_empty(alloc, t, 0))
@@ -4292,12 +4424,16 @@ done:
 
 	/* The regions that nothing could take the place of. */
 	if (nreloc != 0 && !evacuate) {
+		rmv_phase(&v, VIBEFS_RMP_FILES);
 		error = rmv_empty(&v, from);
 		if (error != 0)
 			goto out;
 	}
 
 	/* 4. What is left of the disk holds nothing. */
+	error = rmv_last_cancel(&v);
+	if (error != 0)
+		goto out;
 	rmv_freeze(m);
 	frozen = v.frozen = 1;
 	error = rmv_sync(m);
@@ -4435,15 +4571,16 @@ out:
 		/*
 		 * The second copy of the critical metadata may have been
 		 * brought to the disk of region 0: with the disk staying, it
-		 * goes to another again.
+		 * goes to another again. So it does if a region that moved took
+		 * region 0 to the disk that holds it.
 		 */
-		if (res->rr_crit_moved != 0 && locked)
+		if ((res->rr_crit_moved != 0 || res->rr_regions_copied != 0) &&
+		    locked)
 			(void)crit_rehome(m, v.cb);
 	}
 	rmv_unreserve(&v);
 	if (locked)
 		vibefs_mount_label_unlock(m);
-	vibefs_mutex_unlock(&m->mnt_grow_lock);
 	if (v.cb != NULL)
 		vibefs_os_free(v.cb, sizeof(*v.cb));
 	if (v.map != NULL)
@@ -4467,14 +4604,263 @@ out:
 	return error;
 }
 
+/* The device of disk d, or NULL. It stays valid until the unmount. */
+static struct vibefs_dev *
+disk_dev(struct vibefs_mount *m, uint32_t d)
+{
+	struct vibefs_fs *fs = m->mnt_fs;
+	struct vibefs_dev *dev = NULL;
+
+	vibefs_rwlock_rdlock(&fs->fs_topo);
+	if (d < fs->fs_ndisks)
+		dev = fs->fs_disks[d].fd_dev;
+	vibefs_rwlock_unlock(&fs->fs_topo);
+	return dev;
+}
+
 const char *
 vibefs_mount_disk_name(struct vibefs_mount *m, uint32_t d)
 {
-	struct vibefs_fs *fs = m->mnt_fs;
+	struct vibefs_dev *dev = disk_dev(m, d);
 
-	if (d >= fs->fs_ndisks || fs->fs_disks[d].fd_dev == NULL)
-		return NULL;
-	return fs->fs_disks[d].fd_dev->dv_name;
+	return dev != NULL ? dev->dv_name : NULL;
+}
+
+/*
+ * The removal as a job of the mount (vibefs_rmjob.h).
+ */
+
+/*
+ * Claims the mount for a removal. The lock of TRIM is taken too, so that a
+ * step under way ends first; it sees the flag at its next one.
+ */
+static int
+remove_begin(struct vibefs_mount *m, const struct vibefs_remove_args *a,
+    char *msg, size_t msglen)
+{
+	struct vibefs_rmjob *j = &m->mnt_rm;
+	const char *name;
+	uint32_t id;
+	int error = 0;
+
+	vibefs_mutex_lock(&m->mnt_grow_lock);
+	vibefs_mutex_lock(&m->mnt_trim_lock);
+	name = vibefs_mount_disk_name(m, a->ra_disk);
+	vibefs_mutex_lock(&j->rm_lock);
+	if (j->rm_running) {
+		setmsg(msg, msglen, "a disk is being removed already");
+		error = EBUSY;
+	} else {
+		j->rm_running = 1;
+		j->rm_cancel = 0;
+		/* A plan is no removal: the status keeps the last one. */
+		if ((a->ra_flags & VIBEFS_REMOVE_DRYRUN) == 0) {
+			id = j->rm_st.rs_id + 1;
+			memset(&j->rm_st, 0, sizeof(j->rm_st));
+			j->rm_st.rs_id = id;
+			j->rm_st.rs_state = VIBEFS_RM_RUNNING;
+			j->rm_st.rs_disk = a->ra_disk;
+			if (name != NULL)
+				snprintf(j->rm_st.rs_name,
+				    sizeof(j->rm_st.rs_name), "%s", name);
+			j->rm_t0 = 0;
+		}
+	}
+	vibefs_mutex_unlock(&j->rm_lock);
+	vibefs_mutex_unlock(&m->mnt_trim_lock);
+	vibefs_mutex_unlock(&m->mnt_grow_lock);
+	return error;
+}
+
+/* Publishes how it ended and gives the mount back. */
+static void
+remove_end(struct vibefs_mount *m, int flags, int error,
+    const struct vibefs_remove_result *res, char *msg, size_t msglen)
+{
+	struct vibefs_rmjob *j = &m->mnt_rm;
+	uint32_t state = VIBEFS_RM_DONE;
+
+	if (error == ECANCELED && vibefs_mount_failed(m) == 0) {
+		state = VIBEFS_RM_CANCELLED;
+		setmsg(msg, msglen, "cancelled: the disk is still in use by "
+		    "the file system");
+	} else if (error != 0) {
+		state = VIBEFS_RM_FAILED;
+		if (msg != NULL && msglen != 0 && msg[0] == '\0')
+			setmsg(msg, msglen, "errno %d", error);
+	}
+	vibefs_mutex_lock(&j->rm_lock);
+	if ((flags & VIBEFS_REMOVE_DRYRUN) == 0) {
+		j->rm_st.rs_state = state;
+		j->rm_st.rs_error = error;
+		j->rm_st.rs_cancelling = 0;
+		j->rm_st.rs_res = *res;
+		j->rm_st.rs_copied = res->rr_bytes;
+		if (j->rm_t0 != 0)
+			j->rm_st.rs_elapsed_ms =
+			    (vibefs_os_monotime_ns() - j->rm_t0) / 1000000;
+		if (error != 0 && msg != NULL)
+			snprintf(j->rm_st.rs_msg, sizeof(j->rm_st.rs_msg),
+			    "%s", msg);
+	}
+	j->rm_running = 0;
+	vibefs_cond_broadcast(&j->rm_cv);
+	vibefs_mutex_unlock(&j->rm_lock);
+}
+
+int
+vibefs_mount_remove(struct vibefs_mount *m, const struct vibefs_remove_args *a,
+    struct vibefs_remove_result *res, char *msg, size_t msglen)
+{
+	int error;
+
+	memset(res, 0, sizeof(*res));
+	error = remove_begin(m, a, msg, msglen);
+	if (error != 0)
+		return error;
+	if (msg != NULL && msglen != 0)
+		msg[0] = '\0';
+	error = remove_run(m, a, res, msg, msglen);
+	remove_end(m, a->ra_flags, error, res, msg, msglen);
+	return error;
+}
+
+static void
+remove_thread(void *arg)
+{
+	struct vibefs_mount *m = arg;
+	struct vibefs_rmjob *j = &m->mnt_rm;
+	uint32_t disk = j->rm_args.ra_disk;
+	struct vibefs_dev *victim = disk_dev(m, disk);
+	int error;
+
+	j->rm_msg[0] = '\0';
+	error = remove_run(m, &j->rm_args, &j->rm_res, j->rm_msg,
+	    sizeof(j->rm_msg));
+	/*
+	 * A disk that left the file system is not held any longer (it can be
+	 * formatted or taken away): before the status says it is over.
+	 */
+	if (j->rm_res.rr_done && victim != NULL &&
+	    !vibefs_mount_has_dev(m, victim))
+		vibefs_dev_release(victim);
+	/* In the background nobody may be looking. */
+	if (error == 0)
+		vibefs_os_log(VIBEFS_LOG_INFO, "removal of disk %u: done",
+		    disk);
+	else if (error == ECANCELED)
+		vibefs_os_log(VIBEFS_LOG_INFO, "removal of disk %u: cancelled",
+		    disk);
+	else
+		vibefs_os_log(VIBEFS_LOG_ERR, "removal of disk %u failed "
+		    "(errno %d): %s", disk, error, j->rm_msg);
+	remove_end(m, 0, error, &j->rm_res, j->rm_msg, sizeof(j->rm_msg));
+}
+
+int
+vibefs_mount_remove_start(struct vibefs_mount *m,
+    const struct vibefs_remove_args *a, uint32_t *idp, char *msg,
+    size_t msglen)
+{
+	struct vibefs_rmjob *j = &m->mnt_rm;
+	int error;
+
+	if ((a->ra_flags & VIBEFS_REMOVE_DRYRUN) != 0) {
+		setmsg(msg, msglen, "a plan is not started in the background");
+		return EINVAL;
+	}
+	error = remove_begin(m, a, msg, msglen);
+	if (error != 0)
+		return error;
+	vibefs_mutex_lock(&j->rm_lock);
+	/* The one before has ended and takes this lock no more. */
+	if (j->rm_joinable) {
+		vibefs_thread_join(&j->rm_thread);
+		j->rm_joinable = 0;
+	}
+	j->rm_args = *a;
+	memset(&j->rm_res, 0, sizeof(j->rm_res));
+	*idp = j->rm_st.rs_id;
+	error = vibefs_thread_create(&j->rm_thread, remove_thread, m,
+	    "vibefs-remove");
+	if (error == 0)
+		j->rm_joinable = 1;
+	vibefs_mutex_unlock(&j->rm_lock);
+	if (error != 0) {
+		setmsg(msg, msglen, "cannot start the thread (errno %d)",
+		    error);
+		remove_end(m, 0, error, &j->rm_res, msg, msglen);
+	}
+	return error;
+}
+
+void
+vibefs_mount_remove_status(struct vibefs_mount *m,
+    struct vibefs_remove_status *rs)
+{
+	struct vibefs_rmjob *j = &m->mnt_rm;
+
+	vibefs_mutex_lock(&j->rm_lock);
+	*rs = j->rm_st;
+	if (rs->rs_state == VIBEFS_RM_RUNNING && j->rm_t0 != 0)
+		rs->rs_elapsed_ms = (vibefs_os_monotime_ns() - j->rm_t0) /
+		    1000000;
+	vibefs_mutex_unlock(&j->rm_lock);
+}
+
+int
+vibefs_mount_remove_cancel(struct vibefs_mount *m, char *msg, size_t msglen)
+{
+	struct vibefs_rmjob *j = &m->mnt_rm;
+	int error = 0;
+
+	vibefs_mutex_lock(&j->rm_lock);
+	if (!j->rm_running || j->rm_st.rs_state != VIBEFS_RM_RUNNING) {
+		setmsg(msg, msglen, "no disk is being removed");
+		error = ESRCH;
+	} else if (j->rm_st.rs_phase == VIBEFS_RMP_FINISH) {
+		setmsg(msg, msglen, "the removal is finishing: too late to "
+		    "cancel");
+		error = EBUSY;
+	} else {
+		j->rm_cancel = 1;
+		j->rm_st.rs_cancelling = 1;
+	}
+	vibefs_mutex_unlock(&j->rm_lock);
+	return error;
+}
+
+int
+vibefs_mount_removing(struct vibefs_mount *m)
+{
+	struct vibefs_rmjob *j = &m->mnt_rm;
+	int running;
+
+	vibefs_mutex_lock(&j->rm_lock);
+	running = j->rm_running;
+	vibefs_mutex_unlock(&j->rm_lock);
+	return running;
+}
+
+void
+vibefs_mount_remove_stop(struct vibefs_mount *m)
+{
+	struct vibefs_rmjob *j = &m->mnt_rm;
+
+	vibefs_mutex_lock(&j->rm_lock);
+	if (j->rm_running) {
+		j->rm_cancel = 1;
+		if (j->rm_st.rs_state == VIBEFS_RM_RUNNING &&
+		    j->rm_st.rs_phase != VIBEFS_RMP_FINISH)
+			j->rm_st.rs_cancelling = 1;
+	}
+	while (j->rm_running)
+		vibefs_cond_wait(&j->rm_cv, &j->rm_lock);
+	if (j->rm_joinable) {
+		vibefs_thread_join(&j->rm_thread);
+		j->rm_joinable = 0;
+	}
+	vibefs_mutex_unlock(&j->rm_lock);
 }
 
 /*

@@ -742,6 +742,39 @@ nbdev_close_ops(struct vibefs_dev *dev)
 	vibefs_nbdev_close(dev);
 }
 
+static void nbdev_unclaim(struct nb_dev *);
+
+/* Closes and frees the vnode; dev stays, with no device behind it. */
+static void
+nbdev_release(struct vibefs_dev *dev)
+{
+	struct nb_dev *nd = NBDEV(dev);
+	struct vnode *vp = nd->nd_vp;
+
+	if (vp == NULL)
+		return;
+	if (nd->nd_marked) {
+		mutex_enter(&nbdev_lock);
+		spec_node_setmountedfs(vp, NULL);
+		mutex_exit(&nbdev_lock);
+		nd->nd_marked = 0;
+	}
+	nbdev_unclaim(nd);
+	vn_lock(vp, LK_EXCLUSIVE | LK_RETRY);
+	/* Nothing is dirty (writes are synchronous); this drops the cache. */
+	(void)vinvalbuf(vp, V_SAVE, NOCRED, curlwp, 0, 0);
+	(void)VOP_CLOSE(vp, nd->nd_mode, NOCRED);
+	VOP_UNLOCK(vp);
+	vrele(vp);
+	nd->nd_vp = NULL;
+}
+
+int
+vibefs_nbdev_released(const struct vibefs_dev *dev)
+{
+	return NBDEV(dev)->nd_vp == NULL;
+}
+
 static int
 nbdev_discard(struct vibefs_dev *dev, uint64_t off, uint64_t len)
 {
@@ -766,6 +799,7 @@ static const struct vibefs_dev_ops nbdev_ops = {
 	.d_write_async = nbdev_write_async,
 	.d_close = nbdev_close_ops,
 	.d_refresh = nbdev_refresh,
+	.d_release = nbdev_release,
 };
 
 /* A wedge, an LVM volume or a partition of a disklabel: not a whole disk. */
@@ -1090,6 +1124,8 @@ vibefs_nbdev_writable(struct mount *mp, struct vibefs_dev *dev)
 	struct vnode *vp = nd->nd_vp;
 	int error;
 
+	if (vp == NULL)		/* it left the file system */
+		return 0;
 	/* The shared lock becomes exclusive. */
 	error = nbdev_claim(nd, 0);
 	if (error != 0)
@@ -1130,27 +1166,14 @@ vibefs_nbdev_writable(struct mount *mp, struct vibefs_dev *dev)
 void
 vibefs_nbdev_readonly(struct vibefs_dev *dev)
 {
-	(void)nbdev_flock(NBDEV(dev), F_RDLCK);
+	if (NBDEV(dev)->nd_vp != NULL)
+		(void)nbdev_flock(NBDEV(dev), F_RDLCK);
 }
 
 /* Frees dev; it was made by vibefs_nbdev_open. */
 void
 vibefs_nbdev_close(struct vibefs_dev *dev)
 {
-	struct nb_dev *nd = NBDEV(dev);
-	struct vnode *vp = nd->nd_vp;
-
-	if (nd->nd_marked) {
-		mutex_enter(&nbdev_lock);
-		spec_node_setmountedfs(vp, NULL);
-		mutex_exit(&nbdev_lock);
-	}
-	nbdev_unclaim(nd);
-	vn_lock(vp, LK_EXCLUSIVE | LK_RETRY);
-	/* Nothing is dirty (writes are synchronous); this drops the cache. */
-	(void)vinvalbuf(vp, V_SAVE, NOCRED, curlwp, 0, 0);
-	(void)VOP_CLOSE(vp, nd->nd_mode, NOCRED);
-	VOP_UNLOCK(vp);
-	vrele(vp);
-	kmem_free(nd, sizeof(*nd));
+	nbdev_release(dev);
+	kmem_free(NBDEV(dev), sizeof(struct nb_dev));
 }

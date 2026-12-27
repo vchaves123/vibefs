@@ -184,6 +184,12 @@ struct vibefs_dev_ops {
 	void	(*d_write_async)(struct vibefs_dev *dev, uint64_t off,
 		    const void *buf, size_t len, vibefs_io_done_t done,
 		    void *arg);
+	/*
+	 * Gives the device back (closed, free for others) while dev itself
+	 * stays until d_close: for a disk that left a mounted file system.
+	 * Optional.
+	 */
+	void	(*d_release)(struct vibefs_dev *dev);
 };
 
 struct vibefs_dev {
@@ -249,6 +255,13 @@ static inline void
 vibefs_dev_close(struct vibefs_dev *dev)
 {
 	dev->dv_ops->d_close(dev);
+}
+
+static inline void
+vibefs_dev_release(struct vibefs_dev *dev)
+{
+	if (dev->dv_ops->d_release != NULL)
+		dev->dv_ops->d_release(dev);
 }
 
 static inline int

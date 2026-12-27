@@ -96,7 +96,8 @@ CORE_HDRS=	core/vibefs_endian.h core/vibefs_format.h core/vibefs_crc.h \
 		core/vibefs_fsread.h core/vibefs_mirror.h core/vibefs_check.h core/vibefs_cache.h \
 		core/vibefs_mount.h core/vibefs_alloc.h core/vibefs_inode.h \
 		core/vibefs_inode_priv.h core/vibefs_dir.h core/vibefs_vfs.h \
-		core/vibefs_crit.h core/vibefs_ctl.h core/vibefs_journal.h core/vibefs_fsck.h
+		core/vibefs_crit.h core/vibefs_ctl.h core/vibefs_journal.h core/vibefs_fsck.h \
+		core/vibefs_rmjob.h
 CORE_SRCS=	core/vibefs_crc.c core/vibefs_imap.c core/vibefs_siphash.c core/vibefs_uuid.c \
 		core/vibefs_meta.c core/vibefs_gpt.c core/vibefs_label.c \
 		core/vibefs_region.c core/vibefs_mkfs.c core/vibefs_btree.c \
@@ -159,7 +160,10 @@ CHECKS=		test_ctl test_shrink-finish-wipe test_shrink-finish-join \
 		test_atomic-mix test_atomic-tail test_atomic-gate \
 		test_atomic-labels test_atomic-trim test_atomic-overflow \
 		test_subvol_ro test_fnode test_mkfs test_os_user \
-		test_shrink-only-disk test_platform test_format test_crc \
+		test_shrink-only-disk test_shrink-bg-d0 test_shrink-bg-d1 \
+		test_shrink-bg-cancel-d0 test_shrink-bg-cancel-d1 \
+		test_shrink-bg-busy test_shrink-bg-error test_shrink-bg-load \
+		test_shrink-bg-crash test_shrink-bg-cancel-crash test_platform test_format test_crc \
 		test_siphash test_uuid test_imap
 
 # The table of nodes of the FUSE driver. It needs no FUSE, so it is tested

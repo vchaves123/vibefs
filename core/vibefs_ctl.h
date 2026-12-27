@@ -253,22 +253,7 @@ void	vibefs_mount_ctl_info(struct vibefs_mount *m,
 /* ------------------------------------------------------------------ */
 /* remove a disk */
 
-#define VIBEFS_REMOVE_DRYRUN	0x1	/* plan only: write nothing */
-
-struct vibefs_remove_args {
-	uint32_t	ra_disk;	/* index of the disk, as the member list has it */
-	int		ra_flags;
-};
-
-struct vibefs_remove_result {
-	uint32_t	rr_regions_moved;	/* regions with data, that change place */
-	uint32_t	rr_regions_copied;	/* of those, done */
-	uint32_t	rr_regions_retired;	/* regions that ceased to exist */
-	uint32_t	rr_crit_moved;		/* second copy of the critical metadata */
-	uint64_t	rr_bytes;		/* copied */
-	int		rr_done;		/* the disk is out of the file system */
-	int		rr_wiped;		/* and its labels and GPT are gone */
-};
+/* The arguments, the result and the status are in vibefs_rmjob.h. */
 
 /*
  * Takes a disk out of a file system mounted read-write, with the data of
@@ -286,7 +271,27 @@ struct vibefs_remove_result {
  * interruption the same command finishes the work. The disk is wiped (both
  * labels and both GPTs) when it is out; the device stays open until the
  * unmount, owned by whoever gave it.
+ *
+ * vibefs_mount_remove does it in the calling thread;
+ * vibefs_mount_remove_start in a thread of the mount, and returns at once
+ * with the number of this removal. A refusal found by the plan is then in
+ * the status. One at a time: EBUSY. status never blocks. cancel only asks:
+ * ESRCH if none is under way, EBUSY if it is finishing (too late); a
+ * cancelled removal leaves the disk a member, with the regions already
+ * moved where they are. vibefs_unmount cancels and waits.
  */
+int	vibefs_mount_remove_start(struct vibefs_mount *m,
+	    const struct vibefs_remove_args *a, uint32_t *idp, char *msg,
+	    size_t msglen);
+void	vibefs_mount_remove_status(struct vibefs_mount *m,
+	    struct vibefs_remove_status *rs);
+int	vibefs_mount_remove_cancel(struct vibefs_mount *m, char *msg,
+	    size_t msglen);
+/*
+ * For the tests: called by a removal when it enters a phase
+ * (VIBEFS_RMP_*). NULL otherwise.
+ */
+extern void (*vibefs_ctl_phase_hook)(struct vibefs_mount *m, int phase);
 /*
  * Puts the second copy of the critical metadata where it belongs (R31), if
  * a removal of a disk that stopped left it elsewhere.

@@ -215,7 +215,7 @@ ok "$B/vibefsctl" cache "$MNT"
 sed 's/^/  | /' "$T.out"
 
 step "remove the second disk under load"
-timed "$B/vibefsctl" remove "$MNT" "$C"
+timed "$B/vibefsctl" remove -w "$MNT" "$C"
 sleep 10
 
 step "add it back under load"
@@ -223,7 +223,7 @@ timed "$B/vibefsctl" grow -a "$C" "$MNT"
 sleep 30
 
 step "remove the first disk under load (region 0 and the journal leave)"
-timed "$B/vibefsctl" remove "$MNT" "$A"
+timed "$B/vibefsctl" remove -w "$MNT" "$A"
 sleep 20
 load_stop
 step "verify, unmount, check, mount the disk that is left"

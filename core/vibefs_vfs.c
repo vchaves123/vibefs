@@ -427,6 +427,11 @@ vibefs_vfs_unmount(struct vibefs_vfs *v, int force)
 	 * vv_busy before, so the count of busy below sees it.
 	 */
 	/* A snapshot may be under way: only a forced unmount ends it. */
+	if (vibefs_mount_removing(v->vv_mnt)) {
+		if (!force)
+			return EBUSY;
+		vibefs_mount_remove_stop(v->vv_mnt);
+	}
 	if (vibefs_mount_frozen(v->vv_mnt)) {
 		if (!force)
 			return EBUSY;

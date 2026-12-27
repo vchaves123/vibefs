@@ -190,6 +190,8 @@ void	vibefs_wb_mod_exit(struct vibefs_wb *);
 int	vibefs_nbdev_open(struct mount *, const char *path, int rdonly,
 	    uint32_t sector_hint, struct vibefs_dev **devp);
 void	vibefs_nbdev_close(struct vibefs_dev *dev);
+/* Was it given back (d_release) because its disk left the file system? */
+int	vibefs_nbdev_released(const struct vibefs_dev *dev);
 /*
  * Opens the device for writing too, if it was opened only for reading (a
  * mount that becomes read-write); checks the right to do it as the mount

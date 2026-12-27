@@ -42,12 +42,19 @@
 #include "vibefs_ctl.h"
 
 #define VIBEFS_KCTL_GROW	1	/* kc_path[0..kc_npaths-1]: disks to add */
-#define VIBEFS_KCTL_REMOVE	2	/* kc_path[0]: the disk, or "#N" */
+/*
+ * kc_path[0]: the disk, or "#N". With VIBEFS_REMOVE_DRYRUN the plan is in
+ * kc_remove; else the removal starts in the background and kc_rmstat.rs_id
+ * is its number.
+ */
+#define VIBEFS_KCTL_REMOVE	2
 /* 3, 4 and 5 were the subvolume requests: not to be used again. */
 #define VIBEFS_KCTL_TRIM	6
 #define VIBEFS_KCTL_FREEZE	7	/* kc_path[0]: text; kc_flags: seconds */
 #define VIBEFS_KCTL_THAW	8
 #define VIBEFS_KCTL_CACHE	9	/* kc_name: "", N or N%; answer in kc_msg */
+#define VIBEFS_KCTL_REMSTAT	10	/* the removal, in kc_rmstat */
+#define VIBEFS_KCTL_REMCANCEL	11
 
 #define VIBEFS_KCTL_PATHS	16
 #define VIBEFS_KCTL_PATHLEN	512
@@ -68,6 +75,7 @@ struct vibefs_kctl {
 	uint64_t	kc_bytes;	/* TRIM: discarded */
 	struct vibefs_grow_result	kc_grow;
 	struct vibefs_remove_result	kc_remove;
+	struct vibefs_remove_status	kc_rmstat;
 };
 
 #endif /* VIBEFS_KCTL_H */

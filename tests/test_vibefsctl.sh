@@ -46,9 +46,18 @@ H=$B/ctl_helper
 T=${TMPDIR:-/tmp}/vibefs-test-vibefsctl-$$
 n=0
 
+# The ctl_helper serve that runs now, if one does.
+srvpid=
+
 cleanup() {
+	if [ -n "$srvpid" ]; then
+		kill "$srvpid" 2>/dev/null
+		wait "$srvpid" 2>/dev/null
+		srvpid=
+	fi
 	rm -f "$T".*
 }
+trap 'cleanup; exit 1' 1 2 15
 
 fail() {
 	echo "test_vibefsctl: FAILED: $*"
@@ -299,11 +308,13 @@ serve_start() {
 serve_stop() {
 	kill $srvpid
 	wait $srvpid || fail "ctl_helper serve: unmount failed"
+	srvpid=
 }
 
 serve_kill() {
 	kill -9 $srvpid
 	wait $srvpid 2>/dev/null
+	srvpid=
 	return 0
 }
 
@@ -382,8 +393,23 @@ r20=$(sums "$T.r2")
 rc 0 $CTL remove -N -s "$T.sock" "$T.r2"
 has 'plan'
 [ "$r20" = "$(sums "$T.r2")" ] || fail "remove -N wrote the disk"
-rc 0 $CTL remove -p -s "$T.sock" "$T.r2"
+rc 0 $CTL remove -q -s "$T.sock"
+has 'no disk was removed'
+rc 0 $CTL remove -q -p -s "$T.sock"
+has "^removal	state=none"
+rc 1 $CTL remove -c -s "$T.sock"
+has 'no disk is being removed'
+rc 2 $CTL remove -q -s "$T.sock" "$T.r2"
+rc 2 $CTL remove -q -c -s "$T.sock"
+rc 2 $CTL remove -N -q -s "$T.sock"
+rc 2 $CTL remove -c -r "$T.r2" "$T.r1"
+rc 0 $CTL remove -w -p -s "$T.sock" "$T.r2"
 has "^removed	regions_moved="
+rc 0 $CTL remove -q -p -s "$T.sock"
+has "^removal	state=done"
+rc 0 $CTL remove -q -w -s "$T.sock"
+has '^removed:'
+rc 1 $CTL remove -c -s "$T.sock"
 rc 1 $CTL remove -s "$T.sock" "$T.r2"
 # The disk that left is free while the daemon goes on; the others are not.
 rc 0 $CTL scan -p "$T.r2"
@@ -403,6 +429,37 @@ has 'plan'
 rc 0 $CTL remove -r "$T.r3" "$T.r1" "$T.r3"
 has 'removed'
 clean_check "$T.r1"
+# Started and left to run; cancelled; and a daemon that ends meanwhile. A
+# removal may be over before the next command: either end must be consistent.
+# The exact points are test_shrink's.
+$NEWFS -n bg -c 64m "$T.g1" "$T.g2" "$T.g3" >/dev/null 2>&1 || fail "newfs"
+serve_start "$T.sock" "$T.g1" "$T.g2" "$T.g3"
+rc 0 $CTL remove -s "$T.sock" "$T.g2"
+grep -q -e 'started' -e '^removed:' "$T.out" || fail "neither started nor removed"
+rc 0 $CTL remove -q -w -s "$T.sock"
+has '^removed:'
+n=$((n + 1))
+"$CTL" remove -s "$T.sock" "$T.g3" >"$T.out" 2>&1 || fail "start"
+"$CTL" remove -c -w -s "$T.sock" >"$T.out" 2>&1
+rc 0 $CTL remove -q -p -s "$T.sock"
+if grep -q 'state=cancelled' "$T.out"; then
+	rc 0 $CTL remove -w -s "$T.sock" "$T.g3"
+	has '^removed:'
+else
+	has 'state=done'
+fi
+serve_stop
+clean_check "$T.g1"
+$NEWFS -n bg -c 64m "$T.h1" "$T.h2" >/dev/null 2>&1 || fail "newfs"
+serve_start "$T.sock" "$T.h1" "$T.h2"
+rc 0 $CTL remove -s "$T.sock" "$T.h2"
+serve_stop
+rc 0 $CTL scan -p "$T.h2"
+if grep -q '^fs' "$T.out"; then
+	clean_check "$T.h1" "$T.h2"
+else
+	clean_check "$T.h1"
+fi
 # Disks of other generations: one of them is an old copy.
 cp "$T.m1" "$T.m1.old"
 serve_start "$T.sock" "$T.m1" "$T.m2" "$T.nd" "$T.mj"

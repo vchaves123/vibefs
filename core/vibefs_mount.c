@@ -534,6 +534,8 @@ mount_free(struct vibefs_mount *m)
 	vibefs_mutex_destroy(&m->mnt_hb_lock);
 	vibefs_mutex_destroy(&m->mnt_label_lock);
 	vibefs_mutex_destroy(&m->mnt_grow_lock);
+	vibefs_cond_destroy(&m->mnt_rm.rm_cv);
+	vibefs_mutex_destroy(&m->mnt_rm.rm_lock);
 	vibefs_mutex_destroy(&m->mnt_fail_lock);
 	vibefs_cond_destroy(&m->mnt_txn_cv);
 	vibefs_mutex_destroy(&m->mnt_txn_lock);
@@ -675,7 +677,7 @@ vibefs_mount_trim(struct vibefs_mount *m, uint64_t *bytesp)
 	if (vibefs_mount_rdonly(m) || vibefs_mount_failed(m) != 0 ||
 	    m->mnt_alloc == NULL)
 		error = EROFS;
-	else if (vibefs_mount_frozen(m))
+	else if (vibefs_mount_frozen(m) || vibefs_mount_removing(m))
 		error = EBUSY;
 	else
 		error = vibefs_mount_sync(m);
@@ -687,6 +689,8 @@ vibefs_mount_trim(struct vibefs_mount *m, uint64_t *bytesp)
 		vibefs_mutex_lock(&m->mnt_trim_lock);
 		if (vibefs_mount_rdonly(m) || m->mnt_alloc == NULL)
 			error = EROFS;
+		else if (vibefs_mount_removing(m))
+			error = EBUSY;
 		else {
 			vibefs_mount_txn_enter(m);
 			error = vibefs_mount_frozen(m) ? EBUSY :
@@ -916,6 +920,11 @@ vibefs_mount_ext_freeze(struct vibefs_mount *m, const char *text,
 	if (vibefs_mount_rdonly(m) || vibefs_mount_failed(m) != 0) {
 		snprintf(msg, msglen, "the file system is read-only");
 		error = EROFS;
+		goto out;
+	}
+	if (vibefs_mount_removing(m)) {
+		snprintf(msg, msglen, "a disk is being removed");
+		error = EBUSY;
 		goto out;
 	}
 	if (vibefs_mount_frozen(m)) {
@@ -1537,6 +1546,8 @@ vibefs_mount(struct vibefs_dev *const *devs, unsigned ndevs,
 	vibefs_mutex_init(&m->mnt_hb_lock);
 	vibefs_mutex_init(&m->mnt_label_lock);
 	vibefs_mutex_init(&m->mnt_grow_lock);
+	vibefs_mutex_init(&m->mnt_rm.rm_lock);
+	vibefs_cond_init(&m->mnt_rm.rm_cv);
 	vibefs_mutex_init(&m->mnt_fail_lock);
 	vibefs_mutex_init(&m->mnt_txn_lock);
 	vibefs_mutex_init(&m->mnt_trim_lock);
@@ -1788,6 +1799,8 @@ vibefs_unmount(struct vibefs_mount *m)
 	struct vibefs_alloc_stats st;
 	int error = 0;
 
+	/* A removal is cancelled. */
+	vibefs_mount_remove_stop(m);
 	/* A grow in progress finishes first; a freeze ends. */
 	(void)vibefs_mount_ext_thaw(m);
 	vibefs_mutex_lock(&m->mnt_grow_lock);
@@ -2060,7 +2073,10 @@ vibefs_mount_remount(struct vibefs_mount *m, int rdonly, int flags, char *msg,
 		error = 0;
 	else if (vibefs_mount_frozen(m))
 		error = EBUSY;
-	else if (rdonly) {
+	else if (vibefs_mount_removing(m)) {
+		snprintf(msg, msglen, "a disk is being removed");
+		error = EBUSY;
+	} else if (rdonly) {
 		/* It takes the allocator away: not from under a TRIM. */
 		vibefs_mutex_lock(&m->mnt_trim_lock);
 		error = mount_to_rdonly(m);
@@ -2076,6 +2092,7 @@ vibefs_mount_remount(struct vibefs_mount *m, int rdonly, int flags, char *msg,
 void
 vibefs_mount_drop(struct vibefs_mount *m)
 {
+	vibefs_mount_remove_stop(m);
 	if (m->mnt_cache != NULL)
 		vibefs_cache_stop(m->mnt_cache);
 	hb_stop(m);

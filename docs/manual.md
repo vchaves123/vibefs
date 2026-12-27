@@ -559,11 +559,29 @@ The data of that disk is moved to the others, then **the disk is erased**
 ```sh
 vibefsctl usage /mnt/data
 vibefsctl remove -N /mnt/data /dev/vg0/data2     # plan
-vibefsctl remove /mnt/data /dev/vg0/data2        # do it
+vibefsctl remove /mnt/data /dev/vg0/data2        # start it
 ```
 
 ```
 plan (nothing written): 1 region with data would move to the place of empty ones; 1 would be given up
+removal of disk 1 (/dev/vg0/data2) started: about 1.0 GiB to move
+```
+
+The removal runs in the background: the command returns once the plan was
+accepted, and the file system stays in use. Follow it, wait for it or cancel it:
+
+```sh
+vibefsctl remove -q /mnt/data        # status: phase, copied, left, speed
+vibefsctl remove -q -w /mnt/data     # wait for the end
+vibefsctl remove -c /mnt/data        # cancel
+vibefsctl remove -c -w /mnt/data     # cancel and wait
+```
+
+With `-w` on the removal itself (`vibefsctl remove -w MOUNT disk`) the command
+only returns at the end, and its exit status says whether the disk left. **Use
+`-w` in scripts.** At the end it prints:
+
+```
 removed: 1 region moved (1.0 GiB copied), 2 given up; the second copy of the critical metadata moved; the disk was erased
 ```
 
@@ -575,8 +593,8 @@ vibefsctl usage /mnt/data        # the removed disk is listed as (missing), 0 re
 
 Then release the volume:
 
-Do this only after `remove` printed `removed: ...` and `usage` shows the disk as
-`(missing)`:
+Do this only after `remove -w` or `remove -q` printed `removed: ...` and `usage`
+shows the disk as `(missing)`:
 
 ```sh
 lvm lvremove vg0/data2
@@ -596,9 +614,15 @@ Things to know:
 - The other disks must have room for the data. To remove the disk that holds
   the file system's own structures (normally the first one), another disk needs
   an **empty region at least as large** as the one to move (1 GiB by default).
-- The mount stays up, but **operations pause**, and there is no progress
-  report. It can take many minutes. `umount`, mode changes and `freeze` wait for
-  it.
+- The mount stays up, but **operations pause** at times. It can take many
+  minutes. While it runs, `grow`, another `remove`, `trim`, `freeze`, `umount`
+  and the change to read-only are refused (the disk is busy). `umount -f`
+  cancels the removal and unmounts.
+- The amount left is an estimate.
+- A cancelled removal leaves the disk a full member; data already moved stays
+  where it is. Near the end a cancel is refused: the removal finishes.
+- The status is kept until the next removal or the unmount. A removal is not
+  resumed after a reboot.
 - You cannot remove the only disk.
 - The size check is an estimate: on a very full file system the removal can
   stop with a "no room" error. The file system stays consistent; free space and
@@ -631,7 +655,7 @@ vibefsctl usage /mnt/data                             # how much is used?
 lvm lvcreate -L 2G -n data_small vg0
 vibefsctl grow -a /dev/vg0/data_small /mnt/data       # "not blank": see "How to add a disk"
 vibefsctl remove -N /mnt/data /dev/vg0/data           # plan
-vibefsctl remove /mnt/data /dev/vg0/data              # move the data off the large one
+vibefsctl remove -w /mnt/data /dev/vg0/data           # move the data off the large one
 vibefsctl usage /mnt/data
 ```
 
@@ -952,6 +976,9 @@ On NetBSD, mount failures print a short system error; the explanation is in
 | `.../vibefs/....sock: No such file or directory`, `no control socket` | The mount point is not mounted |
 | `nothing to grow` | No new disk, and the system sees no larger device |
 | `it is the only disk of the file system` | It cannot be removed |
+| `a disk is being removed` | Wait (`remove -q -w`) or cancel (`remove -c`) |
+| `no disk is being removed` | There is nothing to cancel |
+| `the removal is finishing` | Too late to cancel: wait |
 | `not a disk of this file system` | Check the name or number with `vibefsctl usage` |
 | `the other disks have no room for the data of disk N` | Free space or add a disk, then repeat |
 | `N regions of disk D hold data and only M empty regions ...` | Add a disk with at least one whole empty region |
@@ -1162,7 +1189,9 @@ tab-separated output, `-s socket` names the control socket of a FUSE mount.
 | `usage [-p] mountpoint \| disk ...` | Space per disk and total |
 | `grow [-Nfp] [-a disk]... mountpoint` | Grow a mounted file system |
 | `grow [-NUfp] [-a disk]... disk ...` | Grow an unmounted one. Even with `-N`, disk labels are written |
-| `remove [-Np] mountpoint disk` | Remove a disk. **Erases it** |
+| `remove [-Npw] mountpoint disk` | Remove a disk, in the background (`-w`: wait). **Erases it** |
+| `remove -q [-pw] mountpoint` | Status of the removal |
+| `remove -c [-pw] mountpoint` | Cancel it |
 | `remove [-Np] -r disk disk ...` | The same, unmounted. Even with `-N`, disk labels are written |
 | `freeze [-l text] [-t seconds] mountpoint` | Hold changes for a snapshot |
 | `thaw mountpoint` | End the freeze |
