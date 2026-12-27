@@ -105,6 +105,13 @@ vibefs_mount_set_failed(struct vibefs_mount *m, int error)
 	vibefs_mutex_unlock(&m->mnt_fail_lock);
 }
 
+/* The cache stopped writing (vibefs_cache_params, cp_failed). */
+static void
+cache_failed(void *arg, int error)
+{
+	vibefs_mount_set_failed(arg, error);
+}
+
 int
 vibefs_mount_failed(struct vibefs_mount *m)
 {
@@ -148,8 +155,9 @@ text_set(uint8_t *field, size_t size, const char *s)
 /*
  * Writes the labels of every disk: the newest superblock with state,
  * one more generation and the times, each disk keeping its own part
- * with this machine in it. Primaries first, then backups, emptying the
- * disk caches after each round.
+ * with this machine in it. One copy of each disk first, then the other,
+ * emptying the disk caches after each round; which is first,
+ * vibefs_fs_label_put says.
  */
 static int
 labels_write(struct vibefs_mount *m, uint32_t state, int mounting)
@@ -158,7 +166,6 @@ labels_write(struct vibefs_mount *m, uint32_t state, int mounting)
 	struct vibefs_sb *sb = &fs->fs_sb, *s;
 	struct vibefs_fs_disk *fd;
 	struct vibefs_timespec now;
-	uint64_t pos;
 	uint32_t d;
 	int round, error = 0, e;
 
@@ -190,10 +197,8 @@ labels_write(struct vibefs_mount *m, uint32_t state, int mounting)
 			s->sb_last_host = m->mnt_host;
 			memcpy(s->sb_last_hostname, m->mnt_hostname,
 			    sizeof(s->sb_last_hostname));
-			pos = round == 0 ? VIBEFS_LABEL_PRIMARY :
-			    vibefs_label_backup_pos(fd->fd_part_blocks);
-			e = vibefs_label_write(fd->fd_dev, fd->fd_part_off,
-			    pos, s, fs->fs_members, fs->fs_ndisks);
+			e = vibefs_fs_label_put(fd, s, fs->fs_members,
+			    fs->fs_ndisks);
 			if (round == 1 && e == 0)
 				fd->fd_sb = *s;
 			if (error == 0)
@@ -201,6 +206,8 @@ labels_write(struct vibefs_mount *m, uint32_t state, int mounting)
 		}
 		if (error == 0 || m->mnt_labels_all) {
 			e = vibefs_fs_flush(fs);
+			for (d = 0; d < fs->fs_ndisks && e == 0; d++)
+				vibefs_fs_label_flushed(&fs->fs_disks[d]);
 			if (error == 0)
 				error = e;
 		}
@@ -252,12 +259,12 @@ vibefs_mount_label_disk(struct vibefs_mount *m, uint32_t d)
 	memcpy(s->sb_last_hostname, m->mnt_hostname,
 	    sizeof(s->sb_last_hostname));
 	for (round = 0; round < 2 && error == 0; round++) {
-		error = vibefs_label_write(fd->fd_dev, fd->fd_part_off,
-		    round == 0 ? VIBEFS_LABEL_PRIMARY :
-		    vibefs_label_backup_pos(fd->fd_part_blocks), s,
-		    fs->fs_members, fs->fs_ndisks);
+		error = vibefs_fs_label_put(fd, s, fs->fs_members,
+		    fs->fs_ndisks);
 		if (error == 0)
 			error = vibefs_dev_flush(fd->fd_dev);
+		if (error == 0)
+			vibefs_fs_label_flushed(fd);
 	}
 	vibefs_os_free(s, sizeof(*s));
 	return error;
@@ -284,6 +291,7 @@ vibefs_mount_label_resize(struct vibefs_mount *m, uint32_t d, uint64_t blocks)
 		return ENOMEM;
 	vibefs_mount_label_lock(m);
 	fd->fd_part_blocks = blocks;
+	fd->fd_lgen[1] = 0;	/* none at the new end */
 	vibefs_le64_set(&fd->fd_sb.sb_dev_size, blocks);
 	/*
 	 * The member list keeps the old size until the new regions are
@@ -301,11 +309,12 @@ vibefs_mount_label_resize(struct vibefs_mount *m, uint32_t d, uint64_t blocks)
 	memcpy(s->sb_last_hostname, m->mnt_hostname,
 	    sizeof(s->sb_last_hostname));
 	for (round = 0; round < 2 && error == 0; round++) {
-		error = vibefs_label_write(fd->fd_dev, fd->fd_part_off,
-		    round == 0 ? vibefs_label_backup_pos(blocks) :
-		    VIBEFS_LABEL_PRIMARY, s, fs->fs_members, fs->fs_ndisks);
+		error = vibefs_fs_label_put(fd, s, fs->fs_members,
+		    fs->fs_ndisks);
 		if (error == 0)
 			error = vibefs_dev_flush(fd->fd_dev);
+		if (error == 0)
+			vibefs_fs_label_flushed(fd);
 	}
 	vibefs_mount_label_unlock(m);
 	vibefs_os_free(s, sizeof(*s));
@@ -528,6 +537,7 @@ mount_free(struct vibefs_mount *m)
 	vibefs_mutex_destroy(&m->mnt_fail_lock);
 	vibefs_cond_destroy(&m->mnt_txn_cv);
 	vibefs_mutex_destroy(&m->mnt_txn_lock);
+	vibefs_mutex_destroy(&m->mnt_trim_lock);
 	vibefs_cond_destroy(&m->mnt_xf_cv);
 	vibefs_mutex_destroy(&m->mnt_xf_lock);
 	vibefs_os_free(m, sizeof(*m));
@@ -548,6 +558,35 @@ save_gen(void *arg, uint64_t counter)
 	error = labels_write(m, VIBEFS_SB_DIRTY, 0);
 	vibefs_mutex_unlock(&m->mnt_label_lock);
 	return error;
+}
+
+/* One that waits at the door of the transactions (on its stack). */
+struct vibefs_txn_wait {
+	struct vibefs_txn_wait *w_next;
+	vibefs_cond_t	w_cv;
+	uint64_t	w_seq;
+	int		w_frozen_ok;
+};
+
+/* The one whose turn it is, or NULL. mnt_txn_lock held. */
+static struct vibefs_txn_wait *
+txn_first(struct vibefs_mount *m)
+{
+	struct vibefs_txn_wait *w = m->mnt_txn_queue;
+
+	while (w != NULL && m->mnt_frozen && !w->w_frozen_ok)
+		w = w->w_next;
+	return w;
+}
+
+/* Something it waits for changed. mnt_txn_lock held. */
+static void
+txn_wake(struct vibefs_mount *m)
+{
+	struct vibefs_txn_wait *w = txn_first(m);
+
+	if (w != NULL)
+		vibefs_cond_signal(&w->w_cv);
 }
 
 /*
@@ -577,6 +616,7 @@ txn_resume(void *arg)
 	vibefs_mutex_lock(&m->mnt_txn_lock);
 	m->mnt_txn_quiescing = 0;
 	vibefs_cond_broadcast(&m->mnt_txn_cv);
+	txn_wake(m);
 	vibefs_mutex_unlock(&m->mnt_txn_lock);
 }
 
@@ -630,22 +670,31 @@ vibefs_mount_trim(struct vibefs_mount *m, uint64_t *bytesp)
 	int error, done = 0;
 
 	*bytesp = 0;
+	/* What waits for a commit is free, and trimmed too, after it. */
+	vibefs_mutex_lock(&m->mnt_trim_lock);
 	if (vibefs_mount_rdonly(m) || vibefs_mount_failed(m) != 0 ||
 	    m->mnt_alloc == NULL)
-		return EROFS;
-	if (vibefs_mount_frozen(m))
-		return EBUSY;
-	/* What waits for a commit is free, and trimmed too, after it. */
-	error = vibefs_mount_sync(m);
+		error = EROFS;
+	else if (vibefs_mount_frozen(m))
+		error = EBUSY;
+	else
+		error = vibefs_mount_sync(m);
+	vibefs_mutex_unlock(&m->mnt_trim_lock);
 	if (error != 0)
 		return error;
 	/* A step at a time: a commit, and all that waits for one, goes on. */
 	while (error == 0 && !done) {
-		vibefs_mount_txn_enter(m);
-		error = vibefs_mount_rdonly(m) || m->mnt_alloc == NULL ?
-		    EROFS : vibefs_mount_frozen(m) ? EBUSY : vibefs_alloc_trim(m->mnt_alloc, &region, &block,
-		    &blocks, &done);
-		vibefs_mount_txn_leave(m);
+		vibefs_mutex_lock(&m->mnt_trim_lock);
+		if (vibefs_mount_rdonly(m) || m->mnt_alloc == NULL)
+			error = EROFS;
+		else {
+			vibefs_mount_txn_enter(m);
+			error = vibefs_mount_frozen(m) ? EBUSY :
+			    vibefs_alloc_trim(m->mnt_alloc, &region, &block,
+			    &blocks, &done);
+			vibefs_mount_txn_leave(m);
+		}
+		vibefs_mutex_unlock(&m->mnt_trim_lock);
 	}
 	*bytesp = blocks * VIBEFS_META_SIZE;
 	return error;
@@ -662,6 +711,7 @@ vibefs_mount_freeze(struct vibefs_mount *m)
 {
 	vibefs_mutex_lock(&m->mnt_txn_lock);
 	m->mnt_frozen = 1;
+	txn_wake(m);
 	while (m->mnt_txn_ops != 0)
 		vibefs_cond_wait(&m->mnt_txn_cv, &m->mnt_txn_lock);
 	vibefs_mutex_unlock(&m->mnt_txn_lock);
@@ -672,7 +722,7 @@ vibefs_mount_thaw(struct vibefs_mount *m)
 {
 	vibefs_mutex_lock(&m->mnt_txn_lock);
 	m->mnt_frozen = 0;
-	vibefs_cond_broadcast(&m->mnt_txn_cv);
+	txn_wake(m);
 	vibefs_mutex_unlock(&m->mnt_txn_lock);
 }
 
@@ -995,42 +1045,37 @@ txn_make_room(struct vibefs_mount *m)
 		(void)vibefs_mount_sync(m);
 }
 
-void
-vibefs_mount_txn_enter(struct vibefs_mount *m)
+/*
+ * Does an operation that dirties up to n blocks fit in the next transaction,
+ * with what is dirty, what the commit itself will dirty, and all that the
+ * operations inside may still dirty? alone: with none of them inside; owed:
+ * what the commit will dirty counts. One that asks for more than a transaction
+ * holds fits only when it is the whole of it. mnt_txn_lock held.
+ */
+static int
+txn_fits(struct vibefs_mount *m, unsigned n, int alone, int owed)
 {
-	txn_make_room(m);
-	vibefs_mutex_lock(&m->mnt_txn_lock);
-	if (m->mnt_txn_quiescing || m->mnt_frozen) {
-		m->mnt_txn_waiting++;
-		while (m->mnt_txn_quiescing || m->mnt_frozen)
-			vibefs_cond_wait(&m->mnt_txn_cv, &m->mnt_txn_lock);
-		if (--m->mnt_txn_waiting == 0)
-			vibefs_cond_broadcast(&m->mnt_txn_cv);
-	}
-	m->mnt_txn_ops++;
-	vibefs_mutex_unlock(&m->mnt_txn_lock);
+	unsigned cap = vibefs_cache_capacity(m->mnt_cache);
+	uint64_t need;
+
+	if (cap == 0 || vibefs_mount_rdonly(m) ||
+	    vibefs_mount_failed(m) != 0 || vibefs_cache_dead(m->mnt_cache))
+		return 1;
+	need = n < cap ? n : cap;
+	if (!alone)
+		need += m->mnt_txn_inside;
+	if (owed && m->mnt_alloc != NULL)
+		need += vibefs_alloc_owed(m->mnt_alloc);
+	return need <= vibefs_cache_room(m->mnt_cache);
 }
 
-void
-vibefs_mount_txn_leave(struct vibefs_mount *m)
-{
-	vibefs_mutex_lock(&m->mnt_txn_lock);
-	if (--m->mnt_txn_ops == 0 && (m->mnt_txn_quiescing || m->mnt_frozen))
-		vibefs_cond_broadcast(&m->mnt_txn_cv);
-	vibefs_mutex_unlock(&m->mnt_txn_lock);
-}
-
-void
-vibefs_mount_let_in(struct vibefs_mount *m, uint64_t ns)
+static void
+pause_ns(uint64_t ns)
 {
 	vibefs_mutex_t lock;
 	vibefs_cond_t cv;
 
-	vibefs_mutex_lock(&m->mnt_txn_lock);
-	while (m->mnt_txn_waiting != 0)
-		vibefs_cond_wait(&m->mnt_txn_cv, &m->mnt_txn_lock);
-	vibefs_mutex_unlock(&m->mnt_txn_lock);
-	/* Nobody signals it: a plain pause. */
+	/* Nobody signals it. */
 	vibefs_mutex_init(&lock);
 	vibefs_cond_init(&cv);
 	vibefs_mutex_lock(&lock);
@@ -1040,15 +1085,137 @@ vibefs_mount_let_in(struct vibefs_mount *m, uint64_t ns)
 	vibefs_mutex_destroy(&lock);
 }
 
-/* Left with vibefs_mount_txn_leave. */
+#define ROOM_TRIES	10
+uint64_t vibefs_mount_room_pause = 100000000ull;	/* ns */
+
+/* After so many commits that ended well, what is still owed stays owed. */
+#define ROOM_EMPTY	3
+
+/*
+ * Makes room with a commit, for the first of those that wait. mnt_txn_lock
+ * held, and let go meanwhile.
+ */
+static void
+txn_commit(struct vibefs_mount *m, int *fails, int *empty)
+{
+	int error;
+
+	vibefs_mutex_unlock(&m->mnt_txn_lock);
+	error = vibefs_cache_sync(m->mnt_cache);
+	if (error == 0)
+		++*empty;
+	else if (++*fails == ROOM_TRIES) {
+		vibefs_os_log(VIBEFS_LOG_ERR, "the journal is full and cannot "
+		    "be written (errno %d): the file system is failed", error);
+		vibefs_mount_set_failed(m, error);
+	} else
+		pause_ns(vibefs_mount_room_pause);
+	vibefs_mutex_lock(&m->mnt_txn_lock);
+}
+
+/*
+ * The door of a transaction, for an operation that dirties up to n blocks.
+ * A transaction is never split, so what does not fit waits: for the
+ * operations inside to give back what they did not use, or for a commit,
+ * which the first of those that wait makes. Nobody passes one that came
+ * before, or small operations would keep a big one out for ever. If the
+ * commits keep failing the file system fails (no operation changes anything
+ * any more) rather than wait for ever. frozen_ok: does not wait for a thaw,
+ * nor for those that do.
+ */
+static void
+txn_enter(struct vibefs_mount *m, unsigned n, int frozen_ok)
+{
+	struct vibefs_txn_wait w, **pp;
+	int fails = 0, empty = 0;
+
+	vibefs_mutex_lock(&m->mnt_txn_lock);
+	if (m->mnt_txn_quiescing || (m->mnt_frozen && !frozen_ok) ||
+	    txn_first(m) != NULL || !txn_fits(m, n, 0, 1)) {
+		vibefs_cond_init(&w.w_cv);
+		w.w_next = NULL;
+		w.w_seq = ++m->mnt_txn_seq;
+		w.w_frozen_ok = frozen_ok;
+		for (pp = &m->mnt_txn_queue; *pp != NULL; pp = &(*pp)->w_next)
+			;
+		*pp = &w;
+		for (;;) {
+			if (txn_first(m) != &w || m->mnt_txn_quiescing)
+				vibefs_cond_wait(&w.w_cv, &m->mnt_txn_lock);
+			else if (txn_fits(m, n, 0, 1))
+				break;
+			else if (txn_fits(m, n, 1, 1))
+				/* Those inside leave. */
+				vibefs_cond_wait(&w.w_cv, &m->mnt_txn_lock);
+			else if (empty >= ROOM_EMPTY && m->mnt_txn_ops == 0 &&
+			    txn_fits(m, n, 1, 0))
+				/* What is owed cannot be freed now. */
+				break;
+			else
+				txn_commit(m, &fails, &empty);
+		}
+		for (pp = &m->mnt_txn_queue; *pp != &w; pp = &(*pp)->w_next)
+			;
+		*pp = w.w_next;
+		vibefs_cond_destroy(&w.w_cv);
+		/* vibefs_mount_let_in. */
+		vibefs_cond_broadcast(&m->mnt_txn_cv);
+	}
+	m->mnt_txn_ops++;
+	m->mnt_txn_inside += n;
+	/* There may be room for the next one too. */
+	txn_wake(m);
+	vibefs_mutex_unlock(&m->mnt_txn_lock);
+}
+
 void
-vibefs_mount_frozen_txn_enter(struct vibefs_mount *m)
+vibefs_mount_txn_enter_n(struct vibefs_mount *m, unsigned n)
+{
+	txn_make_room(m);
+	txn_enter(m, n, 0);
+}
+
+void
+vibefs_mount_txn_leave_n(struct vibefs_mount *m, unsigned n)
 {
 	vibefs_mutex_lock(&m->mnt_txn_lock);
-	while (m->mnt_txn_quiescing)
-		vibefs_cond_wait(&m->mnt_txn_cv, &m->mnt_txn_lock);
-	m->mnt_txn_ops++;
+	m->mnt_txn_inside -= n;
+	if (--m->mnt_txn_ops == 0)
+		vibefs_cond_broadcast(&m->mnt_txn_cv);
+	txn_wake(m);
 	vibefs_mutex_unlock(&m->mnt_txn_lock);
+}
+
+void
+vibefs_mount_txn_enter(struct vibefs_mount *m)
+{
+	vibefs_mount_txn_enter_n(m, VIBEFS_TXN_FULL);
+}
+
+void
+vibefs_mount_txn_leave(struct vibefs_mount *m)
+{
+	vibefs_mount_txn_leave_n(m, VIBEFS_TXN_FULL);
+}
+
+void
+vibefs_mount_let_in(struct vibefs_mount *m, uint64_t ns)
+{
+	uint64_t last;
+
+	vibefs_mutex_lock(&m->mnt_txn_lock);
+	last = m->mnt_txn_seq;
+	while (m->mnt_txn_queue != NULL && m->mnt_txn_queue->w_seq <= last)
+		vibefs_cond_wait(&m->mnt_txn_cv, &m->mnt_txn_lock);
+	vibefs_mutex_unlock(&m->mnt_txn_lock);
+	pause_ns(ns);
+}
+
+/* Left with vibefs_mount_txn_leave_n. */
+void
+vibefs_mount_frozen_txn_enter(struct vibefs_mount *m, unsigned n)
+{
+	txn_enter(m, n, 1);
 }
 
 /*
@@ -1068,14 +1235,14 @@ ictx_gate_enter(void *arg)
 	if (!vibefs_mount_rdonly(m) &&
 	    vibefs_cache_wants_commit(m->mnt_cache))
 		(void)vibefs_cache_sync(m->mnt_cache);
-	vibefs_mount_frozen_txn_enter(m);
+	vibefs_mount_frozen_txn_enter(m, VIBEFS_TXN_FULL);
 }
 
 static void
 ictx_gate_enter_room(void *arg)
 {
 	txn_make_room(arg);
-	vibefs_mount_frozen_txn_enter(arg);
+	vibefs_mount_frozen_txn_enter(arg, VIBEFS_TXN_FULL);
 }
 
 static void
@@ -1372,6 +1539,7 @@ vibefs_mount(struct vibefs_dev *const *devs, unsigned ndevs,
 	vibefs_mutex_init(&m->mnt_grow_lock);
 	vibefs_mutex_init(&m->mnt_fail_lock);
 	vibefs_mutex_init(&m->mnt_txn_lock);
+	vibefs_mutex_init(&m->mnt_trim_lock);
 	vibefs_mutex_init(&m->mnt_xf_lock);
 	vibefs_cond_init(&m->mnt_xf_cv);
 	vibefs_cond_init(&m->mnt_txn_cv);
@@ -1447,6 +1615,7 @@ vibefs_mount(struct vibefs_dev *const *devs, unsigned ndevs,
 	cp.cp_journal = m->mnt_journal;
 	cp.cp_quiesce = txn_quiesce;
 	cp.cp_resume = txn_resume;
+	cp.cp_failed = cache_failed;
 	cp.cp_arg = m;
 	error = vibefs_cache_create(m->mnt_fs, &cp, &m->mnt_cache);
 	if (error != 0) {
@@ -1513,14 +1682,27 @@ fail:
 int
 vibefs_mount_sync(struct vibefs_mount *m)
 {
-	int error = 0, e;
+	uint64_t pos = 0;
+	uint32_t r;
+	unsigned room;
+	int error = 0, e, more = 1;
 
 	/* Inodes the cache refused come first: the sync must carry them. */
 	if (m->mnt_ictx != NULL)
 		error = vibefs_ictx_flush(m->mnt_ictx);
+	/* What cannot be extended now stays as it is, for the next sync. */
+	for (r = 0; m->mnt_alloc != NULL && vibefs_mount_failed(m) == 0 &&
+	    vibefs_alloc_extend_next(m->mnt_alloc, &r); r++) {
+		room = vibefs_alloc_region_cost(m->mnt_alloc);
+		vibefs_mount_frozen_txn_enter(m, room);
+		(void)vibefs_alloc_extend_finish(m->mnt_alloc, r);
+		vibefs_mount_txn_leave_n(m, room);
+	}
 	/* The summary is a hint: the blocks are written even if it fails. */
-	if (m->mnt_alloc != NULL) {
-		e = vibefs_alloc_flush(m->mnt_alloc);
+	while (more && m->mnt_alloc != NULL) {
+		vibefs_mount_frozen_txn_enter(m, VIBEFS_TXN_SMALL);
+		e = vibefs_alloc_flush_step(m->mnt_alloc, &pos, &more);
+		vibefs_mount_txn_leave_n(m, VIBEFS_TXN_SMALL);
 		if (error == 0)
 			error = e;
 	}
@@ -1542,9 +1724,15 @@ mount_flush_all(struct vibefs_mount *m, const char *what,
     struct vibefs_alloc_stats *st)
 {
 	uint64_t released;
+	uint32_t r;
 	unsigned nreaped;
 	int error, tries;
 
+	/* Big files already deleted, whose blocks are being freed. */
+	error = vibefs_ictx_reclaim(m->mnt_ictx);
+	if (error != 0)
+		vibefs_os_log(VIBEFS_LOG_WARN, "%s: files being deleted wait "
+		    "for the next mount (errno %d)", what, error);
 	/*
 	 * Nobody holds a file any more: what was deleted while open
 	 * is deleted now. With inodes still in memory it waits for
@@ -1559,7 +1747,8 @@ mount_flush_all(struct vibefs_mount *m, const char *what,
 	/*
 	 * The first sync takes to the disk what freed blocks; once it
 	 * is done they are free, and the next sync writes that. Again
-	 * while a sync still frees something (a retried release).
+	 * while a sync still frees something (a retried release), or a
+	 * region is to be extended (vibefs_mount_sync does it).
 	 */
 	error = vibefs_mount_sync(m);
 	for (tries = 0; error == 0 && tries < 4; tries++) {
@@ -1567,11 +1756,13 @@ mount_flush_all(struct vibefs_mount *m, const char *what,
 		released = st->as_released;
 		error = vibefs_mount_sync(m);
 		vibefs_alloc_get_stats(m->mnt_alloc, st);
-		if (st->as_released == released)
+		r = 0;
+		if (st->as_released == released &&
+		    !vibefs_alloc_extend_next(m->mnt_alloc, &r))
 			break;
 	}
 	if (error == 0 && tries == 4)
-		error = EIO;	/* the last sync freed blocks again */
+		error = EIO;	/* the last sync did not end it */
 	if (error == 0) {
 		/*
 		 * Blocks the allocator could not free, or a region it
@@ -1736,8 +1927,11 @@ mount_to_rdonly(struct vibefs_mount *m)
 	hb_stop(m);
 	mount_rdonly_set(m, 1);
 	vibefs_ictx_set_alloc(m->mnt_ictx, NULL);
+	/* The gate looks at it. */
+	vibefs_mutex_lock(&m->mnt_txn_lock);
 	a = m->mnt_alloc;
 	m->mnt_alloc = NULL;
+	vibefs_mutex_unlock(&m->mnt_txn_lock);
 	vibefs_alloc_destroy(a);
 	return 0;
 }
@@ -1821,8 +2015,11 @@ mount_to_rdwr(struct vibefs_mount *m, int flags, char *msg, size_t msglen)
 fail:
 	if (ictx_set) {
 		vibefs_ictx_set_alloc(m->mnt_ictx, NULL);
-		vibefs_alloc_destroy(m->mnt_alloc);
+		vibefs_mutex_lock(&m->mnt_txn_lock);
+		a = m->mnt_alloc;
 		m->mnt_alloc = NULL;
+		vibefs_mutex_unlock(&m->mnt_txn_lock);
+		vibefs_alloc_destroy(a);
 	}
 	/*
 	 * What the allocator made dirty is a hint (the labels are dirty or
@@ -1863,9 +2060,12 @@ vibefs_mount_remount(struct vibefs_mount *m, int rdonly, int flags, char *msg,
 		error = 0;
 	else if (vibefs_mount_frozen(m))
 		error = EBUSY;
-	else if (rdonly)
+	else if (rdonly) {
+		/* It takes the allocator away: not from under a TRIM. */
+		vibefs_mutex_lock(&m->mnt_trim_lock);
 		error = mount_to_rdonly(m);
-	else
+		vibefs_mutex_unlock(&m->mnt_trim_lock);
+	} else
 		error = mount_to_rdwr(m, flags, msg, msglen);
 	vibefs_mutex_unlock(&m->mnt_grow_lock);
 	if (error != 0 && msg[0] == '\0')

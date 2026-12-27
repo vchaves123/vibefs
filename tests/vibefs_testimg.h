@@ -52,7 +52,7 @@
 /*
  * The journal of the next images, in 4 KiB blocks: -1 (the default), 2048.
  * Under VIBEFS_MKFS_JOURNAL_MIN is taken, as older file systems have, so
- * that commits are split.
+ * that it fills soon.
  */
 static long ti_journal_blocks = -1;
 

@@ -109,6 +109,8 @@ void	vibefs_cond_broadcast(vibefs_cond_t *c);
 int	vibefs_thread_create(vibefs_thread_t *t, void (*fn)(void *),
 	    void *arg, const char *name);
 void	vibefs_thread_join(vibefs_thread_t *t);
+/* Tells the calling thread from the others that exist now. */
+uintptr_t vibefs_thread_self(void);
 
 /*
  * Time.

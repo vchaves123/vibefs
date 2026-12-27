@@ -121,18 +121,21 @@ struct vibefs_cache {
 	uint64_t	c_wepoch;	/* blocks handed to the disk */
 	void		(*c_synced)(void *, uint64_t);
 	void		*c_synced_arg;
-	int		(*c_prepare)(void *, uint64_t);
-	/* Bits cleared by c_prepare that no commit has taken yet. */
-	int		c_cleared;	/* c_flush */
+	void		(*c_prepare)(void *, uint64_t);
 	void		*c_prepare_arg;
 
 	/* The journal. */
 	struct vibefs_journal *c_journal;
 	void		(*c_quiesce)(void *);
 	void		(*c_resume)(void *);
+	void		(*c_failed)(void *, int);
 	void		*c_qarg;
 	uint32_t	c_cap;		/* images a transaction holds */
-	int		c_warned;	/* a split transaction was said */
+	/*
+	 * Of the transaction being written (c_lock): images not committed yet,
+	 * which come back dirty if the commit fails, and buffers pinned.
+	 */
+	uint32_t	c_topen, c_tpin;
 	int		c_stuck;	/* the places of one failed (c_lock) */
 	int		c_strict, c_dead;	/* vibefs_cache_strict (c_lock) */
 	/* The transaction being written; kept if its places failed. */
@@ -144,6 +147,7 @@ struct vibefs_cache {
 };
 
 static void txn_free(struct vibefs_cache *c);
+static unsigned buf_limit(const struct vibefs_cache *c);
 
 static struct cbuf *
 buf_new(void)
@@ -424,10 +428,7 @@ get(struct vibefs_cache *c, vibefs_baddr_t addr, int kind, uint32_t magic,
 			c->c_st.cs_evictions++;
 			continue;
 		}
-		if (c->c_journal != NULL && (c->c_nbufs < c->c_held ||
-		    c->c_nbufs < c->c_maxbufs +
-		    (c->c_maxbufs < OVER_MAX / 3 ? 3 * c->c_maxbufs :
-		    OVER_MAX))) {
+		if (c->c_journal != NULL && c->c_nbufs < buf_limit(c)) {
 			/*
 			 * Dirty blocks leave only through a transaction, which
 			 * waits for the operations (this one may be one): the
@@ -709,6 +710,7 @@ vibefs_cache_create(struct vibefs_fs *fs, const struct vibefs_cache_params *p,
 		c->c_journal = p->cp_journal;
 		c->c_quiesce = p->cp_quiesce;
 		c->c_resume = p->cp_resume;
+		c->c_failed = p->cp_failed;
 		c->c_qarg = p->cp_arg;
 		c->c_cap = vibefs_journal_capacity(p->cp_journal);
 	}
@@ -1008,7 +1010,7 @@ vibefs_cache_set_synced(struct vibefs_cache *c,
 
 void
 vibefs_cache_set_prepare(struct vibefs_cache *c,
-    int (*fn)(void *arg, uint64_t seq), void *arg)
+    void (*fn)(void *arg, uint64_t seq), void *arg)
 {
 	vibefs_mutex_lock(&c->c_lock);
 	c->c_prepare = fn;
@@ -1016,13 +1018,49 @@ vibefs_cache_set_prepare(struct vibefs_cache *c,
 	vibefs_mutex_unlock(&c->c_lock);
 }
 
+/* Buffers the cache can have; dirty ones leave only with a commit. */
+static unsigned
+buf_limit(const struct vibefs_cache *c)
+{
+	unsigned n = c->c_maxbufs + (c->c_maxbufs < OVER_MAX / 3 ?
+	    3 * c->c_maxbufs : OVER_MAX);
+
+	return n > c->c_held ? n : c->c_held;
+}
+
 unsigned
-vibefs_cache_room(struct vibefs_cache *c)
+vibefs_cache_capacity(struct vibefs_cache *c)
 {
 	unsigned n;
 
+	if (c->c_journal == NULL)
+		return 0;
 	vibefs_mutex_lock(&c->c_lock);
-	n = c->c_cap > c->c_ndirty ? (unsigned)(c->c_cap - c->c_ndirty) : 0;
+	n = buf_limit(c);
+	/* Some are being read, or hold what a search looks at. */
+	n -= n / 8;
+	if (n > c->c_cap)
+		n = c->c_cap;
+	vibefs_mutex_unlock(&c->c_lock);
+	return n;
+}
+
+unsigned
+vibefs_cache_room(struct vibefs_cache *c)
+{
+	unsigned n, used;
+
+	if (c->c_journal == NULL)
+		return 0;
+	vibefs_mutex_lock(&c->c_lock);
+	used = c->c_ndirty + c->c_topen;
+	n = c->c_cap > used ? c->c_cap - used : 0;
+	used = buf_limit(c);
+	used -= used / 8;
+	used = used > c->c_ndirty + c->c_tpin ?
+	    used - c->c_ndirty - c->c_tpin : 0;
+	if (n > used)
+		n = used;
 	vibefs_mutex_unlock(&c->c_lock);
 	return n;
 }
@@ -1265,6 +1303,8 @@ txn_unpin(struct vibefs_cache *c, int redirty)
 		if (redirty)
 			dirty_add(c, b, c->c_tmask[i]);
 	}
+	c->c_topen = 0;
+	c->c_tpin = 0;
 	vibefs_cond_broadcast(&c->c_cv);
 	vibefs_mutex_unlock(&c->c_lock);
 }
@@ -1319,35 +1359,39 @@ vibefs_cache_wants_commit(struct vibefs_cache *c)
 	if (lim == 0)
 		lim = 1;
 	vibefs_mutex_lock(&c->c_lock);
-	r = c->c_ndirty >= lim;
+	r = !c->c_dead && c->c_ndirty >= lim;
 	vibefs_mutex_unlock(&c->c_lock);
 	return r;
 }
 
 /*
  * Takes the dirty blocks, with the operations held still, as the images
- * of the next transaction (the oldest ones if there are more than the
- * journal holds). Returns 0 with c_tn the number taken (0: nothing was
- * dirty). *more: some are left.
+ * of the next transaction. Returns 0 with c_tcount the number taken (0:
+ * nothing was dirty). EFBIG: more than the journal holds. A transaction is
+ * never split, since half of an operation on the disk is corruption: the
+ * gate of the operations keeps the dirty blocks below that, and if it still
+ * happens nothing more is written.
  */
 static int
-txn_gather(struct vibefs_cache *c, int *more)
+txn_gather(struct vibefs_cache *c)
 {
 	struct cbuf *b;
 	size_t n, i;
 	unsigned s;
-	int error = 0;
 
-	*more = 0;
 	vibefs_mutex_lock(&c->c_lock);
 	n = c->c_ndirty;
-	if (n > c->c_cap) {
-		n = c->c_cap;
-		*more = 1;
-	}
+	if (n > c->c_cap)
+		c->c_dead = 1;
 	vibefs_mutex_unlock(&c->c_lock);
 	if (n == 0)
 		return 0;
+	if (n > c->c_cap) {
+		vibefs_os_log(VIBEFS_LOG_ERR, "%u blocks changed at once and "
+		    "the journal holds %u: nothing more is written, the disks "
+		    "keep the last commit", (unsigned)n, c->c_cap);
+		return EFBIG;
+	}
 	/* The operations are held: the dirty blocks do not grow. */
 	c->c_taddr = vibefs_os_alloc(n * sizeof(*c->c_taddr));
 	c->c_tmask = vibefs_os_alloc(n);
@@ -1402,9 +1446,10 @@ txn_gather(struct vibefs_cache *c, int *more)
 	 * (R09). The operations are held still, so this is exact.
 	 */
 	c->c_wepoch += n;
+	c->c_topen = c->c_tpin = (uint32_t)n;
 	vibefs_mutex_unlock(&c->c_lock);
 	c->c_tcount = (uint32_t)n;
-	return error;
+	return 0;
 nomem:
 	/* Nothing was pinned yet: only the memory goes back. */
 	txn_free(c);
@@ -1432,6 +1477,12 @@ cache_dead(struct vibefs_cache *c)
 	return dead;
 }
 
+int
+vibefs_cache_dead(struct vibefs_cache *c)
+{
+	return cache_dead(c);
+}
+
 void
 vibefs_cache_strict(struct vibefs_cache *c, int on)
 {
@@ -1452,92 +1503,72 @@ static int
 sync_journal(struct vibefs_cache *c)
 {
 	uint64_t seq = 0;
-	int error, first = 0, more;
+	int error;
 
 	vibefs_mutex_lock(&c->c_flush);
-	do {
-		if (cache_dead(c)) {
-			first = EIO;
-			break;
-		}
-		/* A transaction whose places failed is finished first. */
-		if (c->c_tcount != 0) {
-			first = txn_checkpoint(c);
-			if (first != 0)
-				break;
-		}
-		if (c->c_quiesce != NULL)
-			c->c_quiesce(c->c_qarg);
-		vibefs_mutex_lock(&c->c_lock);
-		seq = ++c->c_sync_seq;
-		vibefs_mutex_unlock(&c->c_lock);
-		/* What can join this transaction, while all is still. */
-		if (c->c_prepare != NULL &&
-		    c->c_prepare(c->c_prepare_arg, seq) != 0)
-			c->c_cleared = 1;
-		error = txn_gather(c, &more);
-		/*
-		 * Bits of a commit that failed are still to be written, and
-		 * a split now could put them on the disk ahead of the change
-		 * that dropped the blocks: no more is written.
-		 */
-		if (error == 0 && more && c->c_cleared) {
-			vibefs_os_log(VIBEFS_LOG_ERR, "freed blocks of a "
-			    "failed commit do not fit in one transaction: "
-			    "nothing more is written");
-			vibefs_mutex_lock(&c->c_lock);
-			c->c_dead = 1;
-			vibefs_mutex_unlock(&c->c_lock);
-		}
-		if (c->c_resume != NULL)
-			c->c_resume(c->c_qarg);
-		if (error != 0) {
-			commit_lost(c);
-			first = error;
-			break;
-		}
-		if (more && !c->c_warned) {
-			c->c_warned = 1;
-			vibefs_os_log(VIBEFS_LOG_WARN, "more blocks dirty than "
-			    "the journal holds (%u): the commits are split",
-			    c->c_cap);
-		}
-		if (c->c_tcount == 0) {
-			/* Nothing to commit: the data still goes to disk. */
-			first = vibefs_fs_flush(c->c_fs);
-			if (first != 0)
-				commit_lost(c);
-			break;
-		}
-		/* Aborted while this one was gathered. */
-		if (cache_dead(c)) {
-			txn_unpin(c, 1);
-			txn_free(c);
-			first = EIO;
-			break;
-		}
-		/* Ordered: what the blocks point to is on the disks first. */
+	if (cache_dead(c)) {
+		error = EIO;
+		goto out;
+	}
+	/* A transaction whose places failed is finished first. */
+	if (c->c_tcount != 0) {
+		error = txn_checkpoint(c);
+		if (error != 0)
+			goto out;
+	}
+	if (c->c_quiesce != NULL)
+		c->c_quiesce(c->c_qarg);
+	vibefs_mutex_lock(&c->c_lock);
+	seq = ++c->c_sync_seq;
+	vibefs_mutex_unlock(&c->c_lock);
+	/* What can join this transaction, while all is still. */
+	if (c->c_prepare != NULL)
+		c->c_prepare(c->c_prepare_arg, seq);
+	error = txn_gather(c);
+	if (error == EFBIG && c->c_failed != NULL)
+		c->c_failed(c->c_qarg, EIO);
+	if (c->c_resume != NULL)
+		c->c_resume(c->c_qarg);
+	if (error != 0) {
+		commit_lost(c);
+		if (error == EFBIG)
+			error = EIO;
+		goto out;
+	}
+	if (c->c_tcount == 0) {
+		/* Nothing to commit: the data still goes to disk. */
 		error = vibefs_fs_flush(c->c_fs);
-		if (error == 0)
-			error = vibefs_journal_commit(c->c_journal, c->c_tcount,
-			    c->c_taddr, (const uint8_t *const *)c->c_timg);
-		if (error != 0) {
+		if (error != 0)
 			commit_lost(c);
-			txn_unpin(c, 1);
-			txn_free(c);
-			first = error;
-			break;
-		}
-		vibefs_mutex_lock(&c->c_lock);
-		c->c_wepoch += c->c_tcount;
-		vibefs_mutex_unlock(&c->c_lock);
-		/* The bits are in the journal: replay takes them there. */
-		c->c_cleared = 0;
-		first = txn_checkpoint(c);
-	} while (first == 0 && more);
+		goto out;
+	}
+	/* Aborted while this one was gathered. */
+	if (cache_dead(c)) {
+		txn_unpin(c, 1);
+		txn_free(c);
+		error = EIO;
+		goto out;
+	}
+	/* Ordered: what the blocks point to is on the disks first. */
+	error = vibefs_fs_flush(c->c_fs);
+	if (error == 0)
+		error = vibefs_journal_commit(c->c_journal, c->c_tcount,
+		    c->c_taddr, (const uint8_t *const *)c->c_timg);
+	if (error != 0) {
+		commit_lost(c);
+		txn_unpin(c, 1);
+		txn_free(c);
+		goto out;
+	}
+	vibefs_mutex_lock(&c->c_lock);
+	c->c_wepoch += c->c_tcount;
+	c->c_topen = 0;
+	vibefs_mutex_unlock(&c->c_lock);
+	error = txn_checkpoint(c);
+out:
 	vibefs_mutex_unlock(&c->c_flush);
 	/* Told with no lock held: the listener may use the cache. */
-	if (first == 0 && c->c_synced != NULL)
+	if (error == 0 && c->c_synced != NULL)
 		c->c_synced(c->c_synced_arg, seq);
-	return first;
+	return error;
 }

@@ -55,7 +55,12 @@ struct vibefs_fs_disk {
 	uint64_t	fd_part_blocks;
 	int		fd_lerr[2];	/* errno reading primary, backup */
 	int		fd_lchk[2];	/* VIBEFS_CHK_* of primary, backup */
-	uint64_t	fd_lgen[2];	/* their generations, if valid */
+	/*
+	 * Their generations. 0: not valid, or not known to be on the disk
+	 * (vibefs_fs_label_put).
+	 */
+	uint64_t	fd_lgen[2];
+	uint64_t	fd_lput;	/* generation written and not flushed */
 	int		fd_label;	/* label in use: 0 primary, 1 backup */
 	struct vibefs_sb fd_sb;		/* the label in use */
 };
@@ -69,6 +74,17 @@ struct vibefs_fs_disk {
  */
 int	vibefs_fs_probe_dev(struct vibefs_dev *dev, struct vibefs_fs_disk *fd,
 	    struct vibefs_member *members, uint32_t *nmembers);
+
+/*
+ * Writes one of the two copies of the label of a disk: the one that is bad or
+ * the older one, so that a write cut by a crash never takes the last good
+ * one. After the cache of the disk was emptied vibefs_fs_label_flushed is
+ * called, and the next put is of the other copy; without it, of the same.
+ */
+int	vibefs_fs_label_put(struct vibefs_fs_disk *fd,
+	    const struct vibefs_sb *sb, const struct vibefs_member *members,
+	    uint32_t nmembers);
+void	vibefs_fs_label_flushed(struct vibefs_fs_disk *fd);
 
 struct vibefs_fs {
 	/*

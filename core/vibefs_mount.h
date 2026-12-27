@@ -175,16 +175,23 @@ struct vibefs_mount {
 
 	/*
 	 * The journal (NULL only in a read-only mount of a file system whose
-	 * journal is damaged), and the gate that holds the
-	 * operations still while a transaction is taken (mnt_txn_lock is a
-	 * leaf). An operation that changes metadata is between txn_enter and
-	 * txn_leave.
+	 * journal is damaged), and the gate that holds the operations still
+	 * while a transaction is taken (mnt_txn_lock is a leaf). An operation
+	 * that changes metadata is between txn_enter and txn_leave.
 	 */
 	struct vibefs_journal *mnt_journal;
 	vibefs_mutex_t	mnt_txn_lock;
 	vibefs_cond_t	mnt_txn_cv;
 	unsigned	mnt_txn_ops;
-	unsigned	mnt_txn_waiting;	/* at the door of txn_enter */
+	uint64_t	mnt_txn_inside;	/* blocks that the ops may dirty */
+	/* At the door (txn_enter), in order of arrival, and the last number. */
+	struct vibefs_txn_wait *mnt_txn_queue;
+	uint64_t	mnt_txn_seq;
+	/*
+	 * Held by each step of a TRIM, which is not an operation of the VFS
+	 * layer, and by the remount to read-only. Before the gate.
+	 */
+	vibefs_mutex_t	mnt_trim_lock;
 	int		mnt_txn_quiescing;
 	int		mnt_frozen;	/* operations held: vibefs_mount_freeze */
 	uint32_t	mnt_replayed;	/* blocks the journal replay wrote */
@@ -210,20 +217,49 @@ void	vibefs_mount_defaults(struct vibefs_mount_args *a);
  * it): a commit of the journal waits for them to leave and holds new ones
  * back for the instant it takes the dirty blocks. Before entering, if the
  * cache has so much uncommitted that it should commit, the caller's enter
- * does it. A thread between enter and leave must not sync.
+ * does it. A thread between enter and leave must not sync, nor enter again.
+ *
+ * What is done between enter and leave is in one transaction, always: a
+ * transaction is never split. For that, enter_n is told how many blocks of
+ * metadata the operation makes dirty at most, and waits (committing, if
+ * that is what it takes) until they fit in the journal together with what
+ * is dirty, what the commit will dirty for the blocks freed, and what those
+ * already inside asked for. Those that wait enter in order of arrival, or a
+ * big one would never see room. leave_n takes the same number; enter and leave
+ * are for VIBEFS_TXN_FULL. An operation without such a limit is made in
+ * steps, each one between enter and leave (vibefs_inode.h, vibefs_step). If
+ * more is dirty than was asked for, and it does not fit, the file system
+ * fails with nothing of that transaction written (vibefs_cache_sync).
  */
+/* An inode or two: times, reading. */
+#define VIBEFS_TXN_READ		8u
+/* A name made or removed, with the last reference to a file (PUT_BUDGET). */
+#define VIBEFS_TXN_SMALL	110u
+/* A rename, or a step of an operation without a limit (STEP_BUDGET). */
+#define VIBEFS_TXN_FULL		240u
+/* All of a transaction: nobody else inside. */
+#define VIBEFS_TXN_ALL		(1u << 20)
+
 void	vibefs_mount_freeze(struct vibefs_mount *m);
 void	vibefs_mount_thaw(struct vibefs_mount *m);
 void	vibefs_mount_txn_enter(struct vibefs_mount *m);
 void	vibefs_mount_txn_leave(struct vibefs_mount *m);
+void	vibefs_mount_txn_enter_n(struct vibefs_mount *m, unsigned n);
+void	vibefs_mount_txn_leave_n(struct vibefs_mount *m, unsigned n);
+/*
+ * The wait between two tries of a commit that fails when there is no room
+ * without it; after ten the file system fails. A variable for the tests.
+ */
+extern uint64_t vibefs_mount_room_pause;
 /*
  * The transaction of whoever froze the file system (relocation): it does
- * not wait for the thaw, only for a commit under way to take its blocks.
+ * not wait for the thaw, only for a commit under way to take its blocks and
+ * for room, as enter_n. Left with leave_n.
  */
-void	vibefs_mount_frozen_txn_enter(struct vibefs_mount *m);
+void	vibefs_mount_frozen_txn_enter(struct vibefs_mount *m, unsigned n);
 /*
  * After a thaw by who is about to freeze again: returns when the operations
- * that were waiting are in, and they had ns to start others.
+ * that are waiting now are in, and they had ns to start others.
  */
 void	vibefs_mount_let_in(struct vibefs_mount *m, uint64_t ns);
 
@@ -242,8 +278,8 @@ int	vibefs_mount_failed(struct vibefs_mount *m);
 int	vibefs_mount_rdonly(struct vibefs_mount *m);
 
 /*
- * For vibefs_ctl: rewrite the labels of every disk (primary on all, flush,
- * backup on all, flush) from the superblock and the member list in memory,
+ * For vibefs_ctl: rewrite the labels of every disk (one copy on all, flush,
+ * the other on all, flush) from the superblock and the member list in memory,
  * one generation up, with the given state (VIBEFS_SB_*). The label lock
  * must be held around the changes to those and the call; it is held
  * for the whole of a vibefs_mount_labels_write.

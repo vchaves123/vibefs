@@ -900,6 +900,9 @@ test_tree(void)
 		CHECK(mk(root, nm, FILE_MODE) == 0);
 		if (i % 5000 == 4999)
 			CHECK(attr(root).ia_blocks > 1);
+		/* No gate here: a sync before the journal is full. */
+		if (i % 1000 == 999)
+			CHECK(vibefs_mount_sync(m) == 0);
 	}
 	a = attr(root);
 	CHECK(a.ia_format == VIBEFS_IFMT_DIRTREE && a.ia_nlink == 2);
@@ -934,6 +937,8 @@ test_tree(void)
 	for (i = 0; i < big; i++) {
 		ename(nm, (i * 7919u) % big);
 		CHECK(rm(root, nm) == 0);
+		if (i % 500 == 499)
+			CHECK(vibefs_mount_sync(m) == 0);
 		if (i == big / 2) {
 			CHECK(attr(root).ia_blocks > 1);
 			CHECK(check_now(m) == 0);

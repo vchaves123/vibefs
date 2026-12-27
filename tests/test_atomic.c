@@ -40,9 +40,21 @@
  * fsck:  the name repairs of fsck dirty more than the journal holds.
  * orphans: a mount processes more orphans than one transaction holds.
  * pile:  one sync deletes more files than one transaction holds.
- * split: one fallocate dirties more blocks than the journal holds.  Not
- *        fixed yet: it needs operations made of several transactions, so
- *        it runs only when asked for by name.
+ * split, fallocate, truncate, delete, rename, write: one operation that
+ *        dirties more blocks than the journal holds, which is made of
+ *        several transactions.  After a cut at any of them the file is as
+ *        the operation found it, or as it leaves it, or part of the way
+ *        where that is allowed, and its data is right.
+ * sum:   the same for operations at the same time that fit one by one.
+ * overflow: what is dirtied outside the rules is never written in part.
+ * mix:   the long operations with freezes and remounts in between.
+ * tail:  a truncation frees every block past the size, on the journals of
+ *        a few blocks where that is close to what one transaction holds.
+ * gate:  the operations enter in order of arrival; who lets them in for a
+ *        moment returns; an operation enters only with room for it; a big
+ *        file deleted is freed by who deleted it, before it returns.
+ * trim:  a TRIM and a remount to read-only at the same time.
+ * labels: two cuts in a row, each in the middle of the write of a label.
  */
 
 #include <errno.h>
@@ -54,6 +66,7 @@
 
 #include "vibefs_cache.h"
 #include "vibefs_check.h"
+#include "vibefs_ctl.h"
 #include "vibefs_dir.h"
 #include "vibefs_fsck.h"
 #include "vibefs_fsread.h"
@@ -92,6 +105,13 @@ static int nmarks;
 static long fmarks[MAXMARKS];		/* writes done at each flush */
 static int nfmarks;
 static void (*read_hook)(void);
+static void (*jsb_hook)(void);		/* after a write of jsb */
+static void (*label_hook)(void);	/* before a write of a label */
+static void (*discard_hook)(void);
+static int tear_at = -1;		/* this label write, from 0, is cut */
+static size_t tear_len;			/* after so many bytes */
+static int h_dead;			/* and nothing is written after it */
+static void	undo_note(uint64_t off, size_t len);
 
 static int
 h_read(struct vibefs_dev *d, uint64_t off, void *buf, size_t len)
@@ -109,11 +129,34 @@ h_write(struct vibefs_dev *d, uint64_t off, const void *buf, size_t len)
 	int error;
 
 	(void)d;
+	if (h_dead)
+		return EIO;
+	if (len == VIBEFS_LABEL_SIZE && label_hook != NULL)
+		label_hook();
+	if (len == VIBEFS_LABEL_SIZE && tear_at >= 0 && tear_at-- == 0) {
+		h_dead = 1;
+		CHECK(vibefs_dev_write(below, off, buf, tear_len) == 0);
+		return EIO;
+	}
+	undo_note(off, len);
 	error = vibefs_dev_write(below, off, buf, len);
 	n = __atomic_add_fetch(&nwrites, 1, __ATOMIC_SEQ_CST);
 	if (error == 0 && off == jsb_off && nmarks < MAXMARKS)
 		marks[nmarks++] = n;
+	if (off == jsb_off && jsb_hook != NULL)
+		jsb_hook();
 	return error;
+}
+
+static int
+h_discard(struct vibefs_dev *d, uint64_t off, uint64_t len)
+{
+	(void)d;
+	(void)off;
+	(void)len;
+	if (discard_hook != NULL)
+		discard_hook();
+	return 0;
 }
 
 static int
@@ -155,6 +198,7 @@ new_image(const char *tag, uint64_t size, uint64_t jblocks)
 	hops.d_flush = h_flush;
 	hops.d_close = h_close;
 	hops.d_write_async = NULL;
+	hops.d_discard = h_discard;
 	hdev.dv_ops = &hops;
 	ti.dev[0] = &hdev;
 	nwrites = 0;
@@ -252,68 +296,1328 @@ cut_tried(const long *cuts, int n, int i)
 	return cuts[i * n / ncuts_tried(n)];
 }
 
-/* ---- split ----------------------------------------------------------- */
+/* ---- Operations bigger than a transaction ---------------------------- */
 
-#define SPLIT_DISK	(128 * GIB)	/* sparse */
-#define SPLIT_LEN	(100 * GIB)
+/*
+ * The image is made once; what a run writes on it is taken back after it,
+ * so that each cut starts from the same file system.
+ */
+struct undo {
+	struct undo	*next;
+	uint64_t	off;
+	size_t		len;
+	uint8_t		old[];
+};
 
-/* fallocate and sync; the power goes after cut writes of the sync (-1: no). */
+static struct undo *undo_log;
+static int undo_on;
+static pthread_mutex_t undo_lock = PTHREAD_MUTEX_INITIALIZER;
+
 static void
-split_run(long cut)
+undo_note(uint64_t off, size_t len)
+{
+	struct undo *u;
+
+	if (!undo_on)
+		return;
+	u = malloc(sizeof(*u) + len);
+	if (u == NULL)
+		abort();
+	u->off = off;
+	u->len = len;
+	pthread_mutex_lock(&undo_lock);
+	if (vibefs_dev_read(below, off, u->old, len) != 0)
+		abort();
+	u->next = undo_log;
+	undo_log = u;
+	pthread_mutex_unlock(&undo_lock);
+}
+
+static void
+undo_all(void)
+{
+	struct undo *u;
+
+	while ((u = undo_log) != NULL) {
+		CHECK(vibefs_dev_write(below, u->off, u->old, u->len) == 0);
+		undo_log = u->next;
+		free(u);
+	}
+}
+
+/*
+ * A journal of LJ_BLOCKS holds 125 blocks of metadata: 125 bitmap blocks are
+ * 15 GiB of a file. split keeps the smallest journal that newfs makes.
+ */
+#define LJ_BLOCKS	128
+#define LCUTS		8
+#define LTHREADS	4
+#define PAT		(2 * TI_MIB)	/* bytes of data in the files */
+#define UNIT		4096u
+
+static uint8_t pat[PAT], got[PAT];
+static uint64_t lbig;			/* size of "big" */
+
+static void
+pat_fill(uint8_t seed)
+{
+	size_t i;
+
+	for (i = 0; i < PAT; i++)
+		pat[i] = (uint8_t)(seed + i / UNIT * 7 + i % 251);
+}
+
+static struct vibefs_vfs *
+lmount(void)
 {
 	struct vibefs_mount_args a;
 	struct vibefs_vfs_args va;
 	struct vibefs_vfs *v = NULL;
-	struct vibefs_ic *root = NULL, *n = NULL;
-	struct vibefs_vfile *f = NULL;
 
-	new_image("asplit", SPLIT_DISK, VIBEFS_MKFS_JOURNAL_MIN);
 	margs(&a, 0);
 	memset(&va, 0, sizeof(va));
 	CHECK(vibefs_vfs_mount(ti.dev, 1, &a, &va, &v, msg, sizeof(msg)) == 0);
+	if (v == NULL) {
+		fprintf(stderr, "    mount: %s\n", msg);
+		exit(1);
+	}
+	return v;
+}
+
+/* Opens name, made if make is set; NULL: no such file. */
+static struct vibefs_vfile *
+lopen(struct vibefs_vfs *v, const char *name, int make)
+{
+	struct vibefs_ic *root = NULL, *n = NULL;
+	struct vibefs_vfile *f = NULL;
+	int error;
+
 	CHECK(vibefs_vfs_root(v, &root) == 0);
-	CHECK(vibefs_vfs_create(v, &ROOT, root, "big", 3, 0644, &n) == 0);
+	if (make)
+		error = vibefs_vfs_create(v, &ROOT, root, name, strlen(name),
+		    0644, &n);
+	else
+		error = vibefs_vfs_lookup(v, &ROOT, root, name, strlen(name),
+		    &n);
+	(void)vibefs_vfs_put(v, root);
+	if (error != 0)
+		return NULL;
+	error = vibefs_vfs_open(v, &ROOT, n, VIBEFS_OPEN_READ |
+	    VIBEFS_OPEN_WRITE, &f);
+	CHECK(error == 0 || error == EROFS);	/* a remount, in mix */
+	(void)vibefs_vfs_put(v, n);
+	return error == 0 ? f : NULL;
+}
+
+static uint64_t
+lsize(struct vibefs_vfs *v, struct vibefs_vfile *f, uint64_t *bytes)
+{
+	struct vibefs_vattr va;
+
+	vibefs_vfs_getattr(v, vibefs_vfs_file_node(f), &va);
+	if (bytes != NULL)
+		*bytes = va.va_blocks * 512;
+	return va.va_size;
+}
+
+static int
+lsetsize(struct vibefs_vfs *v, struct vibefs_vfile *f, uint64_t size)
+{
+	struct vibefs_vsetattr sa;
+
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_mask = VIBEFS_VA_SIZE;
+	sa.sa_size = size;
+	return vibefs_vfs_fsetattr(v, &ROOT, f, &sa);
+}
+
+static void
+lread(struct vibefs_vfs *v, struct vibefs_vfile *f, uint64_t off, size_t len)
+{
+	size_t done = 0;
+
+	memset(got, 0xaa, len);
+	CHECK(vibefs_vfs_read(v, f, (int64_t)off, got, len, &done) == 0);
+	CHECK(done == len);
+}
+
+static void
+lwrite(struct vibefs_vfs *v, struct vibefs_vfile *f, const uint8_t *buf,
+    size_t len)
+{
+	size_t done = 0;
+
+	CHECK(vibefs_vfs_write(v, &ROOT, f, 0, buf, len, 0, &done) == 0);
+	CHECK(done == len);
+}
+
+/* "big": PAT bytes of data and then blocks not written, size bytes. */
+static void
+lprep(const char *tag, uint64_t disk, uint64_t jblocks, uint64_t size)
+{
+	struct vibefs_vfs *v;
+	struct vibefs_vfile *f;
+
+	new_image(tag, disk, jblocks);
+	v = lmount();
+	f = lopen(v, "keep", 1);
+	pat_fill(3);
+	lwrite(v, f, pat, PAT);
+	(void)vibefs_vfs_close(v, f);
+	lbig = size;
+	if (size != 0) {
+		f = lopen(v, "big", 1);
+		pat_fill(1);
+		lwrite(v, f, pat, PAT);
+		/* In pieces that also the old code took in one transaction. */
+		for (; size > 0; size -= size < GIB ? size : GIB) {
+			uint64_t n = size < GIB ? size : GIB;
+
+			CHECK(vibefs_vfs_fallocate(v, &ROOT, f,
+			    (int64_t)(size - n), (int64_t)n,
+			    VIBEFS_FALLOC_KEEP_SIZE) == 0);
+			CHECK(vibefs_vfs_sync(v) == 0);
+		}
+		CHECK(lsetsize(v, f, lbig) == 0);
+		(void)vibefs_vfs_close(v, f);
+	}
+	CHECK(vibefs_vfs_unmount(v, 0) == 0);
+}
+
+/* What is there in every run: the other file, and the space adds up. */
+static void
+lcommon(struct vibefs_vfs *v)
+{
+	struct vibefs_vfile *f = lopen(v, "keep", 0);
+
+	CHECK(f != NULL);
+	if (f == NULL)
+		return;
+	CHECK(lsize(v, f, NULL) == PAT);
+	pat_fill(3);
+	lread(v, f, 0, PAT);
+	CHECK(memcmp(got, pat, PAT) == 0);
+	(void)vibefs_vfs_close(v, f);
+}
+
+struct lcase {
+	const char	*tag;
+	void		(*prep)(void);
+	void		(*op)(struct vibefs_vfs *v, int whole);
+	/* After the crash and the next mount; whole: there was no crash. */
+	void		(*see)(struct vibefs_vfs *v, int whole);
+};
+
+static void
+lrun(const struct lcase *c, long cut)
+{
+	struct vibefs_vfs *v = lmount();
+
+	/* Nothing pending of the mount itself. */
 	CHECK(vibefs_vfs_sync(v) == 0);
-	CHECK(vibefs_vfs_open(v, &ROOT, n, VIBEFS_OPEN_WRITE, &f) == 0);
-	CHECK(vibefs_vfs_fallocate(v, &ROOT, f, 0, SPLIT_LEN, 0) == 0);
 	nwrites = 0;
 	nmarks = 0;
 	nfmarks = 0;
 	ti_budget = cut;
+	c->op(v, cut < 0);
+	/* The second frees what the first had pending. */
 	(void)vibefs_vfs_sync(v);
-	vibefs_vfs_drop(v);	/* the machine stops */
+	(void)vibefs_vfs_sync(v);
+	vibefs_vfs_drop(v);		/* the machine stops */
 	ti_budget = -1;
 }
 
 static void
-test_split(void)
+test_large(const struct lcase *c)
 {
 	static long cuts[MAXMARKS];
+	struct vibefs_vfs *v;
 	struct probs p;
-	int i, ncuts, bad = 0;
+	int i, n, ncuts = 0, bad = 0;
+	long cut;
 
-	split_run(-1);
-	ncuts = nmarks;
-	memcpy(cuts, marks, sizeof(cuts));
-	timg_close(&ti);
-	fprintf(stderr, "split: %d writes of the journal superblock in one "
-	    "sync\n", ncuts);
-	for (i = 0; i < ncuts; i++) {
-		split_run(cuts[i]);
-		restart();
-		p = check();
-		if (p.n != 0) {
-			bad++;
-			fprintf(stderr, "split: cut after write %ld: %u "
-			    "problems\n", cuts[i], p.n);
-			(void)run_fsck();
-			p = check();
-			fprintf(stderr, "split:   after fsck: %u problems\n",
-			    p.n);
+	c->prep();
+	undo_on = 1;
+	n = 0;
+	for (i = -1; i < n; i++) {
+		cut = i < 0 ? -1 : cuts[(i + 1) * ncuts / (n + 1)];
+		lrun(c, cut);
+		if (i < 0) {
+			ncuts = nfmarks;
+			memcpy(cuts, fmarks, sizeof(cuts));
+			CHECK(ncuts > 1);
+			n = ncuts - 1 < LCUTS ? ncuts - 1 : LCUTS;
+			fprintf(stderr, "%s: %d flushes\n", c->tag, ncuts);
 		}
-		timg_close(&ti);
+		v = lmount();
+		lcommon(v);
+		c->see(v, i < 0);
+		CHECK(vibefs_vfs_unmount(v, 0) == 0);
+		p = check();
+		if (p.n != 0 && bad++ < NSHOW)
+			fprintf(stderr, "%s: cut after write %ld: %u "
+			    "problems after the next mount\n", c->tag, cut,
+			    p.n);
+		undo_all();
 	}
 	CHECK(bad == 0);
+	undo_on = 0;
+	timg_close(&ti);
+}
+
+/* fallocate: the size changes when all the blocks are there. */
+
+static void
+falloc_prep(void)
+{
+	lprep("afalloc", 24 * GIB, LJ_BLOCKS, 0);
+	lbig = 20 * GIB;
+}
+
+/* The same with the smallest journal of newfs. */
+static void
+split_prep(void)
+{
+	lprep("asplit", 128 * GIB, VIBEFS_MKFS_JOURNAL_MIN, 0);
+	lbig = 100 * GIB;
+}
+
+static void
+falloc_op(struct vibefs_vfs *v, int whole)
+{
+	struct vibefs_vfile *f = lopen(v, "big", 1);
+	int error;
+
+	if (f == NULL)
+		return;
+	error = vibefs_vfs_fallocate(v, &ROOT, f, 0, (int64_t)lbig, 0);
+	CHECK(!whole || error == 0);
+	(void)vibefs_vfs_close(v, f);
+}
+
+static void
+falloc_see(struct vibefs_vfs *v, int whole)
+{
+	struct vibefs_vfile *f = lopen(v, "big", 0);
+	uint64_t size, bytes;
+
+	CHECK(!whole || f != NULL);
+	if (f == NULL)
+		return;
+	size = lsize(v, f, &bytes);
+	CHECK(size == lbig || (size == 0 && !whole));
+	CHECK(size == 0 || bytes >= size);
+	if (size != 0) {
+		static const uint8_t zero[UNIT];
+
+		lread(v, f, size - UNIT, UNIT);
+		CHECK(memcmp(got, zero, UNIT) == 0);
+	}
+	/* What a crash left half done can be done again, or deleted. */
+	CHECK(vibefs_vfs_fallocate(v, &ROOT, f, 0, (int64_t)lbig, 0) == 0);
+	(void)vibefs_vfs_close(v, f);
+}
+
+/* truncate: the old size with the old data, or the new one. */
+
+#define TRUNC_TO	(TI_MIB + 5)
+
+static void
+trunc_prep(void)
+{
+	lprep("atrunc", 24 * GIB, LJ_BLOCKS, 20 * GIB);
+}
+
+static void
+trunc_op(struct vibefs_vfs *v, int whole)
+{
+	struct vibefs_vfile *f = lopen(v, "big", 0);
+	int error;
+
+	error = lsetsize(v, f, TRUNC_TO);
+	CHECK(!whole || error == 0);
+	(void)vibefs_vfs_close(v, f);
+}
+
+static void
+trunc_see(struct vibefs_vfs *v, int whole)
+{
+	struct vibefs_vfile *f = lopen(v, "big", 0);
+	uint64_t size, bytes;
+	size_t i, left = 0;
+
+	CHECK(f != NULL);
+	if (f == NULL)
+		return;
+	size = lsize(v, f, &bytes);
+	CHECK(size == TRUNC_TO || (size == lbig && !whole));
+	pat_fill(1);
+	if (size == lbig) {
+		CHECK(bytes >= lbig);
+		lread(v, f, 0, PAT);
+		CHECK(memcmp(got, pat, PAT) == 0);
+	} else {
+		/* The mount ended it: no block past the end. */
+		CHECK(bytes == TI_MIB + UNIT);
+		/* Grown again, it does not show what was there. */
+		CHECK(lsetsize(v, f, PAT) == 0);
+		lread(v, f, 0, PAT);
+		CHECK(memcmp(got, pat, TRUNC_TO) == 0);
+		for (i = TRUNC_TO; i < PAT; i++)
+			left += got[i] != 0;
+		CHECK(left == 0);
+	}
+	(void)vibefs_vfs_close(v, f);
+}
+
+/* delete: the whole file under its name, or no file and the space back. */
+
+static uint64_t lfree0;			/* free with "big" there */
+
+static uint64_t
+lfree(struct vibefs_vfs *v)
+{
+	struct vibefs_vstat s;
+
+	CHECK(vibefs_vfs_sync(v) == 0);
+	CHECK(vibefs_vfs_sync(v) == 0);
+	vibefs_vfs_statvfs(v, &s);
+	return s.vs_bfree * UNIT;
+}
+
+static void
+delete_prep(void)
+{
+	struct vibefs_vfs *v;
+
+	lprep("adelete", 24 * GIB, LJ_BLOCKS, 20 * GIB);
+	v = lmount();
+	lfree0 = lfree(v);
+	CHECK(vibefs_vfs_unmount(v, 0) == 0);
+}
+
+static void
+delete_op(struct vibefs_vfs *v, int whole)
+{
+	struct vibefs_ic *root = NULL;
+	int error;
+
+	CHECK(vibefs_vfs_root(v, &root) == 0);
+	error = vibefs_vfs_unlink(v, &ROOT, root, "big", 3);
+	CHECK(!whole || error == 0);
+	(void)vibefs_vfs_put(v, root);
+}
+
+static void
+big_whole(struct vibefs_vfs *v, struct vibefs_vfile *f)
+{
+	uint64_t bytes;
+
+	CHECK(lsize(v, f, &bytes) == lbig && bytes >= lbig);
+	pat_fill(1);
+	lread(v, f, 0, PAT);
+	CHECK(memcmp(got, pat, PAT) == 0);
+}
+
+static void
+delete_see(struct vibefs_vfs *v, int whole)
+{
+	struct vibefs_vfile *f = lopen(v, "big", 0);
+
+	if (f != NULL) {
+		CHECK(!whole);
+		big_whole(v, f);
+		(void)vibefs_vfs_close(v, f);
+		CHECK(lfree(v) == lfree0);
+	} else
+		CHECK(lfree(v) >= lfree0 + lbig);
+}
+
+/* rename over a big file: one or the other under the name. */
+
+static void
+rename_prep(void)
+{
+	struct vibefs_vfs *v;
+	struct vibefs_vfile *f;
+
+	delete_prep();
+	v = lmount();
+	f = lopen(v, "new", 1);
+	pat_fill(9);
+	lwrite(v, f, pat, PAT);
+	(void)vibefs_vfs_close(v, f);
+	lfree0 = lfree(v);
+	CHECK(vibefs_vfs_unmount(v, 0) == 0);
+}
+
+static void
+rename_op(struct vibefs_vfs *v, int whole)
+{
+	struct vibefs_ic *root = NULL;
+	int error;
+
+	CHECK(vibefs_vfs_root(v, &root) == 0);
+	error = vibefs_vfs_rename(v, &ROOT, root, "new", 3, root, "big", 3);
+	CHECK(!whole || error == 0);
+	(void)vibefs_vfs_put(v, root);
+}
+
+static void
+rename_see(struct vibefs_vfs *v, int whole)
+{
+	struct vibefs_vfile *f = lopen(v, "big", 0), *n = lopen(v, "new", 0);
+
+	CHECK(f != NULL);
+	if (f == NULL)
+		return;
+	if (n != NULL) {
+		CHECK(!whole);
+		big_whole(v, f);
+		(void)vibefs_vfs_close(v, n);
+		(void)vibefs_vfs_close(v, f);
+		CHECK(lfree(v) == lfree0);
+		return;
+	}
+	CHECK(lsize(v, f, NULL) == PAT);
+	pat_fill(9);
+	lread(v, f, 0, PAT);
+	CHECK(memcmp(got, pat, PAT) == 0);
+	(void)vibefs_vfs_close(v, f);
+	CHECK(lfree(v) >= lfree0 + lbig);
+}
+
+/*
+ * One write into free space in pieces of one block: a tree of extents as
+ * big as the data. The free blocks had data, which must not be seen.
+ */
+#define FRAG_WRITE	(32 * TI_MIB)
+
+static uint8_t *wbuf;
+
+static void
+write_prep(void)
+{
+	struct vibefs_vfs *v;
+	struct vibefs_vfile *f;
+	struct vibefs_vstat s;
+	uint64_t off, end;
+	size_t i, done;
+
+	/* 61 blocks: the write makes more nodes than that. */
+	new_image("awrite", 160 * TI_MIB, 64);
+	v = lmount();
+	f = lopen(v, "keep", 1);
+	pat_fill(3);
+	lwrite(v, f, pat, PAT);
+	(void)vibefs_vfs_close(v, f);
+	f = lopen(v, "frag", 1);
+	memset(got, 0xee, sizeof(got));
+	for (off = 0; ; off += done) {
+		vibefs_vfs_statvfs(v, &s);
+		if (s.vs_bavail * UNIT < 2 * PAT)
+			break;
+		CHECK(vibefs_vfs_write(v, &ROOT, f, (int64_t)off, got, PAT, 0,
+		    &done) == 0);
+		CHECK(done == PAT);
+		CHECK(vibefs_vfs_sync(v) == 0);
+	}
+	end = off;
+	for (off = 0, i = 0; off < 2 * FRAG_WRITE + 8 * TI_MIB && off < end;
+	    off += 2 * UNIT, i++) {
+		CHECK(vibefs_vfs_fallocate(v, &ROOT, f, (int64_t)off, UNIT,
+		    VIBEFS_FALLOC_PUNCH_HOLE | VIBEFS_FALLOC_KEEP_SIZE) == 0);
+		if (i % 2048 == 2047)
+			CHECK(vibefs_vfs_sync(v) == 0);
+	}
+	(void)vibefs_vfs_close(v, f);
+	/* The room that was left in one piece goes too. */
+	f = lopen(v, "rest", 1);
+	vibefs_vfs_statvfs(v, &s);
+	(void)vibefs_vfs_fallocate(v, &ROOT, f, 0, 2 * PAT, 0);
+	(void)vibefs_vfs_close(v, f);
+	CHECK(vibefs_vfs_unmount(v, 0) == 0);
+	wbuf = malloc(FRAG_WRITE);
+	if (wbuf == NULL)
+		abort();
+	for (i = 0; i < FRAG_WRITE; i++)
+		wbuf[i] = (uint8_t)(1 + i / UNIT % 200);
+}
+
+static void
+write_op(struct vibefs_vfs *v, int whole)
+{
+	struct vibefs_vfile *f = lopen(v, "big", 1);
+	size_t done = 0;
+	int error;
+
+	if (f == NULL)
+		return;
+	error = vibefs_vfs_write(v, &ROOT, f, 0, wbuf, FRAG_WRITE, 0, &done);
+	CHECK(!whole || (error == 0 && done == FRAG_WRITE));
+	(void)vibefs_vfs_close(v, f);
+}
+
+static void
+write_see(struct vibefs_vfs *v, int whole)
+{
+	struct vibefs_vfile *f = lopen(v, "big", 0);
+	static const uint8_t zero[UNIT];
+	uint64_t size, off;
+	size_t n, k, bad = 0;
+
+	CHECK(!whole || f != NULL);
+	if (f == NULL)
+		return;
+	size = lsize(v, f, NULL);
+	CHECK(size == FRAG_WRITE || (size < FRAG_WRITE && !whole));
+	for (off = 0; off < size; off += n) {
+		n = size - off < PAT ? (size_t)(size - off) : PAT;
+		lread(v, f, off, n);
+		for (k = 0; k < n; k += UNIT)
+			bad += memcmp(got + k, wbuf + off + k, n - k < UNIT ?
+			    n - k : UNIT) != 0 && (whole || memcmp(got + k,
+			    zero, n - k < UNIT ? n - k : UNIT) != 0);
+	}
+	CHECK(bad == 0);
+	(void)vibefs_vfs_close(v, f);
+}
+
+/* Operations that fit one by one, and not together. */
+
+#define SUM_LEN		(6 * GIB)	/* 50 bitmap blocks */
+
+static pthread_barrier_t sum_bar;
+static int sum_whole;
+
+struct sumarg {
+	struct vibefs_vfs *v;
+	int		k;
+};
+
+static void *
+sum_thread(void *arg)
+{
+	struct sumarg *x = arg;
+	struct vibefs_vfile *f;
+	char name[8];
+	int error;
+
+	snprintf(name, sizeof(name), "s%d", x->k);
+	f = lopen(x->v, name, 1);
+	pthread_barrier_wait(&sum_bar);
+	if (f == NULL)
+		return NULL;
+	error = vibefs_vfs_fallocate(x->v, &ROOT, f, 0, (int64_t)SUM_LEN, 0);
+	CHECK(!sum_whole || error == 0);
+	(void)vibefs_vfs_close(x->v, f);
+	return NULL;
+}
+
+static void
+sum_prep(void)
+{
+	lprep("asum", 32 * GIB, LJ_BLOCKS, 0);
+}
+
+static void
+sum_op(struct vibefs_vfs *v, int whole)
+{
+	struct sumarg x[LTHREADS];
+	pthread_t th[LTHREADS];
+	int i;
+
+	sum_whole = whole;
+	CHECK(pthread_barrier_init(&sum_bar, NULL, LTHREADS) == 0);
+	for (i = 0; i < LTHREADS; i++) {
+		x[i].v = v;
+		x[i].k = i;
+		CHECK(pthread_create(&th[i], NULL, sum_thread, &x[i]) == 0);
+	}
+	for (i = 0; i < LTHREADS; i++)
+		CHECK(pthread_join(th[i], NULL) == 0);
+	pthread_barrier_destroy(&sum_bar);
+}
+
+static void
+sum_see(struct vibefs_vfs *v, int whole)
+{
+	struct vibefs_vfile *f;
+	char name[8];
+	uint64_t size;
+	int i;
+
+	for (i = 0; i < LTHREADS; i++) {
+		snprintf(name, sizeof(name), "s%d", i);
+		f = lopen(v, name, 0);
+		CHECK(!whole || f != NULL);
+		if (f == NULL)
+			continue;
+		size = lsize(v, f, NULL);
+		CHECK(size == SUM_LEN || (size == 0 && !whole));
+		(void)vibefs_vfs_close(v, f);
+	}
+}
+
+static const struct lcase lcases[] = {
+	{ "split", split_prep, falloc_op, falloc_see },
+	{ "fallocate", falloc_prep, falloc_op, falloc_see },
+	{ "truncate", trunc_prep, trunc_op, trunc_see },
+	{ "delete", delete_prep, delete_op, delete_see },
+	{ "rename", rename_prep, rename_op, rename_see },
+	{ "write", write_prep, write_op, write_see },
+	{ "sum", sum_prep, sum_op, sum_see },
+};
+
+/* ---- overflow -------------------------------------------------------- */
+
+/*
+ * Somebody dirties more than a transaction holds, outside the gate (a bug):
+ * nothing of it is written, the file system fails, and the disk keeps the
+ * last commit.
+ */
+static void
+test_overflow(void)
+{
+	struct vibefs_mount_args a;
+	struct vibefs_mount *m = NULL;
+	struct vibefs_ic *root = NULL, *n;
+	struct vibefs_icreate cr;
+	struct vibefs_vfs *v;
+	struct vibefs_vfile *f;
+	char name[16];
+	long w;
+	int i, len;
+
+	new_image("aover", 300 * TI_MIB, 64);
+	margs(&a, 0);
+	CHECK(vibefs_mount(ti.dev, 1, &a, &m, msg, sizeof(msg)) == 0);
+	CHECK(vibefs_dir_root(m->mnt_ictx, 0, &root) == 0);
+	memset(&cr, 0, sizeof(cr));
+	cr.cr_mode = VIBEFS_S_IFREG | 0644;
+	for (i = 0; i < 2000; i++) {
+		len = snprintf(name, sizeof(name), "f%d", i);
+		n = NULL;
+		CHECK(vibefs_dir_create(root, name, (size_t)len, &cr, &n) ==
+		    0);
+		CHECK(vibefs_ic_put(n) == 0);
+		if (i == 0)
+			CHECK(vibefs_mount_sync(m) == 0);
+	}
+	(void)vibefs_ic_put(root);
+	w = nwrites;
+	CHECK(vibefs_mount_sync(m) != 0);
+	CHECK(vibefs_mount_failed(m) != 0);
+	CHECK(vibefs_mount_sync(m) != 0);
+	CHECK(nwrites == w);
+	vibefs_mount_drop(m);
+	restart();
+	CHECK(check().n == 0);
+	v = lmount();
+	f = lopen(v, "f0", 0);
+	CHECK(f != NULL);
+	if (f != NULL)
+		(void)vibefs_vfs_close(v, f);
+	CHECK(lopen(v, "f1", 0) == NULL);
+	CHECK(vibefs_vfs_unmount(v, 0) == 0);
+	timg_close(&ti);
+}
+
+/* ---- mix ------------------------------------------------------------- */
+
+/*
+ * The long operations with freezes, remounts and syncs in between, and
+ * small ones beside them: nobody waits for ever, and every file ends as its
+ * operation says. A remount to read-only may refuse them half way.
+ */
+#define MIX_MS		4000
+#define MIX_LEN		(4 * GIB)
+
+static int mix_stop;
+
+static void *
+mix_long(void *arg)
+{
+	struct sumarg *x = arg;
+	struct vibefs_ic *root = NULL;
+	struct vibefs_vfile *f;
+	char name[8];
+	uint64_t size;
+	int error;
+
+	CHECK(vibefs_vfs_root(x->v, &root) == 0);
+	snprintf(name, sizeof(name), "m%d", x->k);
+	while (!__atomic_load_n(&mix_stop, __ATOMIC_SEQ_CST)) {
+		f = lopen(x->v, name, 1);
+		if (f == NULL)
+			f = lopen(x->v, name, 0);
+		if (f == NULL) {
+			ti_sleep_ms(1);		/* read-only now */
+			continue;
+		}
+		error = vibefs_vfs_fallocate(x->v, &ROOT, f, 0,
+		    (int64_t)MIX_LEN, 0);
+		CHECK(error == 0 || error == EROFS);
+		if (x->k % 2 == 0) {
+			size = lsize(x->v, f, NULL);
+			error = lsetsize(x->v, f, 5);
+			CHECK(error == 0 || error == EROFS);
+			CHECK(lsize(x->v, f, NULL) == (error == 0 ? 5 : size));
+		}
+		error = vibefs_vfs_unlink(x->v, &ROOT, root, name,
+		    strlen(name));
+		CHECK(error == 0 || error == EROFS);
+		CHECK(vibefs_vfs_close(x->v, f) == 0);
+	}
+	(void)vibefs_vfs_put(x->v, root);
+	return NULL;
+}
+
+static void *
+mix_small(void *arg)
+{
+	struct sumarg *x = arg;
+	struct vibefs_vfile *f;
+	char name[16];
+	int i;
+
+	for (i = 0; !__atomic_load_n(&mix_stop, __ATOMIC_SEQ_CST); i++) {
+		snprintf(name, sizeof(name), "n%d", i);
+		f = lopen(x->v, name, 1);
+		if (f != NULL)
+			CHECK(vibefs_vfs_close(x->v, f) == 0);
+	}
+	return NULL;
+}
+
+static void
+test_mix(void)
+{
+	struct sumarg x[LTHREADS + 1];
+	pthread_t th[LTHREADS + 1];
+	struct vibefs_vfs *v;
+	int i, nro = 0, nfrz = 0, error;
+	uint64_t t0;
+
+	new_image("amix", 24 * GIB, LJ_BLOCKS);
+	v = lmount();
+	mix_stop = 0;
+	for (i = 0; i <= LTHREADS; i++) {
+		x[i].v = v;
+		x[i].k = i;
+		CHECK(pthread_create(&th[i], NULL, i < LTHREADS ? mix_long :
+		    mix_small, &x[i]) == 0);
+	}
+	t0 = vibefs_os_monotime_ns();
+	for (i = 0; vibefs_os_monotime_ns() - t0 < MIX_MS * MS; i++) {
+		ti_sleep_ms(20);
+		if (i % 3 == 0) {
+			error = vibefs_mount_ext_freeze(vibefs_vfs_mount_of(v),
+			    "test", 10, msg, sizeof(msg));
+			CHECK(error == 0);
+			ti_sleep_ms(10);
+			CHECK(vibefs_mount_ext_thaw(vibefs_vfs_mount_of(v)) ==
+			    0);
+			nfrz++;
+		} else if (i % 3 == 1) {
+			error = vibefs_vfs_remount(v, 1, 0, msg, sizeof(msg));
+			CHECK(error == 0);
+			ti_sleep_ms(5);
+			CHECK(vibefs_vfs_remount(v, 0, 0, msg, sizeof(msg)) ==
+			    0);
+			nro++;
+		} else
+			CHECK(vibefs_vfs_sync(v) == 0);
+	}
+	__atomic_store_n(&mix_stop, 1, __ATOMIC_SEQ_CST);
+	for (i = 0; i <= LTHREADS; i++)
+		CHECK(pthread_join(th[i], NULL) == 0);
+	fprintf(stderr, "mix: %d freezes, %d remounts\n", nfrz, nro);
+	CHECK(vibefs_vfs_unmount(v, 0) == 0);
+	CHECK(check().n == 0);
+	timg_close(&ti);
+}
+
+/* ---- tail ------------------------------------------------------------ */
+
+static void
+tail_one(struct vibefs_vfs *v, const char *name, uint64_t alloc, uint64_t size)
+{
+	static const uint8_t zero[UNIT];
+	struct vibefs_vfile *f = lopen(v, name, 1);
+	uint64_t bytes = 0;
+
+	CHECK(f != NULL);
+	if (f == NULL)
+		return;
+	pat_fill(5);
+	if (alloc != 0)
+		CHECK(vibefs_vfs_fallocate(v, &ROOT, f, 0, (int64_t)alloc,
+		    0) == 0);
+	else
+		lwrite(v, f, pat, TI_MIB);
+	CHECK(lsetsize(v, f, size) == 0);
+	CHECK(lsize(v, f, &bytes) == size);
+	CHECK(bytes == (size + UNIT - 1) / UNIT * UNIT);
+	/* What was past the size does not come back. */
+	CHECK(lsetsize(v, f, TI_MIB) == 0);
+	lread(v, f, TI_MIB - UNIT, UNIT);
+	CHECK(memcmp(got, zero, UNIT) == 0);
+	CHECK(vibefs_vfs_close(v, f) == 0);
+}
+
+static void
+test_tail(void)
+{
+	struct vibefs_vfs *v;
+	uint64_t j;
+
+	for (j = 24; j <= 48; j++) {
+		new_image("atail", 300 * TI_MIB, j);
+		v = lmount();
+		tail_one(v, "a", 0, 16384);
+		tail_one(v, "b", 0, 18944);
+		CHECK(vibefs_vfs_unmount(v, 0) == 0);
+		CHECK(check().n == 0);
+		timg_close(&ti);
+	}
+	/* One long extent, whose last piece is the rest. */
+	for (j = 95; j <= 112; j++) {
+		new_image("atail", 8000 * TI_MIB, j);
+		v = lmount();
+		tail_one(v, "a", (18ull * VIBEFS_BITMAP_BITS + 30000) * UNIT,
+		    16384);
+		CHECK(vibefs_vfs_unmount(v, 0) == 0);
+		CHECK(check().n == 0);
+		timg_close(&ti);
+	}
+}
+
+/* ---- gate ------------------------------------------------------------ */
+
+#define GATE_THREADS	16
+#define GATE_LEN	(24 * GIB)
+#define GATE_HOLD_MS	200u		/* for what must not happen */
+#define GATE_WAIT_MS	30000u		/* for what must happen */
+
+/* Waits for the flag, so long at most. */
+static void
+wait_flag(int *flag, unsigned ms)
+{
+	uint64_t t0 = vibefs_os_monotime_ns();
+
+	while (!__atomic_load_n(flag, __ATOMIC_SEQ_CST) &&
+	    vibefs_os_monotime_ns() - t0 < ms * MS)
+		ti_sleep_ms(1);
+}
+
+static struct vibefs_mount *gate_m;
+static int gate_order[4], gate_n, gate_stop, gate_let;
+
+struct gatearg {
+	unsigned	n;
+	int		k;
+};
+
+static void *
+gate_one(void *arg)
+{
+	const struct gatearg *g = arg;
+
+	vibefs_mount_txn_enter_n(gate_m, g->n);
+	gate_order[__atomic_fetch_add(&gate_n, 1, __ATOMIC_SEQ_CST)] = g->k;
+	vibefs_mount_txn_leave_n(gate_m, g->n);
+	return NULL;
+}
+
+static int
+gate_queued(void)
+{
+	int n;
+
+	vibefs_mutex_lock(&gate_m->mnt_txn_lock);
+	n = gate_m->mnt_txn_queue != NULL;
+	vibefs_mutex_unlock(&gate_m->mnt_txn_lock);
+	return n;
+}
+
+/* Until there is an arrival after number seq, or somebody entered. */
+static void
+gate_wait_seq(uint64_t seq)
+{
+	uint64_t now;
+
+	do {
+		ti_sleep_ms(1);
+		vibefs_mutex_lock(&gate_m->mnt_txn_lock);
+		now = gate_m->mnt_txn_seq;
+		vibefs_mutex_unlock(&gate_m->mnt_txn_lock);
+	} while (now == seq && __atomic_load_n(&gate_n, __ATOMIC_SEQ_CST) == 0);
+}
+
+/* One is inside; a big one waits; a small one, that fits, comes after it. */
+static void
+gate_in_order(void)
+{
+	struct gatearg big = { VIBEFS_TXN_ALL, 1 }, small = { 1, 2 };
+	pthread_t tb, ts;
+	uint64_t seq = gate_m->mnt_txn_seq;
+
+	gate_n = 0;
+	vibefs_mount_txn_enter_n(gate_m, 1);
+	CHECK(pthread_create(&tb, NULL, gate_one, &big) == 0);
+	gate_wait_seq(seq);
+	CHECK(gate_queued());
+	CHECK(pthread_create(&ts, NULL, gate_one, &small) == 0);
+	gate_wait_seq(seq + 1);
+	CHECK(__atomic_load_n(&gate_n, __ATOMIC_SEQ_CST) == 0);
+	vibefs_mount_txn_leave_n(gate_m, 1);
+	CHECK(pthread_join(tb, NULL) == 0);
+	CHECK(pthread_join(ts, NULL) == 0);
+	CHECK(gate_n == 2 && gate_order[0] == 1 && gate_order[1] == 2);
+}
+
+static void *
+gate_loop(void *arg)
+{
+	(void)arg;
+	while (!__atomic_load_n(&gate_stop, __ATOMIC_SEQ_CST)) {
+		vibefs_mount_txn_enter_n(gate_m, VIBEFS_TXN_ALL);
+		vibefs_mount_txn_leave_n(gate_m, VIBEFS_TXN_ALL);
+	}
+	return NULL;
+}
+
+static void *
+gate_let_in(void *arg)
+{
+	(void)arg;
+	vibefs_mount_let_in(gate_m, 1);
+	__atomic_store_n(&gate_let, 1, __ATOMIC_SEQ_CST);
+	return NULL;
+}
+
+/* One at a time goes through the gate, so there is always one waiting. */
+static void
+gate_let_in_returns(void)
+{
+	pthread_t th[GATE_THREADS], tl;
+	unsigned i;
+
+	gate_stop = 0;
+	gate_let = 0;
+	for (i = 0; i < GATE_THREADS; i++)
+		CHECK(pthread_create(&th[i], NULL, gate_loop, NULL) == 0);
+	while (!gate_queued())
+		ti_sleep_ms(1);
+	CHECK(pthread_create(&tl, NULL, gate_let_in, NULL) == 0);
+	wait_flag(&gate_let, GATE_WAIT_MS);
+	CHECK(__atomic_load_n(&gate_let, __ATOMIC_SEQ_CST));
+	__atomic_store_n(&gate_stop, 1, __ATOMIC_SEQ_CST);
+	for (i = 0; i < GATE_THREADS; i++)
+		CHECK(pthread_join(th[i], NULL) == 0);
+	CHECK(pthread_join(tl, NULL) == 0);
+}
+
+/* Every commit leaves something dirty again, for a while. */
+static struct vibefs_ic *gate_ic;
+static int gate_dirt;
+
+static void
+gate_dirty(void)
+{
+	struct vibefs_iattr a;
+
+	if (gate_dirt-- <= 0) {
+		jsb_hook = NULL;
+		return;
+	}
+	memset(&a, 0, sizeof(a));
+	a.ia_mode = 0600 + (unsigned)gate_dirt % 8;
+	CHECK(vibefs_ic_setattr(gate_ic, VIBEFS_IA_MODE, &a) == 0);
+}
+
+static void
+gate_has_room(void)
+{
+	struct vibefs_cache *c = gate_m->mnt_cache;
+
+	gate_dirt = 20;
+	gate_dirty();
+	CHECK(vibefs_cache_room(c) < vibefs_cache_capacity(c));
+	jsb_hook = gate_dirty;
+	vibefs_mount_txn_enter_n(gate_m, VIBEFS_TXN_ALL);
+	CHECK(vibefs_cache_room(c) == vibefs_cache_capacity(c));
+	vibefs_mount_txn_leave_n(gate_m, VIBEFS_TXN_ALL);
+	jsb_hook = NULL;
+}
+
+/* Makes "gone", with GATE_LEN of blocks, and takes its name away. */
+static struct vibefs_vfile *
+gate_gone(struct vibefs_vfs *v)
+{
+	struct vibefs_ic *root = NULL;
+	struct vibefs_vfile *f = lopen(v, "gone", 1);
+
+	if (f == NULL)
+		exit(1);
+	CHECK(vibefs_vfs_fallocate(v, &ROOT, f, 0, (int64_t)GATE_LEN, 0) == 0);
+	CHECK(vibefs_vfs_root(v, &root) == 0);
+	CHECK(vibefs_vfs_unlink(v, &ROOT, root, "gone", 4) == 0);
+	CHECK(vibefs_vfs_put(v, root) == 0);
+	return f;
+}
+
+static void *
+gate_look(void *arg)
+{
+	struct vibefs_vfile *f = lopen(arg, "keep", 0);
+
+	CHECK(f != NULL);
+	if (f != NULL)
+		CHECK(vibefs_vfs_close(arg, f) == 0);
+	return NULL;
+}
+
+static void *
+gate_sync(void *arg)
+{
+	CHECK(vibefs_vfs_sync(arg) == 0);
+	return NULL;
+}
+
+static int
+gate_busy(struct vibefs_ic *n)
+{
+	int busy;
+
+	vibefs_mutex_lock(&n->ic_ix->ix_lock);
+	busy = n->ic_rbusy;
+	vibefs_mutex_unlock(&n->ic_ix->ix_lock);
+	return busy;
+}
+
+/* Keeps the step of another thread from its end, until a while after seen. */
+static int gate_held, gate_seen;
+
+static void *
+gate_hold(void *arg)
+{
+	struct vibefs_ic *n = arg;
+
+	vibefs_mutex_lock(&n->ic_lock);
+	__atomic_store_n(&gate_held, 1, __ATOMIC_SEQ_CST);
+	while (!__atomic_load_n(&gate_seen, __ATOMIC_SEQ_CST))
+		ti_sleep_ms(1);
+	ti_sleep_ms(GATE_HOLD_MS);
+	__atomic_store_n(&gate_held, 0, __ATOMIC_SEQ_CST);
+	vibefs_mutex_unlock(&n->ic_lock);
+	return NULL;
+}
+
+static uint64_t
+gate_free(struct vibefs_vfs *v)
+{
+	struct vibefs_vstat st;
+
+	CHECK(vibefs_vfs_sync(v) == 0);
+	CHECK(vibefs_vfs_sync(v) == 0);
+	vibefs_vfs_statvfs(v, &st);
+	return st.vs_bfree;
+}
+
+/* On the list, and who put it there (this thread) has not come back to it. */
+static struct vibefs_ic *
+gate_listed(struct vibefs_vfs *v)
+{
+	struct vibefs_vfile *f = gate_gone(v);
+	struct vibefs_ic *n = vibefs_vfs_file_node(f);
+
+	vibefs_ic_ref(n);
+	CHECK(vibefs_vfs_close(v, f) == 0);
+	vibefs_mount_txn_enter(gate_m);
+	CHECK(vibefs_ic_put(n) == 0);
+	vibefs_mount_txn_leave(gate_m);
+	CHECK(vibefs_ictx_reclaim_last(gate_m->mnt_ictx) != 0);
+	return n;
+}
+
+static void
+gate_delete(struct vibefs_vfs *v)
+{
+	struct vibefs_ictx *ix = gate_m->mnt_ictx;
+	struct vibefs_vfile *f;
+	struct vibefs_ic *n;
+	uint64_t before = gate_free(v);
+	pthread_t th[2];
+
+	(void)gate_listed(v);
+	/* Not the work of who only looks at another file... */
+	CHECK(pthread_create(&th[0], NULL, gate_look, v) == 0);
+	CHECK(pthread_join(th[0], NULL) == 0);
+	CHECK(vibefs_ictx_reclaim_last(ix) != 0);
+	/* ...but a sync does it. */
+	CHECK(gate_free(v) == before);
+	CHECK(vibefs_ictx_reclaim_last(ix) == 0);
+
+	/* A close does it before it returns. */
+	f = gate_gone(v);
+	CHECK(vibefs_vfs_close(v, f) == 0);
+	CHECK(vibefs_ictx_reclaim_last(ix) == 0);
+
+	/* Also with a step in the hands of another thread: it waits. */
+	n = gate_listed(v);
+	CHECK(pthread_create(&th[0], NULL, gate_hold, n) == 0);
+	while (!__atomic_load_n(&gate_held, __ATOMIC_SEQ_CST))
+		ti_sleep_ms(1);
+	CHECK(pthread_create(&th[1], NULL, gate_sync, v) == 0);
+	while (!gate_busy(n))
+		ti_sleep_ms(1);
+	__atomic_store_n(&gate_seen, 1, __ATOMIC_SEQ_CST);
+	(void)vibefs_ictx_reclaim_next(ix, VIBEFS_RECLAIM_MINE);
+	CHECK(!__atomic_load_n(&gate_held, __ATOMIC_SEQ_CST));
+	CHECK(pthread_join(th[0], NULL) == 0);
+	CHECK(pthread_join(th[1], NULL) == 0);
+	CHECK(gate_free(v) == before);
+}
+
+static void
+test_gate(void)
+{
+	struct vibefs_vfs *v;
+	struct vibefs_vfile *f;
+
+	lprep("agate", 32 * GIB, LJ_BLOCKS, 0);
+	v = lmount();
+	gate_m = vibefs_vfs_mount_of(v);
+	CHECK(vibefs_vfs_sync(v) == 0);
+	gate_in_order();
+	gate_let_in_returns();
+	f = lopen(v, "keep", 0);
+	CHECK(f != NULL);
+	if (f != NULL) {
+		gate_ic = vibefs_vfs_file_node(f);
+		gate_has_room();
+		CHECK(vibefs_vfs_close(v, f) == 0);
+	}
+	gate_delete(v);
+	CHECK(vibefs_vfs_unmount(v, 0) == 0);
+	CHECK(check().n == 0);
+	timg_close(&ti);
+}
+
+/* ---- trim ------------------------------------------------------------ */
+
+#define TRIM_TRY_MS	500u		/* for what must not happen */
+
+static pthread_t trim_th;
+static int trim_error, trim_in, trim_go;
+
+static void *
+trim_thread(void *arg)
+{
+	uint64_t bytes;
+
+	trim_error = vibefs_mount_trim(arg, &bytes);
+	return NULL;
+}
+
+/* In a step of the TRIM, which goes on after the remount if that ends. */
+static void
+trim_step(void)
+{
+	__atomic_store_n(&trim_in, 1, __ATOMIC_SEQ_CST);
+	wait_flag(&trim_go, 4 * TRIM_TRY_MS);
+}
+
+/* The remount writes the clean labels: a TRIM comes. */
+static void
+trim_start(void)
+{
+	label_hook = NULL;
+	CHECK(pthread_create(&trim_th, NULL, trim_thread, gate_m) == 0);
+	wait_flag(&trim_in, TRIM_TRY_MS);
+}
+
+static void
+test_trim(void)
+{
+	struct vibefs_vfs *v;
+	uint64_t bytes = 0;
+
+	new_image("atrim", 300 * TI_MIB, LJ_BLOCKS);
+	v = lmount();
+	gate_m = vibefs_vfs_mount_of(v);
+	CHECK(vibefs_vfs_sync(v) == 0);
+	label_hook = trim_start;
+	discard_hook = trim_step;
+	CHECK(vibefs_vfs_remount(v, 1, 0, msg, sizeof(msg)) == 0);
+	__atomic_store_n(&trim_go, 1, __ATOMIC_SEQ_CST);
+	CHECK(pthread_join(trim_th, NULL) == 0);
+	CHECK(trim_in == 0);
+	CHECK(trim_error == EROFS);
+	CHECK(vibefs_vfs_remount(v, 0, 0, msg, sizeof(msg)) == 0);
+	CHECK(vibefs_mount_trim(gate_m, &bytes) == 0);
+	CHECK(trim_in == 1 && bytes != 0);
+	discard_hook = NULL;
+	CHECK(vibefs_vfs_unmount(v, 0) == 0);
+	CHECK(check().n == 0);
+	timg_close(&ti);
+}
+
+/* ---- labels ---------------------------------------------------------- */
+
+/* A mount, or a recreate, whose label write number at stops after len bytes. */
+static void
+labels_cut(int at, size_t len, int recreate)
+{
+	struct vibefs_recreate_args ra;
+	struct vibefs_recreate_result rr;
+	struct vibefs_mount_args a;
+	struct vibefs_mount *m = NULL;
+	int error;
+
+	tear_at = at;
+	tear_len = len;
+	if (recreate) {
+		memset(&ra, 0, sizeof(ra));
+		ra.ra_name = "copy";
+		ra.ra_flags = VIBEFS_RECREATE_FORCE;
+		error = vibefs_recreate(ti.dev, 1, &ra, &rr, msg, sizeof(msg));
+	} else {
+		margs(&a, 0);
+		error = vibefs_mount(ti.dev, 1, &a, &m, msg, sizeof(msg));
+	}
+	CHECK(error != 0 && h_dead);
+	h_dead = 0;
+	tear_at = -1;
+}
+
+static void
+test_labels(void)
+{
+	static const size_t lens[] = { 512, 4096, 32768 };
+	struct vibefs_recreate_args ra;
+	struct vibefs_recreate_result rr;
+	unsigned i, first, second;
+
+	for (i = 0; i < 3 * 2 * 4; i++) {
+		first = i / 3 % 2;
+		second = i / 6;
+		new_image("alabel", 300 * TI_MIB, LJ_BLOCKS);
+		labels_cut((int)first, lens[i % 3], 0);
+		labels_cut((int)(second % 2), lens[i % 3], second >= 2);
+		if (second >= 2) {
+			memset(&ra, 0, sizeof(ra));
+			ra.ra_name = "copy";
+			ra.ra_flags = VIBEFS_RECREATE_FORCE;
+			CHECK(vibefs_recreate(ti.dev, 1, &ra, &rr, msg,
+			    sizeof(msg)) == 0);
+		}
+		restart();
+		CHECK(check().n == 0);
+		timg_close(&ti);
+	}
 }
 
 /* ---- reap ------------------------------------------------------------ */
@@ -606,7 +1910,11 @@ held_files(struct vibefs_ic **held)
 	unsigned i;
 	int len;
 
-	new_image("apile", 300 * TI_MIB, 16);
+	/*
+	 * What one of these operations dirties must fit (17 blocks), and what
+	 * the pile does must not.
+	 */
+	new_image("apile", 300 * TI_MIB, 64);
 	margs(&a, 0);
 	CHECK(vibefs_mount(ti.dev, 1, &a, &m, msg, sizeof(msg)) == 0);
 	CHECK(vibefs_dir_root(m->mnt_ictx, 0, &root) == 0);
@@ -802,9 +2110,26 @@ int
 main(int argc, char **argv)
 {
 	const char *which = argc > 1 ? argv[1] : "all";
+	unsigned i;
 
-	if (strcmp(which, "split") == 0)
-		test_split();
+	/* A disk without power does not come back: no need to wait for it. */
+	vibefs_mount_room_pause = MS;
+	for (i = 0; i < sizeof(lcases) / sizeof(lcases[0]); i++)
+		if (strcmp(which, "all") == 0 ||
+		    strcmp(which, lcases[i].tag) == 0)
+			test_large(&lcases[i]);
+	if (strcmp(which, "all") == 0 || strcmp(which, "overflow") == 0)
+		test_overflow();
+	if (strcmp(which, "all") == 0 || strcmp(which, "mix") == 0)
+		test_mix();
+	if (strcmp(which, "all") == 0 || strcmp(which, "tail") == 0)
+		test_tail();
+	if (strcmp(which, "all") == 0 || strcmp(which, "gate") == 0)
+		test_gate();
+	if (strcmp(which, "all") == 0 || strcmp(which, "trim") == 0)
+		test_trim();
+	if (strcmp(which, "all") == 0 || strcmp(which, "labels") == 0)
+		test_labels();
 	if (strcmp(which, "all") == 0 || strcmp(which, "reap") == 0)
 		test_reap();
 	if (strcmp(which, "all") == 0 || strcmp(which, "flush") == 0)

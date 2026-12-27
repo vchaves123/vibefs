@@ -56,7 +56,8 @@ struct deferred {
 	struct deferred *next;
 };
 
-static void drain_deferred(struct vibefs_vfs *v);
+static int drain_one(struct vibefs_vfs *v);
+static void reclaim(struct vibefs_vfs *v, uint64_t upto);
 static int has_deferred(struct vibefs_vfs *v);
 
 struct vibefs_vfs {
@@ -166,9 +167,14 @@ room_check(struct vibefs_vfs *v)
  * the ones here call the forms without the gate; and a function an
  * operation calls back (the one readdir gives entries to) must not call an
  * operation either. vv_lock is the only lock of the gate and is a leaf.
+ *
+ * n (VIBEFS_TXN_*) is how many blocks of metadata the operation may make
+ * dirty: it waits for a commit if the transaction has no room for them. An
+ * operation without a bound enters and leaves many times (struct
+ * vibefs_step). Leaving takes the same n.
  */
 static void
-gate_enter(struct vibefs_vfs *v)
+gate_enter(struct vibefs_vfs *v, unsigned n)
 {
 	vibefs_mutex_lock(&v->vv_lock);
 	while (v->vv_switching)
@@ -176,13 +182,13 @@ gate_enter(struct vibefs_vfs *v)
 	v->vv_ops++;
 	vibefs_mutex_unlock(&v->vv_lock);
 	/* Held still while the journal takes a transaction. */
-	vibefs_mount_txn_enter(v->vv_mnt);
+	vibefs_mount_txn_enter_n(v->vv_mnt, n);
 }
 
 static void
-gate_leave(struct vibefs_vfs *v)
+gate_leave(struct vibefs_vfs *v, unsigned n)
 {
-	vibefs_mount_txn_leave(v->vv_mnt);
+	vibefs_mount_txn_leave_n(v->vv_mnt, n);
 	vibefs_mutex_lock(&v->vv_lock);
 	if (--v->vv_ops == 0 && v->vv_switching)
 		vibefs_cond_broadcast(&v->vv_gate_cv);
@@ -191,36 +197,50 @@ gate_leave(struct vibefs_vfs *v)
 
 /*
  * The gate of an operation that changes the file system: it also waits
- * while the file system is frozen for a snapshot.  Reading goes on.
+ * while the file system is frozen for a snapshot.  Reading goes on. What
+ * a freeze held back goes first, each file in a transaction of its own.
  */
 static void
-gate_enter_w(struct vibefs_vfs *v)
+gate_enter_w(struct vibefs_vfs *v, unsigned n)
 {
+	int frozen;
+
 	for (;;) {
-		gate_enter(v);
+		gate_enter(v, n);
 		/* Set only while no operation runs: stable inside one. */
-		if (!vibefs_mount_frozen(v->vv_mnt)) {
-			drain_deferred(v);
+		frozen = vibefs_mount_frozen(v->vv_mnt);
+		if (!frozen && !drain_one(v))
 			return;
-		}
-		gate_leave(v);
-		vibefs_mount_thaw_wait(v->vv_mnt);
+		gate_leave(v, n);
+		if (frozen)
+			vibefs_mount_thaw_wait(v->vv_mnt);
 	}
+}
+
+/* The end of an operation that may have deleted a file. */
+static void
+gate_leave_w(struct vibefs_vfs *v, unsigned n)
+{
+	gate_leave(v, n);
+	reclaim(v, VIBEFS_RECLAIM_MINE);
 }
 
 static void
 thawed(void *arg)
 {
 	struct vibefs_vfs *v = arg;
-	int error = vibefs_mount_failed(v->vv_mnt);
+	int error = vibefs_mount_failed(v->vv_mnt), more;
 
 	/* The labels could not be written: read-only here too. */
 	if (error != 0)
 		vibefs_vfs_fail(v, error);
-	gate_enter(v);
-	if (!vibefs_mount_frozen(v->vv_mnt))
-		drain_deferred(v);
-	gate_leave(v);
+	do {
+		gate_enter(v, VIBEFS_TXN_SMALL);
+		more = !vibefs_mount_frozen(v->vv_mnt) && drain_one(v);
+		gate_leave_w(v, VIBEFS_TXN_SMALL);
+	} while (more);
+	/* Those that the freeze cut half way. */
+	reclaim(v, VIBEFS_RECLAIM_ALL);
 }
 
 /*
@@ -413,9 +433,10 @@ vibefs_vfs_unmount(struct vibefs_vfs *v, int force)
 		(void)vibefs_mount_ext_thaw(v->vv_mnt);
 	}
 	if (has_deferred(v)) {
-		gate_enter_w(v);
-		gate_leave(v);
+		gate_enter_w(v, VIBEFS_TXN_SMALL);
+		gate_leave_w(v, VIBEFS_TXN_SMALL);
 	}
+	reclaim(v, VIBEFS_RECLAIM_ALL);
 	nodes = vibefs_ictx_count(v->vv_ix);
 	vibefs_mutex_lock(&v->vv_lock);
 	nopen = v->vv_nopen;
@@ -500,10 +521,10 @@ vibefs_vfs_root(struct vibefs_vfs *v, struct vibefs_ic **np)
 	int error;
 
 	*np = NULL;
-	gate_enter(v);
+	gate_enter(v, VIBEFS_TXN_READ);
 	error = done(v, vibefs_dir_root(v->vv_ix, VIBEFS_SUBVOL_ROOT_ID, np),
 	    0);
-	gate_leave(v);
+	gate_leave(v, VIBEFS_TXN_READ);
 	return error;
 }
 
@@ -532,20 +553,44 @@ release_ng(struct vibefs_vfs *v, struct vibefs_ic *ic, int dec)
 	return error;
 }
 
-/* Inside the gate, not frozen: what was held back goes now. */
-static void
-drain_deferred(struct vibefs_vfs *v)
+/*
+ * Inside the gate, not frozen: one of the files that were held back goes
+ * now. 0: there was none.
+ */
+static int
+drain_one(struct vibefs_vfs *v)
 {
-	struct deferred *d, *next;
+	struct deferred *d;
 
 	vibefs_mutex_lock(&v->vv_lock);
 	d = v->vv_deferred;
-	v->vv_deferred = NULL;
+	if (d != NULL)
+		v->vv_deferred = d->next;
 	vibefs_mutex_unlock(&v->vv_lock);
-	for (; d != NULL; d = next) {
-		next = d->next;
-		(void)release_ng(v, d->ic, 0);
-		vibefs_os_free(d, sizeof(*d));
+	if (d == NULL)
+		return 0;
+	(void)release_ng(v, d->ic, 0);
+	vibefs_os_free(d, sizeof(*d));
+	return 1;
+}
+
+/*
+ * Outside the gate: frees the blocks of the big files that were deleted,
+ * one transaction at a time. Whoever deletes does it, so that the space is
+ * free (after a sync) when the call returns, and nobody else pays for it;
+ * upto: vibefs_ictx_reclaim_next. Frozen: the thaw comes here. A file system
+ * that failed leaves them to the next mount.
+ */
+static void
+reclaim(struct vibefs_vfs *v, uint64_t upto)
+{
+	while (!vibefs_mount_frozen(v->vv_mnt) &&
+	    vibefs_ictx_reclaim_next(v->vv_ix, upto)) {
+		gate_enter(v, VIBEFS_TXN_FULL);
+		if (!vibefs_mount_frozen(v->vv_mnt))
+			(void)done(v, vibefs_ictx_reclaim_step(v->vv_ix, upto,
+			    vibefs_vfs_rdonly(v)), 1);
+		gate_leave(v, VIBEFS_TXN_FULL);
 	}
 }
 
@@ -561,7 +606,7 @@ release(struct vibefs_vfs *v, struct vibefs_ic *ic, int dec)
 	struct deferred *d;
 	int error;
 
-	gate_enter(v);
+	gate_enter(v, VIBEFS_TXN_SMALL);
 	vibefs_ic_getattr(ic, &a);
 	if (a.ia_nlink == 0 && vibefs_mount_frozen(v->vv_mnt)) {
 		d = vibefs_os_alloc(sizeof(*d));
@@ -573,14 +618,14 @@ release(struct vibefs_vfs *v, struct vibefs_ic *ic, int dec)
 			d->next = v->vv_deferred;
 			v->vv_deferred = d;
 			vibefs_mutex_unlock(&v->vv_lock);
-			gate_leave(v);
+			gate_leave(v, VIBEFS_TXN_SMALL);
 			return 0;
 		}
-		gate_leave(v);
-		gate_enter_w(v);
+		gate_leave(v, VIBEFS_TXN_SMALL);
+		gate_enter_w(v, VIBEFS_TXN_SMALL);
 	}
 	error = release_ng(v, ic, dec);
-	gate_leave(v);
+	gate_leave_w(v, VIBEFS_TXN_SMALL);
 	return error;
 }
 
@@ -646,9 +691,9 @@ vibefs_vfs_vget(struct vibefs_vfs *v, vibefs_ino_t ino, struct vibefs_ic **np)
 {
 	int error;
 
-	gate_enter(v);
+	gate_enter(v, VIBEFS_TXN_SMALL);
 	error = vget_ng(v, ino, np);
-	gate_leave(v);
+	gate_leave_w(v, VIBEFS_TXN_SMALL);
 	return error;
 }
 
@@ -707,9 +752,9 @@ vibefs_vfs_fh_get(struct vibefs_vfs *v, const uint8_t *fh, size_t len,
 {
 	int error;
 
-	gate_enter(v);
+	gate_enter(v, VIBEFS_TXN_SMALL);
 	error = fh_get_ng(v, fh, len, np);
-	gate_leave(v);
+	gate_leave_w(v, VIBEFS_TXN_SMALL);
 	return error;
 }
 
@@ -883,18 +928,21 @@ sa_decide(void *arg, const struct vibefs_iattr *cur, unsigned *mask,
 
 static int
 setattr_common_ng(struct vibefs_vfs *v, const struct vibefs_cred *cr,
-    struct vibefs_ic *node, const struct vibefs_vsetattr *sa, int fwrite)
+    struct vibefs_ic *node, const struct vibefs_vsetattr *sa, int fwrite,
+    struct vibefs_step *st)
 {
 	struct sa_arg x;
-	int error;
+	int error, later;
 
+	st->st_more = 0;
 	if (sa->sa_mask == 0)
 		return 0;
 	if ((sa->sa_mask & ~0x1ffu) != 0)
 		return EINVAL;
 	error = check_writable(v);
 	if (error != 0)
-		return error;
+		/* The size is set: the next mount ends the rest. */
+		return st->st_started ? 0 : error;
 	if (((sa->sa_mask & VIBEFS_VA_ATIME) &&
 	    sa->sa_atime.ts_nsec >= NSEC_PER_SEC) ||
 	    ((sa->sa_mask & VIBEFS_VA_MTIME) &&
@@ -917,8 +965,10 @@ setattr_common_ng(struct vibefs_vfs *v, const struct vibefs_cred *cr,
 		 * vibefs_ic_truncate_modify).
 		 */
 		x.killpriv = 1;
-		return done(v, vibefs_ic_truncate_modify(node, sa->sa_size,
-		    sa_decide, &x), 1);
+		later = st->st_started;
+		error = done(v, vibefs_ic_truncate_modify_step(node,
+		    sa->sa_size, sa_decide, &x, st), 1);
+		return later ? 0 : error;
 	}
 	return done(v, vibefs_ic_modify(node, sa_decide, &x), 1);
 }
@@ -927,14 +977,24 @@ static int
 setattr_common(struct vibefs_vfs *v, const struct vibefs_cred *cr,
     struct vibefs_ic *node, const struct vibefs_vsetattr *sa, int fwrite)
 {
-	int error;
+	struct vibefs_step st = VIBEFS_STEP_INIT;
+	int error = 0, e, size = (sa->sa_mask & VIBEFS_VA_SIZE) != 0;
+	unsigned n = size ? VIBEFS_TXN_FULL : VIBEFS_TXN_SMALL;
 
-	gate_enter_w(v);
-	error = setattr_common_ng(v, cr, node, sa, fwrite);
-	if (error == 0 &&
-	    (sa->sa_mask & (VIBEFS_VA_MTIME | VIBEFS_VA_MTIME_NOW)))
-		vibefs_ic_keep_mtime(node);
-	gate_leave(v);
+	if (size)
+		vibefs_ic_long_enter(node);
+	do {
+		gate_enter_w(v, n);
+		e = setattr_common_ng(v, cr, node, sa, fwrite, &st);
+		if (error == 0)
+			error = e;
+		if (error == 0 && !st.st_more &&
+		    (sa->sa_mask & (VIBEFS_VA_MTIME | VIBEFS_VA_MTIME_NOW)))
+			vibefs_ic_keep_mtime(node);
+		gate_leave_w(v, n);
+	} while (st.st_more);
+	if (size)
+		vibefs_ic_long_leave(node);
 	return error;
 }
 
@@ -1028,9 +1088,9 @@ vibefs_vfs_lookup(struct vibefs_vfs *v, const struct vibefs_cred *cr,
 {
 	int error;
 
-	gate_enter(v);
+	gate_enter(v, VIBEFS_TXN_SMALL);
 	error = op_lookup(v, cr, dir, name, namelen, np);
-	gate_leave(v);
+	gate_leave_w(v, VIBEFS_TXN_SMALL);
 	return error;
 }
 
@@ -1098,10 +1158,10 @@ make(struct vibefs_vfs *v, const struct vibefs_cred *cr, struct vibefs_ic *dir,
 {
 	int error;
 
-	gate_enter_w(v);
+	gate_enter_w(v, VIBEFS_TXN_SMALL);
 	error = make_ng(v, cr, dir, name, namelen, type, mode, rmaj, rmin,
 	    target, targetlen, np);
-	gate_leave(v);
+	gate_leave_w(v, VIBEFS_TXN_SMALL);
 	return error;
 }
 
@@ -1189,9 +1249,9 @@ vibefs_vfs_readlink(struct vibefs_vfs *v, struct vibefs_ic *node, void *buf,
 {
 	int error;
 
-	gate_enter(v);
+	gate_enter(v, VIBEFS_TXN_READ);
 	error = op_readlink(v, node, buf, bufsize, lenp);
-	gate_leave(v);
+	gate_leave(v, VIBEFS_TXN_READ);
 	return error;
 }
 
@@ -1228,9 +1288,9 @@ vibefs_vfs_link(struct vibefs_vfs *v, const struct vibefs_cred *cr,
 {
 	int error;
 
-	gate_enter_w(v);
+	gate_enter_w(v, VIBEFS_TXN_SMALL);
 	error = op_link(v, cr, dir, name, namelen, target);
-	gate_leave(v);
+	gate_leave_w(v, VIBEFS_TXN_SMALL);
 	return error;
 }
 
@@ -1285,9 +1345,9 @@ vibefs_vfs_unlink(struct vibefs_vfs *v, const struct vibefs_cred *cr,
 {
 	int error;
 
-	gate_enter_w(v);
+	gate_enter_w(v, VIBEFS_TXN_SMALL);
 	error = op_unlink(v, cr, dir, name, namelen);
-	gate_leave(v);
+	gate_leave_w(v, VIBEFS_TXN_SMALL);
 	return error;
 }
 
@@ -1316,9 +1376,9 @@ vibefs_vfs_rmdir(struct vibefs_vfs *v, const struct vibefs_cred *cr,
 {
 	int error;
 
-	gate_enter_w(v);
+	gate_enter_w(v, VIBEFS_TXN_SMALL);
 	error = op_rmdir(v, cr, dir, name, namelen);
-	gate_leave(v);
+	gate_leave_w(v, VIBEFS_TXN_SMALL);
 	return error;
 }
 
@@ -1399,10 +1459,10 @@ vibefs_vfs_rename2(struct vibefs_vfs *v, const struct vibefs_cred *cr,
 {
 	int error;
 
-	gate_enter_w(v);
+	gate_enter_w(v, VIBEFS_TXN_FULL);
 	error = op_rename2(v, cr, odir, oname, onamelen, ndir, nname,
 	    nnamelen, flags);
-	gate_leave(v);
+	gate_leave_w(v, VIBEFS_TXN_FULL);
 	return error;
 }
 
@@ -1439,9 +1499,9 @@ vibefs_vfs_readdir(struct vibefs_vfs *v, const struct vibefs_cred *cr,
 {
 	int error;
 
-	gate_enter(v);
+	gate_enter(v, VIBEFS_TXN_READ);
 	error = op_readdir(v, cr, dir, cookie, fn, arg, eof);
-	gate_leave(v);
+	gate_leave(v, VIBEFS_TXN_READ);
 	return error;
 }
 
@@ -1515,9 +1575,9 @@ open_with(struct vibefs_vfs *v, const struct vibefs_cred *cr,
 {
 	int error;
 
-	gate_enter(v);
+	gate_enter(v, VIBEFS_TXN_READ);
 	error = open_with_ng(v, cr, node, oflags, sparep, fp);
-	gate_leave(v);
+	gate_leave(v, VIBEFS_TXN_READ);
 	return error;
 }
 
@@ -1595,9 +1655,9 @@ vibefs_vfs_read(struct vibefs_vfs *v, struct vibefs_vfile *f, int64_t off,
 {
 	int error;
 
-	gate_enter(v);
+	gate_enter(v, VIBEFS_TXN_READ);
 	error = op_read(v, f, off, buf, len, donep);
-	gate_leave(v);
+	gate_leave(v, VIBEFS_TXN_READ);
 	return error;
 }
 
@@ -1606,9 +1666,9 @@ vibefs_vfs_read_touch(struct vibefs_vfs *v, struct vibefs_vfile *f)
 {
 	if (!(f->vf_flags & VIBEFS_OPEN_READ))
 		return EBADF;
-	gate_enter(v);
+	gate_enter(v, VIBEFS_TXN_READ);
 	atime_update(v, f->vf_ic);
-	gate_leave(v);
+	gate_leave(v, VIBEFS_TXN_READ);
 	return 0;
 }
 
@@ -1630,15 +1690,15 @@ kill_priv_decide(void *arg, const struct vibefs_iattr *cur, unsigned *mask,
 static int
 op_write(struct vibefs_vfs *v, const struct vibefs_cred *cr,
     struct vibefs_vfile *f, int64_t off, const void *buf, size_t len,
-    unsigned ioflags, size_t *donep)
+    unsigned ioflags, size_t *donep, struct vibefs_step *st)
 {
 	struct vibefs_iattr a;
 	int error, append;
 
-	*donep = 0;
+	st->st_more = 0;
 	error = check_writable(v);
 	if (error != 0)
-		return error;
+		return *donep != 0 ? 0 : error;	/* a short write */
 	if (!(f->vf_flags & VIBEFS_OPEN_WRITE))
 		return EBADF;
 	append = (f->vf_flags & VIBEFS_OPEN_APPEND) ||
@@ -1646,15 +1706,11 @@ op_write(struct vibefs_vfs *v, const struct vibefs_cred *cr,
 	if (!append && off < 0)
 		return EINVAL;
 	vibefs_ic_getattr(f->vf_ic, &a);
-	if (a.ia_flags & IMMUTABLE)
+	if (!st->st_started && ((a.ia_flags & IMMUTABLE) ||
+	    ((a.ia_flags & APPENDONLY) && !append)))
 		return EPERM;
-	if ((a.ia_flags & APPENDONLY) && !append)
-		return EPERM;
-	if (append)
-		error = vibefs_ic_append(f->vf_ic, buf, len, donep, NULL);
-	else
-		error = vibefs_ic_write(f->vf_ic, (uint64_t)off, buf, len,
-		    donep);
+	error = vibefs_ic_write_step(f->vf_ic, append ? 0 : (uint64_t)off,
+	    append, buf, len, donep, NULL, st);
 	if (*donep > 0 && !cr->vc_super &&
 	    (a.ia_mode & (S_ISUID_BIT | S_ISGID_BIT)) &&
 	    type_of(&a) != VIBEFS_S_IFDIR) {
@@ -1663,6 +1719,8 @@ op_write(struct vibefs_vfs *v, const struct vibefs_cred *cr,
 		if (error == 0)
 			error = e;
 	}
+	if (error != 0)
+		st->st_more = 0;
 	return done(v, error, 1);
 }
 
@@ -1671,23 +1729,23 @@ op_write(struct vibefs_vfs *v, const struct vibefs_cred *cr,
  */
 static int
 op_map(struct vibefs_vfs *v, const struct vibefs_cred *cr,
-    struct vibefs_ic *ic, uint64_t off, size_t len, size_t *mapped,
-    int *inlined)
+    struct vibefs_ic *ic, uint64_t off, size_t len, int first,
+    size_t *mapped, int *inlined, struct vibefs_step *st)
 {
 	struct vibefs_iattr a;
 	int error;
 
 	*mapped = 0;
 	*inlined = 0;
+	st->st_more = 0;
 	error = check_writable(v);
 	if (error != 0)
 		return error;
 	vibefs_ic_getattr(ic, &a);
-	if (a.ia_flags & IMMUTABLE)
+	if (first && ((a.ia_flags & IMMUTABLE) ||
+	    ((a.ia_flags & APPENDONLY) && off < a.ia_size)))
 		return EPERM;
-	if ((a.ia_flags & APPENDONLY) && off < a.ia_size)
-		return EPERM;
-	error = vibefs_ic_map(ic, off, len, mapped, inlined);
+	error = vibefs_ic_map_step(ic, off, len, 0, 0, mapped, inlined, st);
 	if (*mapped > 0 && !*inlined && !cr->vc_super &&
 	    (a.ia_mode & (S_ISUID_BIT | S_ISGID_BIT)) &&
 	    type_of(&a) != VIBEFS_S_IFDIR) {
@@ -1704,12 +1762,22 @@ vibefs_vfs_map(struct vibefs_vfs *v, const struct vibefs_cred *cr,
     struct vibefs_ic *ic, uint64_t off, size_t len, size_t *mapped,
     int *inlined)
 {
+	struct vibefs_step st = VIBEFS_STEP_INIT;
+	size_t n;
 	int error, tries;
 
 	for (tries = 0; ; tries++) {
-		gate_enter_w(v);
-		error = op_map(v, cr, ic, off, len, mapped, inlined);
-		gate_leave(v);
+		*mapped = 0;
+		do {
+			gate_enter_w(v, VIBEFS_TXN_FULL);
+			error = op_map(v, cr, ic, off + *mapped,
+			    len - *mapped, *mapped == 0, &n, inlined, &st);
+			gate_leave(v, VIBEFS_TXN_FULL);
+			*mapped += n;
+		} while (error == 0 && st.st_more);
+		/* What was mapped is told, and not why there is no more. */
+		if (*mapped != 0)
+			return 0;
 		/* Freed blocks may only wait for a sync: once. */
 		if (error != ENOSPC || tries != 0 || vibefs_vfs_sync(v) != 0)
 			return error;
@@ -1720,18 +1788,28 @@ int
 vibefs_vfs_remap(struct vibefs_vfs *v, struct vibefs_ic *ic, uint64_t off,
     size_t len, int stored, size_t *mapped, int *inlined)
 {
+	struct vibefs_step st = VIBEFS_STEP_INIT;
+	size_t n;
 	int error, tries;
 
 	for (tries = 0; ; tries++) {
 		*mapped = 0;
-		*inlined = 0;
-		gate_enter_w(v);
-		error = check_writable(v);
-		if (error == 0)
-			error = vibefs_ic_remap(ic, off, len, stored, mapped,
-			    inlined);
-		error = done(v, error, 1);
-		gate_leave(v);
+		do {
+			n = 0;
+			*inlined = 0;
+			st.st_more = 0;
+			gate_enter_w(v, VIBEFS_TXN_FULL);
+			error = check_writable(v);
+			if (error == 0)
+				error = vibefs_ic_map_step(ic, off + *mapped,
+				    len - *mapped, 1, stored, &n, inlined,
+				    &st);
+			error = done(v, error, 1);
+			gate_leave(v, VIBEFS_TXN_FULL);
+			*mapped += n;
+		} while (error == 0 && st.st_more);
+		if (*mapped != 0)
+			return 0;
 		if (error != ENOSPC || tries != 0 || vibefs_vfs_sync(v) != 0)
 			return error;
 	}
@@ -1741,9 +1819,9 @@ void
 vibefs_vfs_forget(struct vibefs_vfs *v, struct vibefs_ic *ic)
 {
 	/* Memory only: also on a failed or frozen file system. */
-	gate_enter(v);
+	gate_enter(v, VIBEFS_TXN_READ);
 	vibefs_ic_forget(ic);
-	gate_leave(v);
+	gate_leave(v, VIBEFS_TXN_READ);
 }
 
 static void
@@ -1769,9 +1847,9 @@ vibefs_vfs_lose(struct vibefs_vfs *v, struct vibefs_ic *ic, uint64_t off,
 		vibefs_mutex_unlock(&v->vv_lock);
 	} else
 		data_failed(v);
-	gate_enter_w(v);
+	gate_enter_w(v, VIBEFS_TXN_FULL);
 	error = vibefs_ic_unmap(ic, off, len, UINT64_MAX);
-	gate_leave(v);
+	gate_leave(v, VIBEFS_TXN_FULL);
 	return vibefs_vfs_errno(error);
 }
 
@@ -1796,6 +1874,7 @@ int
 vibefs_vfs_conclude(struct vibefs_vfs *v, struct vibefs_ic *ic, uint64_t off,
     uint64_t len, int ioerror)
 {
+	struct vibefs_step st = VIBEFS_STEP_INIT;
 	int error;
 
 	/*
@@ -1804,9 +1883,13 @@ vibefs_vfs_conclude(struct vibefs_vfs *v, struct vibefs_ic *ic, uint64_t off,
 	 */
 	if (ioerror != 0)
 		data_failed(v);
-	gate_enter_w(v);
-	error = vibefs_ic_conclude(ic, off, len, ioerror);
-	gate_leave(v);
+	do {
+		gate_enter_w(v, VIBEFS_TXN_FULL);
+		error = vibefs_ic_conclude_step(ic, off, len, ioerror, &st);
+		gate_leave(v, VIBEFS_TXN_FULL);
+	} while (st.st_more);
+	if (st.st_started)
+		(void)release(v, ic, 0);
 	if (error != 0 && error != ENOMEM && error != EINVAL)
 		data_failed(v);
 	return vibefs_vfs_errno(error);
@@ -1818,9 +1901,9 @@ vibefs_vfs_unmap(struct vibefs_vfs *v, struct vibefs_ic *ic, uint64_t off,
 {
 	int error;
 
-	gate_enter_w(v);
+	gate_enter_w(v, VIBEFS_TXN_FULL);
 	error = vibefs_ic_unmap(ic, off, len, oldsize);
-	gate_leave(v);
+	gate_leave(v, VIBEFS_TXN_FULL);
 	return vibefs_vfs_errno(error);
 }
 
@@ -1829,11 +1912,17 @@ vibefs_vfs_write(struct vibefs_vfs *v, const struct vibefs_cred *cr,
     struct vibefs_vfile *f, int64_t off, const void *buf, size_t len,
     unsigned ioflags, size_t *donep)
 {
+	struct vibefs_step st = VIBEFS_STEP_INIT;
 	int error;
 
-	gate_enter_w(v);
-	error = op_write(v, cr, f, off, buf, len, ioflags, donep);
-	gate_leave(v);
+	*donep = 0;
+	vibefs_ic_long_enter(f->vf_ic);
+	do {
+		gate_enter_w(v, VIBEFS_TXN_FULL);
+		error = op_write(v, cr, f, off, buf, len, ioflags, donep, &st);
+		gate_leave(v, VIBEFS_TXN_FULL);
+	} while (st.st_more);
+	vibefs_ic_long_leave(f->vf_ic);
 	return error;
 }
 
@@ -1844,7 +1933,7 @@ vibefs_vfs_write_shared(struct vibefs_vfs *v, const struct vibefs_cred *cr,
 	struct vibefs_iattr a;
 	int error;
 
-	gate_enter_w(v);
+	gate_enter_w(v, VIBEFS_TXN_SMALL);
 	error = check_writable(v);
 	if (error == 0) {
 		vibefs_ic_getattr(ic, &a);
@@ -1858,7 +1947,7 @@ vibefs_vfs_write_shared(struct vibefs_vfs *v, const struct vibefs_cred *cr,
 		if (error != EAGAIN)
 			error = done(v, error, 1);
 	}
-	gate_leave(v);
+	gate_leave(v, VIBEFS_TXN_SMALL);
 	return error;
 }
 
@@ -1871,7 +1960,7 @@ vibefs_vfs_set_cio(struct vibefs_vfs *v, const struct vibefs_cred *cr,
 
 	memset(&a, 0, sizeof(a));
 	a.ia_iflags = on ? VIBEFS_IF_CIO : 0;
-	gate_enter_w(v);
+	gate_enter_w(v, VIBEFS_TXN_SMALL);
 	error = check_writable(v);
 	if (error == 0) {
 		vibefs_ic_getattr(ic, &cur);
@@ -1882,17 +1971,19 @@ vibefs_vfs_set_cio(struct vibefs_vfs *v, const struct vibefs_cred *cr,
 			error = done(v, vibefs_ic_setattr(ic,
 			    VIBEFS_IA_IFLAGS, &a), 1);
 	}
-	gate_leave(v);
+	gate_leave(v, VIBEFS_TXN_SMALL);
 	return error;
 }
 
 static int
 op_fallocate(struct vibefs_vfs *v, const struct vibefs_cred *cr,
-    struct vibefs_vfile *f, int64_t off, int64_t len, int flags)
+    struct vibefs_vfile *f, int64_t off, int64_t len, int flags,
+    struct vibefs_step *st)
 {
 	struct vibefs_iattr a;
-	int error;
+	int error, first = !st->st_started && st->st_pos == 0;
 
+	st->st_more = 0;
 	error = check_writable(v);
 	if (error != 0)
 		return error;
@@ -1901,13 +1992,14 @@ op_fallocate(struct vibefs_vfs *v, const struct vibefs_cred *cr,
 	if (off < 0 || len <= 0)
 		return EINVAL;
 	vibefs_ic_getattr(f->vf_ic, &a);
-	if (a.ia_flags & IMMUTABLE)
+	if (first && (a.ia_flags & IMMUTABLE))
 		return EPERM;
 	/*
 	 * An append-only file may only grow past its end, and loses no
 	 * data.
 	 */
-	if ((a.ia_flags & APPENDONLY) && ((uint64_t)off < a.ia_size ||
+	if (first && (a.ia_flags & APPENDONLY) &&
+	    ((uint64_t)off < a.ia_size ||
 	    (flags & VIBEFS_FALLOC_PUNCH_HOLE)))
 		return EPERM;
 	/*
@@ -1921,8 +2013,8 @@ op_fallocate(struct vibefs_vfs *v, const struct vibefs_cred *cr,
 		if (error != 0)
 			return done(v, error, 1);
 	}
-	error = vibefs_ic_fallocate(f->vf_ic, (uint64_t)off, (uint64_t)len,
-	    flags);
+	error = vibefs_ic_fallocate_step(f->vf_ic, (uint64_t)off,
+	    (uint64_t)len, flags, st);
 	return done(v, error, 1);
 }
 
@@ -1930,11 +2022,16 @@ int
 vibefs_vfs_fallocate(struct vibefs_vfs *v, const struct vibefs_cred *cr,
     struct vibefs_vfile *f, int64_t off, int64_t len, int flags)
 {
+	struct vibefs_step st = VIBEFS_STEP_INIT;
 	int error;
 
-	gate_enter_w(v);
-	error = op_fallocate(v, cr, f, off, len, flags);
-	gate_leave(v);
+	vibefs_ic_long_enter(f->vf_ic);
+	do {
+		gate_enter_w(v, VIBEFS_TXN_FULL);
+		error = op_fallocate(v, cr, f, off, len, flags, &st);
+		gate_leave(v, VIBEFS_TXN_FULL);
+	} while (st.st_more);
+	vibefs_ic_long_leave(f->vf_ic);
 	return error;
 }
 
@@ -1973,12 +2070,17 @@ op_sync(struct vibefs_vfs *v)
 int
 vibefs_vfs_sync(struct vibefs_vfs *v)
 {
+	uint64_t last;
 	int error;
 
 	if (has_deferred(v) && !vibefs_mount_frozen(v->vv_mnt)) {
-		gate_enter_w(v);
-		gate_leave(v);
+		gate_enter_w(v, VIBEFS_TXN_SMALL);
+		gate_leave_w(v, VIBEFS_TXN_SMALL);
 	}
+	/* What was deleted before this, by anyone; not what comes after. */
+	last = vibefs_ictx_reclaim_last(v->vv_ix);
+	if (last != 0)
+		reclaim(v, last);
 	gate_enter_sync(v);
 	error = op_sync(v);
 	gate_leave_sync(v);
@@ -2081,9 +2183,9 @@ vibefs_vfs_trim(struct vibefs_vfs *v, uint64_t *bytesp)
 void
 vibefs_vfs_statvfs(struct vibefs_vfs *v, struct vibefs_vstat *s)
 {
-	gate_enter(v);
+	gate_enter(v, VIBEFS_TXN_READ);
 	op_statvfs(v, s);
-	gate_leave(v);
+	gate_leave(v, VIBEFS_TXN_READ);
 }
 
 /*

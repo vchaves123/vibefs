@@ -63,7 +63,7 @@
  *   4. the topology of the file system in memory (region map, disks);
  *   5. label of each new disk (so no disk that others list lacks one);
  *   6. the region map and device table blocks (both copies, in order);
- *   7. labels of all disks (primary on all, then backup on all);
+ *   7. labels of all disks (one copy on all, then the other);
  *   8. the allocator takes the new regions; the old second copy is freed.
  * Nothing is written to a device that is not blank, or does not carry the
  * labels of this very file system, unless forced.

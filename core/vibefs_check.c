@@ -1155,10 +1155,14 @@ ext_bad(void *arg, vibefs_baddr_t addr, int chk, const char *why)
 	return 0;
 }
 
-/* Extents of a file with formats 2 or 3; returns blocks used. */
+/*
+ * Extents of a file with formats 2 or 3; returns blocks used. trunc: a
+ * truncation is recorded in the orphan list, and what is past the end is
+ * still to be freed.
+ */
 static uint64_t
 extents(struct ck *k, const struct vibefs_inode *ino, vibefs_ino_t num,
-    int meta, const char *what)
+    int meta, int trunc, const char *what)
 {
 	struct extw w;
 	struct vibefs_bt_ctx c;
@@ -1175,7 +1179,8 @@ extents(struct ck *k, const struct vibefs_inode *ino, vibefs_ino_t num,
 		uint64_t size = vibefs_le64_get(&ino->i_size);
 		uint64_t unit = k->fs->fs_dpb;
 
-		w.data_end = size > VIBEFS_FILE_SIZE_MAX ? 0 :
+		w.data_end = trunc ? UINT64_MAX :
+		    size > VIBEFS_FILE_SIZE_MAX ? 0 :
 		    (size + unit * 4096 - 1) / 4096 / unit * unit;
 	}
 	if (ino->i_format == VIBEFS_IFMT_EXTENTS) {
@@ -1597,7 +1602,7 @@ journal_blocks(struct ck *k, const struct sysfile *sf)
 	u->u_flags |= U_SYSTEM;
 	inode_common(k, &ino, VIBEFS_SINO_JOURNAL);
 	if (ino.i_format == VIBEFS_IFMT_EXTENTS)
-		(void)extents(k, &ino, VIBEFS_SINO_JOURNAL, 1, sf->name);
+		(void)extents(k, &ino, VIBEFS_SINO_JOURNAL, 1, 0, sf->name);
 }
 
 /*
@@ -1667,7 +1672,7 @@ check_journal(struct ck *k, const struct sysfile *sf)
 			problem(k, "%s: data format %u, expected extents",
 			    sf->name, ino.i_format);
 		else {
-			blocks = extents(k, &ino, num, 1, sf->name);
+			blocks = extents(k, &ino, num, 1, 0, sf->name);
 			if (blocks != vibefs_le64_get(&ino.i_blocks) ||
 			    blocks != size ||
 			    vibefs_le64_get(&ino.i_size) != size *
@@ -1770,7 +1775,7 @@ check_sysfile(struct ck *k, const struct sysfile *sf)
 		    ino.i_format);
 		return;
 	}
-	blocks = extents(k, &ino, num, 1, sf->name);
+	blocks = extents(k, &ino, num, 1, 0, sf->name);
 	if (blocks != vibefs_le64_get(&ino.i_blocks))
 		problem(k, "%s: inode says %llu blocks, extents have %llu",
 		    sf->name,
@@ -2251,7 +2256,9 @@ check_file(struct ck *k, const struct used *u)
 	if ((type == VIBEFS_S_IFREG || type == VIBEFS_S_IFLNK) &&
 	    (ino.i_format == VIBEFS_IFMT_EXTENTS ||
 	    ino.i_format == VIBEFS_IFMT_EXTTREE))
-		blocks = extents(k, &ino, u->u_ino, 0, "file");
+		blocks = extents(k, &ino, u->u_ino, 0,
+		    (u->u_flags & U_ORPHAN) &&
+		    u->u_orphan_op == VIBEFS_ORPHAN_TRUNCATE, "file");
 	if (blocks != vibefs_le64_get(&ino.i_blocks))
 		problem(k, "inode " INO_FMT ": says %llu blocks, uses %llu",
 		    INO(u->u_ino), (unsigned long long)vibefs_le64_get(

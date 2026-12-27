@@ -510,10 +510,11 @@ free_blocks(struct vibefs_mount *m)
 	return st.as_free_blocks;
 }
 
-/* Everything written and freed blocks released. */
+/* Everything written and freed blocks released, of deleted files too. */
 static void
 settle(struct vibefs_mount *m)
 {
+	CHECK(vibefs_ictx_reclaim(m->mnt_ictx) == 0);
 	CHECK(vibefs_mount_sync(m) == 0);
 	CHECK(vibefs_mount_sync(m) == 0);
 }

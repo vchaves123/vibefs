@@ -86,6 +86,11 @@ struct vibefs_cache_params {
 	struct vibefs_journal *cp_journal;
 	void		(*cp_quiesce)(void *arg);
 	void		(*cp_resume)(void *arg);
+	/*
+	 * Told, with the operations still held, when the cache stops writing
+	 * for good because more is dirty than a transaction holds. NULL: no.
+	 */
+	void		(*cp_failed)(void *arg, int error);
 	void		*cp_arg;
 };
 
@@ -151,6 +156,8 @@ int	vibefs_cache_wants_commit(struct vibefs_cache *c);
  */
 void	vibefs_cache_strict(struct vibefs_cache *c, int on);
 void	vibefs_cache_abort(struct vibefs_cache *c);
+/* Nothing more will be written by this cache. */
+int	vibefs_cache_dead(struct vibefs_cache *c);
 
 /* One inode. EBADMSG: it does not pass its checks on the disk. */
 int	vibefs_cache_read_inode(struct vibefs_cache *c, vibefs_ino_t ino,
@@ -174,6 +181,10 @@ void	vibefs_cache_forget(struct vibefs_cache *c, vibefs_baddr_t addr);
  * caches of the disks. Returns the first error; blocks that failed stay
  * dirty.
  *
+ * It is always one transaction. If more is dirty than the journal holds
+ * nothing is written, now or later (EIO; see cp_failed): the callers keep
+ * what they dirty between two syncs under vibefs_cache_room.
+ *
  * Each sync has a number, one more than the last, taken when it gathers
  * the dirty blocks: it writes every change made before that. After a
  * sync that wrote everything, the function given to
@@ -196,13 +207,19 @@ void	vibefs_cache_set_synced(struct vibefs_cache *c,
 /*
  * With a journal, the function set here is called by every commit with the
  * operations held, before the transaction is taken: what it makes dirty
- * goes in it. seq is the number of the sync. It returns nonzero if it cleared
- * bitmap bits, which must then reach the disk in a transaction that is not
- * split from what it took before. It must not sync.
+ * goes in it. seq is the number of the sync. It must not sync.
  */
 void	vibefs_cache_set_prepare(struct vibefs_cache *c,
-	    int (*fn)(void *arg, uint64_t seq), void *arg);
-/* How many more dirty blocks the next transaction takes. */
+	    void (*fn)(void *arg, uint64_t seq), void *arg);
+/*
+ * How many blocks a transaction may have at most: what the journal holds,
+ * or less if the cache cannot hold that many dirty. 0: no journal.
+ */
+unsigned vibefs_cache_capacity(struct vibefs_cache *c);
+/*
+ * How many more dirty blocks the next transaction takes, counting that the
+ * one being written may fail and come back.
+ */
 unsigned vibefs_cache_room(struct vibefs_cache *c);
 /* How many syncs have started. */
 uint64_t vibefs_cache_sync_seq(struct vibefs_cache *c);

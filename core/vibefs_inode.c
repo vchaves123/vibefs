@@ -75,6 +75,7 @@ ic_new(struct vibefs_ictx *ix, vibefs_ino_t ino)
 		return NULL;
 	ic->ic_ix = ix;
 	ic->ic_num = ino;
+	vibefs_mutex_init(&ic->ic_long);
 	vibefs_rwlock_init(&ic->ic_io);
 	vibefs_mutex_init(&ic->ic_lock);
 	return ic;
@@ -85,6 +86,7 @@ ic_free(struct vibefs_ic *ic)
 {
 	vibefs_mutex_destroy(&ic->ic_lock);
 	vibefs_rwlock_destroy(&ic->ic_io);
+	vibefs_mutex_destroy(&ic->ic_long);
 	vibefs_prs_free(&ic->ic_pr);
 	vibefs_os_free(ic, sizeof(*ic));
 }
@@ -157,6 +159,18 @@ vibefs_ictx_set_gate(struct vibefs_ictx *ix,
 {
 	ix->ix_gate = gate;
 	ix->ix_gate_arg = arg;
+}
+
+void
+vibefs_ic_long_enter(struct vibefs_ic *ic)
+{
+	vibefs_mutex_lock(&ic->ic_long);
+}
+
+void
+vibefs_ic_long_leave(struct vibefs_ic *ic)
+{
+	vibefs_mutex_unlock(&ic->ic_long);
 }
 
 static unsigned
@@ -304,13 +318,17 @@ ino_in_range(const struct vibefs_ictx *ix, vibefs_ino_t ino)
 	return vibefs_fs_ino_addr(ix->ix_fs, ino, &addr) == 0;
 }
 
+static int	orph_find(struct vibefs_ictx *ix, vibefs_ino_t ino,
+		    uint32_t *op);
+
 static int
 ic_get_common(struct vibefs_ictx *ix, vibefs_ino_t ino, int check_gen,
     uint64_t gen, struct vibefs_ic **icp)
 {
 	struct vibefs_ic *ic, *nic = NULL;
 	unsigned h = ic_hash(ino);
-	int error;
+	int error, ask;
+	uint32_t op;
 
 	*icp = NULL;
 	if (!ino_in_range(ix, ino))
@@ -329,6 +347,12 @@ ic_get_common(struct vibefs_ictx *ix, vibefs_ino_t ino, int check_gen,
 				vibefs_cond_wait(&ix->ix_cv, &ix->ix_lock);
 				vibefs_mutex_unlock(&ix->ix_lock);
 				continue;
+			}
+			if (ic->ic_reclaim) {
+				vibefs_mutex_unlock(&ix->ix_lock);
+				if (nic != NULL)
+					ic_free(nic);
+				return ENOENT;
 			}
 			ic->ic_refs++;
 			vibefs_mutex_unlock(&ix->ix_lock);
@@ -350,11 +374,20 @@ ic_get_common(struct vibefs_ictx *ix, vibefs_ino_t ino, int check_gen,
 		ic->ic_next = ix->ix_tab[h];
 		ix->ix_tab[h] = ic;
 		ix->ix_count++;
+		ask = ix->ix_trec_left && ix->ix_alloc != NULL;
 		vibefs_mutex_unlock(&ix->ix_lock);
 
 		error = vibefs_cache_read_inode(ix->ix_cache, ino, &ic->ic_di);
 		if (error == 0)
 			error = ic_validate(&ic->ic_di);
+		if (error == 0 && ask && (vibefs_le16_get(&ic->ic_di.i_mode) &
+		    VIBEFS_S_IFMT) == VIBEFS_S_IFREG) {
+			error = orph_find(ix, ino, &op);
+			if (error == 0 && op == VIBEFS_ORPHAN_TRUNCATE)
+				ic->ic_trec = 1;
+			else if (error == ENOENT)
+				error = 0;
+		}
 		vibefs_mutex_lock(&ix->ix_lock);
 		if (error != 0)
 			ic_unlink_table(ix, ic);
@@ -430,19 +463,42 @@ vibefs_ic_ino(const struct vibefs_ic *ic)
 }
 
 /*
+ * What the last put may dirty for the blocks of the file: the rest of
+ * VIBEFS_TXN_SMALL is for the inode, the orphan list, and the change of a
+ * directory in the same transaction.
+ */
+#define PUT_BUDGET	40u
+
+/*
  * Deletes a file with no references and no links: its data, then its
  * inode, then its orphan record. If something fails the file is put in
  * the orphan list (if it is not there) so that a later mount tries
- * again.
+ * again. *more: not all of the data went; the file is in the orphan list,
+ * in the same transaction as what went.
  */
 static int
-ic_delete(struct vibefs_ic *ic)
+ic_delete(struct vibefs_ic *ic, int *more)
 {
 	struct vibefs_ictx *ix = ic->ic_ix;
 	int error, e;
 
 	vibefs_mutex_lock(&ic->ic_lock);
-	error = vibefs_file_free_all(ic);
+	error = vibefs_file_free_step(ic, PUT_BUDGET, more);
+	if (error == 0 && *more) {
+		if (!ic->ic_orphan) {
+			e = vibefs_orphan_set(ix, ic->ic_num,
+			    VIBEFS_ORPHAN_DELETE, 0);
+			if (e == 0)
+				ic->ic_orphan = 1;
+			else
+				vibefs_os_log(VIBEFS_LOG_WARN, "inode %#llx: "
+				    "not in the orphan list (errno %d): a "
+				    "crash before it is freed leaks it",
+				    (unsigned long long)ic->ic_num, e);
+		}
+		vibefs_mutex_unlock(&ic->ic_lock);
+		return 0;
+	}
 	vibefs_mutex_unlock(&ic->ic_lock);
 	if (error == 0)
 		error = vibefs_alloc_free_inode(ix->ix_alloc, ic->ic_num);
@@ -465,11 +521,47 @@ ic_delete(struct vibefs_ic *ic)
 	return 0;
 }
 
+/* ix_lock held. */
+static void
+reclaim_add(struct vibefs_ictx *ix, struct vibefs_ic *ic)
+{
+	struct vibefs_ic **pp;
+
+	for (pp = &ix->ix_reclaim; *pp != NULL; pp = &(*pp)->ic_rnext)
+		;
+	*pp = ic;
+	ic->ic_rnext = NULL;
+	ic->ic_rseq = ++ix->ix_rseq;
+	ic->ic_rowner = vibefs_thread_self();
+}
+
+/*
+ * The first of the deleted files that upto asks for and nobody is working
+ * on. *busy: there are others, being worked on. ix_lock held.
+ */
+static struct vibefs_ic *
+reclaim_find(struct vibefs_ictx *ix, uint64_t upto, int *busy)
+{
+	uintptr_t self = vibefs_thread_self();
+	struct vibefs_ic *ic;
+
+	*busy = 0;
+	for (ic = ix->ix_reclaim; ic != NULL; ic = ic->ic_rnext) {
+		if (upto == VIBEFS_RECLAIM_MINE ? ic->ic_rowner != self :
+		    ic->ic_rseq > upto)
+			continue;
+		if (!ic->ic_rbusy)
+			return ic;
+		*busy = 1;
+	}
+	return NULL;
+}
+
 int
 vibefs_ic_put(struct vibefs_ic *ic)
 {
 	struct vibefs_ictx *ix = ic->ic_ix;
-	int error = 0, del, tried = 0, listed = 0;
+	int error = 0, del, tried = 0, listed = 0, more = 0;
 
 	/*
 	 * The last reference is kept while the inode is written, and
@@ -513,7 +605,8 @@ vibefs_ic_put(struct vibefs_ic *ic)
 			return error;
 		}
 		del = ix->ix_alloc != NULL &&
-		    vibefs_le32_get(&ic->ic_di.i_nlink) == 0;
+		    vibefs_le32_get(&ic->ic_di.i_nlink) == 0 &&
+		    !ic->ic_nodel;
 		if (!del && !tried && ic->ic_dirty) {
 			vibefs_mutex_unlock(&ix->ix_lock);
 			vibefs_mutex_lock(&ic->ic_lock);
@@ -529,15 +622,26 @@ vibefs_ic_put(struct vibefs_ic *ic)
 	if (del) {
 		ic->ic_state |= IC_DYING;
 		vibefs_mutex_unlock(&ix->ix_lock);
-		error = ic_delete(ic);
+		error = ic_delete(ic, &more);
 		vibefs_mutex_lock(&ix->ix_lock);
+		if (more) {
+			ic->ic_state &= ~IC_DYING;
+			ic->ic_refs = 1;
+			ic->ic_reclaim = 1;
+			reclaim_add(ix, ic);
+			vibefs_cond_broadcast(&ix->ix_cv);
+			vibefs_mutex_unlock(&ix->ix_lock);
+			return 0;
+		}
 		ic_unlink_table(ix, ic);
 		vibefs_cond_broadcast(&ix->ix_cv);
 		vibefs_mutex_unlock(&ix->ix_lock);
 		ic_free(ic);
 		return error;
 	}
-	if (!ic->ic_dirty && ic->ic_state == 0) {
+	if (ic->ic_trec)
+		ix->ix_trec_left = 1;
+	if ((!ic->ic_dirty || ic->ic_nodel) && ic->ic_state == 0) {
 		ic_unlink_table(ix, ic);
 		vibefs_mutex_unlock(&ix->ix_lock);
 		ic_free(ic);
@@ -545,6 +649,91 @@ vibefs_ic_put(struct vibefs_ic *ic)
 	}
 	vibefs_mutex_unlock(&ix->ix_lock);
 	return 0;
+}
+
+uint64_t
+vibefs_ictx_reclaim_last(struct vibefs_ictx *ix)
+{
+	const struct vibefs_ic *ic;
+	uint64_t last = 0;
+
+	vibefs_mutex_lock(&ix->ix_lock);
+	for (ic = ix->ix_reclaim; ic != NULL; ic = ic->ic_rnext)
+		last = ic->ic_rseq;
+	vibefs_mutex_unlock(&ix->ix_lock);
+	return last;
+}
+
+int
+vibefs_ictx_reclaim_next(struct vibefs_ictx *ix, uint64_t upto)
+{
+	const struct vibefs_ic *ic;
+	int busy;
+
+	vibefs_mutex_lock(&ix->ix_lock);
+	while ((ic = reclaim_find(ix, upto, &busy)) == NULL && busy)
+		vibefs_cond_wait(&ix->ix_cv, &ix->ix_lock);
+	vibefs_mutex_unlock(&ix->ix_lock);
+	return ic != NULL;
+}
+
+int
+vibefs_ictx_reclaim_step(struct vibefs_ictx *ix, uint64_t upto, int giveup)
+{
+	struct vibefs_ic *ic, **pp;
+	int error = 0, more = 0, busy;
+
+	vibefs_mutex_lock(&ix->ix_lock);
+	ic = reclaim_find(ix, upto, &busy);
+	if (ic != NULL)
+		ic->ic_rbusy = 1;
+	vibefs_mutex_unlock(&ix->ix_lock);
+	if (ic == NULL)
+		return 0;
+	if (giveup || ix->ix_alloc == NULL)
+		error = EROFS;
+	else {
+		vibefs_mutex_lock(&ic->ic_lock);
+		error = vibefs_file_free_step(ic, 0, &more);
+		vibefs_mutex_unlock(&ic->ic_lock);
+	}
+	vibefs_mutex_lock(&ix->ix_lock);
+	ic->ic_rbusy = 0;
+	vibefs_cond_broadcast(&ix->ix_cv);
+	if (error == 0 && more) {
+		vibefs_mutex_unlock(&ix->ix_lock);
+		return 0;
+	}
+	for (pp = &ix->ix_reclaim; *pp != ic; pp = &(*pp)->ic_rnext)
+		;
+	*pp = ic->ic_rnext;
+	/* Nobody can have got it: the put is the last, and finds no data. */
+	ic->ic_reclaim = 0;
+	ic->ic_nodel = error != 0;
+	vibefs_mutex_unlock(&ix->ix_lock);
+	if (error != 0)
+		vibefs_os_log(VIBEFS_LOG_WARN, "inode %#llx: deleted, but its "
+		    "blocks are left for the next mount (errno %d)",
+		    (unsigned long long)ic->ic_num, error);
+	more = vibefs_ic_put(ic);
+	return error != 0 ? error : more;
+}
+
+int
+vibefs_ictx_reclaim(struct vibefs_ictx *ix)
+{
+	int error, first = 0;
+
+	while (vibefs_ictx_reclaim_next(ix, VIBEFS_RECLAIM_ALL)) {
+		if (ix->ix_gate != NULL)
+			ix->ix_gate->ig_enter_room(ix->ix_gate_arg);
+		error = vibefs_ictx_reclaim_step(ix, VIBEFS_RECLAIM_ALL, 0);
+		if (ix->ix_gate != NULL)
+			ix->ix_gate->ig_leave(ix->ix_gate_arg);
+		if (first == 0)
+			first = error;
+	}
+	return first;
 }
 
 int
@@ -587,6 +776,16 @@ vibefs_ictx_flush(struct vibefs_ictx *ix)
 		if (e != 0 && error == 0)
 			error = e;
 		e = vibefs_ic_put(ic);
+		if (e != 0 && error == 0)
+			error = e;
+		if (ix->ix_gate != NULL)
+			ix->ix_gate->ig_leave(ix->ix_gate_arg);
+	}
+	/* Those of them that are big: nobody else would free the rest. */
+	while (vibefs_ictx_reclaim_next(ix, VIBEFS_RECLAIM_MINE)) {
+		if (ix->ix_gate != NULL)
+			ix->ix_gate->ig_enter(ix->ix_gate_arg);
+		e = vibefs_ictx_reclaim_step(ix, VIBEFS_RECLAIM_MINE, 0);
 		if (e != 0 && error == 0)
 			error = e;
 		if (ix->ix_gate != NULL)
@@ -1026,6 +1225,28 @@ vibefs_orphan_del(struct vibefs_ictx *ix, vibefs_ino_t ino)
 	return orph_change(ix, OT_DEL, ino, 0, 0);
 }
 
+/* What the record of an inode says. ENOENT: none. */
+static int
+orph_find(struct vibefs_ictx *ix, vibefs_ino_t ino, uint32_t *op)
+{
+	struct vibefs_inode oi;
+	struct otree o;
+	struct vibefs_orphan_rec rec;
+	uint64_t found;
+	unsigned size;
+	int error;
+
+	memset(&rec, 0, sizeof(rec));
+	vibefs_mutex_lock(&ix->ix_orphan_lock);
+	error = ot_open(ix, &o, &oi);
+	if (error == 0)
+		error = vibefs_bt_find_cap(&o.ot_t, ino, VIBEFS_BT_EXACT,
+		    &found, &rec, sizeof(rec), &size);
+	vibefs_mutex_unlock(&ix->ix_orphan_lock);
+	*op = vibefs_le32_get(&rec.or_op);
+	return error;
+}
+
 int
 vibefs_ic_orphan(struct vibefs_ic *ic)
 {
@@ -1137,11 +1358,12 @@ vibefs_orphans_list(struct vibefs_ictx *ix,
 	return error;
 }
 
+/* Inside the gate, which it may leave and enter again. */
 static int
 reap_one(struct vibefs_ictx *ix, const struct vibefs_orphan_info *oi)
 {
 	struct vibefs_ic *ic;
-	int error, e;
+	int error, e, more;
 	uint32_t nlink;
 
 	error = ic_get_common(ix, oi->oi_ino, 0, 0, &ic);
@@ -1175,7 +1397,17 @@ reap_one(struct vibefs_ictx *ix, const struct vibefs_orphan_info *oi)
 		return vibefs_ic_put(ic);
 	}
 	if (oi->oi_op == VIBEFS_ORPHAN_TRUNCATE) {
-		error = vibefs_file_resume_truncate(ic, oi->oi_arg);
+		/* A transaction for each step; the reference stays. */
+		for (;;) {
+			error = vibefs_file_resume_truncate(ic, oi->oi_arg,
+			    &more);
+			if (error != 0 || !more)
+				break;
+			if (ix->ix_gate != NULL) {
+				ix->ix_gate->ig_leave(ix->ix_gate_arg);
+				ix->ix_gate->ig_enter_room(ix->ix_gate_arg);
+			}
+		}
 		if (error == 0 || error == EINVAL) {
 			/* EINVAL: not a file with data; nothing to finish. */
 			vibefs_mutex_lock(&ic->ic_lock);
@@ -1207,8 +1439,12 @@ vibefs_orphans_reap(struct vibefs_ictx *ix, unsigned *nreaped)
 	if (ix->ix_alloc == NULL)
 		return EROFS;
 	error = orph_snapshot(ix, &s);
-	if (error != 0)
+	if (error != 0) {
+		vibefs_mutex_lock(&ix->ix_lock);
+		ix->ix_trec_left = 1;
+		vibefs_mutex_unlock(&ix->ix_lock);
 		return error;
+	}
 	for (i = 0; i < s.os_n; i++) {
 		/* A delete and its record: one transaction. */
 		if (ix->ix_gate != NULL)
@@ -1216,12 +1452,21 @@ vibefs_orphans_reap(struct vibefs_ictx *ix, unsigned *nreaped)
 		error = reap_one(ix, &s.os_a[i]);
 		if (ix->ix_gate != NULL)
 			ix->ix_gate->ig_leave(ix->ix_gate_arg);
+		/* A big file only began to go. */
+		if (error == 0)
+			error = vibefs_ictx_reclaim(ix);
 		if (error == 0)
 			done++;
 		else if (first == 0)
 			first = error;
 	}
 	osnap_free(&s);
+	if (first != 0) {
+		/* A truncation may be left: see ic_get_common. */
+		vibefs_mutex_lock(&ix->ix_lock);
+		ix->ix_trec_left = 1;
+		vibefs_mutex_unlock(&ix->ix_lock);
+	}
 	*nreaped = done;
 	return first;
 }

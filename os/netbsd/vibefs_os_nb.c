@@ -294,6 +294,12 @@ vibefs_thread_join(vibefs_thread_t *t)
 	t->l = NULL;
 }
 
+uintptr_t
+vibefs_thread_self(void)
+{
+	return (uintptr_t)curlwp;
+}
+
 /*
  * Time. nanotime and nanouptime read the clock itself, not the value of
  * the last tick, so that two changes of a file a few microseconds apart

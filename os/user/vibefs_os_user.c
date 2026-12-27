@@ -266,6 +266,12 @@ vibefs_thread_join(vibefs_thread_t *t)
 	check(pthread_join(t->t, NULL), "pthread_join");
 }
 
+uintptr_t
+vibefs_thread_self(void)
+{
+	return (uintptr_t)pthread_self();
+}
+
 void
 vibefs_os_realtime(struct vibefs_timespec *ts)
 {

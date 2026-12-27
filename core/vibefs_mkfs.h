@@ -59,7 +59,7 @@ struct vibefs_mkfs_params {
 	uint64_t	mp_journal_blocks;	/* 4 KiB blocks of the journal */
 	/*
 	 * For the tests: take a journal under VIBEFS_MKFS_JOURNAL_MIN, as
-	 * older file systems have, so that commits are split.
+	 * older file systems have, so that it fills soon.
 	 */
 	int		mp_journal_small;
 };

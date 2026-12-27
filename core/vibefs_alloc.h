@@ -198,6 +198,30 @@ int	vibefs_alloc_abandon_inode(struct vibefs_alloc *a, vibefs_ino_t ino);
  * cache could not take before.
  */
 int	vibefs_alloc_flush(struct vibefs_alloc *a);
+/*
+ * A piece of it, that makes at most VIBEFS_ALLOC_FLUSH_MAX blocks dirty, so
+ * that a big file system does it in several transactions (each is consistent:
+ * these are hints). *posp starts at 0; again while *morep.
+ */
+#define VIBEFS_ALLOC_FLUSH_MAX	32
+int	vibefs_alloc_flush_step(struct vibefs_alloc *a, uint64_t *posp,
+	    int *morep);
+
+/*
+ * How many blocks that are not dirty yet the next commit will dirty for the
+ * runs freed since the last one: the bits are cleared in it.
+ */
+unsigned vibefs_alloc_owed(struct vibefs_alloc *a);
+/* The most blocks vibefs_alloc_region_extend makes dirty. */
+unsigned vibefs_alloc_region_cost(const struct vibefs_alloc *a);
+/*
+ * Regions that the region map says are bigger than their header does (an
+ * extension that failed or was stopped): they are used with the size of the
+ * header until this. next: the first one from *rp on, 0 if none; finish:
+ * extends it, in a transaction with room for vibefs_alloc_region_cost.
+ */
+int	vibefs_alloc_extend_next(struct vibefs_alloc *a, uint32_t *rp);
+int	vibefs_alloc_extend_finish(struct vibefs_alloc *a, uint32_t r);
 
 /* TRIM of the blocks freed from now on (mount option discard). */
 void	vibefs_alloc_set_discard(struct vibefs_alloc *a, int on);

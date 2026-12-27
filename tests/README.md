@@ -20,14 +20,14 @@ The machine is loaded then: a test must not suppose that a thread got somewhere
 after some milliseconds. `wdev_hold` and `wdev_wait_held` (`vibefs_testimg.h`)
 stop a thread in a write and tell when it is there.
 
-`test_shrink` (removing a disk) is the one program split: each scenario is an
-entry `test_shrink-NAME` of `CHECKS` and runs as `test_shrink NAME`; without an
-argument it runs them all. A new scenario goes in `main()` and in `CHECKS`, or
-`make` does not run it.
+`test_shrink` (removing a disk) and `test_atomic` are the programs split: each
+scenario is an entry `test_shrink-NAME` of `CHECKS` and runs as
+`test_shrink NAME`; without an argument the program runs them all. A new
+scenario goes in `main()` and in `CHECKS`, or `make` does not run it.
 
 | Test | What it checks |
 | --- | --- |
-| `test_atomic` | Atomicity on small journals, the power cut at a commit: a commit attempted in the middle of the orphan pass or of a delete made by a sync, and the repairs of `fsck`, a long orphan list or the deletes of one sync adding up to more than the journal holds. `test_atomic split` (one operation bigger than the journal) is a known open problem and is not run by `make test` |
+| `test_atomic` | Atomicity on small journals, the power cut at a commit: a commit attempted in the middle of the orphan pass or of a delete made by a sync, and the repairs of `fsck`, a long orphan list or the deletes of one sync adding up to more than the journal holds. One operation bigger than the journal (`split`, with the smallest journal of `newfs` and a 100 GiB `fallocate`; `fallocate`, `truncate`, `delete`, `rename` over a big file and `write` on smaller ones) and several that only together are bigger (`sum`), the power cut at the flushes: the next mount leaves a file system that checks and files with the right size, data and blocks. What is dirtied outside the gate and does not fit stops the file system with nothing written (`overflow`). The long operations with freezes, remounts and syncs in between (`mix`). A truncation frees every block on journals of a few blocks (`tail`). The gate of the transactions: order of arrival, who lets the operations in for a moment returns, entry only with room, and a big deleted file freed by who deleted it before it returns (`gate`). TRIM against a remount to read-only (`trim`). Two cuts in a row, each in the middle of a label write, of a mount or of a `recreate`, leave a label (`labels`) |
 | `test_platform`, `test_format` | Platform and layout of each on-disk structure |
 | `test_crc`, `test_siphash`, `test_uuid` | Base functions against known vectors |
 | `test_os_user` | User space OS layer |

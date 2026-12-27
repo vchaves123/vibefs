@@ -44,8 +44,9 @@
  * directory itself was removed), EROFS, EXDEV (two subvolumes), EIO and
  * EBADMSG (damaged directory).
  *
- * Atomicity. The journal makes an operation atomic against a crash (but
- * see A.17 on split commits). Besides, an operation that fails because it
+ * Atomicity. The journal makes an operation atomic against a crash (the
+ * blocks of a big file that it deletes are freed after it, see
+ * vibefs_ic_put). Besides, an operation that fails because it
  * ran out of space or because of an I/O error before it changed anything
  * leaves no trace, and one that fails half way undoes the steps already
  * done, so that no inode or block is lost and no entry names a file that

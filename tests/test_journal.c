@@ -32,10 +32,10 @@
  * (every write fails from some point) is replayed at the next mount to
  * the state of the last transaction that was whole, at every point of
  * the commit, the checkpoint and the journal superblock; a read-only mount
- * with a committed transaction that is not in place says so; a journal
- * too small for what is dirty splits its commits; a missing, unknown or
- * damaged journal is refused and repaired as it should; and threads that work
- * while others sync leave a file system that checks.
+ * with a committed transaction that is not in place says so; with a journal
+ * too small for what is dirty the operations wait for commits; a missing,
+ * unknown or damaged journal is refused and repaired as it should; and threads
+ * that work while others sync leave a file system that checks.
  */
 
 #include <errno.h>
@@ -867,8 +867,8 @@ test_crash(void)
 }
 
 /*
- * A journal too small for what is dirty splits the commits: still a
- * file system that checks.
+ * What these operations dirty together does not fit in the journal: they wait
+ * for a commit where it is needed (it is never split: see test_atomic).
  */
 static void
 test_small(void)

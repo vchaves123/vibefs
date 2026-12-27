@@ -58,9 +58,10 @@
  * block, is zero. Truncation keeps it, so growing a file never shows
  * old data.
  *
- * Locks, from the outermost: ic_io (shared for reads, exclusive for
- * writes, truncation and fallocate), ic_lock (the inode and its extent
- * map), the orphan list lock, then the locks of the allocator (sum,
+ * Locks, from the outermost: ic_long (only the operations made in steps;
+ * taken outside the gate of the transactions), ic_io (shared for reads,
+ * exclusive for writes, truncation and fallocate), ic_lock (the inode and its
+ * extent map), the orphan list lock, then the locks of the allocator (sum,
  * region, pend) and the cache. The table lock of the context is taken
  * after ic_lock and never held while another lock of this layer is
  * taken. Directory operations that take two inodes take the lower
@@ -131,7 +132,8 @@ void	vibefs_ictx_set_alloc(struct vibefs_ictx *ix, struct vibefs_alloc *a);
 /*
  * An inode by number, with a reference. ENOENT: not in use (mode 0, or
  * not an inode); EBADMSG: damaged on the disk or with impossible fields;
- * EPERM: a system inode; EINVAL: no such region or block.
+ * EPERM: a system inode; EINVAL: no such region or block. A deleted file
+ * whose blocks are still being freed is ENOENT too.
  * vibefs_ic_get_gen is for NFS file handles: ESTALE if the generation
  * differs or the file has no links left.
  */
@@ -147,8 +149,33 @@ void	vibefs_ic_ref(struct vibefs_ic *ic);
  * removed. Returns the error of that; the inode in memory is gone
  * either way, and an orphan record that could not be removed is
  * harmless (the next mount finds the inode free).
+ *
+ * A file with too much to free in what is left of the transaction goes to
+ * a list instead, with its DELETE record, and vibefs_ictx_reclaim frees it.
  */
 int	vibefs_ic_put(struct vibefs_ic *ic);
+
+/*
+ * The deleted files whose blocks are still to free, numbered as they come:
+ * reclaim_last is the number of the last one there is (0: none). upto says
+ * which ones a caller wants: up to that number, or the ones that this thread
+ * deleted (MINE).
+ *
+ * reclaim_next, outside the gate, tells if there is one to work on; while
+ * the only ones are in the hands of other threads it waits, so that with 0
+ * all of them are done. reclaim_step does one transaction of the work,
+ * inside the gate; giveup, or an error, leaves the file to the next mount
+ * (the orphan list has it). reclaim does all of it, each step inside
+ * ig_enter_room and ig_leave: not for a caller that is inside the gate. Both
+ * return the first error.
+ */
+#define VIBEFS_RECLAIM_MINE	0
+#define VIBEFS_RECLAIM_ALL	UINT64_MAX
+uint64_t vibefs_ictx_reclaim_last(struct vibefs_ictx *ix);
+int	vibefs_ictx_reclaim_next(struct vibefs_ictx *ix, uint64_t upto);
+int	vibefs_ictx_reclaim_step(struct vibefs_ictx *ix, uint64_t upto,
+	    int giveup);
+int	vibefs_ictx_reclaim(struct vibefs_ictx *ix);
 
 /*
  * Relocation of the blocks of a file out of the regions being emptied.
@@ -273,6 +300,54 @@ int	vibefs_ic_modify(struct vibefs_ic *ic, vibefs_ic_modify_fn fn,
 int	vibefs_ic_touch(struct vibefs_ic *ic, unsigned which);
 
 /*
+ * An operation whose size has no bound is a sequence of steps, each one
+ * inside the gate by itself and whole: a crash between two of them leaves a
+ * file that is consistent, with part of the work done (or, for what must
+ * not stay half done, a record in the orphan list). The caller starts with
+ * VIBEFS_STEP_INIT and calls again, out of the gate and in, while st_more.
+ * The functions without _step do all the steps where they are: only for a
+ * caller outside the gate, or for what is known to be small.
+ *
+ * long_enter keeps two operations in steps on one file apart (append,
+ * truncate, write, fallocate), so that each looks like one to the other.
+ * Taken before the gate.
+ */
+struct vibefs_step {
+	int		st_more;
+	int		st_started;	/* the first step did its part */
+	uint64_t	st_pos;		/* how far it went */
+	uint64_t	st_off;		/* where an append began */
+};
+#define VIBEFS_STEP_INIT	{ 0, 0, 0, 0 }
+
+void	vibefs_ic_long_enter(struct vibefs_ic *ic);
+void	vibefs_ic_long_leave(struct vibefs_ic *ic);
+/* write (append: off is not used); *done counts from the first step. */
+int	vibefs_ic_write_step(struct vibefs_ic *ic, uint64_t off, int append,
+	    const void *buf, size_t len, size_t *done, uint64_t *offp,
+	    struct vibefs_step *st);
+/* truncate_modify; the attributes and the size go in the first step. */
+int	vibefs_ic_truncate_modify_step(struct vibefs_ic *ic, uint64_t size,
+	    int (*fn)(void *arg, const struct vibefs_iattr *cur,
+	    unsigned *mask, struct vibefs_iattr *next), void *arg,
+	    struct vibefs_step *st);
+int	vibefs_ic_fallocate_step(struct vibefs_ic *ic, uint64_t off,
+	    uint64_t len, int flags, struct vibefs_step *st);
+/*
+ * map (clamp 0) and remap (clamp 1): *mapped is what this step did, and the
+ * next one is asked for the rest.
+ */
+int	vibefs_ic_map_step(struct vibefs_ic *ic, uint64_t off, size_t len,
+	    int clamp, int stored, size_t *mapped, int *inlined,
+	    struct vibefs_step *st);
+/*
+ * conclude. With st_started set at the end the steps took a reference to
+ * the file, which the caller puts.
+ */
+int	vibefs_ic_conclude_step(struct vibefs_ic *ic, uint64_t off,
+	    uint64_t len, int ioerror, struct vibefs_step *st);
+
+/*
  * File data, regular files and links only (EISDIR for a directory,
  * EINVAL for other types). Reads and writes may be short: if some bytes
  * were done before an error, 0 is returned and *done says how many.
@@ -323,8 +398,9 @@ int	vibefs_ic_seek(struct vibefs_ic *ic, uint64_t off, int whence,
 /*
  * Sets the size. Shrinking frees the blocks past it (after the next
  * sync, as everything the allocator frees); growing makes a hole.
- * A shrink of a file with an extent tree is recorded in the orphan list
- * until it is done, so that a crash does not leave it half way.
+ * A shrink of a file with much to free is recorded in the orphan list
+ * until it is done, so that a crash does not leave it half way: the size is
+ * set in the first transaction and the blocks go in that one and others.
  */
 int	vibefs_ic_truncate(struct vibefs_ic *ic, uint64_t size);
 /*

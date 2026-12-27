@@ -124,8 +124,8 @@ int	vibefs_journal_replay(struct vibefs_journal *j, uint32_t *count);
 /*
  * Writes a transaction of n images (addrs[i] has images[i], 4 KiB each)
  * and empties the write caches of the disks, so that it is certain when
- * this returns 0. E2BIG: more than vibefs_journal_capacity images; the
- * caller splits. The previous transaction must have been marked applied.
+ * this returns 0. E2BIG: more than vibefs_journal_capacity images. The
+ * previous transaction must have been marked applied.
  */
 int	vibefs_journal_commit(struct vibefs_journal *j, uint32_t n,
 	    const vibefs_baddr_t *addrs, const uint8_t *const *images);

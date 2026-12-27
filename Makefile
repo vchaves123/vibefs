@@ -132,16 +132,20 @@ TEST_HELPERS=	$(BUILD)/ctl_helper
 TEST_DEPS=	$(LIB_HDRS) $(LIB_SRCS) $(TEST_HDRS)
 # What "make check" runs: programs of TEST_PROGS by name, shell tests by path
 # (run with the build directory as argument). test_shrink-NAME is one scenario
-# of test_shrink (the names are those of its main(): a new one goes in both
-# places). Longest first, so that "make -j" starts them first; a new test goes
-# where its run time puts it.
+# of test_shrink, and test_atomic-NAME of test_atomic (the names are those of
+# its main(): a new one goes in both places). Longest first, so that "make -j"
+# starts them first; a new test goes where its run time puts it.
 CHECKS=		test_ctl test_shrink-finish-wipe test_shrink-finish-join \
-		test_reorder test_atomic test_shrink-write-error-d0 \
+		test_reorder test_atomic-fsck test_atomic-reap \
+		test_atomic-orphans test_shrink-write-error-d0 \
 		test_shrink-write-error-d1 test_crit \
 		tests/test_vibefsctl.sh test_dir test_shrink-load \
 		tests/test_matrix.sh tests/test_vibefsdebug.sh \
 		test_check test_journal test_inode test_remount \
 		test_shrink-reloc-crash test_alloc test_vfs test_btree \
+		test_atomic-write test_atomic-split test_atomic-pile \
+		test_atomic-rename test_atomic-delete test_atomic-truncate \
+		test_atomic-fallocate test_atomic-sum test_atomic-flush \
 		test_model test_shrink-d1 test_shrink-3d1 \
 		test_shrink-d1j test_shrink-grow-d1 tests/test_newfs.sh \
 		test_shrink-evacuate test_shrink-grow-d0 \
@@ -152,6 +156,8 @@ CHECKS=		test_ctl test_shrink-finish-wipe test_shrink-finish-join \
 		test_shrink-relocate test_shrink-spread-4m \
 		test_shrink-spread-j256 test_shrink-batch-error \
 		test_mount test_fsck tests/test_stackdepth.sh test_cache \
+		test_atomic-mix test_atomic-tail test_atomic-gate \
+		test_atomic-labels test_atomic-trim test_atomic-overflow \
 		test_subvol_ro test_fnode test_mkfs test_os_user \
 		test_shrink-only-disk test_platform test_format test_crc \
 		test_siphash test_uuid test_imap
@@ -433,6 +439,8 @@ $(CHECKS:=.run): $(TOOL_PROGS) $(TEST_PROGS) $(TEST_HELPERS)
 	*.sh) what="$$t $(BUILD)"; set -- sh $$t $(BUILD) ;; \
 	test_shrink-*) what="$(BUILD)/test_shrink $${t#test_shrink-}"; \
 		set -- ./$(BUILD)/test_shrink $${t#test_shrink-} ;; \
+	test_atomic-*) what="$(BUILD)/test_atomic $${t#test_atomic-}"; \
+		set -- ./$(BUILD)/test_atomic $${t#test_atomic-} ;; \
 	*) what=$(BUILD)/$$t; set -- ./$(BUILD)/$$t ;; \
 	esac; \
 	case " $$MAKEFLAGS" in \

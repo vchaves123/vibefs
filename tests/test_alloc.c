@@ -2156,9 +2156,11 @@ test_map_tree(void)
 	timg_make(&ti, "alloc-maptree", 1, 600 * TI_MIB, 0);
 	CHECK(mnt(0, 0, 0, &m) == 0);
 	if (m != NULL) {
+		/* No gate here: a sync before the journal is full. */
 		for (i = 0; i < N; i++)
 			if (inode_new(m, i != 0 ? ino[i - 1] : 0, &ino[i],
-			    &gen) != 0)
+			    &gen) != 0 ||
+			    (i % 8000 == 7999 && vibefs_mount_sync(m) != 0))
 				break;
 		CHECK(i == N && m->mnt_fs->fs_imap.im_nblocks == 16);
 		CHECK(vibefs_unmount(m) == 0);
@@ -2168,7 +2170,8 @@ test_map_tree(void)
 		CHECK(m->mnt_fs->fs_imap.im_nblocks == 16);
 		for (i = 0; i < N; i++)
 			if (t_ino_addr(m->mnt_fs, ino[i]) == 0 ||
-			    vibefs_alloc_free_inode(m->mnt_alloc, ino[i]) != 0)
+			    vibefs_alloc_free_inode(m->mnt_alloc, ino[i]) != 0 ||
+			    (i % 8000 == 7999 && vibefs_mount_sync(m) != 0))
 				break;
 		CHECK(i == N);
 		CHECK(vibefs_unmount(m) == 0);

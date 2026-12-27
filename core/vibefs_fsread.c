@@ -134,6 +134,28 @@ out:
 	return error;
 }
 
+int
+vibefs_fs_label_put(struct vibefs_fs_disk *fd, const struct vibefs_sb *sb,
+    const struct vibefs_member *members, uint32_t nmembers)
+{
+	int l = fd->fd_lgen[1] < fd->fd_lgen[0], error;
+
+	fd->fd_lgen[l] = 0;
+	error = vibefs_label_write(fd->fd_dev, fd->fd_part_off, l == 0 ?
+	    VIBEFS_LABEL_PRIMARY : vibefs_label_backup_pos(fd->fd_part_blocks),
+	    sb, members, nmembers);
+	fd->fd_lput = error == 0 ? vibefs_le64_get(&sb->sb_hdr.h_version) : 0;
+	return error;
+}
+
+void
+vibefs_fs_label_flushed(struct vibefs_fs_disk *fd)
+{
+	if (fd->fd_lput != 0)
+		fd->fd_lgen[fd->fd_lgen[1] < fd->fd_lgen[0]] = fd->fd_lput;
+	fd->fd_lput = 0;
+}
+
 uint64_t
 vibefs_fs_dirhash(const struct vibefs_fs *fs, const uint8_t *name, size_t len)
 {

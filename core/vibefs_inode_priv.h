@@ -60,12 +60,27 @@ struct vibefs_ic {
 	struct vibefs_ic *ic_next;
 	unsigned	ic_refs;
 	unsigned	ic_state;
+	/*
+	 * Deleted, and its blocks are being freed in steps: the only
+	 * reference belongs to the list ix_reclaim, and nobody gets it.
+	 */
+	int		ic_reclaim;
+	int		ic_rbusy;	/* a step of it is under way */
+	uintptr_t	ic_rowner;	/* the thread that deleted it */
+	uint64_t	ic_rseq;
+	struct vibefs_ic *ic_rnext;
 	/* ic_dirty is also changed only with ic_lock held. */
 	int		ic_dirty;	/* cache copy is older */
+	int		ic_nodel;	/* the next mount deletes it */
+	vibefs_mutex_t	ic_long;	/* see vibefs_ic_long_enter */
 	vibefs_rwlock_t	ic_io;
 	vibefs_mutex_t	ic_lock;	/* ic_di and what follows */
 	int		ic_orphan;	/* has a DELETE record */
-	int		ic_trec;	/* may keep a stale TRUNCATE record */
+	/*
+	 * A truncation is not finished: blocks past the size are still in
+	 * the map (or a TRUNCATE record is still in the orphan list).
+	 */
+	int		ic_trec;
 	struct vibefs_inode ic_di;
 	/* Data mapped and not concluded (vibefs_file.c); ic_lock. */
 	struct vibefs_prset ic_pr;
@@ -87,6 +102,13 @@ struct vibefs_ictx {
 	unsigned	ix_count;
 	unsigned	ix_ndirty;
 	unsigned	ix_npending;	/* inodes with data pending */
+	struct vibefs_ic *ix_reclaim;	/* ic_rnext, oldest first */
+	uint64_t	ix_rseq;	/* the last ic_rseq given */
+	/*
+	 * An inode with ic_trec may have left the memory: one that comes in
+	 * asks the orphan list.
+	 */
+	int		ix_trec_left;
 	vibefs_mutex_t	ix_orphan_lock;
 	vibefs_ino_t	ix_orphan_ino;
 	vibefs_mutex_t	ix_sv_lock;		/* the subvolume table, when relocated */
@@ -144,14 +166,18 @@ int	vibefs_orphan_del(struct vibefs_ictx *ix, vibefs_ino_t ino);
 
 /* vibefs_file.c */
 /*
- * Frees all the data of a file about to be deleted (extents and extent
- * tree, directory tree nodes). ic_lock held, no other user.
+ * Frees the data of a file about to be deleted (extents and extent tree,
+ * directory tree nodes), as much as budget blocks of metadata allow (0: a
+ * whole step); *more: call again, in another transaction. ic_lock held, no
+ * other user.
  */
-int	vibefs_file_free_all(struct vibefs_ic *ic);
+int	vibefs_file_free_step(struct vibefs_ic *ic, unsigned budget, int *more);
 /*
  * Finishes a truncation to size that a crash interrupted: size set, the
- * rest freed. ic_io is taken inside.
+ * rest freed, the record taken away. *more: call again, in another
+ * transaction. ic_io is taken inside.
  */
-int	vibefs_file_resume_truncate(struct vibefs_ic *ic, uint64_t size);
+int	vibefs_file_resume_truncate(struct vibefs_ic *ic, uint64_t size,
+	    int *more);
 
 #endif /* !VIBEFS_INODE_PRIV_H */
