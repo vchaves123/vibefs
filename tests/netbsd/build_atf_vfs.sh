@@ -51,7 +51,7 @@ TOP=$(cd "$HERE/../.." && pwd)
 PROGS="t_vnops t_io t_link t_ro t_rwtoro t_unpriv t_mtime_otrunc t_mtime_write t_full t_renamerace t_rmdirrace t_vfsops"
 
 set -e
-rm -rf "$W/tests" "$W/obj"
+rm -rf "$W/tests" "$W/obj" "$W/run"
 mkdir -p "$W/tests/fs" "$W/obj" "$W/run"
 cp -R "$SRC/tests/fs/common" "$SRC/tests/fs/vfs" "$W/tests/fs/"
 ln -sf "$SRC/libexec" "$W/libexec"
@@ -95,8 +95,14 @@ mkdir -p "$W/obj$W/tests/fs/common" "$W/obj$W/tests/fs/vfs"
 ( cd "$W/tests/fs/vfs" && for p in $PROGS; do
 	make USETOOLS=no MKMAN=no $p 2>&1 | grep -v "^gcc\|^#   \|^---" | tail -5
 done )
+missing=0
 for p in $PROGS; do
-	[ -x "$W/obj$W/tests/fs/vfs/$p" ] && cp "$W/obj$W/tests/fs/vfs/$p" "$W/run/" ||
-	    echo "build_atf_vfs: $p was not built" >&2
+	if [ -x "$W/obj$W/tests/fs/vfs/$p" ]; then
+		cp "$W/obj$W/tests/fs/vfs/$p" "$W/run/"
+	else
+		echo "build_atf_vfs: $p was not built" >&2
+		missing=1
+	fi
 done
+[ $missing -eq 0 ] || exit 1
 echo "build_atf_vfs: built in $W/run"

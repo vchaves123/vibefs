@@ -58,6 +58,13 @@
 #include "vibefs_args.h"
 #include "h_fsmacros.h"
 
+/*
+ * Every file system has a journal, of at least 4 MiB, more than most of the
+ * images the tests ask for. The image gets it on top of the size asked, so
+ * that the room for data stays what a test expects (t_full fills it).
+ */
+#define VIBEFS_FSTEST_JOURNAL	(4 * 1024 * 1024)
+
 struct vibefstestargs {
 	struct vibefs_args	ta_uargs;
 	const char		*ta_devs[1];
@@ -78,8 +85,9 @@ vibefs_fstest_newfs(const atf_tc_t *tc, void **buf, const char *image,
 
 	if (newfs == NULL)
 		newfs = "newfs_vibefs";
-	snprintf(cmd, sizeof(cmd), "%s -n fstest -M -c %" PRId64 " %s "
-	    ">/dev/null", newfs, (int64_t)size, image);
+	snprintf(cmd, sizeof(cmd), "%s -n fstest -M -j %d -c %" PRId64
+	    " %s >/dev/null", newfs, VIBEFS_FSTEST_JOURNAL,
+	    (int64_t)size + VIBEFS_FSTEST_JOURNAL, image);
 	memset(&act, 0, sizeof(act));
 	act.sa_handler = SIG_DFL;
 	sigaction(SIGCHLD, &act, &oact);

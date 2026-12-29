@@ -35,7 +35,8 @@
 #   with LD_LIBRARY_PATH on librumpfs_vibefs and VIBEFS_NEWFS on newfs_vibefs
 #   (or in the PATH).
 #
-# The exit status is 0 if no case failed that was not expected to. The cases
+# The exit status is 0 if at least one case ran and none failed that was not
+# expected to. The cases
 # expected to fail are in VFSTEST_XFAIL, a list of patterns of "program:case"
 # separated by spaces (empty by default: every case must pass); one of them
 # that fails counts as an expected failure, and one that passes is reported
@@ -87,4 +88,8 @@ done
 echo "run_atf_vfs: $pass passed, $fail failed, $skip skipped, $xfail expected failures"
 [ -n "$failed" ] && echo "failed:$failed"
 [ -n "$xpass" ] && echo "expected to fail, passed:$xpass"
+if [ $((pass + fail + skip + xfail)) -eq 0 ]; then
+	echo "run_atf_vfs: no case was run" >&2
+	exit 1
+fi
 [ "$fail" -eq 0 ]
