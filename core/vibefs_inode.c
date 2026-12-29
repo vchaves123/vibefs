@@ -334,7 +334,7 @@ ic_get_common(struct vibefs_ictx *ix, vibefs_ino_t ino, int check_gen,
 	if (!ino_in_range(ix, ino))
 		return EINVAL;
 	/* By number: the flag that says so is on the disk. */
-	if (ino >= VIBEFS_SINO_RMAP && ino <= VIBEFS_SINO_JOURNAL &&
+	if (ino >= VIBEFS_SINO_SPARE && ino <= VIBEFS_SINO_JOURNAL &&
 	    ino != VIBEFS_SINO_ROOT)
 		return EPERM;
 	for (;;) {

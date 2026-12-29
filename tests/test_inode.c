@@ -772,8 +772,7 @@ test_get_errors(void)
 	/* System inodes are not for users. */
 	CHECK(vibefs_ic_get(m->mnt_ictx, vibefs_le64_get(
 	    &m->mnt_fs->fs_sb.sb_orphans), &x) == EPERM && x == NULL);
-	CHECK(vibefs_ic_get(m->mnt_ictx, vibefs_le64_get(
-	    &m->mnt_fs->fs_sb.sb_region_map), &x) == EPERM);
+	CHECK(vibefs_ic_get(m->mnt_ictx, VIBEFS_SINO_SPARE, &x) == EPERM);
 	/* No such inode. */
 	CHECK(vibefs_ic_get(m->mnt_ictx, 0, &x) == EINVAL);
 	CHECK(vibefs_ic_get(m->mnt_ictx, 100000, &x) == EINVAL);
@@ -1971,8 +1970,7 @@ test_orphans(void)
 	    VIBEFS_ORPHAN_TRUNCATE, 0) == 0);	/* a directory */
 	CHECK(vibefs_orphan_set(m->mnt_ictx, 63,
 	    VIBEFS_ORPHAN_DELETE, 0) == 0);	/* not in use */
-	CHECK(vibefs_orphan_set(m->mnt_ictx, vibefs_le64_get(
-	    &m->mnt_fs->fs_sb.sb_region_map), VIBEFS_ORPHAN_DELETE, 0) == 0);
+	CHECK(vibefs_orphan_set(m->mnt_ictx, VIBEFS_SINO_SPARE, VIBEFS_ORPHAN_DELETE, 0) == 0);
 	CHECK(vibefs_orphan_set(m->mnt_ictx, keepino, 9, 0) == 0);
 	CHECK(olist_count(m) == 5);
 	CHECK(vibefs_orphans_reap(m->mnt_ictx, &n) == 0 && n == 5);

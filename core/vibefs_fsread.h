@@ -114,6 +114,8 @@ struct vibefs_fs {
 	uint64_t	fs_r0_pos;
 	uint32_t	fs_nregions;
 	struct vibefs_rmap_entry *fs_rmap;	/* fs_nregions entries */
+	/* The highest sequence of a slot of the region maps. */
+	uint32_t	fs_map_seq;
 	struct vibefs_crit fs_crit;		/* second copy of region 0 (R31) */
 	/*
 	 * The inode map, and where the two copies of each of its blocks

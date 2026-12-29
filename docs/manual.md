@@ -614,6 +614,7 @@ Things to know:
 - The other disks must have room for the data. To remove the disk that holds
   the file system's own structures (normally the first one), another disk needs
   an **empty region at least as large** as the one to move (1 GiB by default).
+  The first region of a disk, which holds its region map, never counts.
 - The mount stays up, but **operations pause** at times. It can take many
   minutes. While it runs, `grow`, another `remove`, `trim`, `freeze`, `umount`
   and the change to read-only are refused (the disk is busy). `umount -f`
@@ -1146,7 +1147,7 @@ newfs_vibefs -n name [-b data_block] [-r region] [-S sector] [-c size]
 |---|---|
 | `-n name` | Required: 1 to 29 characters from `A-Z a-z 0-9 . _ -` |
 | `-b size` | Data block, a power of two from 4k (default) to 16m |
-| `-r size` | Region, a power of two from 256m to 64g (default 1g) |
+| `-r size` | Region, a power of two from 256m to 64g (default 1g; larger for disks over 4 TiB) |
 | `-S sector` | Sector size of image files, 512 (default) or 4096 |
 | `-c size` | Create new image files of this size |
 | `-j size` | Journal, 4m to 1g. Default: 0.1% of the file system, between 32m and 1g; an eighth of a small one, at least 4m |
@@ -1251,12 +1252,13 @@ vibefsdebug /dev/rld1d /dev/rld2d check
 | Journal | 4 MiB to 1 GiB, set at format time only |
 | Freeze | 600 seconds |
 
-**Maximum size after growing.** Room for the region table is fixed at format
-time, in steps of 126 regions. A file system created with 126 regions or fewer
-can grow to 126 in total: with 1 GiB regions, about 126 GiB; with 64 GiB
-regions, about 8 TiB. **If you expect to grow, choose a larger `-r` when you
-format.** Regions of removed disks still count. When the limit is reached,
-`grow` warns `space was left out: the region map is full`.
+**Maximum size after growing.** Each disk has its own region map, and region
+numbers of removed disks are used again, so growing has no ceiling short of
+about 4 million regions in the whole file system. A disk that grows past the
+room in its map gets another piece of it (up to 7 times). Unless `-r` says
+otherwise, regions are 1 GiB up to 4 TiB per disk, and larger beyond that. When
+the limit is reached, `grow` warns `space was left out: no more regions or map
+room`.
 
 **Other limits.** Block, region and journal sizes cannot be changed. On a full
 file system, creating files fails with `No space left on device`; deleting still

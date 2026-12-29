@@ -266,7 +266,7 @@ struct vibefs_sb {
 	vibefs_le64_t	sb_incompat;
 
 	/* Roots: inode numbers of the system files. */
-	vibefs_le64_t	sb_region_map;
+	vibefs_le64_t	sb_grow_seq;		/* grows committed */
 	vibefs_le64_t	sb_free_summary;
 	vibefs_le64_t	sb_devices;
 	vibefs_le64_t	sb_subvols;
@@ -326,8 +326,27 @@ struct vibefs_sb {
 	uint8_t		sb_last_hostname[VIBEFS_HOSTNAME_FIELD];
 	vibefs_uuid_t	sb_pending_dev_uuid;
 
-	uint8_t		sb_reserved7[2928];
+	/*
+	 * The region map of this disk (vibefs_dmap.h): its extents, the
+	 * first of them in the region at the first region position.
+	 */
+	vibefs_le32_t	sb_reserved_map;	/* 0 */
+	vibefs_le32_t	sb_map_next;		/* extents in use */
+	struct vibefs_map_ext {
+		vibefs_le64_t	mx_pos;		/* physical, first copy */
+		vibefs_le64_t	mx_copy;	/* physical, second copy */
+		vibefs_le32_t	mx_blocks;	/* blocks of each copy */
+		vibefs_le32_t	mx_reserved;
+	} sb_map_ext[8];
+
+	uint8_t		sb_reserved7[2728];
 };
+
+#define VIBEFS_MAP_EXT_MAX	8
+/* Blocks of one copy of a map, all extents: more is a damaged label. */
+#define VIBEFS_MAP_BLOCKS_MAX	(1u << 17)
+/* Smallest map made for a disk, in blocks of each copy. */
+#define VIBEFS_MAP_BLOCKS_MIN	8
 
 /* sb_state */
 #define VIBEFS_SB_CLEAN		0
@@ -433,8 +452,9 @@ struct vibefs_bitmap_block {
 };
 
 /*
- * Vector system files (A.8).
+ * Vector system files (A.8), and the blocks of the region maps.
  */
+/* A region in memory: what the maps of the disks say, by region number. */
 struct vibefs_rmap_entry {
 	vibefs_le32_t	rm_dev;			/* device index */
 	vibefs_le32_t	rm_size;		/* 4 KiB blocks */
@@ -500,6 +520,70 @@ vibefs_moving_done(const struct vibefs_rmap_entry *t,
 {
 	return vibefs_le32_get(&src->rm_dev) == vibefs_le32_get(&t->rm_dev) &&
 	    vibefs_le64_get(&src->rm_pos) == vibefs_le64_get(&t->rm_pos);
+}
+
+/*
+ * A slot of the region map of a disk; all zero: free. The disk is the one
+ * that holds the map. Of two entries with one region number, the one with
+ * the higher sequence counts.
+ */
+struct vibefs_dmap_entry {
+	vibefs_le32_t	de_region;		/* logical number */
+	vibefs_le32_t	de_size;		/* 4 KiB blocks */
+	vibefs_le64_t	de_pos;			/* physical position */
+	uint8_t		de_state;		/* VIBEFS_REGION_* */
+	uint8_t		de_type;		/* see vibefs_dmap_uncommitted() */
+	vibefs_le16_t	de_moving_dev;		/* MOVING: as rm_reserved */
+	vibefs_le32_t	de_seq;
+	vibefs_le64_t	de_progress;		/* as rm_progress */
+};
+
+/*
+ * A region that a removal moved away from the first position of its disk
+ * carries the blocks that the map of that disk took in it, until they are
+ * freed: rm_progress of an active region is this bit, the offset of the
+ * second copy (the first is right after the bitmap) and the blocks of
+ * each.
+ */
+/*
+ * A slot that a grow writes for a new region carries, in de_type, the low
+ * byte of sb_grow_seq as the labels that commit the grow will have it
+ * (never zero). Until a label with that number is on a disk, the slot
+ * counts for nothing: a grow that stopped before the labels added no
+ * region. Every other slot has zero there (VIBEFS_RTYPE_MIXED).
+ */
+static inline int
+vibefs_dmap_uncommitted(const struct vibefs_sb *sb,
+    const struct vibefs_dmap_entry *e)
+{
+	return e->de_type != 0 &&
+	    e->de_type != (uint8_t)vibefs_le64_get(&sb->sb_grow_seq);
+}
+
+#define VIBEFS_DEAD_MAP		(1ull << 63)
+
+static inline uint64_t
+vibefs_dead_map(uint32_t copy_off, uint32_t nblocks)
+{
+	return VIBEFS_DEAD_MAP | (uint64_t)copy_off << 32 | nblocks;
+}
+
+static inline int
+vibefs_is_dead_map(uint64_t progress)
+{
+	return (progress & VIBEFS_DEAD_MAP) != 0;
+}
+
+static inline uint32_t
+vibefs_dead_map_off(uint64_t progress)
+{
+	return (uint32_t)(progress >> 32) & 0x7fffffff;
+}
+
+static inline uint32_t
+vibefs_dead_map_blocks(uint64_t progress)
+{
+	return (uint32_t)progress;
 }
 
 struct vibefs_fsum_entry {
@@ -569,7 +653,7 @@ struct vibefs_sysfile_block {
 	struct vibefs_hdr sf_hdr;		/* specific: vibefs_hdr_sysfile */
 	union {
 		uint8_t	raw[VIBEFS_PAYLOAD_SIZE];
-		struct vibefs_rmap_entry rmap[126];
+		struct vibefs_dmap_entry dmap[126];
 		struct vibefs_fsum_entry fsum[252];
 		struct vibefs_dev_entry dev[63];
 		struct vibefs_log_entry log[63];
@@ -756,7 +840,7 @@ struct vibefs_ino_dir {
  * System inodes, at fixed numbers in chunk 0 (region 0). Inode 0 is
  * "none" and inode 1 is kept free.
  */
-#define VIBEFS_SINO_RMAP	2
+#define VIBEFS_SINO_SPARE	2	/* was the region map: unused */
 #define VIBEFS_SINO_DEVS	3
 #define VIBEFS_SINO_IMAP	4	/* the index of the inode map */
 #define VIBEFS_SINO_FSUM	5
@@ -769,7 +853,7 @@ struct vibefs_ino_dir {
 #define VIBEFS_SINO_JOURNAL	12
 /*
  * Blocks of chunk 0 that are critical: the first, which holds the inodes
- * of the region map, the device table and the map index.  The root
+ * of the device table and the map index.  The root
  * directory is in the second, so that changing it costs no double write.
  */
 #define VIBEFS_SINO_BLOCKS	1
@@ -976,7 +1060,7 @@ VIBEFS_OFF(vibefs_sb, sb_reserved1, 140);
 VIBEFS_OFF(vibefs_sb, sb_compat, 144);
 VIBEFS_OFF(vibefs_sb, sb_ro_compat, 152);
 VIBEFS_OFF(vibefs_sb, sb_incompat, 160);
-VIBEFS_OFF(vibefs_sb, sb_region_map, 168);
+VIBEFS_OFF(vibefs_sb, sb_grow_seq, 168);
 VIBEFS_OFF(vibefs_sb, sb_free_summary, 176);
 VIBEFS_OFF(vibefs_sb, sb_devices, 184);
 VIBEFS_OFF(vibefs_sb, sb_subvols, 192);
@@ -1021,7 +1105,15 @@ VIBEFS_OFF(vibefs_sb, sb_region0_pos, 1064);
 VIBEFS_OFF(vibefs_sb, sb_last_host, 1072);
 VIBEFS_OFF(vibefs_sb, sb_last_hostname, 1088);
 VIBEFS_OFF(vibefs_sb, sb_pending_dev_uuid, 1152);
-VIBEFS_OFF(vibefs_sb, sb_reserved7, 1168);
+VIBEFS_OFF(vibefs_sb, sb_reserved_map, 1168);
+VIBEFS_OFF(vibefs_sb, sb_map_next, 1172);
+VIBEFS_OFF(vibefs_sb, sb_map_ext, 1176);
+VIBEFS_OFF(vibefs_sb, sb_reserved7, 1368);
+VIBEFS_SIZE(vibefs_map_ext, 24);
+VIBEFS_SIZE(vibefs_dmap_entry, 32);
+VIBEFS_OFF(vibefs_dmap_entry, de_state, 16);
+VIBEFS_OFF(vibefs_dmap_entry, de_seq, 20);
+VIBEFS_OFF(vibefs_dmap_entry, de_progress, 24);
 
 VIBEFS_SIZE(vibefs_member, 32);
 VIBEFS_OFF(vibefs_member, m_dev_uuid, 0);
@@ -1096,6 +1188,8 @@ VIBEFS_OFF(vibefs_node_entry, n_reserved1, 122);
 
 VIBEFS_SIZE(vibefs_sysfile_block, VIBEFS_META_SIZE);
 _Static_assert(VIBEFS_RMAP_PER_BLOCK == 126, "region map per block");
+_Static_assert(sizeof(struct vibefs_dmap_entry) ==
+    sizeof(struct vibefs_rmap_entry), "a slot and a region in memory");
 _Static_assert(VIBEFS_FSUM_PER_BLOCK == 252, "free summary per block");
 _Static_assert(VIBEFS_DEVS_PER_BLOCK == 63, "devices per block");
 _Static_assert(VIBEFS_LOGS_PER_BLOCK == 63, "logs per block");

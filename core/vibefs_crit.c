@@ -43,7 +43,7 @@
 #include "vibefs_meta.h"
 #include "vibefs_os.h"
 
-/* What a vector system file looks like, by VIBEFS_CRIT_RMAP and _DEVS. */
+/* What a vector system file looks like, by VIBEFS_CRIT_DEVS and _IMAP. */
 static const struct {
 	const char	*name;
 	uint16_t	type;
@@ -51,8 +51,6 @@ static const struct {
 	uint16_t	perblock;
 	unsigned	kind;
 } files[VIBEFS_CRIT_NFILES] = {
-	{ "region map", VIBEFS_T_REGION_MAP, sizeof(struct vibefs_rmap_entry),
-	  VIBEFS_RMAP_PER_BLOCK, VIBEFS_CRIT_K_RMAP },
 	{ "device table", VIBEFS_T_DEVICES, sizeof(struct vibefs_dev_entry),
 	  VIBEFS_DEVS_PER_BLOCK, VIBEFS_CRIT_K_DEVS },
 	{ "inode map index", VIBEFS_T_IMAP_INDEX,
@@ -66,8 +64,6 @@ vibefs_crit_kind_str(unsigned kind)
 	switch (kind) {
 	case VIBEFS_CRIT_K_INODES:
 		return "system inodes";
-	case VIBEFS_CRIT_K_RMAP:
-		return "region map";
 	case VIBEFS_CRIT_K_DEVS:
 		return "device table";
 	case VIBEFS_CRIT_K_IMAP:
@@ -553,12 +549,10 @@ vibefs_crit_init(struct vibefs_fs *fs, char *msg, size_t msglen)
 	memset(c, 0, sizeof(*c));
 	vibefs_rwlock_init(&c->cr_lock);
 	c->cr_lock_on = 1;
-	ino[VIBEFS_CRIT_RMAP] = vibefs_le64_get(&sb->sb_region_map);
 	ino[VIBEFS_CRIT_DEVS] = vibefs_le64_get(&sb->sb_devices);
 	ino[VIBEFS_CRIT_IMAP] = vibefs_le64_get(&sb->sb_imap);
 	/* System inodes have fixed numbers, all in chunk 0 of region 0. */
-	if (ino[VIBEFS_CRIT_RMAP] != VIBEFS_SINO_RMAP ||
-	    ino[VIBEFS_CRIT_DEVS] != VIBEFS_SINO_DEVS ||
+	if (ino[VIBEFS_CRIT_DEVS] != VIBEFS_SINO_DEVS ||
 	    ino[VIBEFS_CRIT_IMAP] != VIBEFS_SINO_IMAP) {
 		snprintf(msg, msglen, "superblock: bad system inode numbers");
 		return EBADMSG;
@@ -616,8 +610,8 @@ vibefs_crit_init(struct vibefs_fs *fs, char *msg, size_t msglen)
 			} else {
 				error = l->cl_err[0] != ENXIO ? l->cl_err[0] :
 				    l->cl_err[1];
-				snprintf(msg, msglen, "region map: read failed "
-				    "(errno %d)", error);
+				snprintf(msg, msglen, "system inodes: read "
+				    "failed (errno %d)", error);
 			}
 			goto out;
 		}

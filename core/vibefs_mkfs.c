@@ -27,6 +27,7 @@
  */
 
 #include "vibefs_crc.h"
+#include "vibefs_dmap.h"
 #include "vibefs_journal.h"
 #include "vibefs_label.h"
 #include "vibefs_meta.h"
@@ -43,7 +44,6 @@ struct r0_layout {
 	uint32_t	ig;		/* chunk 0 of the inode file, 8 blocks */
 	uint32_t	imap;		/* block 0 of the inode map, copy A */
 	uint32_t	idx, nidx;	/* the index of the map */
-	uint32_t	rmap, nrmap;
 	uint32_t	fsum, nfsum;
 	uint32_t	devs, ndevs;
 	uint32_t	svleaf;		/* subvolume table, one leaf */
@@ -61,10 +61,22 @@ vibefs_mkfs_defaults(struct vibefs_mkfs_params *p)
 {
 	memset(p, 0, sizeof(*p));
 	p->mp_data_shift = VIBEFS_DATA_SHIFT_MIN;
-	p->mp_region_shift = VIBEFS_REGION_SHIFT_DEF;
+	p->mp_region_shift = VIBEFS_MKFS_REGION_AUTO;
 	p->mp_multihost = 1;
 	p->mp_hb_slots = VIBEFS_HB_SLOTS_DEF;
 	p->mp_journal_blocks = VIBEFS_MKFS_JOURNAL_DEFAULT;
+}
+
+unsigned
+vibefs_mkfs_region_shift(uint64_t bytes)
+{
+	unsigned shift = VIBEFS_REGION_SHIFT_DEF;
+
+	while (shift < VIBEFS_REGION_SHIFT_MAX &&
+	    bytes >> shift >= VIBEFS_MKFS_REGIONS_PER_DISK +
+	    ((bytes & ((1ull << shift) - 1)) == 0))
+		shift++;
+	return shift;
 }
 
 uint64_t
@@ -151,9 +163,15 @@ vibefs_mkfs_layout(const struct vibefs_mkfs_params *p,
     const struct vibefs_dev *dev, struct vibefs_mkfs_disk *md, char *msg,
     size_t msglen)
 {
-	uint64_t full, dpb, end, avail, rem, need;
+	struct vibefs_mkfs_params q;
+	uint64_t full, dpb, end, avail, rem, need, size;
 	int error;
 
+	if (p->mp_region_shift == VIBEFS_MKFS_REGION_AUTO) {
+		q = *p;
+		q.mp_region_shift = vibefs_mkfs_region_shift(dev->dv_size);
+		p = &q;
+	}
 	error = check_params(p, msg, msglen);
 	if (error != 0)
 		return error;
@@ -184,8 +202,7 @@ vibefs_mkfs_layout(const struct vibefs_mkfs_params *p,
 
 	full = 1ull << (p->mp_region_shift - VIBEFS_META_SHIFT);
 	dpb = 1ull << (p->mp_data_shift - VIBEFS_META_SHIFT);
-	md->md_first_pos = VIBEFS_REGIONS_START > dpb ?
-	    VIBEFS_REGIONS_START : dpb;
+	md->md_first_pos = vibefs_dmap_first_pos((uint32_t)dpb);
 	if (md->md_part_blocks < md->md_first_pos + VIBEFS_LABEL_BLOCKS)
 		goto small;
 	end = vibefs_label_backup_pos(md->md_part_blocks);
@@ -203,6 +220,18 @@ vibefs_mkfs_layout(const struct vibefs_mkfs_params *p,
 	md->md_nregions = md->md_nfull + (md->md_last_blocks != 0);
 	if (md->md_nregions == 0)
 		goto small;
+	/*
+	 * The first region also holds both copies of the region map: a full
+	 * one has to keep a data block besides them, a smaller one what any
+	 * region has at least.
+	 */
+	md->md_map_blocks = vibefs_dmap_initial(md->md_nregions);
+	size = md->md_nfull != 0 ? full : md->md_last_blocks;
+	need = DIV_UP(1 + vibefs_bitmap_blocks((uint32_t)full) +
+	    2 * (uint64_t)md->md_map_blocks, dpb) * dpb +
+	    (md->md_nfull != 0 ? 1 : VIBEFS_REGION_MIN_DATA_BLOCKS) * dpb;
+	if (size < need)
+		goto small;
 	return 0;
 small:
 	snprintf(msg, msglen, "%s: too small for a region with %d data "
@@ -217,8 +246,8 @@ region_size(const struct vibefs_mkfs_disk *md, uint64_t k, uint32_t full)
 }
 
 static void
-r0_plan(struct r0_layout *l, uint32_t start, uint32_t nregions,
-    unsigned ndevs, uint32_t hb_slots, uint32_t njrnl)
+r0_plan(struct r0_layout *l, uint32_t start, uint32_t nfsum,
+    uint32_t hb_slots, uint32_t njrnl)
 {
 	uint32_t b = start;
 
@@ -229,14 +258,13 @@ r0_plan(struct r0_layout *l, uint32_t start, uint32_t nregions,
 	l->idx = b;
 	l->nidx = VIBEFS_IMAP_IDX_BLOCKS;
 	b += l->nidx;
-	l->rmap = b;
-	l->nrmap = DIV_UP(nregions, (uint32_t)VIBEFS_RMAP_PER_BLOCK);
-	b += l->nrmap;
 	l->fsum = b;
-	l->nfsum = DIV_UP(nregions, (uint32_t)VIBEFS_FSUM_PER_BLOCK);
+	l->nfsum = nfsum;
 	b += l->nfsum;
 	l->devs = b;
-	l->ndevs = DIV_UP((uint32_t)ndevs, (uint32_t)VIBEFS_DEVS_PER_BLOCK);
+	/* At its largest: nothing enlarges it later. */
+	l->ndevs = DIV_UP((uint32_t)VIBEFS_MEMBERS_MAX,
+	    (uint32_t)VIBEFS_DEVS_PER_BLOCK);
 	b += l->ndevs;
 	l->svleaf = b++;
 	l->logs = b++;
@@ -395,7 +423,7 @@ r0_build(uint8_t *meta, const struct r0_layout *l,
 		vibefs_le64_set(&inos[s].i_version, 1);
 		vibefs_le64_set(&inos[s].i_gen, 1);
 	}
-	sys_inode_vector(&inos[VIBEFS_SINO_RMAP], l->rmap, l->nrmap, now);
+	sys_inode(&inos[VIBEFS_SINO_SPARE], VIBEFS_IFMT_EXTENTS, now);
 	sys_inode_vector(&inos[VIBEFS_SINO_FSUM], l->fsum, l->nfsum, now);
 	sys_inode_vector(&inos[VIBEFS_SINO_DEVS], l->devs, l->ndevs, now);
 	sys_inode_tree(&inos[VIBEFS_SINO_SUBVOLS], l->svleaf, now);
@@ -457,11 +485,6 @@ r0_build(uint8_t *meta, const struct r0_layout *l,
 	    VIBEFS_SUBVOL_ROOT_ID, &sv, sizeof(sv));
 
 	/* Vector system files. */
-	for (i = 0; i < l->nrmap; i++)
-		sysfile_init((struct vibefs_sysfile_block *)BLK(l->rmap + i),
-		    l->rmap + i, i, meta_uuid, VIBEFS_SINO_RMAP,
-		    VIBEFS_T_REGION_MAP, sizeof(struct vibefs_rmap_entry),
-		    VIBEFS_RMAP_PER_BLOCK);
 	for (i = 0; i < l->nfsum; i++)
 		sysfile_init((struct vibefs_sysfile_block *)BLK(l->fsum + i),
 		    l->fsum + i, i, meta_uuid, VIBEFS_SINO_FSUM,
@@ -525,24 +548,13 @@ r0_seal(uint8_t *meta, const struct r0_layout *l, uint32_t seed)
 		vibefs_inode_seal(&inos[s], seed);
 }
 
-/* Records a finished region in the region map and the free summary. */
+/* Records a finished region in the free summary. */
 static void
 r0_account(uint8_t *meta, const struct r0_layout *l, uint32_t r,
-    unsigned dev, uint32_t size, uint64_t pos, uint32_t nfree,
-    uint32_t free_inodes, uint32_t largest)
+    uint32_t nfree, uint32_t free_inodes, uint32_t largest)
 {
 	struct vibefs_sysfile_block *sf;
-	struct vibefs_rmap_entry *rm;
 	struct vibefs_fsum_entry *fs;
-
-	sf = (struct vibefs_sysfile_block *)(meta + (size_t)(l->rmap - l->start +
-	    r / VIBEFS_RMAP_PER_BLOCK) * VIBEFS_META_SIZE);
-	rm = &sf->sf_u.rmap[r % VIBEFS_RMAP_PER_BLOCK];
-	vibefs_le32_set(&rm->rm_dev, dev);
-	vibefs_le32_set(&rm->rm_size, size);
-	vibefs_le64_set(&rm->rm_pos, pos);
-	rm->rm_state = VIBEFS_REGION_ACTIVE;
-	rm->rm_type = VIBEFS_RTYPE_MIXED;
 
 	sf = (struct vibefs_sysfile_block *)(meta + (size_t)(l->fsum - l->start +
 	    r / VIBEFS_FSUM_PER_BLOCK) * VIBEFS_META_SIZE);
@@ -551,6 +563,68 @@ r0_account(uint8_t *meta, const struct r0_layout *l, uint32_t r,
 	vibefs_le32_set(&fs->fs_free_inodes, free_inodes);
 	vibefs_le32_set(&fs->fs_largest_free, largest);
 	vibefs_le32_set(&fs->fs_flags, VIBEFS_FSUM_VALID);
+}
+
+/*
+ * The region map of disk d: one extent, copy A after the bitmap of its
+ * first region and copy B at the end of that region. sb gets the label
+ * part that says so.
+ */
+static void
+disk_map_place(struct vibefs_sb *sb, const struct vibefs_mkfs_disk *md,
+    uint32_t full)
+{
+	uint32_t size = region_size(md, 0, full);
+
+	vibefs_le32_set(&sb->sb_map_next, 0);
+	memset(sb->sb_map_ext, 0, sizeof(sb->sb_map_ext));
+	(void)vibefs_dmap_add_extent(sb, md->md_first_pos + 1 +
+	    vibefs_bitmap_blocks(full), md->md_first_pos + size -
+	    md->md_map_blocks, md->md_map_blocks);
+}
+
+/* Writes both copies of the map of disk d. */
+static int
+disk_map_write(const struct vibefs_mkfs_disk *md, unsigned d,
+    struct vibefs_dev *dev, const vibefs_uuid_t *meta_uuid, uint32_t full,
+    struct vibefs_sb *sb)
+{
+	uint32_t seed = vibefs_meta_crc_seed(meta_uuid);
+	struct vibefs_sysfile_block *sf;
+	uint32_t b, i;
+	uint64_t k, at[2];
+	int c, error = 0;
+
+	disk_map_place(sb, md, full);
+	sf = vibefs_os_alloc(VIBEFS_META_SIZE);
+	if (sf == NULL)
+		return ENOMEM;
+	for (b = 0; b < md->md_map_blocks && error == 0; b++) {
+		vibefs_dmap_block_init(sf, meta_uuid, d, b);
+		for (i = 0; i < VIBEFS_RMAP_PER_BLOCK; i++) {
+			struct vibefs_dmap_entry *de = &sf->sf_u.dmap[i];
+
+			k = (uint64_t)b * VIBEFS_RMAP_PER_BLOCK + i;
+			if (k >= md->md_nregions)
+				break;
+			vibefs_le32_set(&de->de_region,
+			    md->md_first_region + (uint32_t)k);
+			vibefs_le32_set(&de->de_size,
+			    region_size(md, k, full));
+			vibefs_le64_set(&de->de_pos,
+			    md->md_first_pos + k * full);
+			de->de_state = VIBEFS_REGION_ACTIVE;
+			de->de_type = VIBEFS_RTYPE_MIXED;
+			vibefs_le32_set(&de->de_seq, 1);
+		}
+		vibefs_hdr_seal(sf, seed);
+		error = vibefs_dmap_where(sb, b, at);
+		for (c = 0; c < 2 && error == 0; c++)
+			error = vibefs_dev_write(dev, md->md_part_off +
+			    at[c] * VIBEFS_META_SIZE, sf, VIBEFS_META_SIZE);
+	}
+	vibefs_os_free(sf, VIBEFS_META_SIZE);
+	return error;
 }
 
 static void
@@ -580,7 +654,6 @@ sb_build(struct vibefs_sb *sb, const struct vibefs_mkfs_params *p,
 	vibefs_le64_set(&sb->sb_incompat,
 	    VIBEFS_INCOMPAT_LOG);
 
-	vibefs_le64_set(&sb->sb_region_map, VIBEFS_SINO_RMAP);
 	vibefs_le64_set(&sb->sb_free_summary, VIBEFS_SINO_FSUM);
 	vibefs_le64_set(&sb->sb_devices, VIBEFS_SINO_DEVS);
 	vibefs_le64_set(&sb->sb_subvols, VIBEFS_SINO_SUBVOLS);
@@ -607,8 +680,8 @@ sb_build(struct vibefs_sb *sb, const struct vibefs_mkfs_params *p,
 
 /*
  * The second copy of the critical metadata: the block of system inodes,
- * the blocks of the region map and those of the device table, in this
- * order, as they are in meta (already sealed).
+ * the blocks of the device table and those of the inode map index, in
+ * this order, as they are in meta (already sealed).
  */
 static int
 write_crit(const struct r0_layout *l, const uint8_t *meta,
@@ -621,16 +694,11 @@ write_crit(const struct r0_layout *l, const uint8_t *meta,
 	    VIBEFS_SINO_BLOCKS * VIBEFS_META_SIZE);
 	off += VIBEFS_SINO_BLOCKS * VIBEFS_META_SIZE;
 	if (error == 0)
-		error = vibefs_dev_write(dev, off,
-		    BLK(l->rmap),
-		    (size_t)l->nrmap * VIBEFS_META_SIZE);
-	if (error == 0)
-		error = vibefs_dev_write(dev, off + (uint64_t)l->nrmap *
-		    VIBEFS_META_SIZE, BLK(l->devs),
+		error = vibefs_dev_write(dev, off, BLK(l->devs),
 		    (size_t)l->ndevs * VIBEFS_META_SIZE);
 	if (error == 0)
-		error = vibefs_dev_write(dev, off + ((uint64_t)l->nrmap +
-		    l->ndevs) * VIBEFS_META_SIZE, BLK(l->idx),
+		error = vibefs_dev_write(dev, off + (uint64_t)l->ndevs *
+		    VIBEFS_META_SIZE, BLK(l->idx),
 		    (size_t)l->nidx * VIBEFS_META_SIZE);
 #undef BLK
 	return error;
@@ -653,6 +721,7 @@ vibefs_mkfs(const struct vibefs_mkfs_params *p,
 	struct vibefs_mkfs_disk *md = NULL;
 	struct vibefs_member *members = NULL;
 	struct vibefs_sb *sb = NULL;
+	struct vibefs_mkfs_params q;
 	struct vibefs_region_img ri;
 	struct vibefs_timespec now;
 	struct r0_layout l;
@@ -661,7 +730,8 @@ vibefs_mkfs(const struct vibefs_mkfs_params *p,
 	size_t metabytes = 0;
 	uint64_t nregions = 0, k, pos, total = 0, nfree_all = 0, dpb, jblocks;
 	uint32_t full, size, r, seed, nfree, largest;
-	uint32_t crit_n, crit_region, crit_start = 0, crit_size;
+	uint32_t crit_n, crit_region, crit_start = 0, crit_size, crit_tail;
+	uint32_t nfsum, map_start, r0_size;
 	uint64_t crit_pos = 0;
 	unsigned crit_dev;
 	unsigned d;
@@ -680,6 +750,18 @@ vibefs_mkfs(const struct vibefs_mkfs_params *p,
 		error = ENOMEM;
 		snprintf(msg, msglen, "out of memory");
 		goto out;
+	}
+
+	/* One region size for the file system: what its largest disk needs. */
+	if (p->mp_region_shift == VIBEFS_MKFS_REGION_AUTO) {
+		q = *p;
+		for (d = 0; d < ndevs; d++) {
+			unsigned s = vibefs_mkfs_region_shift(devs[d]->dv_size);
+
+			if (s > q.mp_region_shift)
+				q.mp_region_shift = s;
+		}
+		p = &q;
 	}
 
 	/* Layout of every device; regions numbered across them in order. */
@@ -714,11 +796,21 @@ vibefs_mkfs(const struct vibefs_mkfs_params *p,
 	}
 	dpb = 1ull << (p->mp_data_shift - VIBEFS_META_SHIFT);
 
-	/* Region 0 must hold the system files and a data block. */
-	r0_plan(&l, 1 + vibefs_bitmap_blocks(full), (uint32_t)nregions, ndevs,
-	    p->mp_hb_slots, (uint32_t)jblocks);
+	/*
+	 * Region 0 must hold the system files and a data block. The free
+	 * summary is only a hint: it gets room to spare for regions that
+	 * come later, and those past it are read from their headers.
+	 */
+	r0_size = region_size(&md[0], 0, full);
+	nfsum = r0_size / 256 < 32 ? r0_size / 256 : 32;
+	if (nfsum < DIV_UP((uint32_t)nregions, (uint32_t)VIBEFS_FSUM_PER_BLOCK))
+		nfsum = DIV_UP((uint32_t)nregions,
+		    (uint32_t)VIBEFS_FSUM_PER_BLOCK);
+	map_start = 1 + vibefs_bitmap_blocks(full);
+	r0_plan(&l, map_start + md[0].md_map_blocks, nfsum, p->mp_hb_slots,
+	    (uint32_t)jblocks);
 	if (DIV_UP((uint64_t)l.jend, dpb) * dpb + dpb >
-	    region_size(&md[0], 0, full)) {
+	    r0_size - md[0].md_map_blocks) {
 		error = ENOSPC;
 		snprintf(msg, msglen, "%s: the journal does not fit the first "
 		    "region; use a smaller journal, a larger disk or a larger "
@@ -732,28 +824,33 @@ vibefs_mkfs(const struct vibefs_mkfs_params *p,
 	 * when there are two or more, and far from region 0 when there are
 	 * two or more regions. With a single region, it ends region 0.
 	 */
-	crit_n = VIBEFS_SINO_BLOCKS + l.nrmap + l.ndevs + l.nidx;
+	crit_n = VIBEFS_SINO_BLOCKS + l.ndevs + l.nidx;
 	crit_dev = ndevs - 1;
 	crit_region = md[crit_dev].md_first_region +
 	    (uint32_t)md[crit_dev].md_nregions - 1;
 	crit_size = region_size(&md[crit_dev], md[crit_dev].md_nregions - 1,
 	    full);
 	/*
-	 * The block before the area takes copy B of map block 0.
-	 * crit_size < crit_n only guards the subtraction below: a last
-	 * region always holds more than 64 data blocks, so no size that
-	 * mkfs lays out can reach it.
+	 * The block before the area takes copy B of map block 0. In the
+	 * first region of a disk, the area ends where copy B of the region
+	 * map starts, and copy A of it follows the bitmap.
 	 */
-	if (crit_size < crit_n + 1 ||
+	crit_tail = 0;
+	map_start = 1 + vibefs_bitmap_blocks(full);
+	if (md[crit_dev].md_nregions == 1) {
+		crit_tail = md[crit_dev].md_map_blocks;
+		map_start += md[crit_dev].md_map_blocks;
+	}
+	if (crit_size < crit_n + 1 + crit_tail ||
 	    (crit_region == 0 ? DIV_UP((uint64_t)l.jend, dpb) * dpb + dpb :
-	    1 + vibefs_bitmap_blocks(full)) > crit_size - crit_n - 1) {
+	    map_start) > crit_size - crit_tail - crit_n - 1) {
 		error = ENOSPC;
 		snprintf(msg, msglen, "%s: last region too small for the "
 		    "second copy of the critical metadata",
 		    devs[crit_dev]->dv_name);
 		goto out;
 	}
-	crit_start = crit_size - crit_n;
+	crit_start = crit_size - crit_tail - crit_n;
 	crit_pos = md[crit_dev].md_first_pos +
 	    (uint64_t)(md[crit_dev].md_nregions - 1) * full + crit_start;
 	metabytes = (size_t)(l.end - l.start) * VIBEFS_META_SIZE;
@@ -817,6 +914,15 @@ vibefs_mkfs(const struct vibefs_mkfs_params *p,
 				snprintf(msg, msglen, "out of memory");
 				goto out;
 			}
+			/* The two copies of the map of this disk. */
+			if (k == 0) {
+				vibefs_region_img_mark(&ri, 1 +
+				    vibefs_bitmap_blocks(full),
+				    md[d].md_map_blocks);
+				vibefs_region_img_mark(&ri,
+				    size - md[d].md_map_blocks,
+				    md[d].md_map_blocks);
+			}
 			if (r == 0)
 				vibefs_region_img_mark(&ri, l.start,
 				    l.jend - l.start);
@@ -830,7 +936,7 @@ vibefs_mkfs(const struct vibefs_mkfs_params *p,
 			else
 				vibefs_region_img_finish(&ri, &meta_uuid, 0, 0);
 			vibefs_region_img_count(&ri, &nfree, &largest);
-			r0_account(meta, &l, r, d, size, pos, nfree,
+			r0_account(meta, &l, r, nfree,
 			    r == 0 ? VIBEFS_INODE_GROUP -
 			    VIBEFS_INO_RESERVED - l.nused : 0,
 			    largest);
@@ -891,6 +997,12 @@ vibefs_mkfs(const struct vibefs_mkfs_params *p,
 		}
 	}
 	for (d = 0; d < ndevs; d++) {
+		error = disk_map_write(&md[d], d, devs[d], &meta_uuid, full,
+		    sb);
+		if (error != 0) {
+			io_fail(error, "write", devs[d], msg, msglen);
+			goto out;
+		}
 		error = vibefs_dev_flush(devs[d]);
 
 		if (error != 0) {
@@ -909,6 +1021,7 @@ vibefs_mkfs(const struct vibefs_mkfs_params *p,
 		vibefs_le64_set(&sb->sb_dev_size, md[d].md_part_blocks);
 		vibefs_le32_set(&sb->sb_region0_dev, 0);
 		vibefs_le64_set(&sb->sb_region0_pos, md[0].md_first_pos);
+		disk_map_place(sb, &md[d], full);
 		error = vibefs_label_write(devs[d], md[d].md_part_off,
 		    VIBEFS_LABEL_PRIMARY, sb, members, ndevs);
 		if (error == 0)
@@ -936,6 +1049,7 @@ vibefs_mkfs(const struct vibefs_mkfs_params *p,
 		res->mr_free_blocks = nfree_all;
 		res->mr_root = VIBEFS_SINO_ROOT;
 		res->mr_journal_blocks = l.njrnl;
+		res->mr_region_shift = p->mp_region_shift;
 	}
 	error = 0;
 out:

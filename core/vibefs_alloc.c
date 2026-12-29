@@ -27,6 +27,7 @@
  */
 
 #include "vibefs_alloc.h"
+#include "vibefs_dmap.h"
 #include "vibefs_imap.h"
 #include "vibefs_btree.h"
 #include "vibefs_meta.h"
@@ -73,6 +74,7 @@ struct areg {
 	int		r_active;	/* exists and is active */
 	int		r_draining;	/* takes nothing new, still frees */
 	int		r_kept;		/* draining, but moves only whole */
+	int		r_gone;		/* retired: its number may be reused */
 	int		r_loaded;	/* bitmap checked against the header */
 	int		r_bad;		/* cannot be used */
 	int		r_valid;	/* the counters below are known */
@@ -3056,6 +3058,8 @@ vibefs_alloc_flush_step(struct vibefs_alloc *a, uint64_t *posp, int *morep)
 	hs = (struct vibefs_hdr_sysfile *)sf->sf_hdr.h_specific;
 	for (i = (uint32_t)(*posp - FLUSH_SUM); i < a->a_nfsum &&
 	    wrote < VIBEFS_ALLOC_FLUSH_MAX; i++) {
+		if (i * VIBEFS_FSUM_PER_BLOCK >= a->a_nreg)
+			continue;
 		n = a->a_nreg - i * VIBEFS_FSUM_PER_BLOCK;
 		if (n > VIBEFS_FSUM_PER_BLOCK)
 			n = VIBEFS_FSUM_PER_BLOCK;
@@ -3207,6 +3211,26 @@ summary_load(struct vibefs_alloc *a, int recount)
 	error = vibefs_fs_read_inode(a->a_fs, a->a_fsum_ino, ino, &chk);
 	if (error == 0 && chk != VIBEFS_CHK_OK)
 		error = EBADMSG;
+	if (error == 0) {
+		/*
+		 * The summary does not grow with the file system: regions
+		 * past it are read from their headers.
+		 */
+		uint64_t blocks = vibefs_le64_get(&ino->i_size) /
+		    VIBEFS_META_SIZE;
+
+		if (blocks == 0 || blocks > VIBEFS_NREGIONS_MAX /
+		    VIBEFS_FSUM_PER_BLOCK + 32)
+			error = EBADMSG;
+		else {
+			a->a_fsum = vibefs_os_alloc((size_t)blocks *
+			    sizeof(*a->a_fsum));
+			if (a->a_fsum == NULL)
+				error = ENOMEM;
+			else
+				a->a_nfsum = (uint32_t)blocks;
+		}
+	}
 	for (i = 0; i < a->a_nfsum && error == 0; i++)
 		error = vibefs_fs_bmap(a->a_fs, ino, i, &a->a_fsum[i], NULL);
 	vibefs_os_free(ino, sizeof(*ino));
@@ -3214,7 +3238,8 @@ summary_load(struct vibefs_alloc *a, int recount)
 		return error == ENOENT ? EBADMSG : error;
 
 	sf = (const struct vibefs_sysfile_block *)(const void *)a->a_sumbuf;
-	for (i = 0; i < a->a_nfsum; i++) {
+	for (i = 0; i < a->a_nfsum &&
+	    i * VIBEFS_FSUM_PER_BLOCK < a->a_nreg; i++) {
 		n = a->a_nreg - i * VIBEFS_FSUM_PER_BLOCK;
 		if (n > VIBEFS_FSUM_PER_BLOCK)
 			n = VIBEFS_FSUM_PER_BLOCK;
@@ -3243,6 +3268,11 @@ summary_load(struct vibefs_alloc *a, int recount)
 			if (g->r_active && !g->r_valid)
 				(void)from_header(a, g, r);
 		}
+	}
+	for (r = a->a_nfsum * VIBEFS_FSUM_PER_BLOCK; r < a->a_nreg; r++) {
+		g = areg_at(a, r);
+		if (g->r_active && !g->r_valid)
+			(void)from_header(a, g, r);
 	}
 	return 0;
 }
@@ -3289,6 +3319,7 @@ areg_new(struct vibefs_alloc *a, uint32_t r)
 	(void)vibefs_fs_region_info(a->a_fs, r, &state, &size);
 	g->r_size = size;
 	g->r_active = size != 0 && state == VIBEFS_REGION_ACTIVE;
+	g->r_gone = state == VIBEFS_REGION_RETIRED;
 	g->r_bbidx = -1;
 	g->r_owed = vibefs_os_alloc(OWED_WORDS(a) * sizeof(*g->r_owed));
 	if (g->r_owed == NULL) {
@@ -3337,7 +3368,6 @@ vibefs_alloc_create(struct vibefs_fs *fs, struct vibefs_cache *c,
 	a->a_nbm = vibefs_bitmap_blocks(fs->fs_full);
 	a->a_dpb = fs->fs_dpb;
 	a->a_fsum_ino = vibefs_le64_get(&fs->fs_sb.sb_free_summary);
-	a->a_nfsum = (n + VIBEFS_FSUM_PER_BLOCK - 1) / VIBEFS_FSUM_PER_BLOCK;
 	a->a_gen_batch = p->ap_gen_batch != 0 ? p->ap_gen_batch :
 	    VIBEFS_ALLOC_GEN_BATCH;
 	a->a_gen_next = a->a_gen_limit =
@@ -3355,7 +3385,6 @@ vibefs_alloc_create(struct vibefs_fs *fs, struct vibefs_cache *c,
 	vibefs_cond_init(&a->a_pend_cv);
 	a->a_regcap = n;
 	a->a_reg = vibefs_os_alloc(n * sizeof(*a->a_reg));
-	a->a_fsum = vibefs_os_alloc(a->a_nfsum * sizeof(*a->a_fsum));
 	a->a_sumbuf = vibefs_os_alloc(VIBEFS_META_SIZE);
 	a->a_nidx = fs->fs_imap_nroot / VIBEFS_IMAP_IDX_PER_BLOCK;
 	a->a_imap_idx = vibefs_os_alloc(a->a_nidx *
@@ -3364,7 +3393,7 @@ vibefs_alloc_create(struct vibefs_fs *fs, struct vibefs_cache *c,
 	a->a_sument = vibefs_os_alloc(VIBEFS_FSUM_PER_BLOCK *
 	    sizeof(*a->a_sument));
 	if (a->a_imap_idx == NULL || a->a_mapbuf == NULL ||
-	    a->a_reg == NULL || a->a_fsum == NULL || a->a_sumbuf == NULL ||
+	    a->a_reg == NULL || a->a_sumbuf == NULL ||
 	    a->a_sument == NULL) {
 		vibefs_alloc_destroy(a);
 		return ENOMEM;
@@ -3406,6 +3435,38 @@ vibefs_alloc_create(struct vibefs_fs *fs, struct vibefs_cache *c,
 			g->r_extok = 0;
 			vibefs_mutex_unlock(&g->r_lock);
 			error = vibefs_cache_sync(c);
+			if (error != 0) {
+				vibefs_alloc_destroy(a);
+				return error;
+			}
+		}
+	}
+	/* A removal stopped before the map left behind was freed. */
+	{
+		uint32_t xr;
+		int dead = 0;
+
+		for (xr = 0; xr < n; xr++) {
+			uint64_t v = vibefs_le64_get(
+			    &fs->fs_rmap[xr].rm_progress);
+
+			if (fs->fs_rmap[xr].rm_state != VIBEFS_REGION_ACTIVE ||
+			    !vibefs_is_dead_map(v))
+				continue;
+			error = vibefs_alloc_dead_free(a, xr, v);
+			if (error == 0)
+				error = vibefs_cache_sync(c);
+			if (error != 0) {
+				vibefs_os_log(VIBEFS_LOG_WARN, "region %u: the "
+				    "blocks of a map that moved cannot be "
+				    "freed (errno %d)", xr, error);
+				continue;
+			}
+			vibefs_le64_set(&fs->fs_rmap[xr].rm_progress, 0);
+			dead = 1;
+		}
+		if (dead) {
+			error = vibefs_dmap_sync(fs, fs->fs_rmap, n);
 			if (error != 0) {
 				vibefs_alloc_destroy(a);
 				return error;
@@ -3533,8 +3594,7 @@ vibefs_alloc_grow(struct vibefs_alloc *a)
 
 	vibefs_mutex_lock(&a->a_sum_lock);
 	old = a->a_nreg;
-	if (n < old || (n + VIBEFS_FSUM_PER_BLOCK - 1) /
-	    VIBEFS_FSUM_PER_BLOCK != a->a_nfsum) {
+	if (n < old) {
 		error = EINVAL;
 		goto out;
 	}
@@ -3576,6 +3636,18 @@ out:
 	vibefs_mutex_unlock(&a->a_sum_lock);
 	if (tab != NULL)
 		vibefs_os_free(tab, n * sizeof(*tab));
+	/* Numbers of regions that had gone and are in use again. */
+	for (r = 0; r < old && error == 0; r++) {
+		uint8_t state = 0;
+		uint32_t size = 0;
+
+		g = areg_at(a, r);
+		if (!g->r_gone)
+			continue;
+		(void)vibefs_fs_region_info(a->a_fs, r, &state, &size);
+		if (state == VIBEFS_REGION_ACTIVE)
+			vibefs_alloc_region_renew(a, r, state);
+	}
 	bal_took(a, UINT64_MAX);
 	return error;
 }
@@ -3703,6 +3775,7 @@ vibefs_alloc_region_state(struct vibefs_alloc *a, uint32_t r, int state)
 	g->r_draining = state == VIBEFS_REGION_DRAINING && g->r_size != 0 &&
 	    !g->r_bad;
 	if (state == VIBEFS_REGION_RETIRED) {
+		g->r_gone = 1;
 		g->r_valid = 0;
 		g->r_hdrdirty = 0;
 		g->r_free = g->r_ifree = g->r_largest = 0;
@@ -3714,6 +3787,43 @@ vibefs_alloc_region_state(struct vibefs_alloc *a, uint32_t r, int state)
 	vibefs_mutex_unlock(&a->a_sum_lock);
 	bal_took(a, UINT64_MAX);
 	return 0;
+}
+
+/*
+ * Frees what of the blocks of a region map that moved away is still marked
+ * used in region r (progress: vibefs_dead_map); the region takes nothing
+ * new meanwhile. Again after a stop it does what is left.
+ */
+int
+vibefs_alloc_dead_free(struct vibefs_alloc *a, uint32_t r, uint64_t progress)
+{
+	struct areg *g = areg_at(a, r);
+	uint32_t n = vibefs_dead_map_blocks(progress), k, b, lo;
+	int error;
+
+	if (g == NULL)
+		return EINVAL;
+	vibefs_mutex_lock(&a->a_sum_lock);
+	vibefs_mutex_lock(&g->r_lock);
+	error = region_load(a, g, r);
+	for (k = 0; k < 2 && error == 0; k++) {
+		lo = k == 0 ? 1 + a->a_nbm : vibefs_dead_map_off(progress);
+		if (lo < 1 + a->a_nbm || n > g->r_size ||
+		    lo > g->r_size - n) {
+			error = EBADMSG;
+			break;
+		}
+		for (b = lo; b < lo + n && error == 0; b++) {
+			error = bm_load(a, g, r, b / VIBEFS_BITMAP_BITS);
+			if (error == 0 && bm_bit(bm_bits(g->r_bb),
+			    b % VIBEFS_BITMAP_BITS))
+				error = release_locked(a, g, r, b, 1);
+		}
+	}
+	g->r_sumdirty = 1;
+	vibefs_mutex_unlock(&g->r_lock);
+	vibefs_mutex_unlock(&a->a_sum_lock);
+	return error;
 }
 
 /*
@@ -3736,6 +3846,11 @@ vibefs_alloc_region_renew(struct vibefs_alloc *a, uint32_t r, uint8_t state)
 	(void)vibefs_fs_region_info(a->a_fs, r, &was, &size);
 	g->r_size = size;
 	g->r_active = size != 0;
+	if (g->r_gone) {
+		/* Another region under the same number. */
+		g->r_bad = 0;
+		g->r_gone = state == VIBEFS_REGION_RETIRED;
+	}
 	g->r_draining = 0;
 	g->r_loaded = 0;
 	g->r_valid = 0;

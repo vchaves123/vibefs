@@ -63,7 +63,8 @@ usage(void)
 	    "  -n name        file system name, 1 to %d characters from\n"
 	    "                 A-Z a-z 0-9 . _ -\n"
 	    "  -b data_block  data block size, 4k to 16m (default 4k)\n"
-	    "  -r region      region size, 256m to 64g (default 1g)\n"
+	    "  -r region      region size, 256m to 64g (default 1g; larger\n"
+	    "                 for disks over 4 TiB)\n"
 	    "  -S sector      logical sector of the images, 512 or 4096\n"
 	    "                 (default 512; a disk gives its own)\n"
 	    "  -c size        create the images with this size (images only)\n"
@@ -366,7 +367,7 @@ main(int argc, char **argv)
 
 	vibefs_uuid_format(&res.mr_fs_uuid, ubuf);
 	size_text(1ull << p.mp_data_shift, s1, sizeof(s1));
-	size_text(1ull << p.mp_region_shift, s2, sizeof(s2));
+	size_text(1ull << res.mr_region_shift, s2, sizeof(s2));
 	printf("%s: file system \"%s\" created\n", PROG, p.mp_name);
 	printf("  fs_uuid:     %s\n", ubuf);
 	printf("  data block:  %s\n", s1);

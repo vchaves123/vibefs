@@ -398,7 +398,6 @@ pr_sb(const struct vibefs_sb *sb)
 	pr_time("mount_time", &sb->sb_mount_time.t_time);
 	pr_time("write_time", &sb->sb_write_time.t_time);
 #define ROOT(f, n) printf(n ": " INO_FMT "\n", INO(vibefs_le64_get(&sb->f)))
-	ROOT(sb_region_map, "root.region_map");
 	ROOT(sb_free_summary, "root.free_summary");
 	ROOT(sb_devices, "root.devices");
 	ROOT(sb_subvols, "root.subvols");

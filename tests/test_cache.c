@@ -56,7 +56,7 @@
 #define NSCRATCH	6000
 #define ROOT_INO	VIBEFS_SINO_ROOT
 #define RS		VIBEFS_INO_SLOT(VIBEFS_SINO_ROOT)
-/* Inode k of the block of the root, which is block 5 of region 0. */
+/* Inode k of the block of the root, which is block 13 of region 0. */
 #define BLK5_INO(k)	(VIBEFS_INODES_PER_BLOCK + (k))
 #define OWNER		0x777
 
@@ -206,7 +206,7 @@ test_blocks(void)
 	CHECK(vibefs_cache_read(c, sa(3), VIBEFS_MAGIC_BTNODE, r) == EBADMSG);
 
 	/* An inode block is not a header block, and the other way round. */
-	CHECK(vibefs_cache_read(c, vibefs_baddr(0, 5), VIBEFS_MAGIC_BTNODE,
+	CHECK(vibefs_cache_read(c, vibefs_baddr(0, 13), VIBEFS_MAGIC_BTNODE,
 	    r) != 0);
 	vibefs_cache_destroy(c);
 
@@ -236,7 +236,7 @@ test_inodes(void)
 	uint64_t v0;
 	int chk;
 
-	CHECK(vibefs_fs_read(fs, vibefs_baddr(0, 5), before) == 0);
+	CHECK(vibefs_fs_read(fs, vibefs_baddr(0, 13), before) == 0);
 	CHECK(vibefs_cache_read_inode(c, ROOT_INO, &a) == 0);
 	CHECK(vibefs_fs_read_inode(fs, ROOT_INO, &b, &chk) == 0 &&
 	    chk == VIBEFS_CHK_OK);
@@ -251,7 +251,7 @@ test_inodes(void)
 	CHECK(vibefs_cache_sync(c) == 0);
 
 	/* Only the changed inode moves: new version, sealed. */
-	CHECK(vibefs_fs_read(fs, vibefs_baddr(0, 5), disk) == 0);
+	CHECK(vibefs_fs_read(fs, vibefs_baddr(0, 13), disk) == 0);
 	CHECK(vibefs_inode_check(&disk[RS], fs->fs_seed, ROOT_INO) ==
 	    VIBEFS_CHK_OK);
 	CHECK(vibefs_le64_get(&disk[RS].i_version) == v0 + 1);
@@ -259,13 +259,13 @@ test_inodes(void)
 	CHECK(memcmp(&disk[0], &before[0], RS * sizeof(disk[0])) == 0);
 	CHECK(memcmp(&disk[RS + 1], &before[RS + 1],
 	    (7 - RS) * sizeof(disk[0])) == 0);
-	CHECK(vibefs_cache_read(c, vibefs_baddr(0, 5), VIBEFS_MAGIC_BTNODE,
+	CHECK(vibefs_cache_read(c, vibefs_baddr(0, 13), VIBEFS_MAGIC_BTNODE,
 	    disk) == EINVAL);
 	vibefs_cache_destroy(c);
 
 	/* One damaged inode does not hide the others of its block. */
 	disk[RS + 1].i_reserved1[0] ^= 1;
-	CHECK(vibefs_fs_write(fs, vibefs_baddr(0, 5), disk) == 0);
+	CHECK(vibefs_fs_write(fs, vibefs_baddr(0, 13), disk) == 0);
 	c = cache_new(64, 0, 0);
 	CHECK(vibefs_cache_read_inode(c, ino3, &a) == EBADMSG);
 	CHECK(vibefs_cache_read_inode(c, BLK5_INO(0), &a) == 0);

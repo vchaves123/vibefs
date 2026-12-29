@@ -45,10 +45,12 @@
  *   - a disk that grew (a LUN that the storage enlarged): the GPT is moved
  *     to the new end, the partition extended, the backup label rewritten at
  *     the new end, and the new space becomes regions.
- * The regions that exist never change: the new ones are appended to the
- * region map (an old last region that is smaller than the others stays so).
- * The tables of region 0 have the blocks mkfs gave them: a grow that would
- * need more is limited to the room they have (vibefs_grow_result.gr_capped).
+ * The regions that exist never change: the new ones are added to the
+ * region maps, with the lowest numbers that are free (an old last region
+ * that is smaller than the others stays so).
+ * A grow that would need more than VIBEFS_NREGIONS_MAX regions is limited
+ * to it (vibefs_grow_result.gr_capped). A disk that grew past its map gets
+ * another extent of it.
  * The second copy of the critical metadata moves to a new region when the
  * new shape of the file system needs it far from region 0 (R31).
  *
@@ -181,7 +183,7 @@ struct vibefs_grow_result {
 	uint32_t	gr_disks_grown;
 	uint32_t	gr_regions_added;
 	uint64_t	gr_blocks_added;	/* 4 KiB blocks in those regions */
-	int		gr_capped;		/* space left out: map is full */
+	int		gr_capped;		/* space left out: no room for it */
 	int		gr_strip_moved;		/* second copy of crit. metadata */
 	uint32_t	gr_nregions;		/* regions the file system has now */
 	uint32_t	gr_ndisks;

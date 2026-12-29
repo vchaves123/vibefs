@@ -52,6 +52,7 @@
 #include "vibefs_imap.h"
 #include "vibefs_crc.h"
 #include "vibefs_crit.h"
+#include "vibefs_dmap.h"
 #include "vibefs_gpt.h"
 #include "vibefs_journal.h"
 #include "vibefs_label.h"
@@ -344,6 +345,9 @@ check_gpt(struct ck *k, uint32_t d)
 		problem(k, "disk %u: primary and backup GPT differ", d);
 }
 
+static void	check_map_label(struct ck *, uint32_t,
+		    const struct vibefs_sb *);
+
 static void
 check_labels(struct ck *k, uint32_t d, struct vibefs_sb *sb,
     struct vibefs_member *mem)
@@ -421,6 +425,80 @@ check_labels(struct ck *k, uint32_t d, struct vibefs_sb *sb,
 	if (vibefs_le32_get(&s->sb_reserved6) != 0 ||
 	    !zero(s->sb_reserved7, sizeof(s->sb_reserved7)))
 		problem(k, "disk %u: superblock: reserved bytes not zero", d);
+	check_map_label(k, d, s);
+}
+
+/* The part of a label that places the region map of its disk. */
+static void
+check_map_label(struct ck *k, uint32_t d, const struct vibefs_sb *s)
+{
+	struct vibefs_fs *fs = k->fs;
+	uint32_t i, r, next = vibefs_le32_get(&s->sb_map_next);
+
+	if (!vibefs_dmap_sb_ok(s, fs->fs_disks[d].fd_part_blocks)) {
+		problem(k, "disk %u: the label places its region map outside "
+		    "of it", d);
+		return;
+	}
+	for (i = 0; i < VIBEFS_MAP_EXT_MAX; i++)
+		if (vibefs_le32_get(&s->sb_map_ext[i].mx_reserved) != 0 ||
+		    (i >= next && !zero(&s->sb_map_ext[i],
+		    sizeof(s->sb_map_ext[i]))))
+			problem(k, "disk %u: superblock: reserved bytes not "
+			    "zero", d);
+	if (vibefs_le32_get(&s->sb_reserved_map) != 0)
+		problem(k, "disk %u: superblock: reserved bytes not zero", d);
+	if (vibefs_le32_get(&fs->fs_members[d].m_state) != VIBEFS_DEV_ACTIVE ||
+	    fs->fs_rmap == NULL)
+		return;
+	/* The first extent is in a region at the first region position. */
+	for (r = 0; r < fs->fs_nregions; r++)
+		if (fs->fs_rmap[r].rm_state != VIBEFS_REGION_RETIRED &&
+		    vibefs_le32_get(&fs->fs_rmap[r].rm_dev) == d &&
+		    vibefs_le64_get(&fs->fs_rmap[r].rm_pos) ==
+		    vibefs_dmap_first_pos(fs->fs_dpb))
+			return;
+	problem(k, "disk %u: no region at the first region position", d);
+}
+
+/* Both copies of every block of the region maps. */
+static void
+check_maps(struct ck *k)
+{
+	struct vibefs_fs *fs = k->fs;
+	struct vibefs_dmap_look *l;
+	uint32_t d, b, nb;
+	int c;
+
+	l = vibefs_os_alloc(sizeof(*l));
+	if (l == NULL) {
+		k->error = ENOMEM;
+		return;
+	}
+	for (d = 0; d < fs->fs_ndisks; d++) {
+		const struct vibefs_fs_disk *fd = &fs->fs_disks[d];
+
+		if (fd->fd_dev == NULL ||
+		    !vibefs_dmap_sb_ok(&fd->fd_sb, fd->fd_part_blocks))
+			continue;
+		nb = vibefs_dmap_nblocks(&fd->fd_sb);
+		for (b = 0; b < nb; b++) {
+			if (vibefs_dmap_look(fs, d, b, l) != 0) {
+				problem(k, "region map of disk %u: block %u "
+				    "cannot be read", d, b);
+				continue;
+			}
+			c = !l->dl_win;
+			if (l->dl_chk[c] == VIBEFS_CHK_OK && memcmp(
+			    &l->dl_sf[0], &l->dl_sf[1], VIBEFS_META_SIZE) == 0)
+				continue;
+			/* The mount of a repair writes the good copy back. */
+			k->nfixable++;
+			problem(k, "region map of disk %u: block %u: the "
+			    "copies differ", d, b);
+		}
+	}
+	vibefs_os_free(l, sizeof(*l));
 }
 
 static void
@@ -559,10 +637,15 @@ check_region(struct ck *k, uint32_t r, struct span *sp, size_t *nsp)
 		problem(k, "region %u: state %u", r, e->rm_state);
 		return;
 	}
+	/* A number that is gone: no map has it. */
+	if (e->rm_state == VIBEFS_REGION_RETIRED)
+		return;
 	if (e->rm_type != VIBEFS_RTYPE_MIXED ||
 	    (e->rm_state != VIBEFS_REGION_MOVING &&
 	    (!zero(e->rm_reserved, sizeof(e->rm_reserved)) ||
 	    (e->rm_state != VIBEFS_REGION_DRAINING &&
+	    !(e->rm_state == VIBEFS_REGION_ACTIVE &&
+	    vibefs_is_dead_map(vibefs_le64_get(&e->rm_progress))) &&
 	    vibefs_le64_get(&e->rm_progress) != 0))))
 		problem(k, "region %u: reserved fields of the region map "
 		    "entry not zero", r);
@@ -571,12 +654,10 @@ check_region(struct ck *k, uint32_t r, struct span *sp, size_t *nsp)
 		return;
 	}
 	/*
-	 * A retired region is a number that is gone: nothing else is true of
-	 * it. One that another is moving into holds nothing either; the next
+	 * A region that another is moving into holds nothing; the next
 	 * mount makes it an empty region again.
 	 */
-	if (e->rm_state == VIBEFS_REGION_RETIRED ||
-	    e->rm_state == VIBEFS_REGION_MOVING)
+	if (e->rm_state == VIBEFS_REGION_MOVING)
 		return;
 	fd = &fs->fs_disks[dev];
 	if (fd->fd_dev == NULL) {
@@ -601,8 +682,6 @@ check_region(struct ck *k, uint32_t r, struct span *sp, size_t *nsp)
 	sp[*nsp].s_pos = pos;
 	sp[*nsp].s_end = pos + size;
 	(*nsp)++;
-	if (e->rm_state == VIBEFS_REGION_RETIRED)
-		return;
 
 	error = vibefs_region_img_read(&ri, fd->fd_dev, fd->fd_part_off +
 	    pos * VIBEFS_META_SIZE, r, fs->fs_full, &fs->fs_meta, &chk);
@@ -661,6 +740,8 @@ check_region(struct ck *k, uint32_t r, struct span *sp, size_t *nsp)
 	claim(k, vibefs_baddr(r, 0), 1 + nbm, "region header and bitmap", 0);
 }
 
+static void	claim_maps(struct ck *, const struct span *, size_t);
+
 static void
 pass_regions(struct ck *k)
 {
@@ -695,7 +776,53 @@ pass_regions(struct ck *k)
 		    sp[i].s_pos < sp[i - 1].s_end)
 			problem(k, "regions %u and %u overlap on disk %u",
 			    sp[i - 1].s_region, sp[i].s_region, sp[i].s_dev);
+	claim_maps(k, sp, nsp);
 	vibefs_os_free(sp, k->nreg * sizeof(*sp));
+}
+
+/*
+ * The blocks of the region maps: inside a region they are blocks that the
+ * region has in use, outside of all of them they touch none.
+ */
+static void
+claim_maps(struct ck *k, const struct span *sp, size_t nsp)
+{
+	struct vibefs_fs *fs = k->fs;
+	uint32_t d, i, c, n;
+	uint64_t pos;
+	size_t j;
+
+	for (d = 0; d < fs->fs_ndisks; d++) {
+		const struct vibefs_fs_disk *fd = &fs->fs_disks[d];
+		const struct vibefs_sb *s = &fd->fd_sb;
+
+		if (fd->fd_dev == NULL ||
+		    !vibefs_dmap_sb_ok(s, fd->fd_part_blocks))
+			continue;
+		for (i = 0; i < vibefs_le32_get(&s->sb_map_next); i++) {
+			n = vibefs_le32_get(&s->sb_map_ext[i].mx_blocks);
+			for (c = 0; c < 2; c++) {
+				pos = vibefs_le64_get(c == 0 ?
+				    &s->sb_map_ext[i].mx_pos :
+				    &s->sb_map_ext[i].mx_copy);
+				for (j = 0; j < nsp; j++)
+					if (sp[j].s_dev == d &&
+					    pos < sp[j].s_end &&
+					    pos + n > sp[j].s_pos)
+						break;
+				if (j == nsp)
+					continue;
+				if (pos < sp[j].s_pos || pos + n > sp[j].s_end)
+					problem(k, "region map of disk %u: "
+					    "blocks across the edge of region "
+					    "%u", d, sp[j].s_region);
+				else
+					claim(k, vibefs_baddr(sp[j].s_region,
+					    (uint32_t)(pos - sp[j].s_pos)), n,
+					    "region map", 0);
+			}
+		}
+	}
 }
 
 /*
@@ -1217,9 +1344,6 @@ static const struct sysfile {
 	uint16_t	entsize;
 	uint16_t	perblock;
 } sysfiles[] = {
-	{ "region map", offsetof(struct vibefs_sb, sb_region_map), SYS_VECTOR,
-	  VIBEFS_T_REGION_MAP, sizeof(struct vibefs_rmap_entry),
-	  VIBEFS_RMAP_PER_BLOCK },
 	{ "free summary", offsetof(struct vibefs_sb, sb_free_summary),
 	  SYS_VECTOR, VIBEFS_T_FREE_SUMMARY, sizeof(struct vibefs_fsum_entry),
 	  VIBEFS_FSUM_PER_BLOCK },
@@ -1259,12 +1383,6 @@ vector_entries(struct ck *k, const struct sysfile *sf, vibefs_ino_t num,
 	for (j = 0; j < sf->perblock; j++) {
 		g = i * sf->perblock + j;
 		switch (sf->type) {
-		case VIBEFS_T_REGION_MAP:
-			if (g >= k->nreg && !zero(&b->sf_u.rmap[j],
-			    sizeof(b->sf_u.rmap[j])))
-				problem(k, "region map: entry %u past the end "
-				    "not zero", g);
-			break;
 		case VIBEFS_T_FREE_SUMMARY: {
 			const struct vibefs_fsum_entry *e = &b->sf_u.fsum[j];
 
@@ -1786,11 +1904,8 @@ check_sysfile(struct ck *k, const struct sysfile *sf)
 		problem(k, "%s: size not a multiple of 4 KiB", sf->name);
 		return;
 	}
-	if (sf->type == VIBEFS_T_REGION_MAP)
-		need = (k->nreg + sf->perblock - 1) / sf->perblock;
-	else if (sf->type == VIBEFS_T_FREE_SUMMARY)
-		need = (k->nreg + sf->perblock - 1) / sf->perblock;
-	else if (sf->type == VIBEFS_T_IMAP_INDEX)
+	/* The free summary may cover fewer regions than there are. */
+	if (sf->type == VIBEFS_T_IMAP_INDEX)
 		need = k->fs->fs_imap_nroot / sf->perblock;
 	else if (sf->type == VIBEFS_T_DEVICES)
 		need = (k->fs->fs_ndisks + sf->perblock - 1) / sf->perblock;
@@ -1807,6 +1922,8 @@ check_sysfile(struct ck *k, const struct sysfile *sf)
 	vector_blocks(k, sf, num, &ino, size / VIBEFS_META_SIZE);
 }
 
+static void	check_spare(struct ck *);
+
 static void
 pass_sysfiles(struct ck *k)
 {
@@ -1814,6 +1931,29 @@ pass_sysfiles(struct ck *k)
 
 	for (i = 0; i < NSYSFILES && k->error == 0; i++)
 		check_sysfile(k, &sysfiles[i]);
+	if (k->error == 0)
+		check_spare(k);
+}
+
+/* The system inode that has no file: in use, and empty. */
+static void
+check_spare(struct ck *k)
+{
+	struct vibefs_inode ino;
+	struct used *u = used_find(k, VIBEFS_SINO_SPARE);
+	int chk;
+
+	if (u == NULL) {
+		problem(k, "spare system inode is not in use");
+		return;
+	}
+	u->u_flags |= U_SYSTEM;
+	if (vibefs_fs_read_inode(k->fs, VIBEFS_SINO_SPARE, &ino, &chk) != 0 ||
+	    chk != VIBEFS_CHK_OK)
+		return;		/* reported by pass 3 */
+	if (vibefs_le64_get(&ino.i_blocks) != 0 ||
+	    vibefs_le64_get(&ino.i_size) != 0)
+		problem(k, "spare system inode is not empty");
 }
 
 /*
@@ -2293,6 +2433,20 @@ space_report(struct ck *k, uint32_t r, uint32_t first, uint32_t n,
 	    "used but marked free");
 }
 
+static int
+dead_map_block(const struct ck *k, uint32_t r, uint32_t b)
+{
+	const struct vibefs_rmap_entry *e = &k->fs->fs_rmap[r];
+	uint64_t v = vibefs_le64_get(&e->rm_progress);
+	uint32_t first = 1 + vibefs_bitmap_blocks(k->fs->fs_full), n, off;
+
+	if (e->rm_state != VIBEFS_REGION_ACTIVE || !vibefs_is_dead_map(v))
+		return 0;
+	n = vibefs_dead_map_blocks(v);
+	off = vibefs_dead_map_off(v);
+	return (b >= first && b - first < n) || (b >= off && b - off < n);
+}
+
 static void
 pass_totals(struct ck *k)
 {
@@ -2383,6 +2537,9 @@ pass_totals(struct ck *k)
 				cur = k->claimed[r] != NULL &&
 				    (k->claimed[r][b / 8] >> (b % 8)) & 1;
 				cur = state == cur ? -1 : state;
+				/* A map that moved away, not freed yet. */
+				if (cur == 1 && dead_map_block(k, r, b))
+					cur = -1;
 				diff += cur != -1;
 			} else
 				cur = -1;
@@ -2482,6 +2639,8 @@ vibefs_check_ex(struct vibefs_fs *fs, vibefs_check_report_t report, void *arg,
 
 	if (k.error == 0)
 		pass_disks(&k);
+	if (k.error == 0)
+		check_maps(&k);
 	if (k.error == 0)
 		pass_regions(&k);
 	if (k.error == 0)

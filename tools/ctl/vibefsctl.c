@@ -741,7 +741,8 @@ grow_print(const struct vibefs_grow_result *r, int dry)
 		printf("the second copy of the critical metadata %s to a new "
 		    "place (far from region 0)\n", dry ? "would move" : "moved");
 	if (r->gr_capped)
-		printf("warning: space was left out: the region map is full\n");
+		printf("warning: space was left out: no more regions or map "
+		    "room\n");
 }
 
 static int

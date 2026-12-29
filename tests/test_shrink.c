@@ -1640,7 +1640,7 @@ cancel_at(const char *what, int files, uint32_t victim, int at,
 	uint32_t id;
 
 	ti_journal_blocks = 1024;
-	timg_make(&ti, "shrink-cancel", 2, (files ? 200 : 1200) * MIB, 0);
+	timg_make(&ti, "shrink-cancel", 2, (files ? 200 : 1500) * MIB, 0);
 	CHECK(vmount(ti.dev, 2) == 0);
 	m = vibefs_vfs_mount_of(V);
 	write_set();
@@ -1873,7 +1873,7 @@ cancel_crash_at(long k)
 	unsigned writes;
 
 	ti_journal_blocks = 1024;
-	timg_make(&ti, "shrink-ccrash", 2, 1200 * MIB, 0);
+	timg_make(&ti, "shrink-ccrash", 2, 1500 * MIB, 0);
 	CHECK(vmount(ti.dev, 2) == 0);
 	m = vibefs_vfs_mount_of(V);
 	write_set();

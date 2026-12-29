@@ -35,7 +35,8 @@
  * across the devices; region 0 is the first region of the first device
  * and holds the system inodes and the root directory (A.16). The second
  * copy of its critical metadata (vibefs_crit.h, R31) is written at the
- * end of the last region of the last device.
+ * end of the last region of the last device. Each device has its own
+ * region map (vibefs_dmap.h) in its first region.
  */
 
 #ifndef VIBEFS_MKFS_H
@@ -51,7 +52,8 @@
 struct vibefs_mkfs_params {
 	const char	*mp_name;		/* file system name */
 	unsigned	mp_data_shift;		/* log2 of the data block */
-	unsigned	mp_region_shift;	/* log2 of the region */
+	/* log2 of the region; VIBEFS_MKFS_REGION_AUTO: by the disk size. */
+	unsigned	mp_region_shift;
 	uint32_t	mp_uid;			/* owner of the root directory */
 	uint32_t	mp_gid;
 	int		mp_multihost;		/* COMPAT_MULTIHOST */
@@ -63,6 +65,16 @@ struct vibefs_mkfs_params {
 	 */
 	int		mp_journal_small;
 };
+
+/*
+ * The automatic region size is 1 GiB, doubled while a disk would have
+ * more regions than this.
+ */
+#define VIBEFS_MKFS_REGION_AUTO		0
+#define VIBEFS_MKFS_REGIONS_PER_DISK	4096
+
+/* The region size for a disk of this many bytes, as its log2. */
+unsigned vibefs_mkfs_region_shift(uint64_t bytes);
 
 /*
  * Every file system has a journal.  mp_journal_blocks: this value (what
@@ -87,6 +99,7 @@ struct vibefs_mkfs_disk {
 	uint32_t	md_last_blocks;		/* smaller last region; 0 = none */
 	uint64_t	md_nregions;
 	uint32_t	md_first_region;	/* logical number of the first */
+	uint32_t	md_map_blocks;		/* of each copy of its map */
 };
 
 struct vibefs_mkfs_result {
@@ -97,6 +110,7 @@ struct vibefs_mkfs_result {
 	uint64_t	mr_free_blocks;
 	vibefs_ino_t	mr_root;		/* root of subvolume 0 */
 	uint64_t	mr_journal_blocks;
+	unsigned	mr_region_shift;
 };
 
 /*

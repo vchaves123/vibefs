@@ -600,6 +600,8 @@ test_disks(void)
 		return;
 	r0 = m->mnt_fs->fs_r0_dev;
 	CHECK(labels_are(gen + 1, VIBEFS_SB_DIRTY));
+	/* A region of the disk that is left out below. */
+	CHECK(region_on(m->mnt_fs, (r0 + 1) % 3, &r));
 	CHECK(vibefs_unmount(m) == 0);
 	CHECK(labels_are(gen + 2, VIBEFS_SB_CLEAN));
 	CHECK(fs_checks());
@@ -614,7 +616,6 @@ test_disks(void)
 	CHECK(mnt(some, 2, VIBEFS_MNT_DEGRADED, 0, HOLD_NS, &m) == 0);
 	if (m != NULL) {
 		CHECK(m->mnt_rdonly && m->mnt_fs->fs_missing == 1);
-		CHECK(region_on(m->mnt_fs, other, &r));
 		CHECK(vibefs_cache_read(m->mnt_cache, vibefs_baddr(r, 0),
 		    VIBEFS_MAGIC_BTNODE, blk) == ENXIO);
 		CHECK(vibefs_cache_read_inode(m->mnt_cache, ROOT_INO,

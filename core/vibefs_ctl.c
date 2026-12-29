@@ -31,6 +31,7 @@
 #include "vibefs_os.h"
 #include "vibefs_crit.h"
 #include "vibefs_ctl.h"
+#include "vibefs_dmap.h"
 #include "vibefs_fsread.h"
 #include "vibefs_gpt.h"
 #include "vibefs_inode_priv.h"
@@ -1047,6 +1048,7 @@ struct gnew {
 	uint32_t	gn_dev;
 	uint64_t	gn_pos;		/* physical, 4 KiB blocks */
 	uint32_t	gn_size;
+	uint32_t	gn_number;	/* the lowest that is free */
 };
 
 struct gdisk {
@@ -1057,6 +1059,13 @@ struct gdisk {
 	int		gd_ext;		/* its last region gets bigger */
 	uint32_t	gd_ext_reg;
 	uint32_t	gd_ext_size;	/* new size, 4 KiB blocks */
+	/*
+	 * The extent that the region map of the disk gets: all of it for a
+	 * new disk, more for a disk that grew past what its map holds.
+	 */
+	uint32_t	gd_nmap;	/* blocks of each copy; 0: none */
+	uint64_t	gd_map_a, gd_map_b;
+	uint32_t	gd_first;	/* new disks: index in p_reg */
 	struct vibefs_gpt_layout gd_gl;
 	uint64_t	gd_part_off;	/* bytes; new */
 	uint64_t	gd_part_blocks;	/* new */
@@ -1072,10 +1081,13 @@ struct gplan {
 	struct vibefs_dev **p_new;	/* the devices that are new */
 	unsigned	p_nnew;
 	struct gdisk	*p_disk;	/* nd_new entries, by disk index */
-	struct gnew	*p_reg;		/* regions to add, by new number */
+	uint32_t	*p_idx;		/* disk index of p_new[k] */
+	struct gnew	*p_reg;		/* regions to add */
+	uint32_t	p_reg_alloc;	/* entries of p_reg */
 	uint32_t	p_nd_old, p_nd_new;
 	uint32_t	p_nr_old, p_nr_new;	/* regions added: p_nr_new */
-	uint32_t	p_cap;		/* regions the tables can describe */
+	uint32_t	p_nr;		/* entries of the map after */
+	uint32_t	p_cap;		/* numbers that are free */
 	int		p_capped;
 	int		p_move;		/* the second copy moves */
 	uint32_t	p_strip_reg;	/* index in p_reg of its new home */
@@ -1135,12 +1147,23 @@ dev_blank(struct vibefs_dev *dev, int *blank)
 	return error;
 }
 
-/* Is [off, off + len) of the device all zero? */
+/* Is the block one of a region map of the file system with this stamp? */
+static int
+map_block_of(const uint8_t *b, const vibefs_uuid_t *meta)
+{
+	const struct vibefs_hdr *h = (const struct vibefs_hdr *)(const void *)b;
+
+	return vibefs_le32_get(&h->h_magic) == VIBEFS_MAGIC_SYSFILE &&
+	    vibefs_le16_get(&h->h_type) == VIBEFS_T_REGION_MAP &&
+	    vibefs_uuid_equal(&h->h_fs_id, meta);
+}
+
+/* Is [off, off + len) of the device all zero, or nothing of anyone else? */
 static int
 range_zero(struct vibefs_dev *dev, uint8_t *buf, uint64_t off, uint64_t len,
-    int *zero)
+    const vibefs_uuid_t *meta, int *zero)
 {
-	uint64_t n;
+	uint64_t n, at;
 	size_t i;
 	int error;
 
@@ -1149,11 +1172,26 @@ range_zero(struct vibefs_dev *dev, uint8_t *buf, uint64_t off, uint64_t len,
 		error = vibefs_dev_read(dev, off, buf, (size_t)n);
 		if (error != 0)
 			return error;
-		for (i = 0; i < n; i++)
-			if (buf[i] != 0) {
-				*zero = 0;
-				return 0;
-			}
+		for (i = 0; i < n && buf[i] == 0; i++)
+			;
+		if (i == n)
+			continue;
+		/*
+		 * The second copy of a region map that an interrupted grow of
+		 * ours made: near the end of a disk of one region.
+		 */
+		at = (off + i) / VIBEFS_META_SIZE * VIBEFS_META_SIZE;
+		error = vibefs_dev_read(dev, at, buf, VIBEFS_META_SIZE);
+		if (error != 0)
+			return error;
+		if (!map_block_of(buf, meta)) {
+			*zero = 0;
+			return 0;
+		}
+		/* On from the block after it. */
+		n = at + VIBEFS_META_SIZE - off;
+		if (n > len)
+			n = len;
 	}
 	return 0;
 }
@@ -1198,7 +1236,8 @@ mbr_ours(const uint8_t *s, uint32_t sector)
  * table of someone else in particular, makes the answer no.
  */
 static int
-dev_leftover(struct vibefs_dev *dev, const char *name, int *ours)
+dev_leftover(struct vibefs_dev *dev, const char *name,
+    const vibefs_uuid_t *meta, int *ours)
 {
 	struct vibefs_gpt_layout gl;
 	struct vibefs_gpt_info gi;
@@ -1229,12 +1268,12 @@ dev_leftover(struct vibefs_dev *dev, const char *name, int *ours)
 	if (lo < pend)
 		lo = pend;
 	if (span > pend)
-		error = range_zero(dev, buf, pend, span - pend, &zero);
+		error = range_zero(dev, buf, pend, span - pend, meta, &zero);
 	if (error == 0 && zero && bstart > lo)
-		error = range_zero(dev, buf, lo, bstart - lo, &zero);
+		error = range_zero(dev, buf, lo, bstart - lo, meta, &zero);
 	if (error == 0 && zero && dev->dv_size > (last + 1) * sector)
 		error = range_zero(dev, buf, (last + 1) * sector,
-		    dev->dv_size - (last + 1) * sector, &zero);
+		    dev->dv_size - (last + 1) * sector, meta, &zero);
 	if (error != 0 || !zero)
 		goto out;
 	/* The protective MBR. */
@@ -1377,7 +1416,8 @@ new_disk_check_1(struct vibefs_fs *fs, struct vibefs_dev *dev, int force,
 		if (!blank && perr != 0 && (found & VIBEFS_PROBE_LABEL) == 0) {
 			/* Maybe what an interrupted grow of ours left. */
 			name_copy(name, fs->fs_sb.sb_name);
-			error = dev_leftover(dev, name, &left);
+			error = dev_leftover(dev, name,
+			    &fs->fs_sb.sb_hdr.h_fs_id, &left);
 			if (error != 0) {
 				setmsg(msg, msglen, "%s: cannot be read (errno "
 				    "%d)", dev->dv_name, error);
@@ -1415,16 +1455,47 @@ new_disk_check(struct vibefs_fs *fs, struct vibefs_dev *dev, int force,
 	return error;
 }
 
-/* Appends the regions that fit between start and end on disk d. */
-static void
+/* Appends one region to the plan. */
+static int
+plan_add(struct gplan *p, uint32_t d, uint64_t pos, uint32_t size)
+{
+	if (p->p_nr_new == p->p_reg_alloc) {
+		uint32_t n = p->p_reg_alloc != 0 ? 2 * p->p_reg_alloc : 64;
+		struct gnew *t = vibefs_os_alloc((size_t)n * sizeof(*t));
+
+		if (t == NULL)
+			return ENOMEM;
+		if (p->p_reg != NULL) {
+			memcpy(t, p->p_reg, (size_t)p->p_nr_new * sizeof(*t));
+			vibefs_os_free(p->p_reg, (size_t)p->p_reg_alloc *
+			    sizeof(*p->p_reg));
+		}
+		p->p_reg = t;
+		p->p_reg_alloc = n;
+	}
+	p->p_reg[p->p_nr_new].gn_dev = d;
+	p->p_reg[p->p_nr_new].gn_pos = pos;
+	p->p_reg[p->p_nr_new].gn_size = size;
+	p->p_reg[p->p_nr_new].gn_number = 0;
+	p->p_nr_new++;
+	p->p_blocks_added += size;
+	return 0;
+}
+
+/*
+ * Appends the regions that fit between start and end on disk d, at most max
+ * of them.
+ */
+static int
 carve(struct gplan *p, const struct vibefs_fs *fs, uint32_t d, uint64_t start,
-    uint64_t end)
+    uint64_t end, uint32_t max)
 {
 	uint32_t full = fs->fs_full, dpb = fs->fs_dpb;
 	uint32_t align = dpb > 256 ? dpb : 256;
 	uint32_t nbm = vibefs_bitmap_blocks(full), size;
 	uint64_t need = (uint64_t)DIV_UP(1 + nbm, dpb) * dpb +
 	    (uint64_t)VIBEFS_REGION_MIN_DATA_BLOCKS * dpb, avail;
+	int error;
 
 	start = DIV_UP(start, align) * align;
 	while (start < end) {
@@ -1432,17 +1503,29 @@ carve(struct gplan *p, const struct vibefs_fs *fs, uint32_t d, uint64_t start,
 		size = avail >= full ? full : (uint32_t)(avail / dpb * dpb);
 		if (size < need)
 			break;
-		if (p->p_nr_old + p->p_nr_new >= p->p_cap) {
+		if (p->p_nr_new >= p->p_cap || max == 0) {
 			p->p_capped = 1;
 			break;
 		}
-		p->p_reg[p->p_nr_new].gn_dev = d;
-		p->p_reg[p->p_nr_new].gn_pos = start;
-		p->p_reg[p->p_nr_new].gn_size = size;
-		p->p_nr_new++;
-		p->p_blocks_added += size;
+		error = plan_add(p, d, start, size);
+		if (error != 0)
+			return error;
+		max--;
 		start += size;
 	}
+	return 0;
+}
+
+/* The label part of a disk with the extent that the plan adds to its map. */
+static int
+plan_map_label(struct vibefs_sb *sb, const struct gdisk *g)
+{
+	if (g->gd_new) {
+		vibefs_le32_set(&sb->sb_map_next, 0);
+		memset(sb->sb_map_ext, 0, sizeof(sb->sb_map_ext));
+	}
+	return vibefs_dmap_add_extent(sb, g->gd_map_a, g->gd_map_b,
+	    g->gd_nmap);
 }
 
 /* The region (and its start on the disk) that holds block pos of disk dev. */
@@ -1479,7 +1562,8 @@ plan_existing(struct gplan *p, struct vibefs_fs *fs, uint32_t d, char *msg,
 	struct vibefs_gpt_info gi, gb;
 	struct vibefs_gpt_layout gl, ogl;
 	uint64_t target, e_old = 0, e, old_last, newtail, oldtail, oldend;
-	uint32_t r;
+	uint64_t lim, more, end;
+	uint32_t r, i, k, live = 0, room, cap, nb;
 	int error, already, berr;
 
 	g->gd_dev = dev;
@@ -1604,27 +1688,32 @@ grown:
 	 */
 	for (r = 0; r < fs->fs_nregions; r++) {
 		const struct vibefs_rmap_entry *re = &fs->fs_rmap[r];
-		uint64_t rend;
-		int i;
 
-		if (vibefs_le32_get(&re->rm_dev) != d ||
+		if (re->rm_state == VIBEFS_REGION_RETIRED ||
+		    vibefs_le32_get(&re->rm_dev) != d ||
 		    vibefs_le32_get(&re->rm_size) == 0)
 			continue;
-		rend = fd->fd_part_off + (vibefs_le64_get(&re->rm_pos) +
-		    vibefs_le32_get(&re->rm_size)) * VIBEFS_META_SIZE;
-		for (i = 0; i < 2; i++)
-			if (g->gd_zlen[i] != 0 && rend > g->gd_zoff[i])
-				g->gd_zlen[i] = 0;
-	}
-
-	for (r = 0; r < fs->fs_nregions; r++) {
-		if (vibefs_le32_get(&fs->fs_rmap[r].rm_dev) != d)
-			continue;
-		e = vibefs_le64_get(&fs->fs_rmap[r].rm_pos) +
-		    vibefs_le32_get(&fs->fs_rmap[r].rm_size);
+		live++;
+		e = vibefs_le64_get(&re->rm_pos) +
+		    vibefs_le32_get(&re->rm_size);
 		if (e > e_old)
 			e_old = e;
 	}
+	/* What the region map takes outside of the regions is in use too. */
+	for (i = 0; i < vibefs_le32_get(&fd->fd_sb.sb_map_next); i++) {
+		const struct vibefs_map_ext *x = &fd->fd_sb.sb_map_ext[i];
+
+		for (k = 0; k < 2; k++) {
+			e = vibefs_le64_get(k == 0 ? &x->mx_pos :
+			    &x->mx_copy) + vibefs_le32_get(&x->mx_blocks);
+			if (e > e_old)
+				e_old = e;
+		}
+	}
+	for (i = 0; i < 2; i++)
+		if (g->gd_zlen[i] != 0 && fd->fd_part_off + e_old *
+		    VIBEFS_META_SIZE > g->gd_zoff[i])
+			g->gd_zlen[i] = 0;
 	/*
 	 * The last region of the disk, if it is short, takes the new space
 	 * before any new region does (its bitmap always has room for a full
@@ -1634,7 +1723,7 @@ grown:
 		const struct vibefs_rmap_entry *re = &fs->fs_rmap[r];
 		uint64_t rpos = vibefs_le64_get(&re->rm_pos);
 		uint32_t rsize = vibefs_le32_get(&re->rm_size);
-		uint64_t lim, ns;
+		uint64_t ns;
 
 		if (vibefs_le32_get(&re->rm_dev) != d || rpos + rsize != e_old ||
 		    re->rm_state != VIBEFS_REGION_ACTIVE ||
@@ -1655,10 +1744,35 @@ grown:
 		break;
 	}
 	if (e_old == 0)
-		e_old = VIBEFS_REGIONS_START > fs->fs_dpb ?
-		    VIBEFS_REGIONS_START : fs->fs_dpb;
-	carve(p, fs, d, e_old, vibefs_label_backup_pos(target));
-	return 0;
+		e_old = vibefs_dmap_first_pos(fs->fs_dpb);
+	/*
+	 * Past what the map of the disk holds, it gets one more extent in
+	 * the new space: one copy before the new regions, one at the end.
+	 */
+	cap = vibefs_dmap_nblocks(&fd->fd_sb) * VIBEFS_RMAP_PER_BLOCK;
+	room = cap > live ? cap - live : 0;
+	end = vibefs_label_backup_pos(target);
+	lim = end;
+	more = lim > e_old ? (lim - e_old) / fs->fs_full + 1 : 0;
+	if (more > room && vibefs_le32_get(&fd->fd_sb.sb_map_next) <
+	    VIBEFS_MAP_EXT_MAX) {
+		nb = vibefs_dmap_initial(live + more);
+		if (lim - e_old >= 2 * (uint64_t)nb +
+		    (uint64_t)VIBEFS_REGION_MIN_DATA_BLOCKS * fs->fs_dpb &&
+		    vibefs_dmap_nblocks(&fd->fd_sb) + (uint64_t)nb <=
+		    VIBEFS_MAP_BLOCKS_MAX) {
+			g->gd_nmap = nb;
+			g->gd_map_a = e_old;
+			g->gd_map_b = end = lim - nb;
+			e_old += nb;
+			room += nb * VIBEFS_RMAP_PER_BLOCK;
+		}
+	}
+	k = p->p_nr_new;
+	error = carve(p, fs, d, e_old, end, room);
+	if (error == 0 && g->gd_nmap != 0 && p->p_nr_new == k)
+		g->gd_nmap = 0;		/* no region after all */
+	return error;
 }
 
 /* Plans a new disk. */
@@ -1670,7 +1784,7 @@ plan_new(struct gplan *p, struct vibefs_fs *fs, uint32_t d,
 	struct vibefs_mkfs_params mp;
 	struct vibefs_mkfs_disk md;
 	char name[VIBEFS_FS_NAME_FIELD + 1];
-	uint32_t before = p->p_nr_new;
+	uint32_t before = p->p_nr_new, nbm;
 	int error;
 
 	error = new_disk_check(fs, dev, force, msg, msglen);
@@ -1693,13 +1807,23 @@ plan_new(struct gplan *p, struct vibefs_fs *fs, uint32_t d,
 	g->gd_old_blocks = 0;
 	vibefs_uuid_generate(&g->gd_dev_uuid);
 	vibefs_uuid_generate(&g->gd_disk_guid);
-	carve(p, fs, d, md.md_first_pos,
-	    vibefs_label_backup_pos(md.md_part_blocks));
+	error = carve(p, fs, d, md.md_first_pos,
+	    vibefs_label_backup_pos(md.md_part_blocks),
+	    md.md_map_blocks * VIBEFS_RMAP_PER_BLOCK);
+	if (error != 0)
+		return error;
 	if (p->p_nr_new == before) {
 		setmsg(msg, msglen, "%s: no region fits%s", dev->dv_name,
-		    p->p_capped ? " (the region map is full)" : "");
+		    p->p_capped ? " (no region number is free)" : "");
 		return p->p_capped ? EFBIG : ENOSPC;
 	}
+	/* As newfs places the map: both ends of the first region. */
+	nbm = vibefs_bitmap_blocks(fs->fs_full);
+	g->gd_first = before;
+	g->gd_nmap = md.md_map_blocks;
+	g->gd_map_a = p->p_reg[before].gn_pos + 1 + nbm;
+	g->gd_map_b = p->p_reg[before].gn_pos + p->p_reg[before].gn_size -
+	    md.md_map_blocks;
 	return 0;
 }
 
@@ -1710,6 +1834,7 @@ plan_strip(struct gplan *p, struct vibefs_fs *fs, char *msg, size_t msglen)
 	const struct vibefs_crit *c = &fs->fs_crit;
 	uint32_t n = vibefs_crit_count(fs), home = UINT32_MAX, blk, i;
 	uint32_t nbm = vibefs_bitmap_blocks(fs->fs_full), nact, nareg;
+	uint32_t tail;
 
 	if (n == 0 || !c->cr_on)
 		return 0;
@@ -1736,10 +1861,14 @@ plan_strip(struct gplan *p, struct vibefs_fs *fs, char *msg, size_t msglen)
 
 		if (nact > 1 && g->gn_dev == fs->fs_r0_dev)
 			continue;
-		if (g->gn_size < 1 + nbm + n)
+		/* The first region of a new disk ends with its map. */
+		tail = p->p_disk[g->gn_dev].gd_new &&
+		    p->p_disk[g->gn_dev].gd_first == i ?
+		    p->p_disk[g->gn_dev].gd_nmap : 0;
+		if (g->gn_size < 1 + nbm + n + 2 * tail)
 			continue;
 		p->p_strip_reg = i;
-		p->p_strip_pos = g->gn_pos + g->gn_size - n;
+		p->p_strip_pos = g->gn_pos + g->gn_size - tail - n;
 		return 0;
 	}
 	setmsg(msg, msglen, "no place for the second copy of the critical "
@@ -1752,11 +1881,9 @@ grow_plan(struct vibefs_mount *m, const struct vibefs_grow_args *a,
     struct gplan *p, char *msg, size_t msglen)
 {
 	struct vibefs_fs *fs = m->mnt_fs;
-	uint32_t nrmap = fs->fs_crit.cr_file[VIBEFS_CRIT_RMAP].cf_nblocks;
 	uint32_t ndevblk = fs->fs_crit.cr_file[VIBEFS_CRIT_DEVS].cf_nblocks;
-	uint64_t cap, cap2;
-	unsigned k;
-	uint32_t d;
+	unsigned k, j;
+	uint32_t d, i, r, live = 0, next = 0, more = 0;
 	int error;
 
 	memset(p, 0, sizeof(*p));
@@ -1775,23 +1902,33 @@ grow_plan(struct vibefs_mount *m, const struct vibefs_grow_args *a,
 		if (d == p->p_nd_old)
 			p->p_new[p->p_nnew++] = a->ga_new[k];
 	}
-	p->p_nd_new = p->p_nd_old + p->p_nnew;
-	if ((uint64_t)p->p_nd_new > (uint64_t)ndevblk * VIBEFS_DEVS_PER_BLOCK) {
+	/* A new disk takes the number of one that was removed, if any. */
+	p->p_idx = vibefs_os_alloc((a->ga_nnew + 1) * sizeof(*p->p_idx));
+	if (p->p_idx == NULL) {
+		setmsg(msg, msglen, "out of memory");
+		return ENOMEM;
+	}
+	for (k = 0; k < p->p_nnew; k++) {
+		while (next < p->p_nd_old && (fs->fs_disks[next].fd_dev !=
+		    NULL || vibefs_le32_get(&fs->fs_members[next].m_state) !=
+		    VIBEFS_DEV_REMOVED))
+			next++;
+		p->p_idx[k] = next < p->p_nd_old ? next++ :
+		    p->p_nd_old + more++;
+	}
+	p->p_nd_new = p->p_nd_old + more;
+	if ((uint64_t)p->p_nd_new > (uint64_t)ndevblk * VIBEFS_DEVS_PER_BLOCK ||
+	    p->p_nd_new > VIBEFS_MEMBERS_MAX) {
 		setmsg(msg, msglen, "the device table has room for %llu disks, "
 		    "not %u", (unsigned long long)ndevblk *
 		    VIBEFS_DEVS_PER_BLOCK, p->p_nd_new);
 		return EFBIG;
 	}
-	cap = (uint64_t)nrmap * VIBEFS_RMAP_PER_BLOCK;
-	cap2 = (uint64_t)DIV_UP(p->p_nr_old, VIBEFS_FSUM_PER_BLOCK) *
-	    VIBEFS_FSUM_PER_BLOCK;
-	p->p_cap = (uint32_t)(cap < cap2 ? cap : cap2);
-	if (p->p_cap < p->p_nr_old)
-		p->p_cap = p->p_nr_old;
+	for (r = 0; r < p->p_nr_old; r++)
+		live += fs->fs_rmap[r].rm_state != VIBEFS_REGION_RETIRED;
+	p->p_cap = VIBEFS_NREGIONS_MAX - live;
 	p->p_disk = vibefs_os_alloc(p->p_nd_new * sizeof(*p->p_disk));
-	p->p_reg = vibefs_os_alloc((size_t)(p->p_cap - p->p_nr_old + 1) *
-	    sizeof(*p->p_reg));
-	if (p->p_disk == NULL || p->p_reg == NULL) {
+	if (p->p_disk == NULL) {
 		setmsg(msg, msglen, "out of memory");
 		return ENOMEM;
 	}
@@ -1815,16 +1952,25 @@ grow_plan(struct vibefs_mount *m, const struct vibefs_grow_args *a,
 			return error;
 	}
 	for (k = 0; k < p->p_nnew; k++) {
-		for (d = p->p_nd_old; d < p->p_nd_old + k; d++)
-			if (p->p_disk[d].gd_dev == p->p_new[k]) {
+		for (j = 0; j < k; j++)
+			if (p->p_new[j] == p->p_new[k]) {
 				setmsg(msg, msglen, "%s is given twice",
 				    p->p_new[k]->dv_name);
 				return EEXIST;
 			}
-		error = plan_new(p, fs, p->p_nd_old + k, p->p_new[k],
+		error = plan_new(p, fs, p->p_idx[k], p->p_new[k],
 		    (a->ga_flags & VIBEFS_GROW_FORCE) != 0, msg, msglen);
 		if (error != 0)
 			return error;
+	}
+	/* The new regions take the free numbers, lowest first. */
+	r = 0;
+	p->p_nr = p->p_nr_old;
+	for (i = 0; i < p->p_nr_new; i++) {
+		while (r < p->p_nr_old &&
+		    fs->fs_rmap[r].rm_state != VIBEFS_REGION_RETIRED)
+			r++;
+		p->p_reg[i].gn_number = r < p->p_nr_old ? r++ : p->p_nr++;
 	}
 	return plan_strip(p, fs, msg, msglen);
 }
@@ -1834,10 +1980,12 @@ grow_plan_free(struct gplan *p, unsigned nnew_given)
 {
 	if (p->p_new != NULL)
 		vibefs_os_free(p->p_new, (nnew_given + 1) * sizeof(*p->p_new));
+	if (p->p_idx != NULL)
+		vibefs_os_free(p->p_idx, (nnew_given + 1) * sizeof(*p->p_idx));
 	if (p->p_disk != NULL)
 		vibefs_os_free(p->p_disk, p->p_nd_new * sizeof(*p->p_disk));
 	if (p->p_reg != NULL)
-		vibefs_os_free(p->p_reg, (size_t)(p->p_cap - p->p_nr_old + 1) *
+		vibefs_os_free(p->p_reg, (size_t)p->p_reg_alloc *
 		    sizeof(*p->p_reg));
 	memset(p, 0, sizeof(*p));
 }
@@ -1891,41 +2039,6 @@ sysfile_edit(struct vibefs_fs *fs, unsigned kind, uint32_t nblocks,
 	return 0;
 }
 
-struct rmap_arg {
-	const struct vibefs_rmap_entry *ra_map;
-	uint32_t	ra_old, ra_new;
-	const struct gplan *ra_plan;	/* its extended regions are written too */
-};
-
-/* Is region r one that the plan makes bigger? */
-static const struct gdisk *
-plan_ext_of(const struct gplan *p, uint32_t r)
-{
-	uint32_t d;
-
-	for (d = 0; p != NULL && d < p->p_nd_old; d++)
-		if (p->p_disk[d].gd_ext && p->p_disk[d].gd_ext_reg == r)
-			return &p->p_disk[d];
-	return NULL;
-}
-
-static int
-rmap_fn(void *arg, uint32_t blk, struct vibefs_sysfile_block *sf)
-{
-	const struct rmap_arg *ra = arg;
-	uint32_t e, r, changed = 0;
-
-	for (e = 0; e < VIBEFS_RMAP_PER_BLOCK; e++) {
-		r = blk * VIBEFS_RMAP_PER_BLOCK + e;
-		if ((r < ra->ra_old || r >= ra->ra_new) &&
-		    plan_ext_of(ra->ra_plan, r) == NULL)
-			continue;
-		sf->sf_u.rmap[e] = ra->ra_map[r];
-		changed = 1;
-	}
-	return (int)changed;
-}
-
 struct devs_arg {
 	const struct gplan *da_plan;
 };
@@ -1964,18 +2077,26 @@ devs_fn(void *arg, uint32_t blk, struct vibefs_sysfile_block *sf)
 /* Writes header and bitmap of a region that is to exist (and its strip). */
 static int
 write_new_region(struct vibefs_fs *fs, const struct gplan *p, uint32_t i,
-    uint32_t number, uint32_t ncrit)
+    uint32_t ncrit)
 {
 	const struct gnew *g = &p->p_reg[i];
 	const struct gdisk *gd = &p->p_disk[g->gn_dev];
+	uint32_t tail = gd->gd_new && gd->gd_first == i ? gd->gd_nmap : 0;
 	struct vibefs_region_img ri;
 	int error;
 
-	error = vibefs_region_img_init(&ri, number, g->gn_size, fs->fs_full);
+	error = vibefs_region_img_init(&ri, g->gn_number, g->gn_size,
+	    fs->fs_full);
 	if (error != 0)
 		return error;
+	/* The first region of a new disk holds its map. */
+	if (tail != 0) {
+		vibefs_region_img_mark(&ri,
+		    1 + vibefs_bitmap_blocks(fs->fs_full), tail);
+		vibefs_region_img_mark(&ri, g->gn_size - tail, tail);
+	}
 	if (p->p_move && p->p_strip_reg == i)
-		vibefs_region_img_mark(&ri, g->gn_size - ncrit, ncrit);
+		vibefs_region_img_mark(&ri, g->gn_size - tail - ncrit, ncrit);
 	vibefs_region_img_finish(&ri, &fs->fs_meta, 0, 0);
 	error = vibefs_region_img_write(&ri, gd->gd_dev, gd->gd_part_off +
 	    g->gn_pos * VIBEFS_META_SIZE);
@@ -1998,6 +2119,7 @@ struct gsave {
 	struct vibefs_crit *gs_crit;		/* lock unused; kept off the stack */
 	uint32_t	gs_sb_ndisks, gs_sb_nregions, gs_sb_crit_dev;
 	uint64_t	gs_sb_crit_pos;
+	uint64_t	gs_sb_grow_seq;
 };
 
 struct uned_arg {
@@ -2005,35 +2127,6 @@ struct uned_arg {
 	const struct vibefs_fs *ua_fs;	/* the topology put back */
 	const struct gplan *ua_plan;
 };
-
-/* The region map as it was: entries past the old count are zero again. */
-static int
-unrmap_fn(void *arg, uint32_t blk, struct vibefs_sysfile_block *sf)
-{
-	const struct uned_arg *ua = arg;
-	static const struct vibefs_rmap_entry zero;
-	uint32_t e, r;
-	int changed = 0;
-
-	for (e = 0; e < VIBEFS_RMAP_PER_BLOCK; e++) {
-		r = blk * VIBEFS_RMAP_PER_BLOCK + e;
-		if (r < ua->ua_gs->gs_nr) {
-			/* An extended region: the size it had. */
-			if (plan_ext_of(ua->ua_plan, r) != NULL &&
-			    memcmp(&sf->sf_u.rmap[e], &ua->ua_fs->fs_rmap[r],
-			    sizeof(*ua->ua_fs->fs_rmap)) != 0) {
-				sf->sf_u.rmap[e] = ua->ua_fs->fs_rmap[r];
-				changed = 1;
-			}
-			continue;
-		}
-		if (memcmp(&sf->sf_u.rmap[e], &zero, sizeof(zero)) == 0)
-			continue;
-		memset(&sf->sf_u.rmap[e], 0, sizeof(sf->sf_u.rmap[e]));
-		changed = 1;
-	}
-	return changed;
-}
 
 /*
  * The device table as it was: entries of the new disks zero, the size of a
@@ -2054,6 +2147,17 @@ undevs_fn(void *arg, uint32_t blk, struct vibefs_sysfile_block *sf)
 		if (d >= ua->ua_gs->gs_nd) {
 			if (memcmp(de, &zero, sizeof(zero)) != 0) {
 				memset(de, 0, sizeof(*de));
+				changed = 1;
+			}
+		} else if (ua->ua_plan->p_disk[d].gd_new) {
+			/* The entry of the removed disk whose number it took. */
+			if (de->d_state != VIBEFS_DEV_REMOVED) {
+				memset(de, 0, sizeof(*de));
+				de->d_dev_uuid =
+				    ua->ua_fs->fs_members[d].m_dev_uuid;
+				vibefs_le32_set(&de->d_index, d);
+				de->d_state = VIBEFS_DEV_REMOVED;
+				de->d_role = VIBEFS_ROLE_DATA;
 				changed = 1;
 			}
 		} else if (ua->ua_plan->p_disk[d].gd_grown &&
@@ -2124,6 +2228,7 @@ grow_undo(struct vibefs_fs *fs, struct gsave *gs, const struct gplan *p,
 	vibefs_le32_set(&fs->fs_sb.sb_nregions, gs->gs_sb_nregions);
 	vibefs_le32_set(&fs->fs_sb.sb_crit_dev, gs->gs_sb_crit_dev);
 	vibefs_le64_set(&fs->fs_sb.sb_crit_pos, gs->gs_sb_crit_pos);
+	vibefs_le64_set(&fs->fs_sb.sb_grow_seq, gs->gs_sb_grow_seq);
 	if (crit_moved) {
 		memset(&rp, 0, sizeof(rp));
 		if (vibefs_crit_install(fs, gs->gs_crit, &rp) != 0 ||
@@ -2141,9 +2246,7 @@ grow_undo(struct vibefs_fs *fs, struct gsave *gs, const struct gplan *p,
 	ua.ua_gs = gs;
 	ua.ua_fs = fs;
 	ua.ua_plan = p;
-	error = sysfile_edit(fs, VIBEFS_CRIT_K_RMAP,
-	    fs->fs_crit.cr_file[VIBEFS_CRIT_RMAP].cf_nblocks, unrmap_fn, &ua,
-	    buf);
+	error = vibefs_dmap_sync(fs, fs->fs_rmap, fs->fs_nregions);
 	if (error == 0)
 		error = sysfile_edit(fs, VIBEFS_CRIT_K_DEVS,
 		    fs->fs_crit.cr_file[VIBEFS_CRIT_DEVS].cf_nblocks, undevs_fn,
@@ -2167,15 +2270,16 @@ vibefs_mount_grow(struct vibefs_mount *m, const struct vibefs_grow_args *a,
 	struct vibefs_rmap_entry *nmap = NULL;
 	struct vibefs_crit_repair rp;
 	struct vibefs_alloc *alloc;
+	struct vibefs_sb *sbx = NULL;
 	struct gsave gs;
 	uint8_t *buf = NULL;
 	unsigned room;
 	char name[VIBEFS_FS_NAME_FIELD + 1];
-	struct rmap_arg ra;
 	struct devs_arg da;
 	uint32_t d, i, ncrit, old_home = UINT32_MAX, old_blk = 0, nr = 0;
 	uint32_t old_dev = 0;
 	uint64_t old_pos = 0;
+	uint64_t seq;
 	int error, ealloc, locked = 0, undo = 0, crit_moved = 0;
 
 	memset(&gs, 0, sizeof(gs));
@@ -2232,7 +2336,7 @@ vibefs_mount_grow(struct vibefs_mount *m, const struct vibefs_grow_args *a,
 	error = grow_plan(m, a, &p, msg, msglen);
 	if (error != 0)
 		goto out;
-	nr = p.p_nr_old + p.p_nr_new;
+	nr = p.p_nr;
 	if (res != NULL) {
 		for (d = 0; d < p.p_nd_new; d++) {
 			res->gr_disks_added += p.p_disk[d].gd_new;
@@ -2246,7 +2350,7 @@ vibefs_mount_grow(struct vibefs_mount *m, const struct vibefs_grow_args *a,
 		res->gr_ndisks = p.p_nd_new;
 	}
 	/* Disks that need only their partition table or labels count too. */
-	if (p.p_nd_new == p.p_nd_old) {
+	if (p.p_nnew == 0) {
 		for (d = 0; d < p.p_nd_old && !p.p_disk[d].gd_grown; d++)
 			;
 		if (d == p.p_nd_old) {
@@ -2285,7 +2389,9 @@ vibefs_mount_grow(struct vibefs_mount *m, const struct vibefs_grow_args *a,
 	/* The two copies of the description are too big for a kernel stack. */
 	gs.gs_crit = vibefs_os_alloc(sizeof(*gs.gs_crit));
 	nc = vibefs_os_alloc(sizeof(*nc));
-	if (buf == NULL || nd == NULL || nmem == NULL || nmap == NULL ||
+	sbx = vibefs_os_alloc(sizeof(*sbx));
+	if (sbx == NULL || buf == NULL || nd == NULL || nmem == NULL ||
+	    nmap == NULL ||
 	    gs.gs_disks == NULL || gs.gs_members == NULL ||
 	    gs.gs_rmap == NULL || gs.gs_crit == NULL || nc == NULL) {
 		error = ENOMEM;
@@ -2327,9 +2433,11 @@ vibefs_mount_grow(struct vibefs_mount *m, const struct vibefs_grow_args *a,
 		}
 	}
 	/* 2. GPT of the new disks. */
-	for (d = p.p_nd_old; d < p.p_nd_new; d++) {
+	for (d = 0; d < p.p_nd_new; d++) {
 		struct gdisk *g = &p.p_disk[d];
 
+		if (!g->gd_new)
+			continue;
 		/* Nothing of an earlier use may pass for this disk. */
 		memset(buf, 0, VIBEFS_META_SIZE);
 		error = clear_new(g->gd_dev);
@@ -2346,12 +2454,34 @@ vibefs_mount_grow(struct vibefs_mount *m, const struct vibefs_grow_args *a,
 	}
 	/* 3. Header and bitmap of every new region. */
 	for (i = 0; i < p.p_nr_new; i++) {
-		error = write_new_region(fs, &p, i, p.p_nr_old + i, ncrit);
+		error = write_new_region(fs, &p, i, ncrit);
 		if (error != 0) {
 			setmsg(msg, msglen, "%s: writing region %u failed "
 			    "(errno %d)",
 			    p.p_disk[p.p_reg[i].gn_dev].gd_dev->dv_name,
-			    p.p_nr_old + i, error);
+			    p.p_reg[i].gn_number, error);
+			goto out;
+		}
+	}
+	/* The new blocks of the region maps, empty: the labels come later. */
+	for (d = 0; d < p.p_nd_new; d++) {
+		struct gdisk *g = &p.p_disk[d];
+		unsigned first = 0;
+
+		if (g->gd_nmap == 0)
+			continue;
+		memset(sbx, 0, sizeof(*sbx));
+		if (!g->gd_new) {
+			*sbx = fs->fs_disks[d].fd_sb;
+			first = vibefs_le32_get(&sbx->sb_map_next);
+		}
+		error = plan_map_label(sbx, g);
+		if (error == 0)
+			error = vibefs_dmap_format(g->gd_dev, g->gd_part_off,
+			    sbx, &fs->fs_meta, d, first);
+		if (error != 0) {
+			setmsg(msg, msglen, "%s: writing the region map "
+			    "failed (errno %d)", g->gd_dev->dv_name, error);
 			goto out;
 		}
 	}
@@ -2378,6 +2508,7 @@ vibefs_mount_grow(struct vibefs_mount *m, const struct vibefs_grow_args *a,
 	memcpy(nd, fs->fs_disks, p.p_nd_old * sizeof(*nd));
 	memcpy(nmem, fs->fs_members, p.p_nd_old * sizeof(*nmem));
 	memcpy(nmap, fs->fs_rmap, p.p_nr_old * sizeof(*nmap));
+	memset(nmap + p.p_nr_old, 0, (nr - p.p_nr_old) * sizeof(*nmap));
 	for (d = 0; d < p.p_nd_new; d++) {
 		struct gdisk *g = &p.p_disk[d];
 
@@ -2406,6 +2537,13 @@ vibefs_mount_grow(struct vibefs_mount *m, const struct vibefs_grow_args *a,
 			vibefs_le32_set(&nmem[d].m_index, d);
 			vibefs_le32_set(&nmem[d].m_state, VIBEFS_DEV_ACTIVE);
 		}
+		if (g->gd_nmap != 0 &&
+		    plan_map_label(&nd[d].fd_sb, g) != 0) {
+			error = EFBIG;
+			setmsg(msg, msglen, "disk %u: the region map cannot "
+			    "take more", d);
+			goto out;
+		}
 		if (g->gd_new || g->gd_grown) {
 			nd[d].fd_part_off = g->gd_part_off;
 			nd[d].fd_part_blocks = g->gd_part_blocks;
@@ -2414,15 +2552,19 @@ vibefs_mount_grow(struct vibefs_mount *m, const struct vibefs_grow_args *a,
 			vibefs_le64_set(&nmem[d].m_size, g->gd_part_blocks);
 		}
 	}
+	/* The new slots count only with the labels of this grow. */
+	seq = vibefs_le64_get(&fs->fs_sb.sb_grow_seq) + 1;
+	if ((uint8_t)seq == 0)
+		seq++;
 	for (i = 0; i < p.p_nr_new; i++) {
-		struct vibefs_rmap_entry *e = &nmap[p.p_nr_old + i];
+		struct vibefs_rmap_entry *e = &nmap[p.p_reg[i].gn_number];
 
 		memset(e, 0, sizeof(*e));
 		vibefs_le32_set(&e->rm_dev, p.p_reg[i].gn_dev);
 		vibefs_le32_set(&e->rm_size, p.p_reg[i].gn_size);
 		vibefs_le64_set(&e->rm_pos, p.p_reg[i].gn_pos);
 		e->rm_state = VIBEFS_REGION_ACTIVE;
-		e->rm_type = VIBEFS_RTYPE_MIXED;
+		e->rm_type = (uint8_t)seq;
 	}
 	for (d = 0; d < p.p_nd_old; d++)
 		if (p.p_disk[d].gd_ext)
@@ -2438,6 +2580,9 @@ vibefs_mount_grow(struct vibefs_mount *m, const struct vibefs_grow_args *a,
 	vibefs_mount_label_lock(m);
 	locked = 1;
 	labels_known(nd, fs->fs_disks, p.p_nd_old);
+	for (d = 0; d < p.p_nd_old; d++)
+		if (p.p_disk[d].gd_new)
+			nd[d].fd_lgen[0] = nd[d].fd_lgen[1] = 0;
 	/* What step 4 changes, to put back if a step after it fails. */
 	memcpy(gs.gs_disks, fs->fs_disks, gs.gs_nd * sizeof(*gs.gs_disks));
 	memcpy(gs.gs_members, fs->fs_members,
@@ -2447,6 +2592,7 @@ vibefs_mount_grow(struct vibefs_mount *m, const struct vibefs_grow_args *a,
 	gs.gs_sb_nregions = vibefs_le32_get(&fs->fs_sb.sb_nregions);
 	gs.gs_sb_crit_dev = vibefs_le32_get(&fs->fs_sb.sb_crit_dev);
 	gs.gs_sb_crit_pos = vibefs_le64_get(&fs->fs_sb.sb_crit_pos);
+	gs.gs_sb_grow_seq = vibefs_le64_get(&fs->fs_sb.sb_grow_seq);
 	memset(gs.gs_crit, 0, sizeof(*gs.gs_crit));
 	gs.gs_crit->cr_on = fs->fs_crit.cr_on;
 	gs.gs_crit->cr_dev = fs->fs_crit.cr_dev;
@@ -2466,6 +2612,7 @@ vibefs_mount_grow(struct vibefs_mount *m, const struct vibefs_grow_args *a,
 	nmem = NULL;
 	nmap = NULL;
 	vibefs_le32_set(&fs->fs_sb.sb_ndisks, p.p_nd_new);
+	vibefs_le64_set(&fs->fs_sb.sb_grow_seq, seq);
 	vibefs_le32_set(&fs->fs_sb.sb_nregions, nr);
 	if (p.p_move) {
 		const struct gnew *g = &p.p_reg[p.p_strip_reg];
@@ -2475,7 +2622,9 @@ vibefs_mount_grow(struct vibefs_mount *m, const struct vibefs_grow_args *a,
 	}
 
 	/* 5. The label of each new disk, before anyone lists it. */
-	for (d = p.p_nd_old; d < p.p_nd_new && error == 0; d++) {
+	for (d = 0; d < p.p_nd_new && error == 0; d++) {
+		if (!p.p_disk[d].gd_new)
+			continue;
 		error = vibefs_mount_label_disk(m, d);
 		if (error != 0)
 			setmsg(msg, msglen, "%s: writing the label failed "
@@ -2504,13 +2653,7 @@ vibefs_mount_grow(struct vibefs_mount *m, const struct vibefs_grow_args *a,
 			goto out;
 		}
 	}
-	ra.ra_map = fs->fs_rmap;
-	ra.ra_old = p.p_nr_old;
-	ra.ra_new = nr;
-	ra.ra_plan = &p;
-	error = sysfile_edit(fs, VIBEFS_CRIT_K_RMAP,
-	    fs->fs_crit.cr_file[VIBEFS_CRIT_RMAP].cf_nblocks, rmap_fn, &ra,
-	    buf);
+	error = vibefs_dmap_sync(fs, fs->fs_rmap, fs->fs_nregions);
 	if (error == 0) {
 		da.da_plan = &p;
 		error = sysfile_edit(fs, VIBEFS_CRIT_K_DEVS,
@@ -2532,6 +2675,12 @@ vibefs_mount_grow(struct vibefs_mount *m, const struct vibefs_grow_args *a,
 	}
 	/* Done: the topology stays, whatever comes next. */
 	undo = 0;
+	/*
+	 * Committed: the new slots lose their mark with the next write of
+	 * the maps. Nothing is written for that alone.
+	 */
+	for (i = 0; i < p.p_nr_new; i++)
+		fs->fs_rmap[p.p_reg[i].gn_number].rm_type = VIBEFS_RTYPE_MIXED;
 	vibefs_mount_label_unlock(m);
 	locked = 0;
 
@@ -2599,6 +2748,16 @@ out:
 	if (undo) {
 		/* A step after the topology failed: the file system as it was. */
 		grow_undo(fs, &gs, &p, crit_moved, buf);
+		/*
+		 * A label that was written may list new blocks of a map,
+		 * which nothing keeps up to date from now on.
+		 */
+		for (d = 0; d < p.p_nd_old; d++)
+			if (!p.p_disk[d].gd_new && p.p_disk[d].gd_nmap != 0) {
+				(void)vibefs_mount_labels_write(m,
+				    VIBEFS_SB_DIRTY);
+				break;
+			}
 	}
 	if (locked)
 		vibefs_mount_label_unlock(m);
@@ -2623,6 +2782,8 @@ out:
 		vibefs_os_free(gs.gs_crit, sizeof(*gs.gs_crit));
 	if (nc != NULL)
 		vibefs_os_free(nc, sizeof(*nc));
+	if (sbx != NULL)
+		vibefs_os_free(sbx, sizeof(*sbx));
 	grow_plan_free(&p, a->ga_nnew);
 	return error;
 }
@@ -2746,24 +2907,47 @@ struct rmv_pair {
 #define RMV_XFER	(1u << 20)
 #define RMV_FLUSH	16	/* transfers between two flushes */
 
+/* Is the region of entry e the one at the first region position? */
 static int
-rmv_mapfn(void *arg, uint32_t blk, struct vibefs_sysfile_block *sf)
+rmv_is_first(const struct vibefs_fs *fs, const struct vibefs_rmap_entry *e)
 {
-	const struct rmv *v = arg;
-	uint32_t e, r;
-	int changed = 0;
+	return vibefs_le64_get(&e->rm_pos) ==
+	    vibefs_dmap_first_pos(fs->fs_dpb);
+}
 
-	for (e = 0; e < VIBEFS_RMAP_PER_BLOCK; e++) {
-		r = blk * VIBEFS_RMAP_PER_BLOCK + e;
-		if (r >= v->nr)
-			break;
-		if (memcmp(&sf->sf_u.rmap[e], &v->map[r],
-		    sizeof(v->map[r])) != 0) {
-			sf->sf_u.rmap[e] = v->map[r];
-			changed = 1;
+/*
+ * The blocks that the map of its disk takes in the region of entry e. Only
+ * the first extent is ever inside a region; off and n, if asked for, get
+ * the offset of its second copy and its length.
+ */
+static uint32_t
+dmap_within(const struct vibefs_fs *fs, const struct vibefs_rmap_entry *e,
+    uint32_t *off, uint32_t *n)
+{
+	uint32_t d = vibefs_le32_get(&e->rm_dev), i, k, blocks, sum = 0;
+	uint64_t pos = vibefs_le64_get(&e->rm_pos), at;
+	uint64_t end = pos + vibefs_le32_get(&e->rm_size);
+	const struct vibefs_sb *sb;
+
+	if (d >= fs->fs_ndisks || fs->fs_disks[d].fd_dev == NULL)
+		return 0;
+	sb = &fs->fs_disks[d].fd_sb;
+	for (i = 0; i < vibefs_le32_get(&sb->sb_map_next); i++) {
+		blocks = vibefs_le32_get(&sb->sb_map_ext[i].mx_blocks);
+		for (k = 0; k < 2; k++) {
+			at = vibefs_le64_get(k == 0 ?
+			    &sb->sb_map_ext[i].mx_pos :
+			    &sb->sb_map_ext[i].mx_copy);
+			if (at < pos || at >= end || blocks > end - at)
+				continue;
+			sum += blocks;
+			if (k == 1 && off != NULL) {
+				*off = (uint32_t)(at - pos);
+				*n = blocks;
+			}
 		}
 	}
-	return changed;
+	return sum;
 }
 
 /*
@@ -2895,15 +3079,13 @@ rmv_fail(struct vibefs_mount *m, int error)
 	vibefs_mount_set_failed(m, error);
 }
 
-/* The region map on the disk (both copies) is v->map. */
+/* The region maps of the disks say what v->map says. */
 static int
 rmv_persist_map(struct rmv *v)
 {
 	int error;
 
-	error = sysfile_edit(v->fs, VIBEFS_CRIT_K_RMAP,
-	    v->fs->fs_crit.cr_file[VIBEFS_CRIT_RMAP].cf_nblocks, rmv_mapfn, v,
-	    v->buf);
+	error = vibefs_dmap_sync(v->fs, v->map, v->nr);
 	if (error == 0)
 		error = vibefs_fs_flush(v->fs);
 	if (error != 0)
@@ -2953,39 +3135,23 @@ rmv_install(struct rmv *v, int drop_disk, uint32_t member_state)
 	return 0;
 }
 
-struct one_arg {
-	uint32_t	oa_r;
-	const struct vibefs_rmap_entry *oa_e;
-};
-
-static int
-one_fn(void *arg, uint32_t blk, struct vibefs_sysfile_block *sf)
-{
-	const struct one_arg *oa = arg;
-
-	if (blk != oa->oa_r / VIBEFS_RMAP_PER_BLOCK)
-		return 0;
-	sf->sf_u.rmap[oa->oa_r % VIBEFS_RMAP_PER_BLOCK] = *oa->oa_e;
-	return 1;
-}
-
 /*
  * Region t was receiving another one (VIBEFS_REGION_MOVING). It becomes an
  * empty region again: where the other one was, if that one moved; where it
  * is itself, if not. Header and bitmap first, then the entry of the map, so
- * that a stop in between only repeats this. *ne is the new entry.
+ * that a stop in between only repeats this. *ne is the new entry. A place
+ * at the first region position of a disk keeps the blocks of its map.
  */
 static int
-move_close(struct vibefs_fs *fs, uint32_t t, struct vibefs_rmap_entry *ne,
-    uint8_t *buf)
+move_close(struct vibefs_fs *fs, uint32_t t, struct vibefs_rmap_entry *ne)
 {
 	const struct vibefs_rmap_entry *e = &fs->fs_rmap[t];
 	const struct vibefs_rmap_entry *src =
 	    &fs->fs_rmap[vibefs_moving_src(e)];
 	struct vibefs_region_img ri;
 	struct vibefs_fs_disk *fd;
-	struct one_arg oa;
-	uint32_t dev;
+	struct vibefs_rmap_entry *map;
+	uint32_t dev, off = 0, n = 0, nr = fs->fs_nregions;
 	int error;
 
 	*ne = *e;
@@ -3005,6 +3171,11 @@ move_close(struct vibefs_fs *fs, uint32_t t, struct vibefs_rmap_entry *ne,
 	    fs->fs_full);
 	if (error != 0)
 		return error;
+	if (dmap_within(fs, ne, &off, &n) != 0 && n != 0) {
+		vibefs_region_img_mark(&ri,
+		    1 + vibefs_bitmap_blocks(fs->fs_full), n);
+		vibefs_region_img_mark(&ri, off, n);
+	}
 	vibefs_region_img_finish(&ri, &fs->fs_meta, 0, 0);
 	error = vibefs_region_img_write(&ri, fd->fd_dev, fd->fd_part_off +
 	    vibefs_le64_get(&ne->rm_pos) * VIBEFS_META_SIZE);
@@ -3013,10 +3184,13 @@ move_close(struct vibefs_fs *fs, uint32_t t, struct vibefs_rmap_entry *ne,
 		error = vibefs_fs_flush(fs);
 	if (error != 0)
 		return error;
-	oa.oa_r = t;
-	oa.oa_e = ne;
-	error = sysfile_edit(fs, VIBEFS_CRIT_K_RMAP,
-	    fs->fs_crit.cr_file[VIBEFS_CRIT_RMAP].cf_nblocks, one_fn, &oa, buf);
+	map = vibefs_os_alloc((size_t)nr * sizeof(*map));
+	if (map == NULL)
+		return ENOMEM;
+	memcpy(map, fs->fs_rmap, (size_t)nr * sizeof(*map));
+	map[t] = *ne;
+	error = vibefs_dmap_sync(fs, map, nr);
+	vibefs_os_free(map, (size_t)nr * sizeof(*map));
 	if (error == 0)
 		error = vibefs_fs_flush(fs);
 	return error;
@@ -3026,18 +3200,27 @@ void
 vibefs_region_moves_finish(struct vibefs_fs *fs)
 {
 	struct vibefs_rmap_entry ne;
-	uint8_t *buf = NULL;
-	uint32_t t;
+	uint32_t t, fixed = 0;
 	int error;
+
+	/*
+	 * The maps first: bad copies are rewritten, and slots that a stop
+	 * left behind go before anything changes around them.
+	 */
+	error = vibefs_dmap_repair(fs, &fixed);
+	if (error == 0)
+		error = vibefs_dmap_sync(fs, fs->fs_rmap, fs->fs_nregions);
+	if (error != 0)
+		vibefs_os_log(VIBEFS_LOG_WARN, "region maps cannot be "
+		    "repaired (errno %d)", error);
+	if (fixed != 0)
+		vibefs_os_log(VIBEFS_LOG_WARN, "mount: %u block(s) of the "
+		    "region maps had a bad or older copy, rewritten", fixed);
 
 	for (t = 1; t < fs->fs_nregions; t++) {
 		if (fs->fs_rmap[t].rm_state != VIBEFS_REGION_MOVING)
 			continue;
-		if (buf == NULL)
-			buf = vibefs_os_alloc(VIBEFS_META_SIZE);
-		if (buf == NULL)
-			return;
-		error = move_close(fs, t, &ne, buf);
+		error = move_close(fs, t, &ne);
 		if (error == 0) {
 			fs->fs_rmap[t] = ne;
 			vibefs_os_log(VIBEFS_LOG_INFO, "region %u: an empty "
@@ -3047,8 +3230,6 @@ vibefs_region_moves_finish(struct vibefs_fs *fs)
 			    "made empty again (errno %d)", t, error);
 		}
 	}
-	if (buf != NULL)
-		vibefs_os_free(buf, VIBEFS_META_SIZE);
 }
 
 /* The same while mounted, the labels held: map and allocator follow. */
@@ -3060,7 +3241,7 @@ rmv_close_move(struct rmv *v, uint32_t t, uint32_t leaving)
 
 	error = rmv_reserve(v);
 	if (error == 0)
-		error = move_close(v->fs, t, &ne, v->buf);
+		error = move_close(v->fs, t, &ne);
 	if (error != 0)
 		return error;
 	memcpy(v->map, v->fs->fs_rmap, v->nr * sizeof(*v->map));
@@ -3590,6 +3771,9 @@ rmv_victim(struct rmv *v, const uint8_t *pin, uint32_t size)
 	for (r = 1; r < v->nr; r++) {
 		if (v->map[r].rm_state != VIBEFS_REGION_ACTIVE ||
 		    vibefs_le32_get(&v->map[r].rm_dev) == v->disk ||
+		    rmv_is_first(v->fs, &v->map[r]) ||
+		    vibefs_dmap_room(v->fs, v->map, v->nr,
+		    vibefs_le32_get(&v->map[r].rm_dev)) == 0 ||
 		    vibefs_le32_get(&v->map[r].rm_size) < size ||
 		    pin[r] || v->avoid[r] || (have && r == home) ||
 		    vibefs_alloc_region_used(v->alloc, r, &used, &nfree) != 0)
@@ -3741,7 +3925,7 @@ rmv_pin(void *arg, vibefs_baddr_t addr)
 static int
 rmv_find_pins(struct rmv *v, uint8_t *pin)
 {
-	static const vibefs_ino_t sys[] = { VIBEFS_SINO_RMAP,
+	static const vibefs_ino_t sys[] = {
 	    VIBEFS_SINO_DEVS, VIBEFS_SINO_FSUM, VIBEFS_SINO_LOGS,
 	    VIBEFS_SINO_NODES, VIBEFS_SINO_HB, VIBEFS_SINO_JOURNAL };
 	struct rmv_pins p;
@@ -3872,12 +4056,42 @@ rmv_empty(struct rmv *v, const uint8_t *from)
 		return error;
 	}
 	for (r = 0; r < v->nr; r++)
-		if (from[r] && !vibefs_alloc_region_empty(v->alloc, r, 0)) {
+		if (from[r] && !vibefs_alloc_region_empty(v->alloc, r,
+		    dmap_within(v->fs, &v->map[r], NULL, NULL))) {
 			setmsg(v->msg, v->msglen, "region %u still holds "
 			    "data; run vibefsck", r);
 			return EBUSY;
 		}
 	return 0;
+}
+
+/*
+ * The blocks that the map of the disk that region s left took in it are
+ * freed; then the map stops saying that they are dead. s takes nothing new
+ * until then.
+ */
+static int
+rmv_dead_free(struct rmv *v, uint32_t s)
+{
+	int error;
+
+	if (!vibefs_is_dead_map(vibefs_le64_get(&v->map[s].rm_progress)))
+		return 0;
+	rmv_txn_enter(v);
+	error = vibefs_alloc_dead_free(v->alloc, s,
+	    vibefs_le64_get(&v->map[s].rm_progress));
+	rmv_txn_leave(v);
+	if (error == 0)
+		error = rmv_sync(v->m);
+	if (error == 0)
+		error = rmv_reserve(v);
+	if (error != 0)
+		return error;
+	vibefs_le64_set(&v->map[s].rm_progress, 0);
+	error = rmv_persist_map(v);
+	if (error == 0)
+		error = rmv_install(v, 0, 0);
+	return error;
 }
 
 /*
@@ -4034,6 +4248,7 @@ remove_run(struct vibefs_mount *m, const struct vibefs_remove_args *a,
 		/* So do the blocks of the inode map and of its index. */
 		if (r == 0 || !vibefs_alloc_region_empty(alloc, r,
 		    vibefs_alloc_map_blocks(alloc, r) +
+		    dmap_within(fs, &v.map[r], NULL, NULL) +
 		    (crit_on_victim && r == crit_region ?
 		    fs->fs_crit.cr_blocks : 0)))
 			need[nneed++] = r;
@@ -4046,6 +4261,10 @@ remove_run(struct vibefs_mount *m, const struct vibefs_remove_args *a,
 			if (v.map[r].rm_state != VIBEFS_REGION_ACTIVE ||
 			    vibefs_le32_get(&v.map[r].rm_dev) == d ||
 			    (have && r == crit_home) ||
+			    /* The map of its disk stays where it is. */
+			    rmv_is_first(fs, &v.map[r]) ||
+			    vibefs_dmap_room(fs, v.map, v.nr,
+			    vibefs_le32_get(&v.map[r].rm_dev)) == 0 ||
 			    !vibefs_alloc_region_empty(alloc, r, 0))
 				continue;
 			donors[ndon++] = r;
@@ -4301,6 +4520,14 @@ remove_run(struct vibefs_mount *m, const struct vibefs_remove_args *a,
 		v.map[s].rm_pos = old_t.rm_pos;
 		/* All of it: no block is left over. */
 		v.map[s].rm_size = old_t.rm_size;
+		/* The map of the disk stays behind: here it is dead. */
+		{
+			uint32_t off = 0, n = 0;
+
+			if (dmap_within(fs, &old_s, &off, &n) != 0 && n != 0)
+				vibefs_le64_set(&v.map[s].rm_progress,
+				    vibefs_dead_map(off, n));
+		}
 		error = rmv_reserve(&v);
 		if (error != 0) {
 			v.map[s] = old_s;
@@ -4410,6 +4637,11 @@ done:
 		vibefs_mount_label_lock(m);
 		if (error != 0)
 			goto out;
+		error = rmv_dead_free(&v, s);
+		if (error != 0) {
+			setmsg(msg, msglen, "region %u: errno %d", s, error);
+			goto out;
+		}
 		/* It is on a disk that stays: the allocator may use it again. */
 		(void)vibefs_alloc_region_state(alloc, s, VIBEFS_REGION_ACTIVE);
 		/* The place it left is the empty region now. */
@@ -4458,7 +4690,8 @@ done:
 		if (v.map[r].rm_state != VIBEFS_REGION_ACTIVE ||
 		    vibefs_le32_get(&v.map[r].rm_dev) != d)
 			continue;
-		if (!vibefs_alloc_region_empty(alloc, r, 0)) {
+		if (!vibefs_alloc_region_empty(alloc, r,
+		    dmap_within(fs, &v.map[r], NULL, NULL))) {
 			setmsg(msg, msglen, "region %u still holds data", r);
 			error = EBUSY;
 			goto out;

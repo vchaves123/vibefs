@@ -40,7 +40,7 @@
  *  - a LUN that grew: the GPT at the new end, the backup label at the new
  *    end, the old ones gone; a growth smaller than a region; nothing to do;
  *  - refusals: a device that holds data (and forcing it), a device that is
- *    already a member, one too small, a read-only mount, a full region map
+ *    already a member, one too small, a read-only mount, a much larger disk and reused numbers
  *    (the grow is cut at what the tables can describe);
  *  - a grow while another thread creates files;
  *  - a stop at every write of a grow (new disk and LUN), then the grow
@@ -67,6 +67,7 @@
 #include "vibefs_ctl.h"
 #include "vibefs_ctlsock.h"
 #include "vibefs_dir.h"
+#include "vibefs_fsck.h"
 #include "vibefs_gpt.h"
 #include "vibefs_inode.h"
 #include "vibefs_journal.h"
@@ -669,7 +670,8 @@ static const struct gcase gcases[] = {
 
 /* Regions mkfs would make on a disk of this size. */
 static uint32_t
-expect_regions(uint64_t bytes, unsigned dshift, uint64_t *blocks)
+expect_regions(uint64_t bytes, unsigned dshift, uint64_t *blocks,
+    uint64_t *mapblocks)
 {
 	struct vibefs_mkfs_params p;
 	struct vibefs_mkfs_disk md;
@@ -688,6 +690,7 @@ expect_regions(uint64_t bytes, unsigned dshift, uint64_t *blocks)
 	if (vibefs_mkfs_layout(&p, &d, &md, m, sizeof(m)) != 0)
 		return 0;
 	*blocks += md.md_nfull * full + md.md_last_blocks;
+	*mapblocks += 2 * md.md_map_blocks;
 	return (uint32_t)md.md_nregions;
 }
 
@@ -700,7 +703,7 @@ t_grow_case(const struct gcase *c)
 	struct vibefs_mount *m;
 	struct vibefs_grow_args ga;
 	struct vibefs_grow_result dry, res, none;
-	uint64_t newblocks = 0, w0, wnew, f0, f1;
+	uint64_t newblocks = 0, newmap = 0, w0, wnew, f0, f1;
 	uint32_t exp_new = 0, nreg0, r, nbm;
 	unsigned i, nall;
 	int nprob;
@@ -710,7 +713,8 @@ t_grow_case(const struct gcase *c)
 	for (i = 0; i < (unsigned)c->nnew; i++) {
 		disk_make(&nd[i], "ctlgrow", (int)i, c->nsize[i]);
 		nv[i] = dv(&nd[i]);
-		exp_new += expect_regions(c->nsize[i], c->dshift, &newblocks);
+		exp_new += expect_regions(c->nsize[i], c->dshift, &newblocks,
+		    &newmap);
 	}
 	nall = 0;
 	for (i = 0; i < (unsigned)c->ndisks; i++)
@@ -762,7 +766,7 @@ t_grow_case(const struct gcase *c)
 
 	/* The free space grew by what the new regions hold. */
 	f1 = free_blocks(m);
-	CHECK(f1 == f0 + newblocks - (uint64_t)exp_new * (1 + nbm));
+	CHECK(f1 == f0 + newblocks - (uint64_t)exp_new * (1 + nbm) - newmap);
 	if (f1 != f0 + newblocks - (uint64_t)exp_new * (1 + nbm))
 		fprintf(stderr, "free %llu -> %llu, new blocks %llu, regions "
 		    "%u\n", (unsigned long long)f0, (unsigned long long)f1,
@@ -1006,53 +1010,149 @@ t_grow_failed(void)
 	}
 }
 
-/* A map with room for 126 regions: the grow stops at what it can describe. */
+/* check and fsck: nothing to say. */
 static void
-t_grow_cap(void)
+clean(struct vibefs_dev *const *devs, unsigned n, const char *what)
 {
+	struct vibefs_fsck_args fa;
+	struct vibefs_fsck_result fr;
+	unsigned cnt = 0;
+	int nprob;
+
+	nprob = problems(devs, n);
+	if (nprob != 0)
+		fprintf(stderr, "%s: check:\n%s", what, probs);
+	CHECK(nprob == 0);
+	probs[0] = '\0';
+	memset(&fa, 0, sizeof(fa));
+	fa.fa_report = report;
+	fa.fa_arg = &cnt;
+	CHECK(vibefs_fsck(devs, n, &fa, &fr, msg, sizeof(msg)) == 0);
+	if (fr.fr_problems != 0)
+		fprintf(stderr, "%s: fsck:\n%s", what, probs);
+	CHECK(fr.fr_problems == 0 && fr.fr_left == 0);
+}
+
+/* The regions of disk d that are not in use as data, by their number. */
+static uint32_t
+regions_on(struct vibefs_fs *fs, uint32_t d, uint8_t *set, uint32_t n)
+{
+	uint32_t r, count = 0;
+
+	for (r = 0; r < fs->fs_nregions; r++) {
+		if (fs->fs_rmap[r].rm_state == VIBEFS_REGION_RETIRED ||
+		    vibefs_le32_get(&fs->fs_rmap[r].rm_dev) != d)
+			continue;
+		if (set != NULL && r < n)
+			set[r] = 1;
+		count++;
+	}
+	return count;
+}
+
+/*
+ * A file system made on a small disk grows with a much larger one, and
+ * again when the small one itself grows past what its map had room for;
+ * a disk that goes leaves its numbers to the one that comes.
+ */
+static void
+t_grow_past(void)
+{
+	static uint8_t was[2048], is[2048];
 	struct timg ti;
-	struct disk d;
+	struct disk d, d2;
 	struct vibefs_dev *nv[1], *all[2];
 	struct vibefs_mount *m;
 	struct vibefs_grow_args ga;
 	struct vibefs_grow_result res;
-	uint32_t before;
-	int nprob;
+	struct vibefs_remove_args ra;
+	struct vibefs_remove_result rr;
+	uint32_t big, total, r;
 
-	timg_make(&ti, "ctlcap", 1, 300 * MIB, 0);
-	disk_make(&d, "ctlcap", 0, 33ull * 1024 * MIB);
-	nv[0] = dv(&d);
+	timg_make(&ti, "ctlpast", 1, 300 * MIB, 0);
+	disk_make(&d, "ctlpast", 0, 40ull * 1024 * MIB);
+	disk_make(&d2, "ctlpast", 1, 40ull * 1024 * MIB);
 	all[0] = ti.dev[0];
-	all[1] = nv[0];
+	all[1] = nv[0] = dv(&d);
 	memset(&ga, 0, sizeof(ga));
 	ga.ga_new = nv;
 	ga.ga_nnew = 1;
 	CHECK(mount_flags(ti.dev, 1, 0, &m) == 0);
 	if (m == NULL)
 		goto out;
-	populate(m, "a", 5);
-	before = vibefs_fs_nregions(m->mnt_fs);
-	CHECK(before == 2);
+	populate(m, "a", 8);
+	CHECK(vibefs_fs_nregions(m->mnt_fs) == 2);
 	CHECK(vibefs_mount_grow(m, &ga, &res, msg, sizeof(msg)) == 0);
-	CHECK(res.gr_capped == 1);
-	CHECK(res.gr_nregions == 126);
-	CHECK(res.gr_regions_added == 124);
+	CHECK(res.gr_capped == 0);
+	big = res.gr_regions_added;
+	CHECK(big > 126);
+	CHECK(res.gr_blocks_added * 4096 > 39ull * 1024 * MIB);
 	CHECK(vibefs_unmount(m) == 0);
-	nprob = problems(all, 2);
-	if (nprob != 0)
-		fprintf(stderr, "cap: check:\n%s", probs);
-	CHECK(nprob == 0);
-	CHECK(verify_ro(all, 2, "a", 5) == 0);
-	/* Mounted again, the map is full: nothing more fits. */
+	clean(all, 2, "past: large disk");
+	CHECK(verify_ro(all, 2, "a", 8) == 0);
+
+	/* The small disk grows past its map: the map gets an extent. */
+	CHECK(truncate(ti.path[0], (off_t)(270ull * 1024 * MIB)) == 0);
 	CHECK(mount_flags(all, 2, 0, &m) == 0);
-	if (m != NULL) {
-		memset(&ga, 0, sizeof(ga));
-		CHECK(vibefs_mount_grow(m, &ga, &res, msg, sizeof(msg)) == 0);
-		CHECK(res.gr_regions_added == 0);
-		CHECK(vibefs_unmount(m) == 0);
-	}
+	if (m == NULL)
+		goto out;
+	CHECK(vibefs_le32_get(&m->mnt_fs->fs_disks[0].fd_sb.sb_map_next) ==
+	    1);
+	memset(&ga, 0, sizeof(ga));
+	CHECK(vibefs_mount_grow(m, &ga, &res, msg, sizeof(msg)) == 0);
+	CHECK(res.gr_capped == 0);
+	CHECK(res.gr_disks_grown == 1);
+	CHECK(vibefs_le32_get(&m->mnt_fs->fs_disks[0].fd_sb.sb_map_next) ==
+	    2);
+	total = vibefs_fs_nregions(m->mnt_fs);
+	CHECK(total > 1008 && total <= sizeof(was));
+	CHECK(regions_on(m->mnt_fs, 0, NULL, 0) + big == total);
+	CHECK(vibefs_unmount(m) == 0);
+	clean(all, 2, "past: grown disk");
+	CHECK(verify_ro(all, 2, "a", 8) == 0);
+
+	/* The large disk goes. */
+	CHECK(mount_flags(all, 2, 0, &m) == 0);
+	if (m == NULL)
+		goto out;
+	populate(m, "b", 8);
+	memset(was, 0, sizeof(was));
+	CHECK(regions_on(m->mnt_fs, 1, was, sizeof(was)) == big);
+	memset(&ra, 0, sizeof(ra));
+	ra.ra_disk = 1;
+	CHECK(vibefs_mount_remove(m, &ra, &rr, msg, sizeof(msg)) == 0);
+	CHECK(rr.rr_done);
+	CHECK(regions_on(m->mnt_fs, 1, NULL, 0) == 0);
+	CHECK(vibefs_unmount(m) == 0);
+	clean(all, 1, "past: removed");
+	CHECK(verify_ro(all, 1, "a", 8) == 0);
+	CHECK(verify_ro(all, 1, "b", 8) == 0);
+
+	/* Another one comes: the same member and the same numbers. */
+	all[1] = nv[0] = dv(&d2);
+	CHECK(mount_flags(all, 1, 0, &m) == 0);
+	if (m == NULL)
+		goto out;
+	memset(&ga, 0, sizeof(ga));
+	ga.ga_new = nv;
+	ga.ga_nnew = 1;
+	CHECK(vibefs_mount_grow(m, &ga, &res, msg, sizeof(msg)) == 0);
+	CHECK(res.gr_regions_added == big);
+	CHECK(vibefs_fs_nregions(m->mnt_fs) == total);
+	CHECK(m->mnt_fs->fs_ndisks == 2);
+	memset(is, 0, sizeof(is));
+	CHECK(regions_on(m->mnt_fs, 1, is, sizeof(is)) == big);
+	for (r = 0; r < sizeof(is); r++)
+		if (is[r] != was[r])
+			break;
+	CHECK(r == sizeof(is));
+	CHECK(vibefs_unmount(m) == 0);
+	clean(all, 2, "past: added again");
+	CHECK(verify_ro(all, 2, "a", 8) == 0);
+	CHECK(verify_ro(all, 2, "b", 8) == 0);
 out:
 	disk_close(&d);
+	disk_close(&d2);
 	timg_close(&ti);
 }
 
@@ -3643,7 +3743,7 @@ main(void)
 	}
 	t_grow_refusals();
 	t_grow_failed();
-	t_grow_cap();
+	t_grow_past();
 	t_lun(12, 1, 0, 300 * MIB, 800 * MIB);
 	t_lun(16, 1, 0, 200 * MIB, 700 * MIB);
 	t_lun(12, 1, 0, 300 * MIB, 310 * MIB);

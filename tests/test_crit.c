@@ -63,6 +63,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "vibefs_dmap.h"
 #include "vibefs_check.h"
 #include "vibefs_crit.h"
 #include "vibefs_dir.h"
@@ -74,6 +75,10 @@
 
 #include "vibefs_test.h"
 #include "vibefs_testimg.h"
+
+/* The device table is made at its largest. */
+#define NDEVS_BLOCKS	((VIBEFS_MEMBERS_MAX + VIBEFS_DEVS_PER_BLOCK - 1) / \
+			    VIBEFS_DEVS_PER_BLOCK)
 
 #define MIB		(1ull << 20)
 #define BS		4096u
@@ -247,7 +252,7 @@ damage(struct vibefs_fs *fs, uint32_t i, int c, int kind, int unit)
 	}
 	/* In the inode block, aim at an inode that opening needs. */
 	if (i == 0 && unit < 0 && kind == DM_FLIP)
-		lo = VIBEFS_SINO_RMAP * 512;
+		lo = VIBEFS_SINO_DEVS * 512;
 	raw_read(d, off, b);
 	if (kind == DM_FLIP)
 		b[lo + 100] ^= 0xff;
@@ -331,18 +336,15 @@ t_layout(const struct cfg *c)
 	uint32_t ni;
 	struct vibefs_fs *fs;
 	struct vibefs_crit_blk cb;
-	uint32_t home, i, nr, nd;
+	uint32_t home, i, nd;
 	uint8_t c0[BS], c1[BS];
 
 	CHECK(open_fs(&fs) == 0);
 	CHECK(fs->fs_nregions == c->nregions);
-	nr = (fs->fs_nregions + VIBEFS_RMAP_PER_BLOCK - 1) /
-	    VIBEFS_RMAP_PER_BLOCK;
-	nd = ((uint32_t)c->n + VIBEFS_DEVS_PER_BLOCK - 1) /
-	    VIBEFS_DEVS_PER_BLOCK;
-	CHECK(vibefs_crit_count(fs) == 1 + nr + nd + VIBEFS_IMAP_IDX_BLOCKS);
+	nd = NDEVS_BLOCKS;
+	CHECK(vibefs_crit_count(fs) == 1 + nd + VIBEFS_IMAP_IDX_BLOCKS);
 	CHECK(vibefs_le32_get(&fs->fs_sb.sb_crit_blocks) ==
-	    1 + nr + nd + VIBEFS_IMAP_IDX_BLOCKS);
+	    1 + nd + VIBEFS_IMAP_IDX_BLOCKS);
 	CHECK(vibefs_le32_get(&fs->fs_sb.sb_crit_dev) == (uint32_t)c->n - 1);
 	CHECK(fs->fs_crit.cr_dev == (uint32_t)c->n - 1);
 
@@ -352,9 +354,14 @@ t_layout(const struct cfg *c)
 		uint64_t pos = vibefs_le64_get(&fs->fs_rmap[home].rm_pos);
 		uint32_t size = vibefs_le32_get(&fs->fs_rmap[home].rm_size);
 
-		/* The last blocks of the last region of the last disk. */
-		CHECK(fs->fs_crit.cr_pos + vibefs_crit_count(fs) ==
-		    pos + size);
+		/*
+		 * The last blocks of the last region of the last disk, before
+		 * the copy of its map if that region is also its first one.
+		 */
+		CHECK(fs->fs_crit.cr_pos + vibefs_crit_count(fs) +
+		    (pos == vibefs_dmap_first_pos(fs->fs_dpb) ?
+		    vibefs_dmap_nblocks(&fs->fs_disks[fs->fs_crit.cr_dev].fd_sb) :
+		    0) == pos + size);
 		CHECK(home == fs->fs_nregions - 1);
 	}
 	if (c->n >= 2) {
@@ -375,11 +382,10 @@ t_layout(const struct cfg *c)
 		CHECK(vibefs_crit_get(fs, i, &cb) == 0);
 		CHECK(cb.cb_mirror == i);
 		ni = VIBEFS_IMAP_IDX_BLOCKS;
-		nd = vibefs_crit_count(fs) - 1 - nr - ni;
-		CHECK(cb.cb_kind == (i <= nr ? VIBEFS_CRIT_K_RMAP :
-		    i <= nr + nd ? VIBEFS_CRIT_K_DEVS : VIBEFS_CRIT_K_IMAP));
-		CHECK(cb.cb_index == (i <= nr ? i - 1 : i <= nr + nd ?
-		    i - 1 - nr : i - 1 - nr - nd));
+		nd = vibefs_crit_count(fs) - 1 - ni;
+		CHECK(cb.cb_kind == (i <= nd ? VIBEFS_CRIT_K_DEVS :
+		    VIBEFS_CRIT_K_IMAP));
+		CHECK(cb.cb_index == (i <= nd ? i - 1 : i - 1 - nd));
 		CHECK(vibefs_baddr_region(cb.cb_addr) == 0);
 	}
 	CHECK(vibefs_crit_get(fs, vibefs_crit_count(fs), &cb) == EINVAL);
@@ -682,7 +688,7 @@ t_units(const struct cfg *c)
 	free(l);
 }
 
-/* Changes the block of the region map (an unused entry) and seals it. */
+/* Changes a block of the device table (an unused entry) and seals it. */
 static void
 modify(struct vibefs_fs *fs, uint8_t *blk, uint8_t tag)
 {
@@ -711,7 +717,7 @@ t_crash(const struct cfg *c)
 
 	(void)c;
 	CHECK(open_fs(&fs) == 0);
-	CHECK(vibefs_crit_get(fs, 1, &cb) == 0);	/* the region map */
+	CHECK(vibefs_crit_get(fs, 1, &cb) == 0);	/* the device table */
 	CHECK(vibefs_fs_read(fs, cb.cb_addr, old) == 0);
 	memcpy(nw, old, BS);
 	modify(fs, nw, 0x5a);
@@ -845,7 +851,7 @@ t_identity(const struct cfg *c)
 
 	(void)c;
 	CHECK(open_fs(&fs) == 0);
-	last = vibefs_crit_count(fs) - 1;	/* a block of the device table */
+	last = vibefs_crit_count(fs) - 1;	/* a block of the inode map index */
 	for (k = 0; k < 2; k++) {
 		idx = k == 0 ? 1 : last;
 		CHECK(vibefs_crit_get(fs, idx, &cb) == 0);
@@ -865,8 +871,8 @@ t_identity(const struct cfg *c)
 				switch (v) {
 				case 0:		/* a block of another file */
 					vibefs_le16_set(&sf->sf_hdr.h_type,
-					    k == 0 ? VIBEFS_T_DEVICES :
-					    VIBEFS_T_REGION_MAP);
+					    k == 0 ? VIBEFS_T_REGION_MAP :
+					    VIBEFS_T_DEVICES);
 					break;
 				case 1:		/* another owner */
 					vibefs_le64_set(&sf->sf_hdr.h_owner,
@@ -1271,7 +1277,7 @@ t_degraded(const struct cfg *c)
 	CHECK(open_fs(&full) == 0);
 	CHECK(vibefs_crit_get(full, 1, &(struct vibefs_crit_blk){ 0 }) == 0);
 
-	/* The disk of region 0 gone: the copy carries the region map. */
+	/* The disk of region 0 gone: the copy carries the device table. */
 	miss = full->fs_r0_dev;
 	for (k = 0, j = 0; k < (uint32_t)c->n; k++)
 		if (k != miss)
@@ -1292,7 +1298,7 @@ t_degraded(const struct cfg *c)
 		a.ma_host_id = host;
 		a.ma_host_name = "host-a";
 		/*
-		 * The mount comes up, read-only, with the region map and the
+		 * The mount comes up, read-only, with the maps there are and the
 		 * device table; what lives in region 0 itself (the subvolume
 		 * table, the root directory) is on the disk that is gone.
 		 */
@@ -1310,8 +1316,17 @@ t_degraded(const struct cfg *c)
 	}
 	if (error == 0) {
 		CHECK(fs->fs_nregions == full->fs_nregions);
-		CHECK(memcmp(fs->fs_rmap, full->fs_rmap, fs->fs_nregions *
-		    sizeof(*fs->fs_rmap)) == 0);
+		/* The map of the disk that is gone went with it. */
+		for (k = 0; k < fs->fs_nregions; k++) {
+			const struct vibefs_rmap_entry *fe = &full->fs_rmap[k];
+
+			if (vibefs_le32_get(&fe->rm_dev) != miss)
+				CHECK(memcmp(&fs->fs_rmap[k], fe,
+				    sizeof(*fe)) == 0);
+			else if (k != 0)
+				CHECK(fs->fs_rmap[k].rm_state ==
+				    VIBEFS_REGION_RETIRED);
+		}
 		for (k = 0; k < vibefs_crit_count(fs); k++) {
 			struct vibefs_crit_blk cb;
 
@@ -1370,7 +1385,7 @@ t_degraded(const struct cfg *c)
 		vibefs_fs_close(fs);
 	}
 
-	/* Both gone: nothing to read the region map from. */
+	/* Both gone: nothing to read the device table from. */
 	if (c->n >= 3) {
 		for (k = 0, j = 0; k < (uint32_t)c->n; k++)
 			if (k != full->fs_r0_dev && k != full->fs_crit.cr_dev)
@@ -1411,7 +1426,7 @@ t_degraded(const struct cfg *c)
 static struct {
 	uint32_t	dev, blocks;
 	uint64_t	pos;
-	uint64_t	rino, dino;		/* inodes of region map and devices */
+	uint64_t	dino;			/* inode of the devices */
 	uint32_t	mdisk;			/* disk whose member size changes */
 	uint64_t	msize;
 } tamper;
@@ -1420,7 +1435,7 @@ static void
 tamper_reset(void)
 {
 	tamper.dev = tamper.blocks = UINT32_MAX;
-	tamper.pos = tamper.rino = tamper.dino = tamper.msize = UINT64_MAX;
+	tamper.pos = tamper.dino = tamper.msize = UINT64_MAX;
 	tamper.mdisk = 0;
 }
 
@@ -1433,8 +1448,6 @@ tamper_fn(struct vibefs_sb *sb)
 		vibefs_le32_set(&sb->sb_crit_blocks, tamper.blocks);
 	if (tamper.pos != UINT64_MAX)
 		vibefs_le64_set(&sb->sb_crit_pos, tamper.pos);
-	if (tamper.rino != UINT64_MAX)
-		vibefs_le64_set(&sb->sb_region_map, tamper.rino);
 	if (tamper.dino != UINT64_MAX)
 		vibefs_le64_set(&sb->sb_devices, tamper.dino);
 }
@@ -1504,8 +1517,12 @@ t_sb(const struct cfg *c)
 
 	/* The wrong size: the files say how many blocks they have. */
 	CHECK(tampered(c, UINT32_MAX, nc + 1, UINT64_MAX, &fs) == EBADMSG);
-	/* The area ends at the end of the disk: one more does not fit. */
-	CHECK(strstr(msg, "does not fit") != NULL);
+	/*
+	 * The area ends at the end of the disk, unless a copy of a map follows:
+	 * one more block does not fit, or is one too many.
+	 */
+	CHECK(strstr(msg, "does not fit") != NULL ||
+	    strstr(msg, "the second copy has") != NULL);
 	CHECK(tampered(c, UINT32_MAX, nc - 1, UINT64_MAX, &fs) == EBADMSG);
 	/* Fewer than three blocks never fit; otherwise the size is wrong. */
 	CHECK(strstr(msg, nc > 3 ? "the second copy has" :
@@ -1597,21 +1614,20 @@ put_inodes(struct vibefs_fs *fs, const uint8_t *blk)
 static void
 t_sysino(const struct cfg *c)
 {
-	static const char *const names[] = { "region map", "device table" };
+	static const char *const names[] = { "device table" };
 	struct vibefs_fs *fs, *f2;
 	uint8_t orig[BS], blk[BS];
-	uint64_t inos[2];
+	uint64_t inos[1];
 	uint32_t full;
 	int k, v, cp, error;
 
 	(void)c;
 	CHECK(open_fs(&fs) == 0);
 	full = fs->fs_full;
-	inos[0] = vibefs_le64_get(&fs->fs_sb.sb_region_map);
-	inos[1] = vibefs_le64_get(&fs->fs_sb.sb_devices);
+	inos[0] = vibefs_le64_get(&fs->fs_sb.sb_devices);
 	CHECK(vibefs_fs_read(fs, fs->fs_crit.cr_ino_addr, orig) == 0);
 
-	for (k = 0; k < 2; k++) {
+	for (k = 0; k < 1; k++) {
 		for (v = 0; v < 14; v++) {
 			struct vibefs_inode *ino;
 			struct vibefs_extent *e;
@@ -1723,28 +1739,23 @@ static void
 t_sbino(const struct cfg *c)
 {
 	struct vibefs_fs *fs;
-	uint64_t rino, dino;
+	uint64_t dino;
 	int error;
 
 	CHECK(open_fs(&fs) == 0);
-	rino = vibefs_le64_get(&fs->fs_sb.sb_region_map);
 	dino = vibefs_le64_get(&fs->fs_sb.sb_devices);
 	vibefs_fs_close(fs);
 	/* System inodes have fixed numbers: any other one is refused. */
 	{
-		const uint64_t bad[] = { 0, 1, dino, 1000, (uint64_t)1 << 40 };
+		const uint64_t bad[] = { 0, 1, VIBEFS_SINO_SPARE, 1000,
+		    (uint64_t)1 << 40 };
 		unsigned b;
 
 		for (b = 0; b < sizeof(bad) / sizeof(bad[0]); b++) {
+			if (bad[b] == dino)
+				continue;
 			tamper_reset();
-			tamper.rino = bad[b];
-			error = tamper_run(c, &fs);
-			CHECK(error == EBADMSG);
-			CHECK(strstr(msg, "bad system inode numbers") != NULL);
-		}
-		for (b = 0; b < sizeof(bad) / sizeof(bad[0]); b++) {
-			tamper_reset();
-			tamper.dino = bad[b] == dino ? rino : bad[b];
+			tamper.dino = bad[b];
 			error = tamper_run(c, &fs);
 			CHECK(error == EBADMSG);
 			CHECK(strstr(msg, "bad system inode numbers") != NULL);
@@ -1925,7 +1936,7 @@ t_neighbours(const struct cfg *c)
 
 /*
  * System files in more than one extent, which mkfs does not make yet:
- * a description made by hand in an open file system. The region map is
+ * a description made by hand in an open file system. The device table is
  * taken as 3 blocks, in two extents, the second at the block of the
  * device table and starting at block 1 of the file; block 2 of the file
  * is mapped by nothing.
@@ -1946,15 +1957,13 @@ t_multiext(const struct cfg *c)
 	CHECK(open_fs(&fs) == 0);
 	cr = &fs->fs_crit;
 	save = *cr;
-	CHECK(vibefs_crit_count(fs) == 3 + VIBEFS_IMAP_IDX_BLOCKS);
-	/* Without the map index, which comes after these files. */
-	cr->cr_file[VIBEFS_CRIT_IMAP].cf_nblocks = 0;
-	cr->cr_file[VIBEFS_CRIT_IMAP].cf_next = 0;
+	CHECK(vibefs_crit_count(fs) == 1 + NDEVS_BLOCKS +
+	    VIBEFS_IMAP_IDX_BLOCKS);
 	n = 3;
-	cr->cr_blocks = n;
 	CHECK(vibefs_crit_get(fs, 1, &cb) == 0);
 	arm = cb.cb_addr;
-	adev_idx = n - 1;
+	/* The last block of the device table. */
+	adev_idx = NDEVS_BLOCKS;
 	CHECK(vibefs_crit_get(fs, adev_idx, &cb) == 0);
 	adev = cb.cb_addr;
 	loc(fs, adev_idx, 0, &d, &off);
@@ -1964,27 +1973,27 @@ t_multiext(const struct cfg *c)
 	raw_read(cd, aoff, sarea);
 
 	cr->cr_blocks = 5;
-	cr->cr_file[VIBEFS_CRIT_RMAP].cf_nblocks = 3;
-	cr->cr_file[VIBEFS_CRIT_RMAP].cf_next = 2;
-	cr->cr_file[VIBEFS_CRIT_RMAP].cf_ext[0] = (struct vibefs_crit_ext)
-	    { 0, arm, 1 };
-	cr->cr_file[VIBEFS_CRIT_RMAP].cf_ext[1] = (struct vibefs_crit_ext)
-	    { 1, adev, 1 };
-	cr->cr_file[VIBEFS_CRIT_DEVS].cf_nblocks = 1;
-	cr->cr_file[VIBEFS_CRIT_DEVS].cf_next = 1;
+	cr->cr_file[VIBEFS_CRIT_DEVS].cf_nblocks = 3;
+	cr->cr_file[VIBEFS_CRIT_DEVS].cf_next = 2;
 	cr->cr_file[VIBEFS_CRIT_DEVS].cf_ext[0] = (struct vibefs_crit_ext)
+	    { 0, arm, 1 };
+	cr->cr_file[VIBEFS_CRIT_DEVS].cf_ext[1] = (struct vibefs_crit_ext)
+	    { 1, adev, 1 };
+	cr->cr_file[VIBEFS_CRIT_IMAP].cf_nblocks = 1;
+	cr->cr_file[VIBEFS_CRIT_IMAP].cf_next = 1;
+	cr->cr_file[VIBEFS_CRIT_IMAP].cf_ext[0] = (struct vibefs_crit_ext)
 	    { 0, adev, 1 };
 
 	CHECK(vibefs_crit_get(fs, 1, &cb) == 0);
-	CHECK(cb.cb_kind == VIBEFS_CRIT_K_RMAP && cb.cb_index == 0 &&
+	CHECK(cb.cb_kind == VIBEFS_CRIT_K_DEVS && cb.cb_index == 0 &&
 	    cb.cb_mirror == 1 && cb.cb_addr == arm);
 	CHECK(vibefs_crit_get(fs, 2, &cb) == 0);
-	CHECK(cb.cb_kind == VIBEFS_CRIT_K_RMAP && cb.cb_index == 1 &&
+	CHECK(cb.cb_kind == VIBEFS_CRIT_K_DEVS && cb.cb_index == 1 &&
 	    cb.cb_mirror == 2 && cb.cb_addr == adev);
 	/* Block 2 of the file is past the extents. */
 	CHECK(vibefs_crit_get(fs, 3, &cb) == EINVAL);
 	CHECK(vibefs_crit_get(fs, 4, &cb) == 0);
-	CHECK(cb.cb_kind == VIBEFS_CRIT_K_DEVS && cb.cb_index == 0 &&
+	CHECK(cb.cb_kind == VIBEFS_CRIT_K_IMAP && cb.cb_index == 0 &&
 	    cb.cb_mirror == 4 && cb.cb_addr == adev);
 	CHECK(vibefs_crit_get(fs, 5, &cb) == EINVAL);
 
@@ -2001,7 +2010,7 @@ t_multiext(const struct cfg *c)
 
 	/*
 	 * Writing the block of the second extent puts the copy where block
-	 * 1 of the region map goes: block 2 of the area.
+	 * 1 of that file goes: block 2 of the area.
 	 */
 	memset(pat, 0xc3, BS);
 	CHECK(vibefs_crit_write(fs, adev, pat, &handled) == 0);
@@ -2043,18 +2052,23 @@ edge_fits(uint64_t region, uint32_t full, uint64_t dpb, uint32_t hb,
 {
 	/*
 	 * The same plan as mkfs, with one region and one disk: header and
-	 * bitmap, chunk 0, map block, map index, region map, free summary,
-	 * device table, three tables of one block, heartbeat, journal.
+	 * bitmap, map of the disk, chunk 0, map block, map index, free
+	 * summary, device table, three tables of one block, heartbeat,
+	 * journal. The second copy of the map of the disk ends the region.
 	 */
-	uint64_t end = 1 + vibefs_bitmap_blocks(full) +
+	uint64_t mapb = vibefs_dmap_initial(1);
+	uint64_t nfsum = region / 256 < 1 ? 1 :
+	    region / 256 > 32 ? 32 : region / 256;
+	uint64_t end = 1 + vibefs_bitmap_blocks(full) + mapb +
 	    VIBEFS_INODE_GROUP_BLOCKS + 1 + VIBEFS_IMAP_IDX_BLOCKS +
-	    1 + 1 + 1 + 3 + hb + EDGE_JOURNAL;
-	/* The second copy: inode block, region map, devices, map index. */
-	unsigned copy = VIBEFS_SINO_BLOCKS + 1 + 1 + VIBEFS_IMAP_IDX_BLOCKS;
+	    nfsum + NDEVS_BLOCKS + 3 + hb + EDGE_JOURNAL;
+	/* The second copy: inode block, devices, map index. */
+	unsigned copy = VIBEFS_SINO_BLOCKS + NDEVS_BLOCKS +
+	    VIBEFS_IMAP_IDX_BLOCKS;
 
 	/* The other copy of the map block goes right before it. */
-	return DIV_UP(end, dpb) * dpb + dpb + (with_copy ? copy + 1 : 0) <=
-	    region;
+	return DIV_UP(end, dpb) * dpb + dpb + (with_copy ? copy + 1 : 0) +
+	    mapb <= region;
 }
 
 static void

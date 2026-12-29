@@ -32,10 +32,10 @@
  *
  * Most cases use one image of 64 MiB with 512-byte sectors: partition
  * at 1 MiB, region 0 at position 256. Region 0 holds, in order: header
- * (0), bitmap (1-3), chunk 0 of the inode file (4-11), inode map block
- * (12), map index (13-28), region map (29), free summary (30), device
- * table (31), subvolume leaf (32), log table (33), node table (34),
- * heartbeat (35-98). The root directory is inode 11, in block 5.
+ * (0), bitmap (1-3), region map (4-11), chunk 0 of the inode file (12-19), inode map block
+ * (20), map index (21-36), free summary (37-68), device
+ * table (69-98), subvolume leaf (99), log table (100), node table (101),
+ * heartbeat (102-165). The root directory is inode 11, in block 13.
  */
 
 #include <errno.h>
@@ -61,13 +61,12 @@
 #define MIB		(1ull << 20)
 #define MAXDISKS	3
 #define R0		(MIB + 256 * VIBEFS_META_SIZE)	/* region 0, bytes */
-#define B_IGROUP	4
-#define B_IMAP		12
-#define B_RMAP		29
-#define B_FSUM		30
-#define B_DEVS		31
-#define B_SVLEAF	32
-#define B_LAST		98			/* last metadata block */
+#define B_IGROUP	12
+#define B_IMAP		20
+#define B_FSUM		37
+#define B_DEVS		69
+#define B_SVLEAF	99
+#define B_LAST		165			/* last metadata block */
 #define ROOT_INO	VIBEFS_SINO_ROOT
 #define DIR_INO		13
 #define FILE_INO	14
@@ -112,7 +111,7 @@ img_make(int n, const uint64_t *sizes, uint32_t sector, unsigned data_shift)
 	p.mp_name = "check";
 	/*
 	 * A journal as small ones of older versions were: the blocks the
-	 * cases below damage and take (200 on) stay free.
+	 * cases below damage and take (250 on) stay free.
 	 */
 	p.mp_journal_blocks = 64;
 	p.mp_journal_small = 1;
@@ -381,7 +380,7 @@ populate(const struct pop *o)
 
 	CHECK(vibefs_label_read(im.dev[0], MIB, VIBEFS_LABEL_PRIMARY, &sb,
 	    NULL, &nm, &chk) == 0 && chk == VIBEFS_CHK_OK);
-	blk_read(5, b);
+	blk_read(B_IGROUP + 1, b);
 
 	*dir = *root;
 	vibefs_le64_set(&dir->i_ino, DIR_INO);
@@ -435,7 +434,7 @@ populate(const struct pop *o)
 	vibefs_inode_seal(root, im.seed);
 	vibefs_inode_seal(dir, im.seed);
 	vibefs_inode_seal(file, im.seed);
-	blk_write(5, b);
+	blk_write(B_IGROUP + 1, b);
 	map_use(DIR_INO, o->spare ? 3 : 2);
 	if (o->ext_len > 0 && o->ext_block > B_LAST) {
 		bitmap_edit(o->ext_block, (uint32_t)o->ext_len, 1);
@@ -493,7 +492,7 @@ populated(void)
 	img_small();
 	pop_defaults(&o);
 	o.ext_len = 3;
-	o.ext_block = 200;
+	o.ext_block = 250;
 	populate(&o);
 	expect_clean();
 	img_close();
@@ -564,7 +563,7 @@ damaged_tree(void)
 	o.ext_block = B_SVLEAF;
 	populate(&o);
 	CHECK(run_check() == 0);
-	CHECK(found("1 block(s) at 0:32 also used by another structure"));
+	CHECK(found("1 block(s) at 0:99 also used by another structure"));
 	img_close();
 
 	/* A file extent whose blocks the bitmap says are free. */
@@ -630,7 +629,7 @@ damaged_fs(void)
 
 	/* A flipped bit in an inode. */
 	img_small();
-	flip(R0 + 5 * VIBEFS_META_SIZE + 3 * VIBEFS_INODE_SIZE + 100, 0x04);
+	flip(R0 + (B_IGROUP + 1) * VIBEFS_META_SIZE + 3 * VIBEFS_INODE_SIZE + 100, 0x04);
 	CHECK(run_check() == 0);
 	CHECK(found("inode 11: bad checksum"));
 	img_close();
@@ -643,9 +642,9 @@ damaged_fs(void)
 	blk_write(B_DEVS, a);
 	CHECK(run_check() == 0);
 	CHECK(nproblems == 2);
-	CHECK(found("free summary: block 0 (0:30): wrong own address"));
+	CHECK(found("free summary: block 0 (0:37): wrong own address"));
 	/* The device table is read from its second copy (R31). */
-	CHECK(found("critical device table 0:31 (block): the original is bad "
+	CHECK(found("critical device table 0:69 (block): the original is bad "
 	    "(wrong own address); the second copy is good"));
 	img_close();
 
@@ -653,7 +652,7 @@ damaged_fs(void)
 	img_small();
 	bitmap_edit(B_SVLEAF, 1, 0);
 	CHECK(run_check() == 0);
-	CHECK(found("region 0: blocks 32-32 used but marked free"));
+	CHECK(found("region 0: blocks 99-99 used but marked free"));
 	CHECK(found("free summary: entry 0 differs from the region header"));
 	img_close();
 
@@ -684,7 +683,7 @@ damaged_fs(void)
 	flip(R0 + B_IMAP * VIBEFS_META_SIZE + 2000, 0x80);
 	CHECK(run_check() == 0);
 	CHECK(nproblems == 1);
-	CHECK(found("inode map block 0, copy 0 at 0:12: "));
+	CHECK(found("inode map block 0, copy 0 at 0:20: "));
 	img_close();
 
 	/* Labels and partition tables. */
@@ -704,12 +703,12 @@ damaged_fs(void)
 	CHECK(found("disk 0: primary label: bad checksum"));
 	img_close();
 
-	/* The region map: the file system opens from the second copy (R31). */
+	/* The device table: the file system opens from the second copy (R31). */
 	img_small();
-	flip(R0 + B_RMAP * VIBEFS_META_SIZE + 100, 0x01);
+	flip(R0 + B_DEVS * VIBEFS_META_SIZE + 100, 0x01);
 	CHECK(run_check() == 0);
 	CHECK(nproblems == 1);
-	CHECK(found("critical region map 0:29 (block): the original is bad "
+	CHECK(found("critical device table 0:69 (block): the original is bad "
 	    "(bad checksum); the second copy is good"));
 	img_close();
 

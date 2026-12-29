@@ -32,14 +32,14 @@
  * Critical blocks, all in region 0:
  *   - the block of inodes that holds the eight system inodes (slots 0 to
  *     7 of the first inode group);
- *   - every block of the region map;
- *   - every block of the device table.
+ *   - every block of the device table;
+ *   - every block of the index of the inode map.
  * Their second copy is an area of consecutive blocks, in another region
  * (on another disk if there is more than one), that the superblock
  * points to by disk and physical position. Block i of the area holds the
  * copy of critical block i, in this order: the system inodes, the blocks
- * of the region map in file order, the blocks of the device table in
- * file order. The copy is the very same bytes as the original, so each
+ * of the device table in file order, the blocks of the inode map
+ * index. The copy is the very same bytes as the original, so each
  * block checks itself (magic, checksum, own address, fs id) wherever it
  * is, and the area needs no directory of its own: the system inodes,
  * which are its first block, say where the others came from.
@@ -61,7 +61,7 @@
  * original first, so it never touches the only good copy.
  *
  * The description is read when the file system is opened. The system
- * files that matter (region map, device table) must be laid out as
+ * files that matter (device table, inode map index) must be laid out as
  * consecutive extents inside their inodes, and the code that one day
  * grows them has to rebuild the area and the superblock fields.
  */
@@ -87,7 +87,6 @@ struct vibefs_crit_ext {
 };
 
 enum {
-	VIBEFS_CRIT_RMAP,
 	VIBEFS_CRIT_DEVS,
 	VIBEFS_CRIT_IMAP,	/* the index of the inode map */
 	VIBEFS_CRIT_NFILES
@@ -102,9 +101,8 @@ struct vibefs_crit_file {
 
 /* Kinds of critical block. */
 #define VIBEFS_CRIT_K_INODES	0
-#define VIBEFS_CRIT_K_RMAP	1
-#define VIBEFS_CRIT_K_DEVS	2
-#define VIBEFS_CRIT_K_IMAP	3
+#define VIBEFS_CRIT_K_DEVS	1
+#define VIBEFS_CRIT_K_IMAP	2
 
 /*
  * Where the copy is and what it covers; part of struct vibefs_fs.
