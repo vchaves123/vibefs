@@ -50,8 +50,6 @@
 #define SEQ_MAX		0xffffu
 /* A tree with all its entries within this many inline bytes goes back. */
 #define TREE_BACK_MAX	160
-/* Tree nodes remembered to give back after a failed conversion. */
-#define NEW_MAX		4
 /* Entries read from a directory per lock round by vibefs_dir_read. */
 #define RD_BATCH	32
 #define COOKIE_DOT	1
@@ -227,31 +225,18 @@ inl_remove(struct vibefs_ic *ic, unsigned pos, unsigned size)
 	vibefs_le16_set(&id->id_used, (uint16_t)(used - size));
 }
 
-/*
- * One change to a directory inode, with ic_lock held: its tree is
- * changed through a store that holds the nodes it frees until the inode
- * is stored (d_end), as the file layer does.
- */
-struct dop {
-	struct vibefs_ic *d_ic;
-	struct vibefs_ictx *d_ix;
-	struct vibefs_cache_store d_st;
-	struct vibefs_bt_tree d_t;
-	int		d_releasing;
-	vibefs_baddr_t	d_new[NEW_MAX];
-	unsigned	d_nnew;
-};
+/* The store of a change to a directory: struct vibefs_dop is its state. */
 
 static int
 d_alloc(void *arg, vibefs_baddr_t hint, vibefs_baddr_t *addr)
 {
-	struct dop *d = arg;
+	struct vibefs_dop *d = arg;
 	int error;
 
 	error = vibefs_alloc_bt_alloc(d->d_ix->ix_alloc, hint, addr);
 	if (error == 0) {
 		blocks_add(d->d_ic, 1);
-		if (d->d_nnew < NEW_MAX)
+		if (d->d_nnew < VIBEFS_DOP_NEW)
 			d->d_new[d->d_nnew++] = *addr;
 	}
 	return error;
@@ -260,7 +245,7 @@ d_alloc(void *arg, vibefs_baddr_t hint, vibefs_baddr_t *addr)
 static void
 d_free(void *arg, vibefs_baddr_t addr)
 {
-	struct dop *d = arg;
+	struct vibefs_dop *d = arg;
 
 	if (!d->d_releasing)
 		blocks_sub(d->d_ic, 1);
@@ -268,7 +253,7 @@ d_free(void *arg, vibefs_baddr_t addr)
 }
 
 static void
-d_open(struct dop *d, struct vibefs_ic *ic)
+d_open(struct vibefs_dop *d, struct vibefs_ic *ic)
 {
 	struct vibefs_ictx *ix = ic->ic_ix;
 
@@ -286,7 +271,7 @@ d_open(struct dop *d, struct vibefs_ic *ic)
 
 /* Hands over the nodes the changes freed, counting them out of i_blocks. */
 static void
-d_release(struct dop *d)
+d_release(struct vibefs_dop *d)
 {
 	blocks_sub(d->d_ic, d->d_st.cs_nheld);
 	d->d_releasing = 1;
@@ -301,7 +286,7 @@ d_release(struct dop *d)
  * may still point to them.
  */
 static int
-d_commit(struct dop *d)
+d_commit(struct vibefs_dop *d)
 {
 	struct vibefs_ic *ic = d->d_ic;
 	int error;
@@ -333,7 +318,7 @@ d_commit(struct dop *d)
  * the error of storing, which matters only when error is 0.
  */
 static int
-d_end(struct dop *d, int error)
+d_end(struct vibefs_dop *d, int error)
 {
 	if (error != 0 && !d->d_t.bt_dirty) {
 		d_release(d);
@@ -424,7 +409,8 @@ dscan_tree(void *arg, uint64_t key, const uint8_t *rec, unsigned size)
  * the smallest sequence free for the name's hash if it is not.
  */
 static int
-d_scan(struct dop *d, const uint8_t *name, unsigned len, struct dscan *s)
+d_scan(struct vibefs_dop *d, const uint8_t *name, unsigned len,
+    struct dscan *s)
 {
 	struct vibefs_ic *ic = d->d_ic;
 	int error;
@@ -465,7 +451,7 @@ rec_build(uint8_t *buf, vibefs_ino_t ino, unsigned type, const uint8_t *name,
 }
 
 struct toctx {
-	struct dop	*t_d;
+	struct vibefs_dop *t_d;
 	int		t_error;
 };
 
@@ -486,7 +472,8 @@ to_tree_one(void *arg, const struct ient *e)
  * with the root in the inode. Nothing changes if it fails.
  */
 static int
-d_to_tree(struct dop *d, uint64_t key, const uint8_t *rec, unsigned rsize)
+d_to_tree(struct vibefs_dop *d, uint64_t key, const uint8_t *rec,
+    unsigned rsize)
 {
 	struct vibefs_ic *ic = d->d_ic;
 	struct vibefs_inode saved;
@@ -554,7 +541,7 @@ back_cb(void *arg, uint64_t key, const uint8_t *rec, unsigned size)
  * back into the inode. Failing to is not an error: the tree is right.
  */
 static void
-d_try_inline(struct dop *d)
+d_try_inline(struct vibefs_dop *d)
 {
 	struct vibefs_ic *ic = d->d_ic;
 	struct vibefs_ino_btroot *r = &ic->ic_di.i_u.root;
@@ -586,9 +573,9 @@ d_try_inline(struct dop *d)
 }
 
 /* Adds an entry (EEXIST if the name is there, ENOSPC if no sequence). */
-static int
-d_add(struct dop *d, const uint8_t *name, unsigned len, vibefs_ino_t ino,
-    unsigned type)
+static int VIBEFS_NOINLINE
+d_add(struct vibefs_dop *d, const uint8_t *name, unsigned len,
+    vibefs_ino_t ino, unsigned type)
 {
 	struct vibefs_ic *ic = d->d_ic;
 	struct dscan s;
@@ -623,8 +610,9 @@ d_add(struct dop *d, const uint8_t *name, unsigned len, vibefs_ino_t ino,
 }
 
 /* Removes an entry (ENOENT); *old says what it was. */
-static int
-d_del(struct dop *d, const uint8_t *name, unsigned len, struct dent *old)
+static int VIBEFS_NOINLINE
+d_del(struct vibefs_dop *d, const uint8_t *name, unsigned len,
+    struct dent *old)
 {
 	struct vibefs_ic *ic = d->d_ic;
 	struct dscan s;
@@ -657,9 +645,9 @@ d_del(struct dop *d, const uint8_t *name, unsigned len, struct dent *old)
 }
 
 /* Makes an entry name another file; *old says what it named. */
-static int
-d_repl(struct dop *d, const uint8_t *name, unsigned len, vibefs_ino_t ino,
-    unsigned type, struct dent *old)
+static int VIBEFS_NOINLINE
+d_repl(struct vibefs_dop *d, const uint8_t *name, unsigned len,
+    vibefs_ino_t ino, unsigned type, struct dent *old)
 {
 	struct vibefs_ic *ic = d->d_ic;
 	struct dscan s;
@@ -774,7 +762,7 @@ dir_ok(struct vibefs_ic *dir, int mutate, struct dinfo *info)
 static int
 dir_find(struct vibefs_ic *dir, const char *name, size_t len, struct dent *de)
 {
-	struct dop d;
+	struct vibefs_dop d;
 	struct dscan s;
 	int error;
 
@@ -928,13 +916,15 @@ file_update(struct vibefs_ic *ic, unsigned what, int delta,
  * by dnlink (+1 for a subdirectory that came, -1 for one that went),
  * its times set, and its inode stored. Returns the error of the change
  * (then nothing changed); *serr is the error of storing the inode, when
- * the change was made.
+ * the change was made. ix_nslock is held exclusive: it covers ix_dop.
+ * The three changes are not inlined, so that the records and copies of one
+ * are not on the kernel stack of the others.
  */
 static int
 dir_change(struct vibefs_ic *dir, int what, const char *name, size_t len,
     vibefs_ino_t ino, unsigned type, int dnlink, struct dent *old, int *serr)
 {
-	struct dop d;
+	struct vibefs_dop *d = &dir->ic_ix->ix_dop;
 	struct dent o;
 	unsigned k = step_next(dir->ic_ix);
 	int error;
@@ -947,17 +937,17 @@ dir_change(struct vibefs_ic *dir, int what, const char *name, size_t len,
 		vibefs_mutex_unlock(&dir->ic_lock);
 		return EMLINK;
 	}
-	d_open(&d, dir);
+	d_open(d, dir);
 	switch (what) {
 	case DC_ADD:
-		error = d_add(&d, (const uint8_t *)name, (unsigned)len, ino,
+		error = d_add(d, (const uint8_t *)name, (unsigned)len, ino,
 		    type);
 		break;
 	case DC_DEL:
-		error = d_del(&d, (const uint8_t *)name, (unsigned)len, &o);
+		error = d_del(d, (const uint8_t *)name, (unsigned)len, &o);
 		break;
 	default:
-		error = d_repl(&d, (const uint8_t *)name, (unsigned)len, ino,
+		error = d_repl(d, (const uint8_t *)name, (unsigned)len, ino,
 		    type, &o);
 		break;
 	}
@@ -969,7 +959,7 @@ dir_change(struct vibefs_ic *dir, int what, const char *name, size_t len,
 		vibefs_ic_time_now(&dir->ic_di.i_mtime);
 		dir->ic_di.i_ctime = dir->ic_di.i_mtime;
 	}
-	*serr = d_end(&d, error);
+	*serr = d_end(d, error);
 	if (error == 0 && *serr == 0 &&
 	    step_hit(dir->ic_ix->ix_fail_store, k))
 		*serr = EIO;
@@ -1636,7 +1626,7 @@ rd_tree(void *arg, uint64_t key, const uint8_t *rec, unsigned size)
 static int
 rd_fill(struct vibefs_ic *dir, struct rdbatch *b)
 {
-	struct dop d;
+	struct vibefs_dop d;
 	int error;
 
 	if (dir->ic_di.i_format == VIBEFS_IFMT_DIRINLINE) {

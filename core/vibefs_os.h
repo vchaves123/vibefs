@@ -54,8 +54,11 @@
 
 #if defined(__GNUC__) || defined(__clang__)
 #define VIBEFS_PRINTFLIKE(f, a)	__attribute__((__format__(__printf__, f, a)))
+/* Keeps the locals of a function out of the kernel stack of its caller. */
+#define VIBEFS_NOINLINE		__attribute__((__noinline__))
 #else
 #define VIBEFS_PRINTFLIKE(f, a)
+#define VIBEFS_NOINLINE
 #endif
 
 /*

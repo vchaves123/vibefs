@@ -195,17 +195,28 @@ fo_free(void *arg, vibefs_baddr_t addr)
 	vibefs_alloc_bt_free(fo->fo_ix->ix_alloc, addr);
 }
 
+/*
+ * Starts an operation. It lives on the heap (about 900 bytes: too much for
+ * a kernel stack) until fo_close, which frees it: nothing of it is read
+ * after that. ENOMEM: nothing was changed, and *fop is NULL.
+ */
 static int
-fo_open(struct fop *fo, struct vibefs_ic *ic)
+fo_open(struct fop **fop, struct vibefs_ic *ic)
 {
 	struct vibefs_ictx *ix = ic->ic_ix;
+	struct fop *fo;
 
-	memset(fo, 0, sizeof(*fo));
+	*fop = NULL;
+	fo = vibefs_os_alloc(sizeof(*fo));
+	if (fo == NULL)
+		return ENOMEM;
+	fo->fo_buf = vibefs_os_alloc(BSIZE);
+	if (fo->fo_buf == NULL) {
+		vibefs_os_free(fo, sizeof(*fo));
+		return ENOMEM;
+	}
 	fo->fo_ic = ic;
 	fo->fo_ix = ix;
-	fo->fo_buf = vibefs_os_alloc(BSIZE);
-	if (fo->fo_buf == NULL)
-		return ENOMEM;
 	vibefs_cache_store_init(&fo->fo_st, ix->ix_cache, fo_alloc, fo_free, fo);
 	fo->fo_st.cs_defer = 1;
 	fo->fo_t.bt_store = &fo->fo_st.cs_store;
@@ -213,15 +224,15 @@ fo_open(struct fop *fo, struct vibefs_ic *ic)
 	fo->fo_t.bt_owner = ic->ic_num;
 	fo->fo_t.bt_type = VIBEFS_T_EXTENTS;
 	fo->fo_t.bt_iroot = &ic->ic_di.i_u.root;
+	*fop = fo;
 	return 0;
 }
 
 static void
 fo_close(struct fop *fo)
 {
-	if (fo->fo_buf != NULL)
-		vibefs_os_free(fo->fo_buf, BSIZE);
-	fo->fo_buf = NULL;
+	vibefs_os_free(fo->fo_buf, BSIZE);
+	vibefs_os_free(fo, sizeof(*fo));
 }
 
 /*
@@ -1323,7 +1334,7 @@ int
 vibefs_ic_read(struct vibefs_ic *ic, uint64_t off, void *buf, size_t len,
     size_t *done)
 {
-	struct fop fo;
+	struct fop *fo;
 	struct ext e, nx;
 	uint8_t *dst = buf;
 	uint64_t pos, end, size, fb, seg_end, nb, hole_end;
@@ -1360,10 +1371,10 @@ vibefs_ic_read(struct vibefs_ic *ic, uint64_t off, void *buf, size_t len,
 	while (pos < end) {
 		fb = pos >> BSHIFT;
 		vibefs_mutex_lock(&ic->ic_lock);
-		rc = em_find(&fo, fb, &e);
+		rc = em_find(fo, fb, &e);
 		rc2 = 0;
 		if (rc == ENOENT)
-			rc2 = em_next(&fo, fb, &nx);
+			rc2 = em_next(fo, fb, &nx);
 		vibefs_mutex_unlock(&ic->ic_lock);
 		if (rc != 0 && rc != ENOENT) {
 			error = rc;
@@ -1382,7 +1393,7 @@ vibefs_ic_read(struct vibefs_ic *ic, uint64_t off, void *buf, size_t len,
 			if (e.flags & VIBEFS_EXT_UNWRITTEN)
 				memset(dst + (pos - off), 0, (size_t)nb);
 			else
-				error = fo_rblocks(&fo, e.addr + (fb - e.off),
+				error = fo_rblocks(fo, e.addr + (fb - e.off),
 				    fb, (uint32_t)(seg_end - fb), pos, pos + nb,
 				    dst + (pos - off));
 		} else {
@@ -1400,7 +1411,7 @@ vibefs_ic_read(struct vibefs_ic *ic, uint64_t off, void *buf, size_t len,
 	if (*done > 0)
 		error = 0;
 out:
-	fo_close(&fo);
+	fo_close(fo);
 	vibefs_rwlock_unlock(&ic->ic_io);
 	return error;
 }
@@ -1413,7 +1424,7 @@ int
 vibefs_ic_seek(struct vibefs_ic *ic, uint64_t off, int whence,
     uint64_t *resp)
 {
-	struct fop fo;
+	struct fop *fo;
 	struct ext e, nx;
 	uint64_t size, fb;
 	int error, rc;
@@ -1439,7 +1450,7 @@ vibefs_ic_seek(struct vibefs_ic *ic, uint64_t off, int whence,
 		goto out;
 	}
 	fb = off >> BSHIFT;
-	rc = em_find(&fo, fb, &e);
+	rc = em_find(fo, fb, &e);
 	if (rc != 0 && rc != ENOENT) {
 		error = rc;
 		goto out;
@@ -1449,7 +1460,7 @@ vibefs_ic_seek(struct vibefs_ic *ic, uint64_t off, int whence,
 			*resp = off;
 			goto out;
 		}
-		rc = em_next(&fo, fb, &nx);
+		rc = em_next(fo, fb, &nx);
 		if (rc == 0) {
 			/* An extent that starts past the end is not data. */
 			if (nx.off < (size + BSIZE - 1) >> BSHIFT)
@@ -1472,7 +1483,7 @@ vibefs_ic_seek(struct vibefs_ic *ic, uint64_t off, int whence,
 			*resp = size;
 			break;
 		}
-		rc = em_find(&fo, fb, &e);
+		rc = em_find(fo, fb, &e);
 		if (rc == ENOENT) {
 			*resp = fb << BSHIFT;
 			break;
@@ -1484,7 +1495,7 @@ vibefs_ic_seek(struct vibefs_ic *ic, uint64_t off, int whence,
 	}
 out:
 	vibefs_mutex_unlock(&ic->ic_lock);
-	fo_close(&fo);
+	fo_close(fo);
 	vibefs_rwlock_unlock(&ic->ic_io);
 	return error;
 }
@@ -1605,10 +1616,10 @@ vibefs_ic_write_step(struct vibefs_ic *ic, uint64_t off, int append,
     const void *buf, size_t len, size_t *done, uint64_t *offp,
     struct vibefs_step *st)
 {
-	struct fop fo;
+	struct fop *fo;
 	const uint8_t *src = buf;
 	uint64_t pos, end, nb;
-	int error, e;
+	int error, e, more;
 
 	st->st_more = 0;
 	*done = (size_t)st->st_pos;
@@ -1630,8 +1641,8 @@ vibefs_ic_write_step(struct vibefs_ic *ic, uint64_t off, int append,
 	}
 	vibefs_mutex_lock(&ic->ic_lock);
 	pos = off + st->st_pos;
-	error = fo_settle(&fo);
-	if (error != 0 || fo.fo_more)
+	error = fo_settle(fo);
+	if (error != 0 || fo->fo_more)
 		goto done;
 	if (append) {
 		/* The end of the file, with the lock that keeps it still. */
@@ -1663,31 +1674,32 @@ vibefs_ic_write_step(struct vibefs_ic *ic, uint64_t off, int append,
 			error = vibefs_ic_store(ic);
 			goto done;
 		}
-		error = fo_inline_to_extents(&fo);
+		error = fo_inline_to_extents(fo);
 	}
-	while (error == 0 && pos < end && fo_take(&fo,
-	    COST_PUT(fo_level(&fo)) + COST_RUN(0))) {
-		error = fo_write_chunk(&fo, pos, end, src + (pos - off), &nb);
+	while (error == 0 && pos < end && fo_take(fo,
+	    COST_PUT(fo_level(fo)) + COST_RUN(0))) {
+		error = fo_write_chunk(fo, pos, end, src + (pos - off), &nb);
 		if (error != 0)
 			break;
 		pos += nb;
 		grow_isize(ic, pos);
 		touch_mc(ic);
-		error = fo_commit(&fo);
+		error = fo_commit(fo);
 	}
 	/* A conversion or a failed chunk may have left changes to store. */
 	if (pos > off)
 		touch_mc(ic);
-	e = fo_commit(&fo);
+	e = fo_commit(fo);
 	if (error == 0)
 		error = e;
 done:
 	vibefs_mutex_unlock(&ic->ic_lock);
-	fo_close(&fo);
+	more = fo->fo_more;
+	fo_close(fo);
 	vibefs_rwlock_unlock(&ic->ic_io);
 	*done = (size_t)(pos - off);
 	st->st_pos = pos - off;
-	st->st_more = error == 0 && fo.fo_more && *done < len;
+	st->st_more = error == 0 && more && *done < len;
 	return *done > 0 ? 0 : error;
 }
 
@@ -1745,7 +1757,7 @@ vibefs_ic_write_shared(struct vibefs_ic *ic, uint64_t off, const void *buf,
 {
 	const uint8_t *src = buf;
 	uint64_t fb, efb, stop;
-	struct fop fo;
+	struct fop *fo;
 	struct ext e;
 	int error;
 
@@ -1775,14 +1787,14 @@ vibefs_ic_write_shared(struct vibefs_ic *ic, uint64_t off, const void *buf,
 	    prs_find(&ic->ic_pr, fb, efb) != NULL)
 		error = EAGAIN;
 	else
-		error = all_written(&fo, fb, efb);
+		error = all_written(fo, fb, efb);
 	while (error == 0 && fb < efb) {
-		error = em_find(&fo, fb, &e);
+		error = em_find(fo, fb, &e);
 		if (error != 0)
 			break;
 		stop = e.off + e.len < efb ? e.off + e.len : efb;
 		vibefs_mutex_unlock(&ic->ic_lock);
-		error = fo_wblocks(&fo, 0, e.addr + (fb - e.off), fb,
+		error = fo_wblocks(fo, 0, e.addr + (fb - e.off), fb,
 		    (uint32_t)(stop - fb), fb << BSHIFT, stop << BSHIFT,
 		    src + ((fb << BSHIFT) - off));
 		vibefs_mutex_lock(&ic->ic_lock);
@@ -1791,10 +1803,10 @@ vibefs_ic_write_shared(struct vibefs_ic *ic, uint64_t off, const void *buf,
 	if (error == 0) {
 		touch_mc(ic);
 		ic->ic_mtime_set = 0;
-		error = fo_commit(&fo);
+		error = fo_commit(fo);
 	}
 	vibefs_mutex_unlock(&ic->ic_lock);
-	fo_close(&fo);
+	fo_close(fo);
 	vibefs_rwlock_unlock(&ic->ic_io);
 	return error;
 }
@@ -2278,8 +2290,8 @@ trunc_step(struct fop *fo, uint64_t size, struct vibefs_step *st)
 static int
 ic_truncate_step(struct vibefs_ic *ic, uint64_t size, struct vibefs_step *st)
 {
-	struct fop fo;
-	int error;
+	struct fop *fo;
+	int error, put;
 
 	st->st_more = 0;
 	error = file_check(ic, 1);
@@ -2294,11 +2306,12 @@ ic_truncate_step(struct vibefs_ic *ic, uint64_t size, struct vibefs_step *st)
 		return error;
 	}
 	vibefs_mutex_lock(&ic->ic_lock);
-	error = trunc_step(&fo, size, st);
+	error = trunc_step(fo, size, st);
 	vibefs_mutex_unlock(&ic->ic_lock);
-	fo_close(&fo);
+	put = fo->fo_put;
+	fo_close(fo);
 	vibefs_rwlock_unlock(&ic->ic_io);
-	if (fo.fo_put)
+	if (put)
 		vibefs_ic_unref(ic);
 	return error;
 }
@@ -2338,10 +2351,10 @@ int
 vibefs_ic_truncate_modify_step(struct vibefs_ic *ic, uint64_t size,
     vibefs_ic_modify_fn fn, void *arg, struct vibefs_step *st)
 {
-	struct fop fo;
+	struct fop *fo;
 	struct vibefs_iattr cur, next;
 	unsigned mask = 0, first, times = 0;
-	int error;
+	int error, put;
 
 	st->st_more = 0;
 	if (ic->ic_ix->ix_alloc == NULL)
@@ -2355,13 +2368,13 @@ vibefs_ic_truncate_modify_step(struct vibefs_ic *ic, uint64_t size,
 	vibefs_mutex_lock(&ic->ic_lock);
 	if (st->st_started) {
 		/* The size and the attributes are set: the freeing is left. */
-		error = trunc_step(&fo, size, st);
+		error = trunc_step(fo, size, st);
 		goto out;
 	}
 	/* An older truncation ends first, so that fn decides only once. */
 	if (file_check(ic, 1) == 0)
-		error = fo_settle(&fo);
-	if (error != 0 || fo.fo_more) {
+		error = fo_settle(fo);
+	if (error != 0 || fo->fo_more) {
 		st->st_more = error == 0;
 		goto out;
 	}
@@ -2384,14 +2397,15 @@ vibefs_ic_truncate_modify_step(struct vibefs_ic *ic, uint64_t size,
 	if (error == 0 && first != 0)
 		error = vibefs_ic_setattr_locked(ic, first, &next);
 	if (error == 0)
-		error = trunc_step(&fo, size, st);
+		error = trunc_step(fo, size, st);
 	if (error == 0 && times != 0 && st->st_started)
 		error = vibefs_ic_setattr_locked(ic, times, &next);
 out:
 	vibefs_mutex_unlock(&ic->ic_lock);
-	fo_close(&fo);
+	put = fo->fo_put;
+	fo_close(fo);
 	vibefs_rwlock_unlock(&ic->ic_io);
-	if (fo.fo_put)
+	if (put)
 		vibefs_ic_unref(ic);
 	return error;
 }
@@ -2399,7 +2413,7 @@ out:
 int
 vibefs_file_resume_truncate(struct vibefs_ic *ic, uint64_t size, int *more)
 {
-	struct fop fo;
+	struct fop *fo;
 	int error;
 
 	*more = 0;
@@ -2420,16 +2434,16 @@ vibefs_file_resume_truncate(struct vibefs_ic *ic, uint64_t size, int *more)
 	/* The record is there: what follows takes it away when it ends. */
 	ic->ic_trec = 1;
 	if (isize(ic) > size)
-		error = fo_shrink(&fo, size);
+		error = fo_shrink(fo, size);
 	else {
 		if (ic->ic_di.i_format != VIBEFS_IFMT_INLINE)
-			error = fo_zero_tail(&fo, isize(ic));
+			error = fo_zero_tail(fo, isize(ic));
 		if (error == 0)
-			error = fo_settle(&fo);
+			error = fo_settle(fo);
 	}
 	*more = error == 0 && ic->ic_trec;
 	vibefs_mutex_unlock(&ic->ic_lock);
-	fo_close(&fo);
+	fo_close(fo);
 	vibefs_rwlock_unlock(&ic->ic_io);
 	return error;
 }
@@ -2688,10 +2702,10 @@ int
 vibefs_ic_fallocate_step(struct vibefs_ic *ic, uint64_t off, uint64_t len,
     int flags, struct vibefs_step *st)
 {
-	struct fop fo;
+	struct fop *fo;
 	uint32_t dpb;
 	uint64_t end, fb, from, end_fb;
-	int error, ce;
+	int error, ce, put;
 
 	st->st_more = 0;
 	error = file_check(ic, 1);
@@ -2709,25 +2723,25 @@ vibefs_ic_fallocate_step(struct vibefs_ic *ic, uint64_t off, uint64_t len,
 		vibefs_rwlock_unlock(&ic->ic_io);
 		return error;
 	}
-	dpb = fo.fo_ix->ix_dpb;
+	dpb = fo->fo_ix->ix_dpb;
 	vibefs_mutex_lock(&ic->ic_lock);
-	error = fo_settle(&fo);
-	if (error != 0 || fo.fo_more)
+	error = fo_settle(fo);
+	if (error != 0 || fo->fo_more)
 		goto out;
 	if (flags & VIBEFS_FALLOC_PUNCH_HOLE) {
-		error = ic_punch_locked(&fo, off, end, st->st_started);
+		error = ic_punch_locked(fo, off, end, st->st_started);
 		st->st_started = 1;
 		goto out;
 	}
 	if (ic->ic_di.i_format == VIBEFS_IFMT_INLINE) {
 		if (end > INLINE_MAX)
-			error = fo_inline_to_extents(&fo);
+			error = fo_inline_to_extents(fo);
 		else {
 			if (!(flags & VIBEFS_FALLOC_KEEP_SIZE) &&
 			    end > isize(ic))
 				set_isize(ic, end);
 			touch_mc(ic);
-			error = fo_commit(&fo);
+			error = fo_commit(fo);
 			goto out;
 		}
 	}
@@ -2736,27 +2750,28 @@ vibefs_ic_fallocate_step(struct vibefs_ic *ic, uint64_t off, uint64_t len,
 	/* From where the last step stopped. */
 	from = st->st_pos > fb ? st->st_pos : fb;
 	if (error == 0)
-		error = fo_fill_holes(&fo, from, end_fb, &from);
+		error = fo_fill_holes(fo, from, end_fb, &from);
 	/*
 	 * All of it is allocated only if nobody made a hole in what the
 	 * steps before did: looked at again, with the file held.
 	 */
-	if (error == 0 && !fo.fo_more && st->st_pos > fb)
-		error = fo_fill_holes(&fo, fb, end_fb, &from);
+	if (error == 0 && !fo->fo_more && st->st_pos > fb)
+		error = fo_fill_holes(fo, fb, end_fb, &from);
 	st->st_pos = from;
-	if (error == 0 && !fo.fo_more && !(flags & VIBEFS_FALLOC_KEEP_SIZE) &&
+	if (error == 0 && !fo->fo_more && !(flags & VIBEFS_FALLOC_KEEP_SIZE) &&
 	    end > isize(ic))
 		set_isize(ic, end);
 	touch_mc(ic);
-	ce = fo_commit(&fo);
+	ce = fo_commit(fo);
 	if (error == 0)
 		error = ce;
 out:
-	st->st_more = error == 0 && fo.fo_more;
+	st->st_more = error == 0 && fo->fo_more;
 	vibefs_mutex_unlock(&ic->ic_lock);
-	fo_close(&fo);
+	put = fo->fo_put;
+	fo_close(fo);
 	vibefs_rwlock_unlock(&ic->ic_io);
-	if (fo.fo_put)
+	if (put)
 		vibefs_ic_unref(ic);
 	return error;
 }
@@ -2928,9 +2943,9 @@ int
 vibefs_ic_map_step(struct vibefs_ic *ic, uint64_t off, size_t len, int clamp,
     int stored, size_t *mapped, int *inlined, struct vibefs_step *st)
 {
-	struct fop fo;
+	struct fop *fo;
 	uint64_t size;
-	int error;
+	int error, put;
 
 	st->st_more = 0;
 	*mapped = 0;
@@ -2954,8 +2969,8 @@ vibefs_ic_map_step(struct vibefs_ic *ic, uint64_t off, size_t len, int clamp,
 		if (len > size - off)
 			len = (size_t)(size - off);
 	}
-	error = fo_settle(&fo);
-	if (error != 0 || fo.fo_more)
+	error = fo_settle(fo);
+	if (error != 0 || fo->fo_more)
 		goto out;
 	if (ic->ic_di.i_format == VIBEFS_IFMT_INLINE) {
 		if (off + len <= INLINE_MAX) {
@@ -2964,19 +2979,20 @@ vibefs_ic_map_step(struct vibefs_ic *ic, uint64_t off, size_t len, int clamp,
 			*mapped = len;
 			goto out;
 		}
-		error = fo_inline_to_extents(&fo);
+		error = fo_inline_to_extents(fo);
 		if (error == 0)
-			error = fo_commit(&fo);
+			error = fo_commit(fo);
 		if (error != 0)
 			goto out;
 	}
-	error = ic_map_locked(&fo, off, off + len, clamp, stored, mapped);
+	error = ic_map_locked(fo, off, off + len, clamp, stored, mapped);
 out:
-	st->st_more = error == 0 && fo.fo_more && *mapped < len;
+	st->st_more = error == 0 && fo->fo_more && *mapped < len;
 	vibefs_mutex_unlock(&ic->ic_lock);
-	fo_close(&fo);
+	put = fo->fo_put;
+	fo_close(fo);
 	vibefs_rwlock_unlock(&ic->ic_io);
-	if (fo.fo_put)
+	if (put)
 		vibefs_ic_unref(ic);
 	return error;
 }
@@ -3045,7 +3061,7 @@ int
 vibefs_ic_bmap(struct vibefs_ic *ic, uint64_t fb, vibefs_baddr_t *addr,
     uint32_t *n, uint32_t *flags)
 {
-	struct fop fo;
+	struct fop *fo;
 	struct ext e, nx;
 	int error, rc;
 
@@ -3057,13 +3073,13 @@ vibefs_ic_bmap(struct vibefs_ic *ic, uint64_t fb, vibefs_baddr_t *addr,
 		error = EINVAL;
 		goto out;
 	}
-	error = em_find(&fo, fb, &e);
+	error = em_find(fo, fb, &e);
 	if (error == 0) {
 		*addr = e.addr + (fb - e.off);
 		*n = (uint32_t)(e.off + e.len - fb);
 		*flags = e.flags;
 	} else if (error == ENOENT) {
-		rc = em_next(&fo, fb, &nx);
+		rc = em_next(fo, fb, &nx);
 		if (rc != 0 && rc != ENOENT) {
 			error = rc;
 			goto out;
@@ -3075,7 +3091,7 @@ vibefs_ic_bmap(struct vibefs_ic *ic, uint64_t fb, vibefs_baddr_t *addr,
 	}
 out:
 	vibefs_mutex_unlock(&ic->ic_lock);
-	fo_close(&fo);
+	fo_close(fo);
 	return error;
 }
 
@@ -3141,9 +3157,9 @@ static int
 ic_settle(struct vibefs_ic *ic, uint64_t off, uint64_t len, int written,
     uint64_t oldsize, struct vibefs_step *st)
 {
-	struct fop fo;
+	struct fop *fo;
 	uint64_t unit, end, sfb, efb, size, dsize, reached;
-	int error, was;
+	int error, was, put;
 
 	st->st_more = 0;
 	error = file_check(ic, 1);
@@ -3174,12 +3190,12 @@ ic_settle(struct vibefs_ic *ic, uint64_t off, uint64_t len, int written,
 	efb = roundup_u(end, (uint32_t)unit) >> BSHIFT;
 	if (written && prs_find(&ic->ic_pr, sfb, efb) != NULL) {
 		reached = efb;
-		error = ic_convert(&fo, sfb, efb, end < size ? end : size,
+		error = ic_convert(fo, sfb, efb, end < size ? end : size,
 		    &reached);
 		/* A change half made is not to be tried again. */
 		if (error != 0)
 			error = EIO;
-		else if (fo.fo_more) {
+		else if (fo->fo_more) {
 			/*
 			 * The rest is still pending; the caller has a
 			 * reference to come back with.
@@ -3198,11 +3214,12 @@ ic_settle(struct vibefs_ic *ic, uint64_t off, uint64_t len, int written,
 	if (oldsize < ic->ic_msize && end >= ic->ic_msize)
 		ic->ic_msize = oldsize > dsize ? oldsize : dsize;
 	prs_del(&ic->ic_pr, sfb, efb);
-	fo.fo_put |= pend_update(ic, was);
+	fo->fo_put |= pend_update(ic, was);
 out:
 	vibefs_mutex_unlock(&ic->ic_lock);
-	fo_close(&fo);
-	if (fo.fo_put)
+	put = fo->fo_put;
+	fo_close(fo);
+	if (put)
 		(void)vibefs_ic_put(ic);
 	return error;
 }
@@ -3383,7 +3400,7 @@ free_dirtree(struct vibefs_ic *ic)
 int
 vibefs_file_free_step(struct vibefs_ic *ic, unsigned budget, int *more)
 {
-	struct fop fo;
+	struct fop *fo;
 	uint16_t type = vibefs_le16_get(&ic->ic_di.i_mode) & VIBEFS_S_IFMT;
 	int error;
 
@@ -3402,11 +3419,11 @@ vibefs_file_free_step(struct vibefs_ic *ic, unsigned budget, int *more)
 	error = fo_open(&fo, ic);
 	if (error != 0)
 		return error;
-	if (budget != 0 && budget < fo_budget(&fo))
-		fo.fo_budget = budget;
-	error = fo_trim(&fo, 0);
-	*more = error == 0 && fo.fo_more;
-	fo_close(&fo);
+	if (budget != 0 && budget < fo_budget(fo))
+		fo->fo_budget = budget;
+	error = fo_trim(fo, 0);
+	*more = error == 0 && fo->fo_more;
+	fo_close(fo);
 	return error;
 }
 
@@ -3516,7 +3533,7 @@ vibefs_ic_relocate(struct vibefs_ic *ic, struct vibefs_reloc *rl)
 	struct vibefs_alloc *a = ic->ic_ix->ix_alloc;
 	struct vibefs_inode *was;
 	struct moved *m;
-	struct fop fo;
+	struct fop *fo;
 	struct ext e;
 	vibefs_baddr_t goal = 0;
 	unsigned i, max, nnode = 0, fmt;
@@ -3540,7 +3557,7 @@ vibefs_ic_relocate(struct vibefs_ic *ic, struct vibefs_reloc *rl)
 	*was = ic->ic_di;
 	fmt = ic->ic_di.i_format;
 	if (fmt == VIBEFS_IFMT_DIRTREE)
-		fo.fo_t.bt_type = VIBEFS_T_DIR;
+		fo->fo_t.bt_type = VIBEFS_T_DIR;
 
 	/* The data: extents in the inode or in the extent tree. */
 	while (error == 0 && (fmt == VIBEFS_IFMT_EXTENTS ||
@@ -3550,9 +3567,9 @@ vibefs_ic_relocate(struct vibefs_ic *ic, struct vibefs_reloc *rl)
 		 * rest of one that was cut starts past it too.
 		 */
 		if (first)
-			error = em_find(&fo, 0, &e);
+			error = em_find(fo, 0, &e);
 		if (!first || error == ENOENT)
-			error = em_next(&fo, first ? 0 : e.off, &e);
+			error = em_next(fo, first ? 0 : e.off, &e);
 		first = 0;
 		if (error != 0) {
 			if (error == ENOENT)
@@ -3564,7 +3581,7 @@ vibefs_ic_relocate(struct vibefs_ic *ic, struct vibefs_reloc *rl)
 				error = EAGAIN;
 				break;
 			}
-			error = reloc_extent(&fo, rl, &e, m, &goal);
+			error = reloc_extent(fo, rl, &e, m, &goal);
 			if (error != 0)
 				break;
 			rl->rl_items--;
@@ -3576,7 +3593,7 @@ vibefs_ic_relocate(struct vibefs_ic *ic, struct vibefs_reloc *rl)
 	if (error == 0 && (fmt == VIBEFS_IFMT_EXTTREE ||
 	    fmt == VIBEFS_IFMT_DIRTREE)) {
 		max = rl->rl_items < MOVED_MAX ? rl->rl_items : MOVED_MAX;
-		error = vibefs_bt_relocate(&fo.fo_t, reloc_picks, a, m->node,
+		error = vibefs_bt_relocate(&fo->fo_t, reloc_picks, a, m->node,
 		    max, &nnode);
 		rl->rl_items -= nnode;
 		rl->rl_moved += nnode;
@@ -3587,7 +3604,7 @@ vibefs_ic_relocate(struct vibefs_ic *ic, struct vibefs_reloc *rl)
 	/* A file with nothing there is not written: it would fill the
 	 * transaction with inode blocks that did not change. */
 	e2 = m->nrun != 0 || nnode != 0 ||
-	    memcmp(was, &ic->ic_di, sizeof(*was)) != 0 ? fo_commit(&fo) : 0;
+	    memcmp(was, &ic->ic_di, sizeof(*was)) != 0 ? fo_commit(fo) : 0;
 	if (e2 != 0)
 		error = e2;	/* the old places are leaked, not freed */
 	else {
@@ -3598,7 +3615,7 @@ vibefs_ic_relocate(struct vibefs_ic *ic, struct vibefs_reloc *rl)
 			vibefs_alloc_free_now(a, m->node[i], 1,
 			    VIBEFS_ALLOC_META);
 	}
-	fo_close(&fo);
+	fo_close(fo);
 unlock:
 	vibefs_mutex_unlock(&ic->ic_lock);
 	vibefs_rwlock_unlock(&ic->ic_io);
@@ -3638,7 +3655,7 @@ vibefs_sys_data_in(struct vibefs_ictx *ix, vibefs_ino_t sino,
 {
 	struct vibefs_ic *ic;
 	struct sysin s;
-	struct fop fo;
+	struct fop *fo;
 	struct ext e;
 	unsigned i, n;
 	int error;
@@ -3664,8 +3681,8 @@ vibefs_sys_data_in(struct vibefs_ictx *ix, vibefs_ino_t sino,
 		if (error == 0) {
 			s.picks = picks;
 			s.arg = arg;
-			error = vibefs_bt_iterate(&fo.fo_t, 0, sys_in_cb, &s);
-			fo_close(&fo);
+			error = vibefs_bt_iterate(&fo->fo_t, 0, sys_in_cb, &s);
+			fo_close(fo);
 		}
 	}
 	vibefs_os_free(ic, sizeof(*ic));

@@ -1090,21 +1090,13 @@ vibefs_ic_touch(struct vibefs_ic *ic, unsigned which)
  * The orphan list. Its inode is a system inode that is read and written
  * through the cache, not through vibefs_ic: nothing else uses it. The
  * tree frees its nodes into a hold that is released after the inode, with
- * the new root, is in the cache.
+ * the new root, is in the cache. The inode and the tree (ix_orphan_di
+ * and ix_orphan_ot) belong to whoever holds ix_orphan_lock.
  */
-struct otree {
-	struct vibefs_cache_store ot_st;
-	struct vibefs_bt_tree ot_t;
-	struct vibefs_ictx *ot_ix;
-	unsigned	ot_alloc;	/* nodes taken */
-	unsigned	ot_freed;	/* nodes given back, not held */
-	int		ot_releasing;
-};
-
 static int
 ot_alloc(void *arg, vibefs_baddr_t hint, vibefs_baddr_t *addr)
 {
-	struct otree *o = arg;
+	struct vibefs_otree *o = arg;
 	int error;
 
 	error = vibefs_alloc_bt_alloc(o->ot_ix->ix_alloc, hint, addr);
@@ -1116,7 +1108,7 @@ ot_alloc(void *arg, vibefs_baddr_t hint, vibefs_baddr_t *addr)
 static void
 ot_free(void *arg, vibefs_baddr_t addr)
 {
-	struct otree *o = arg;
+	struct vibefs_otree *o = arg;
 
 	if (!o->ot_releasing)
 		o->ot_freed++;
@@ -1125,7 +1117,8 @@ ot_free(void *arg, vibefs_baddr_t addr)
 
 /* ix_orphan_lock held; reads the orphan inode and sets up the tree. */
 static int
-ot_open(struct vibefs_ictx *ix, struct otree *o, struct vibefs_inode *oi)
+ot_open(struct vibefs_ictx *ix, struct vibefs_otree *o,
+    struct vibefs_inode *oi)
 {
 	const char *why;
 	int error;
@@ -1158,8 +1151,8 @@ static int
 orph_change(struct vibefs_ictx *ix, int what, vibefs_ino_t ino, uint32_t op,
     uint64_t arg)
 {
-	struct vibefs_inode oi;
-	struct otree o;
+	struct vibefs_inode *oi = &ix->ix_orphan_di;
+	struct vibefs_otree *o = &ix->ix_orphan_ot;
 	struct vibefs_orphan_rec rec;
 	uint64_t blocks, old, gone;
 	int error, werr;
@@ -1167,46 +1160,46 @@ orph_change(struct vibefs_ictx *ix, int what, vibefs_ino_t ino, uint32_t op,
 	if (ix->ix_alloc == NULL)
 		return EROFS;
 	vibefs_mutex_lock(&ix->ix_orphan_lock);
-	error = ot_open(ix, &o, &oi);
+	error = ot_open(ix, o, oi);
 	if (error != 0)
 		goto out;
 	if (what == OT_SET) {
 		memset(&rec, 0, sizeof(rec));
 		vibefs_le32_set(&rec.or_op, op);
 		vibefs_le64_set(&rec.or_arg, arg);
-		error = vibefs_bt_insert(&o.ot_t, ino, &rec, sizeof(rec));
+		error = vibefs_bt_insert(&o->ot_t, ino, &rec, sizeof(rec));
 		if (error == EEXIST)
-			error = vibefs_bt_replace(&o.ot_t, ino, &rec,
+			error = vibefs_bt_replace(&o->ot_t, ino, &rec,
 			    sizeof(rec));
 	} else
-		error = vibefs_bt_delete(&o.ot_t, ino);
+		error = vibefs_bt_delete(&o->ot_t, ino);
 
 	/* The inode follows the tree whether or not the change finished. */
-	old = vibefs_le64_get(&oi.i_blocks);
-	gone = (uint64_t)o.ot_freed + o.ot_st.cs_nheld;
-	blocks = old + o.ot_alloc;
+	old = vibefs_le64_get(&oi->i_blocks);
+	gone = (uint64_t)o->ot_freed + o->ot_st.cs_nheld;
+	blocks = old + o->ot_alloc;
 	if (gone > blocks) {
 		vibefs_os_log(VIBEFS_LOG_ERR, "orphan list frees more nodes "
 		    "than it has");
 		blocks = 0;
 	} else
 		blocks -= gone;
-	if (o.ot_t.bt_dirty || blocks != old) {
-		vibefs_le64_set(&oi.i_blocks, blocks);
+	if (o->ot_t.bt_dirty || blocks != old) {
+		vibefs_le64_set(&oi->i_blocks, blocks);
 		werr = vibefs_cache_write_inode(ix->ix_cache,
-		    ix->ix_orphan_ino, &oi);
+		    ix->ix_orphan_ino, oi);
 		if (werr != 0) {
 			/* Something may still point to the held nodes. */
-			if (o.ot_st.cs_nheld > 0)
+			if (o->ot_st.cs_nheld > 0)
 				vibefs_os_log(VIBEFS_LOG_ERR, "orphan list: %u "
-				    "nodes leaked", o.ot_st.cs_nheld);
-			o.ot_st.cs_nheld = 0;
+				    "nodes leaked", o->ot_st.cs_nheld);
+			o->ot_st.cs_nheld = 0;
 			if (error == 0 || error == ENOENT)
 				error = werr;
 		}
 	}
-	o.ot_releasing = 1;
-	vibefs_cache_store_release(&o.ot_st);
+	o->ot_releasing = 1;
+	vibefs_cache_store_release(&o->ot_st);
 out:
 	vibefs_mutex_unlock(&ix->ix_orphan_lock);
 	return error;
@@ -1229,8 +1222,8 @@ vibefs_orphan_del(struct vibefs_ictx *ix, vibefs_ino_t ino)
 static int
 orph_find(struct vibefs_ictx *ix, vibefs_ino_t ino, uint32_t *op)
 {
-	struct vibefs_inode oi;
-	struct otree o;
+	struct vibefs_inode *oi = &ix->ix_orphan_di;
+	struct vibefs_otree *o = &ix->ix_orphan_ot;
 	struct vibefs_orphan_rec rec;
 	uint64_t found;
 	unsigned size;
@@ -1238,9 +1231,9 @@ orph_find(struct vibefs_ictx *ix, vibefs_ino_t ino, uint32_t *op)
 
 	memset(&rec, 0, sizeof(rec));
 	vibefs_mutex_lock(&ix->ix_orphan_lock);
-	error = ot_open(ix, &o, &oi);
+	error = ot_open(ix, o, oi);
 	if (error == 0)
-		error = vibefs_bt_find_cap(&o.ot_t, ino, VIBEFS_BT_EXACT,
+		error = vibefs_bt_find_cap(&o->ot_t, ino, VIBEFS_BT_EXACT,
 		    &found, &rec, sizeof(rec), &size);
 	vibefs_mutex_unlock(&ix->ix_orphan_lock);
 	*op = vibefs_le32_get(&rec.or_op);
@@ -1321,15 +1314,15 @@ osnap_free(struct osnap *s)
 static int
 orph_snapshot(struct vibefs_ictx *ix, struct osnap *s)
 {
-	struct vibefs_inode oi;
-	struct otree o;
+	struct vibefs_inode *oi = &ix->ix_orphan_di;
+	struct vibefs_otree *o = &ix->ix_orphan_ot;
 	int error;
 
 	memset(s, 0, sizeof(*s));
 	vibefs_mutex_lock(&ix->ix_orphan_lock);
-	error = ot_open(ix, &o, &oi);
+	error = ot_open(ix, o, oi);
 	if (error == 0) {
-		error = vibefs_bt_iterate(&o.ot_t, 0, os_collect, s);
+		error = vibefs_bt_iterate(&o->ot_t, 0, os_collect, s);
 		if (error != 0 && s->os_error != 0)
 			error = s->os_error;
 		else if (error == 1)

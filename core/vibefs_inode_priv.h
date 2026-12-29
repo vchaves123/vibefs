@@ -89,6 +89,34 @@ struct vibefs_ic {
 	int		ic_mtime_set;	/* mtime by hand since the last map */
 };
 
+/* One operation on the orphan list (vibefs_inode.c). */
+struct vibefs_otree {
+	struct vibefs_cache_store ot_st;
+	struct vibefs_bt_tree ot_t;
+	struct vibefs_ictx *ot_ix;
+	unsigned	ot_alloc;	/* nodes taken */
+	unsigned	ot_freed;	/* nodes given back, not held */
+	int		ot_releasing;
+};
+
+/* Tree nodes remembered to give back after a failed conversion. */
+#define VIBEFS_DOP_NEW	4
+
+/*
+ * One change to a directory inode (vibefs_dir.c), with ic_lock held: its
+ * tree is changed through a store that holds the nodes it frees until the
+ * inode is stored (d_end), as the file layer does.
+ */
+struct vibefs_dop {
+	struct vibefs_ic *d_ic;
+	struct vibefs_ictx *d_ix;
+	struct vibefs_cache_store d_st;
+	struct vibefs_bt_tree d_t;
+	int		d_releasing;
+	vibefs_baddr_t	d_new[VIBEFS_DOP_NEW];
+	unsigned	d_nnew;
+};
+
 struct vibefs_ictx {
 	struct vibefs_fs *ix_fs;
 	struct vibefs_cache *ix_cache;
@@ -111,6 +139,13 @@ struct vibefs_ictx {
 	int		ix_trec_left;
 	vibefs_mutex_t	ix_orphan_lock;
 	vibefs_ino_t	ix_orphan_ino;
+	/*
+	 * The work area of the operation on the orphan list that holds
+	 * ix_orphan_lock, too big for a kernel stack: set up by ot_open, and
+	 * not touched without the lock.
+	 */
+	struct vibefs_inode ix_orphan_di;
+	struct vibefs_otree ix_orphan_ot;
 	vibefs_mutex_t	ix_sv_lock;		/* the subvolume table, when relocated */
 	/*
 	 * Names: taken shared by lookup and readdir, exclusive by every
@@ -118,6 +153,12 @@ struct vibefs_ictx {
 	 * lock of the layer.
 	 */
 	vibefs_rwlock_t	ix_nslock;
+	/*
+	 * The work area of the change to a directory that is under way, too
+	 * big for a kernel stack: only with ix_nslock held exclusive (a
+	 * reader has its own, on the stack).
+	 */
+	struct vibefs_dop ix_dop;
 	/*
 	 * Directories left with two names by a rename that could not be
 	 * taken back (ix_nslock); only these are reached by a name whose
