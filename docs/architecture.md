@@ -249,6 +249,47 @@ Decided on 29/12/2026, to remove the growth ceiling. It replaced a single region
 
 **Removal and the first region.** A first region is never the empty slot that another region takes. When the first region of the leaving disk moves, its map stays behind: the blocks it took there are recorded in the progress field of the entry of the region that is left in that place, freed after the switch (or at the next mount) and only then is the region used again.
 
+### Volume layer (decided on 29/12/2026, not implemented)
+
+This section is the target design. The rest of this document describes what the code does today.
+
+**Two layers.** A volume layer, like a volume manager underneath the file system, holds everything that controls regions: labels, member list and region maps. It lives outside every region and is read without reading any region. The file system layer lives inside regions: region headers and bitmaps, inodes, trees, data, journal and free space summary.
+
+**Names (as in AIX).** A PP (physical partition) is the place of a region on a disk. An LP (logical partition) is the logical region number that addresses use.
+
+**One map per disk.** Each disk has its own map, which describes only that disk and never uses space on another one. A single map spread over the disks was rejected: it could block the removal of a disk whose space holds part of another disk's map.
+
+**Ranges, not one line per region.** A map record says "from this LP, this many, at this PP", with a sequence number. The size of a map follows fragmentation, not the size of the disk: a new disk is one record. A free PP is a gap between ranges.
+
+**Layout of a disk.** The two copies of the map are far apart and outside every region:
+
+```
+[boot gap][label][map copy A] PP PP ... PP [map copy B][backup label]
+```
+
+Copy A uses the space between the label and the first PP (896 KiB today); a 512 KiB copy holds about 32 000 records of 16 bytes. In the worst case there is one record per PP, so a very fragmented disk above about 31 TiB, with 1 GiB PPs, needs a reorganization. A reorganization splits ranges before it merges them, so spare records are kept for it, and an operation that would overflow the map is refused.
+
+**Reorganization of PPs.** Moves PPs so that ranges merge, with the file system in use. It is optional: the map works fully fragmented. Without a free PP, the least full region of the disk is first emptied by moving its files, and its PP is the working slot.
+
+**LP numbers are contiguous,** from 0 to the end, as in a logical volume: shrinking removes the highest LPs. Removing a disk is:
+
+1. shrink the file system, emptying the highest LPs by moving files;
+2. move the LPs of the leaving disk, which keep their numbers, to the PPs just freed;
+3. take the disk out.
+
+This costs more than copying whole regions, so moving files has to become fast. Step 1 alone is the in-place shrink.
+
+**Growing a disk** adds PPs at its end. Copy B moves to the new end: the new copy is written, then the labels, and only then is the old place used.
+
+**Power loss.** The volume layer does not use the file system journal, so every change it makes has to be safe by itself.
+
+**Open points.**
+
+- A journal of its own for the volume layer, or not.
+- Where the device table goes (today in region 0).
+- Whether the last PP of a disk may be shorter. If it may, its LP stays short wherever it moves, and needs a list of exceptions.
+- Where the state of moves under way is kept (state, target, progress), since a range record has no room for it.
+
 ### Free space summary
 
 A system file of its own, separate from the region map: a vector indexed by the logical region number, with the free blocks, free inodes and largest free run of each one.
